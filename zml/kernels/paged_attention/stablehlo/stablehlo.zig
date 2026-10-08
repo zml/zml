@@ -318,7 +318,8 @@ pub fn pagedAttention(
     }
 
     const page_size = k.dim(.k_chunk);
-    const padded_q = q.pad(0, .{ .b = zml.Tensor.Pad{ .high = page_size } });
+    // Keep full query tiles in bounds without clamping packed sequence offsets.
+    const padded_q = q.pad(0, .{ .b = zml.Tensor.Pad{ .high = page_size - 1 } });
 
     const final_state = zml.ops.@"while"(
         AttentionLoop,
@@ -389,15 +390,16 @@ const AttentionLoop = struct {
                     // seq_lens includes the current queries; subtracting their count gives the context length.
                     const seq_len = while_body.parameters.seq_lens.slice(0, .dynSingle(state.seq_id));
                     const q_offset = seq_len.sub(if_ctx.seq_num_queries).add(state.q_page_idx.scale(page_size));
+                    const valid_slots = if_ctx.seq_num_queries.sub(state.q_page_idx.scale(page_size)).minimum(.scalar(num_slots, .i32));
                     const next_k_offset = state.k_page_idx.addConstant(1).scale(page_size);
 
                     // The current K page is processed in this iteration. Continue if the next page contains
-                    // any key visible to the current query chunk, whose exclusive end is q_offset + num_slots.
-                    const query_has_more_keys: zml.Tensor = .cmp(next_k_offset, .LT, q_offset.addConstant(num_slots));
+                    // any key visible to the valid queries in the current chunk.
+                    const query_has_more_keys: zml.Tensor = .cmp(next_k_offset, .LT, q_offset.add(valid_slots));
                     const sequence_has_more_queries: zml.Tensor = .cmp(state.q_page_idx.addConstant(1).scale(num_slots), .LT, if_ctx.seq_num_queries);
 
                     const partial_softmax = while_body.attentionOnePage(state, q_offset, num_slots, page_size);
-                    return updateState(state, num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
+                    return updateState(state, valid_slots, num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
                 }
 
                 /// Decode version: num_slots == 1, we multiply one query with a page of keys.
@@ -416,7 +418,7 @@ const AttentionLoop = struct {
                     const sequence_has_more_queries: zml.Tensor = .scalar(false, .bool);
 
                     const partial_softmax = while_body.attentionOnePage(state, q_offset, num_slots, page_size);
-                    return updateState(state, num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
+                    return updateState(state, .scalar(1, .i32), num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
                 }
             },
             .{
@@ -439,8 +441,10 @@ const AttentionLoop = struct {
         );
 
         const page_axis = self.k.axis(.page);
-        const active_k = self.k.slice(page_axis, .dynSingle(active_k_page_id));
-        const active_v = self.v.slice(page_axis, .dynSingle(active_k_page_id));
+        const k = self.k.slice(page_axis, .dynSingle(active_k_page_id));
+        const v = self.v.slice(page_axis, .dynSingle(active_k_page_id));
+        const valid_k = zml.Tensor.iota(.init(.{ .k_chunk = page_size }, .i32), .k_chunk).add(k_offset).cmp(.LT, self.parameters.seq_lens.slice(0, .dynSingle(state.seq_id)).asScalar());
+        const active_k, const active_v = .{ k.mask(valid_k, 0), v.mask(valid_k, 0) };
 
         const dtype = self.q.dtype();
         const attn_mask: zml.Tensor = attn_mask: {
@@ -473,7 +477,8 @@ const AttentionLoop = struct {
         return self.parameters.query_start_len.slice(0, .dynSingle(state.seq_id.addConstant(1))).asScalar();
     }
 
-    pub fn updateState(state: State, num_slots: u32, query_has_more_keys: zml.Tensor, sequence_has_more_queries: zml.Tensor, softmax: PartialSoftmax, next_query_start: zml.Tensor) State {
+    pub fn updateState(state: State, valid_slots: zml.Tensor, num_slots: u32, query_has_more_keys: zml.Tensor, sequence_has_more_queries: zml.Tensor, softmax: PartialSoftmax, next_query_start: zml.Tensor) State {
+        const valid = zml.Tensor.iota(.init(.{ .b = num_slots }, .i32), .b).cmp(.LT, valid_slots);
         return zml.ops.if2(
             query_has_more_keys,
             // If the query has more pages: update partial softmax with attention on current page, delay updating output.
@@ -491,7 +496,7 @@ const AttentionLoop = struct {
                 .k_page_idx = .scalar(0, .i32),
                 .partial_softmax_prefill = if (num_slots == 1) state.partial_softmax_prefill else .reset(softmax),
                 .partial_softmax_decode = if (num_slots == 1) .reset(softmax) else state.partial_softmax_decode,
-                .out = state.out.dynamicUpdateSlice(.{ .b = state.slot_id }, softmax.finalize().convert(state.out.dtype())),
+                .out = state.out.dynamicUpdateSlice(.{ .b = state.slot_id }, softmax.finalize().convert(state.out.dtype()).mask(valid, 0)),
                 .slot_id = .select(sequence_has_more_queries, state.slot_id.addConstant(num_slots), next_query_start),
                 // If the sequence has more query chunks: increment q_page_idx, otherwise start over at 0.
                 .q_page_idx = .select(sequence_has_more_queries, state.q_page_idx.addConstant(1), .scalar(0, .i32)),
