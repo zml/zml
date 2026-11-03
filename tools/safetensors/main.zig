@@ -29,8 +29,6 @@ pub fn main(init: std.process.Init) !void {
 
     const input = args.positional.model;
 
-    var file_vfs: VFS.File = .init(allocator, init.io, .{ .direct_io = false });
-    defer file_vfs.deinit();
     var http_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .http);
     defer http_vfs.deinit();
     var https_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .https);
@@ -54,7 +52,6 @@ pub fn main(init: std.process.Init) !void {
     var vfs: VFS = try .init(allocator, init.io);
     const io = vfs.io();
     defer vfs.deinit();
-    try vfs.registerBackend("file", .{ .io = file_vfs.io(), .read_hints = .local });
     try vfs.registerBackend("http", http_vfs.backend());
     try vfs.registerBackend("https", https_vfs.backend());
     if (hf_vfs) |*backend| try vfs.registerBackend("hf", backend.backend());
