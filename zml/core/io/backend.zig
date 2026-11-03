@@ -14,6 +14,8 @@ const constants = @import("zml/constants");
 pub const Options = struct {
     /// Source reads in flight at once.
     read_parallelism: usize,
+    /// The checkpoint's VFS backend's read hints.
+    read_hints: VFS.ReadHints,
 };
 
 /// One destination, its caller-owned output and the source ranges that fill
