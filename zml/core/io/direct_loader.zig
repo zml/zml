@@ -5,12 +5,13 @@
 //! credit's pinned blocks and queues the job's planned transfers on one
 //! pump per device, which copies them to the devices through PJRT
 //! host-to-device transfer managers. The pinned blocks are mapped once, by
-//! `Loader.create`, before the first read.
+//! `Loader.create`, before the first read. CUDA, ROCm, oneAPI, Furiosa and
+//! CPU load this way (`backend.loadsDirect`).
 //!
 //! The file in reading order; each rule is stated on its declaration:
-//! - `Loader`: sizing (`create`), `submit`, `awaitBatch`, `destroy`, the
-//!   workers (`workerMain`, `claimRequest`) and the sticky first error
-//!   (`recordError`).
+//! - `Loader`: sizing (`create`), `submit`, `awaitBatch`, `abort`,
+//!   `destroy`, the workers (`workerMain`, `claimRequest`) and the sticky
+//!   first error (`recordError`).
 //! - `Batch`, `Destination`, `Part`, `SourceSlot`: what a submission owns
 //!   and how it completes.
 //! - `Plan`: one file's jobs (`Plan.Job.Kind`) and their transfers.
@@ -303,6 +304,13 @@ pub const Loader = struct {
         Dma.retireBatch(self, batch);
         self.destroyBatch(batch);
         if (load_error) |err| return err;
+    }
+
+    /// Fails the loader unless it already failed (`recordError`): unclaimed
+    /// jobs retire, queued pieces drain, and requests in flight finish
+    /// their read.
+    pub fn abort(self: *Loader) void {
+        self.recordError(error.Canceled, "loader aborted", .{});
     }
 
     /// The caller awaited every batch before this; nothing is queued or in
