@@ -26,7 +26,8 @@ pub const max_read_request_size: usize = 32 * 1024 * 1024;
 /// a nonzero multiple of `alignment` (`readAlignment`: reads land in
 /// blocks), and the request is at most `max_read_request_size` and, with an
 /// alignment, longer than two units, so a read widened by a unit at each
-/// end fits.
+/// end fits. `zml.io.Loader.init` refuses options for which a block
+/// calibration may select has none.
 pub fn requestSize(args: struct { read_chunk_size: usize, block_size: usize, alignment: usize }) ?usize {
     if (args.block_size == 0 or args.block_size % @max(args.alignment, 1) != 0) return null;
     // Bounded before the rounding, which then cannot overflow.
@@ -38,15 +39,22 @@ pub fn requestSize(args: struct { read_chunk_size: usize, block_size: usize, ali
     return request;
 }
 
-/// The loader's options as its front end checked them, for the backends.
+/// What the direct backend widens the reads of a file read directly to:
+/// the VFS's alignment when `io` is a VFS and `direct_io` is not `off`, else
+/// 0, every read exact. The VFS decides per local file whether it is read
+/// directly (`VFS.useDirectIo`).
+pub fn readAlignment(io: std.Io, direct_io: VFS.DirectIo) usize {
+    if (direct_io == .off or VFS.fromIo(io) == null) return 0;
+    return VFS.direct_io_alignment;
+}
+
+/// `zml.io.Loader.Options` as `zml.io.Loader.init` checked them, the
+/// checkpoint resolved to its VFS backend's read hints and the read width to
+/// its default. See `zml.io.Loader.Options` for each field.
 pub const Options = struct {
-    /// Source reads in flight at once.
     read_parallelism: usize,
-    /// The checkpoint's VFS backend's read hints.
     read_hints: VFS.ReadHints,
-    /// The DMA block, else one calibration picks.
     dma_block_size: ?usize = null,
-    /// Whether local files are read directly (`VFS.useDirectIo`).
     direct_io: VFS.DirectIo,
 
     /// The blocks calibration may select: `dma_block_size`, else
@@ -449,4 +457,17 @@ test "requestSize rounds the read chunk up to whole blocks of whole alignment un
     // ends.
     try std.testing.expectEqual(null, requestSize(.{ .read_chunk_size = 4096, .block_size = 8192, .alignment = 4096 }));
     try std.testing.expectEqual(3 * 4096, requestSize(.{ .read_chunk_size = 4096, .block_size = 3 * 4096, .alignment = 4096 }));
+}
+
+test "the options pin a DMA block or leave calibration its candidates, and only a VFS widens reads" {
+    const pinned: Options = .{ .read_parallelism = 1, .read_hints = .local, .dma_block_size = 4 << 20, .direct_io = .auto };
+    try std.testing.expectEqualSlices(usize, &.{4 << 20}, pinned.dmaBlockSizes());
+    const calibrated: Options = .{ .read_parallelism = 1, .read_hints = .local, .direct_io = .auto };
+    try std.testing.expectEqualSlices(usize, &dma_calibration.default_block_sizes, calibrated.dmaBlockSizes());
+
+    var filesystem = try VFS.init(std.testing.allocator, std.testing.io);
+    defer filesystem.deinit();
+    try std.testing.expectEqual(VFS.direct_io_alignment, readAlignment(filesystem.io(), .auto));
+    try std.testing.expectEqual(0, readAlignment(filesystem.io(), .off));
+    try std.testing.expectEqual(0, readAlignment(std.testing.io, .on));
 }
