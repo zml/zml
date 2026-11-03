@@ -1,8 +1,5 @@
-//! The new loader's store: it associates model tensors with checkpoint
-//! sources and prefixed views, over the entries it takes from a checkpoint
-//! registry. zml does not export it: models and the loader they use build
-//! `zml.io.TensorStore` (io.zig), which borrows its registry, so production
-//! changes go there and the new loader's here.
+//! Associates model tensors with checkpoint sources and prefixed views,
+//! over the entries it takes from a checkpoint registry.
 //!
 //! The store owns those entries, the bindings, and every source and program
 //! value (its arena). Views and sources point to it: once `view` was
@@ -270,6 +267,18 @@ pub fn deinit(self: *TensorStore) void {
 /// did not bind it.
 pub fn bindingOf(self: *const TensorStore, id: Tensor.Id) ?Binding {
     return self.id_to_sources.get(id);
+}
+
+/// The name of the checkpoint tensor that the tensor `id` reads first,
+/// itself or through its program's first input; null when the store did
+/// not bind it or it reads nothing. Compiled programs name their arguments
+/// after it (`Compiler.Options.store`).
+pub fn checkpointName(self: *const TensorStore, id: Tensor.Id) ?[]const u8 {
+    const source = switch (self.bindingOf(id) orelse return null) {
+        .load => |load| load.source,
+        .compute => |compute| if (compute.inputs.len == 0) return null else compute.inputs[0],
+    };
+    return if (source._pieces.len == 0) null else source._pieces[0].tensor.name;
 }
 
 /// The root view, with no prefix. It points to this store, which must not

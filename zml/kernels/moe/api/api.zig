@@ -151,7 +151,7 @@ pub const ProjectionLayout = enum {
 };
 
 /// How a backend expects the expert weights to be stored
-/// The packer writes this layout and forwardMoe reads it
+/// The experts are loaded in this layout and forwardMoe reads it
 pub const ExpertsLayout = struct {
     /// Gate/up ordering before applying the backend-specific packing.
     gate_up: ProjectionLayout,

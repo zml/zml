@@ -87,7 +87,7 @@ pub const Options = struct {
     /// device memory, because XLA only supports a few GPU operations reading host-pinned memory.
     /// XLA then counts them against device memory, leaves no budget for temporary buffers and
     /// rematerializes aggressively. Callers set this to the per-device size of such buffers to
-    /// compensate: `TensorStore.View.hostMappedBytes` for those the loader delivers
+    /// compensate: `zml.io.TensorStore.View.hostMappedBytes` for those the loader delivers
     /// `.host_mapped`. Remove once XLA properly supports host-pinned inputs.
     extra_device_memory_bytes: u64 = 0,
     // Debugging options
@@ -630,8 +630,8 @@ fn createBlockArguments(compiler: *Compiler, scope: *Scope, v: anytype) error{ O
             const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, packed_shape);
             var location: *const mlir.Location = ctx.compiler.unknown_location;
             if (ctx.compiler.options.store) |store| {
-                if (store.id_to_sources.get(tensor.id)) |sources| {
-                    location = location.named(mlir_ctx, sources.tensors[0].name);
+                if (store.checkpointName(tensor.id)) |name| {
+                    location = location.named(mlir_ctx, name);
                 }
             }
             var value = ctx.scope.block.addArgument(mlir_type, location);
@@ -824,7 +824,6 @@ fn validateMeshes(meshes: []const *const Sharding.Mesh) !void {
             // even if later it means that some mesh axis is never used.
             // Otherwise a "sharded" tensor can in fact be replicated because the underlying mesh has replicas
             // TODO(#914): decide if we should forbid this altogether
-            // currently DirectMemoryWriter tests have replicated meshes depending on the platform they target
             log.warn("Mesh({s}) has numReplicas() == {d}. This imply that all tensor put on this mesh will be implicitly replicated {d} times.\n{f}", .{ m.name, num_replicas, num_replicas, m });
         }
         log.debug("Using {f}", .{m});
