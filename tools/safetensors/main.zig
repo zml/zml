@@ -23,40 +23,17 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
     const start = std.Io.Clock.now(.awake, init.io);
-    var client: std.http.Client = .{ .allocator = allocator, .io = init.io };
-    defer client.deinit();
-    try client.initDefaultProxies(allocator, init.environ_map);
-
     const input = args.positional.model;
-
-    var http_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .http);
-    defer http_vfs.deinit();
-    var https_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .https);
-    defer https_vfs.deinit();
-    var hf_vfs: ?VFS.HF = if (std.mem.startsWith(u8, input, "hf://"))
-        try .auto(allocator, init.io, &client, init.environ_map)
-    else
-        null;
-    defer if (hf_vfs) |*backend| backend.deinit();
-    var s3_vfs: ?VFS.S3 = if (std.mem.startsWith(u8, input, "s3://"))
-        try .auto(allocator, init.io, &client, init.environ_map)
-    else
-        null;
-    defer if (s3_vfs) |*backend| backend.deinit();
-    var gcs_vfs: ?VFS.GCS = if (std.mem.startsWith(u8, input, "gs://"))
-        try .auto(allocator, init.io, &client, init.environ_map)
-    else
-        null;
-    defer if (gcs_vfs) |*backend| backend.deinit();
 
     var vfs: VFS = try .init(allocator, init.io);
     const io = vfs.io();
     defer vfs.deinit();
+    var remotes: VFS.Remotes = undefined;
+    try remotes.init(allocator, &vfs, init.environ_map);
+    defer remotes.deinit();
+    var http_vfs: VFS.HTTP = try .init(allocator, init.io, &remotes.client, .http);
+    defer http_vfs.deinit();
     try vfs.registerBackend("http", http_vfs.backend());
-    try vfs.registerBackend("https", https_vfs.backend());
-    if (hf_vfs) |*backend| try vfs.registerBackend("hf", backend.backend());
-    if (s3_vfs) |*backend| try vfs.registerBackend("s3", backend.backend());
-    if (gcs_vfs) |*backend| try vfs.registerBackend("gs", backend.backend());
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
