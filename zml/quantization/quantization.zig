@@ -125,18 +125,9 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
     return switch (quantization.scheme) {
         .nvfp4 => if (supportsNvfp4InputQuantization(platform)) quantizeNvfp4(input.convert(.bf16), global_scale, axis, .largest_maps_to_six) else null,
         .fp8_block32, .fp8_block128 => blk: {
-            const dtype: DataType = switch (platform.target) {
-                .cuda => .f8e4m3fn,
-                // RNGD contracts matching FP8 pairs in 128-wide K blocks.
-                .furiosa => if (quantization.scheme == .fp8_block128) .f8e4m3fn else return null,
-                .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
-                    .cdna4, .rdna4 => .f8e4m3fn,
-                    .cdna3 => .f8e4m3fnuz,
-                    .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => return null,
-                } else return null,
-                else => return null,
-            };
-
+            // RNGD contracts matching FP8 pairs in 128-wide K blocks.
+            if (platform.target == .furiosa and quantization.scheme != .fp8_block128) return null;
+            const dtype = platform.fp8Target().encoding orelse return null;
             break :blk switch (quantization.scheme) {
                 .fp8_block32 => quantizeBlockFp8(input, axis, 32, dtype, .f8e8m0),
                 .fp8_block128 => quantizeBlockFp8(input.convert(.bf16), axis, 128, dtype, .f32),

@@ -720,6 +720,44 @@ pub const Platform = struct {
         const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return null;
         return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
     }
+
+    /// What a platform's FP8 GEMMs read (`fp8Target`): the encoding and the
+    /// scale layout that model code binds FP8 weights in for the platform
+    /// (`zml.io.TensorStore.Options.fp8_target`); `encoding` is also what
+    /// `zml.quantization.quantizeInput` quantizes activations to.
+    pub const Fp8Target = struct {
+        /// The E4M3 encoding of FP8 weights and activations: FNUZ on CDNA3,
+        /// FN on CUDA, CDNA4, RDNA4 and Furiosa. Null on other platforms:
+        /// block-FP8 activations stay BF16 (`quantizeInput`), and weights
+        /// keep the checkpoint's encoding.
+        encoding: ?zml.DataType,
+        /// Whether e8m0 block scales are laid out in the 128x4 blocks of
+        /// Blackwell's block-scaled MMA (CUDA sm_10x).
+        swizzled_scales: bool,
+    };
+
+    /// This platform's FP8 target: on CUDA, FN, its scales swizzled on
+    /// sm_10x; on ROCm, by architecture, null when its compute capability
+    /// is unknown; on Furiosa, FN; elsewhere, CPU included, null and
+    /// unswizzled. The only platform switch for block-FP8 weights.
+    pub fn fp8Target(self: *const Platform) Fp8Target {
+        return switch (self.target) {
+            .cuda => .{
+                .encoding = .f8e4m3fn,
+                .swizzled_scales = if (cuda.computeCapability(self)) |cc| cc.major == 10 else false,
+            },
+            .rocm => .{
+                .encoding = if (rocm.computeCapability(self)) |capability| switch (capability.architecture()) {
+                    .cdna4, .rdna4 => .f8e4m3fn,
+                    .cdna3 => .f8e4m3fnuz,
+                    .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => null,
+                } else null,
+                .swizzled_scales = false,
+            },
+            .furiosa => .{ .encoding = .f8e4m3fn, .swizzled_scales = false },
+            else => .{ .encoding = null, .swizzled_scales = false },
+        };
+    }
 };
 
 pub const CreateOptions = struct {
