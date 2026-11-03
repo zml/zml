@@ -166,7 +166,7 @@ fn forward(inputs: Inputs, c: cases.Case, mesh: *const zml.Mesh, backend: fixtur
             return fixtures.forwardBackend(self.inputs, self.case, self.backend);
         }
     };
-    const heads: zml.Sharding.Partitioning.Logical = .parse(.{ .hkv = .model });
+    const heads: zml.Sharding.Partitioning.Logical = .init(.{ .hkv = .model });
     return zml.ops.manualComputation(Call.local, .{ .inputs = inputs, .case = c, .backend = backend }, inputs.q.shape(), mesh, .{
         .in_specs = .{ .inputs = .{
             .q = heads,
@@ -175,7 +175,7 @@ fn forward(inputs: Inputs, c: cases.Case, mesh: *const zml.Mesh, backend: fixtur
             .table = .replicated,
             .lengths = .replicated,
             .starts = .replicated,
-            .sinks = .parse(.{ ._0 = .model }),
+            .sinks = .init(.{ ._0 = .model }),
             .indices = .replicated,
         } },
         .out_specs = heads,

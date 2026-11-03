@@ -111,7 +111,7 @@ pub const Partitioning = struct {
     /// Shards the `.h` dimension of Q, K, V and the output over `mesh_axis`.
     /// Other dimensions, token indices and backend metadata are replicated.
     pub fn head(comptime mesh_axis: @EnumLiteral()) Partitioning {
-        const heads: Logical = .parse(.{ .h = mesh_axis });
+        const heads: Logical = .init(.{ .h = mesh_axis });
         return .{ .in_specs = .{ .q = heads, .k = heads, .v = heads }, .out_specs = heads };
     }
 };
