@@ -328,7 +328,7 @@ pub const TensorRegistry = struct {
         io: std.Io,
         repo: std.Io.Dir,
     ) !TensorRegistry {
-        const entrypoint, const kind = try resolveModelEntrypoint(io, repo);
+        const entrypoint, const kind, _ = try resolveModelEntrypoint(io, repo);
         defer entrypoint.close(io);
 
         var registry: TensorRegistry = .init(allocator);
@@ -388,7 +388,7 @@ pub const TensorRegistry = struct {
                 return error.DuplicateTensor;
             }
         }
-        const entrypoint, const kind = try resolveModelEntrypoint(io, repo);
+        const entrypoint, const kind, _ = try resolveModelEntrypoint(io, repo);
         defer entrypoint.close(io);
         try addCheckpoint(io, self, repo, entrypoint, kind, prefix);
     }
@@ -591,6 +591,45 @@ fn fullIndexEntries(arena: std.mem.Allocator, index: *std.Io.Reader) !std.String
     const FullIndex = struct { weight_map: std.json.ArrayHashMap(FullIndexEntry) };
     const parsed = try std.json.parseFromTokenSourceLeaky(FullIndex, arena, &json_reader, .{ .ignore_unknown_fields = true });
     return parsed.weight_map.map;
+}
+
+/// The files a full index maps tensors to, each once, in the order its
+/// `weight_map` first names them (`indexFiles`).
+fn fullIndexFiles(arena: std.mem.Allocator, index: *std.Io.Reader) ![]const []const u8 {
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for ((try fullIndexEntries(arena, index)).values()) |entry| try files.put(arena, entry.filename, {});
+    return files.keys();
+}
+
+/// The safetensors files `TensorRegistry.fromPath` reads for `path`, or
+/// whose tensors a full index lists, named in their directory, which is
+/// returned open for the caller to close: the file a `.safetensors` path
+/// names, the files a `.safetensors.index.json` or a
+/// `.safetensors.full_index.json` lists, else those of the directory's
+/// entrypoint (`resolveModelEntrypoint`). The names are allocated in
+/// `arena`. No header is read and nothing is logged: a failure here is one
+/// `fromPath` reports, with its context.
+pub fn checkpointFiles(arena: std.mem.Allocator, io: std.Io, path: []const u8) !struct { std.Io.Dir, []const []const u8 } {
+    const repo_path, const file_kind = locateCheckpoint(path);
+    const repo = try std.Io.Dir.openDir(.cwd(), io, repo_path, .{});
+    errdefer repo.close(io);
+    const entrypoint, const kind, const name = if (file_kind) |kind|
+        .{ try repo.openFile(io, std.fs.path.basename(path), .{ .mode = .read_only }), kind, std.fs.path.basename(path) }
+    else
+        try resolveModelEntrypoint(io, repo);
+    defer entrypoint.close(io);
+    const names = switch (kind) {
+        .safetensors => try arena.dupe([]const u8, &.{name}),
+        .index, .full_index => names: {
+            var index_reader = entrypoint.reader(io, try arena.alloc(u8, 64 * 1024));
+            const files = if (kind == .index) indexFiles(arena, &index_reader.interface) else fullIndexFiles(arena, &index_reader.interface);
+            break :names files catch |err| switch (err) {
+                error.ReadFailed => return index_reader.err orelse err,
+                else => |e| return e,
+            };
+        },
+    };
+    return .{ repo, names };
 }
 
 /// Adds the tensors of the safetensors `file` to `registry`, each named
@@ -949,6 +988,71 @@ test "fromRepo reads every file an index longer than its read buffer names" {
     try std.testing.expectEqual(@as(usize, shards * tensors_per_shard), registry.tensors.count());
 }
 
+test "checkpointFiles names the files fromPath reads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    // The index names a twice and leaves out c, which sits beside its files
+    // as a Mistral-format `consolidated.safetensors` does.
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "a.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{1}, .bytes = &.{1} },
+        .{ .name = "x", .dtype = "U8", .dims = &.{1}, .bytes = &.{2} },
+    });
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "b.safetensors", &.{
+        .{ .name = "y", .dtype = "U8", .dims = &.{1}, .bytes = &.{3} },
+    });
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "c.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{1}, .bytes = &.{4} },
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"a.safetensors\",\"y\":\"b.safetensors\",\"x\":\"a.safetensors\"}}" });
+    const single = try tmp.dir.createDirPathOpen(io, "single", .{});
+    defer single.close(io);
+    try testing.writeSafetensorsFile(allocator, io, single, "model.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{1}, .bytes = &.{5} },
+    });
+
+    // A full index lists its tensors' files as an index does: b, then a twice.
+    const full = try tmp.dir.createDirPathOpen(io, "full", .{});
+    defer full.close(io);
+    for ([_][]const u8{ "a.safetensors", "b.safetensors" }) |file| try tmp.dir.copyFile(file, full, file, io, .{});
+    try full.writeFile(io, .{ .sub_path = "model.safetensors.full_index.json", .data = "{\"weight_map\":{\"y\":{\"filename\":\"b.safetensors\",\"shape\":[1],\"data_offsets\":[0,1],\"dtype\":\"U8\"},\"w\":{\"filename\":\"a.safetensors\",\"shape\":[1],\"data_offsets\":[0,1],\"dtype\":\"U8\"},\"x\":{\"filename\":\"a.safetensors\",\"shape\":[1],\"data_offsets\":[1,2],\"dtype\":\"U8\"}}}" });
+
+    const cases = [_]struct { []const u8, []const []const u8 }{
+        .{ ".", &.{ "a.safetensors", "b.safetensors" } },
+        .{ "full", &.{ "b.safetensors", "a.safetensors" } },
+        .{ "model.safetensors.index.json", &.{ "a.safetensors", "b.safetensors" } },
+        .{ "c.safetensors", &.{"c.safetensors"} },
+        .{ "single", &.{"model.safetensors"} },
+    };
+    // `tmpDir` is `.zig-cache/tmp/<sub_path>` under the cwd.
+    var path_buffer: [128]u8 = undefined;
+    for (cases) |case| {
+        const name, const expected = case;
+        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+        const repo, const files = try checkpointFiles(scratch, io, path);
+        defer repo.close(io);
+        try std.testing.expectEqual(expected.len, files.len);
+        for (expected, files) |expected_file, file| {
+            try std.testing.expectEqualStrings(expected_file, file);
+            (try repo.openFile(io, file, .{})).close(io);
+        }
+        // The registry reads these files and no other.
+        var registry: TensorRegistry = try .fromPath(allocator, io, path);
+        defer registry.deinit();
+        var read: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (registry.tensors.values()) |tensor| try read.put(scratch, std.fs.path.basename(tensor.file_uri), {});
+        try std.testing.expectEqual(read.count(), files.len);
+        for (files) |file| try std.testing.expect(read.contains(file));
+    }
+    const missing = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/missing", .{&tmp.sub_path});
+    try std.testing.expectError(error.FileNotFound, checkpointFiles(scratch, io, missing));
+}
+
 test "a full index reads back the tensors saveAsFullIndexJson writes" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1019,12 +1123,12 @@ test "resolveModelRepo refuses a file" {
     try std.testing.expectError(error.InvalidPath, resolveModelRepo(io, path));
 }
 
-/// The entrypoint of the model directory `repo`, open, with its kind: the
-/// first that opens of `model.safetensors.full_index.json`,
+/// The entrypoint of the model directory `repo`, open, with its kind and
+/// its name there: the first that opens of `model.safetensors.full_index.json`,
 /// `consolidated.safetensors.full_index.json`, `model.safetensors.index.json`,
 /// `consolidated.safetensors.index.json`, `model.safetensors` and
 /// `consolidated.safetensors`.
-fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError!struct { std.Io.File, EntrypointKind } {
+fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError!struct { std.Io.File, EntrypointKind, []const u8 } {
     // When none opens, a denied probe is what is reported. On S3 it may
     // mean absent: a bucket that may not be listed answers 403 for a
     // missing key.
@@ -1040,7 +1144,7 @@ fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError
     for (entrypoints) |entrypoint| {
         const name, const kind = entrypoint;
         if (repo.openFile(io, name, .{ .mode = .read_only })) |file| {
-            return .{ file, kind };
+            return .{ file, kind, name };
         } else |err| switch (err) {
             error.Canceled => return ModelPathResolutionError.Canceled,
             error.AccessDenied, error.PermissionDenied => denied = true,
@@ -1071,9 +1175,10 @@ test "resolveModelEntrypoint falls back past a denied index and reports a denied
     }.dirOpenFile;
     const unlisted: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
 
-    const file, const kind = try resolveModelEntrypoint(unlisted, served);
+    const file, const kind, const name = try resolveModelEntrypoint(unlisted, served);
     defer file.close(io);
     try std.testing.expectEqual(.safetensors, kind);
+    try std.testing.expectEqualStrings("model.safetensors", name);
     // `tmp.dir` holds no entrypoint.
     try std.testing.expectError(error.PermissionDenied, resolveModelEntrypoint(unlisted, tmp.dir));
     try std.testing.expectError(error.FileNotFound, resolveModelEntrypoint(io, tmp.dir));

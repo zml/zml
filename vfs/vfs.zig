@@ -284,6 +284,28 @@ pub fn useDirectIo(self: *VFS, file: std.Io.File, policy: DirectIo) bool {
     return handle.direct.decide(self.base.inner, handle.innerFile(), policy);
 }
 
+/// See `predictDirectIo`.
+pub const DirectIoPrediction = direct_io.Prediction;
+
+/// What `useDirectIo` would answer under `policy` for the local file
+/// `sub_path` of `dir`, and its size, asked on a descriptor of its own that
+/// is closed again: no handle is decided and nothing is logged. For a reader
+/// that places memory before it plans its files. Under `auto` this sample
+/// caches what it misses, so a decision that follows may find any file
+/// cached and read it buffered, the likelier the fewer pages it has per
+/// sample (`direct_io.predict`). Null for a path that is not local, or a
+/// file that does not open or stat.
+pub fn predictDirectIo(self: *VFS, dir: std.Io.Dir, sub_path: []const u8, policy: DirectIo) error{Canceled}!?DirectIoPrediction {
+    const backend_idx, const inner_dir, const inner = self.lookupDir(dir, sub_path) catch return null;
+    if (backend_idx != null) return null;
+    const file = inner_dir.openFile(inner, stripScheme(sub_path), .{ .mode = .read_only }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    defer file.close(inner);
+    return direct_io.predict(inner, file, policy);
+}
+
 /// A local file as the inner `Io` may read it, off direct reads
 /// (`direct_io.Mode.leave`).
 fn innerReadable(self: *VFS, handle: *Handle) std.Io.File {
@@ -815,6 +837,59 @@ test "VFS reads the same bytes under every direct I/O policy" {
     if (comptime direct_io.supported) try std.testing.expectEqual(std.os.linux.E.BADF, direct_io.enable(writable_handle.innerFile().handle));
 }
 
+test "predictDirectIo answers as useDirectIo would and decides no handle" {
+    if (comptime !direct_io.supported) return error.SkipZigTest;
+    const testing_io = std.testing.io;
+    const alignment = 4096;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const contents: [3 * alignment + 100]u8 = @splat(0x5a);
+    try tmp.dir.writeFile(testing_io, .{ .sub_path = "data.bin", .data = &contents });
+    try tmp.dir.writeFile(testing_io, .{ .sub_path = "short.bin", .data = contents[0..100] });
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing_io, &root_buffer)];
+
+    var filesystem = try VFS.init(std.testing.allocator, testing_io);
+    defer filesystem.deinit();
+    // Another backend's scheme, served here by the plain io: its paths open,
+    // but they are not local.
+    try filesystem.registerBackend("remote", .{ .io = testing_io, .read_hints = .remote });
+    const vfs_io = filesystem.io();
+    const dir = try std.Io.Dir.openDir(.cwd(), vfs_io, root, .{});
+    defer dir.close(vfs_io);
+    var path_buffer: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/data.bin", .{root});
+
+    for ([_]DirectIo{ .on, .auto, .off }) |policy| {
+        // No handle is opened or decided to answer.
+        const handles = filesystem.handles.len;
+        const closed_handles = filesystem.closed_handles.items.len;
+        const predicted = (try filesystem.predictDirectIo(.cwd(), path, policy)).?;
+        try std.testing.expectEqual(@as(u64, contents.len), predicted.size);
+        try std.testing.expectEqual(predicted, (try filesystem.predictDirectIo(dir, "data.bin", policy)).?);
+        try std.testing.expectEqual(handles, filesystem.handles.len);
+        try std.testing.expectEqual(closed_handles, filesystem.closed_handles.items.len);
+
+        // A fresh handle decides as predicted: direct only under `on`, where
+        // the filesystem allows it, since the file was just written and so
+        // is cached.
+        const file = try std.Io.Dir.openFile(.cwd(), vfs_io, path, .{ .mode = .read_only });
+        defer file.close(vfs_io);
+        try std.testing.expectEqual(predicted.direct, filesystem.useDirectIo(file, policy));
+        if (policy != .on) try std.testing.expect(!predicted.direct);
+    }
+
+    // A file shorter than a unit is never direct.
+    const short = (try filesystem.predictDirectIo(dir, "short.bin", .on)).?;
+    try std.testing.expectEqual(DirectIoPrediction{ .size = 100, .direct = false }, short);
+    // Nothing to answer for a remote path, though its backend opens the same
+    // file, or for a missing file.
+    var remote_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const remote = try std.fmt.bufPrint(&remote_buffer, "remote://{s}/data.bin", .{root});
+    try std.testing.expectEqual(null, try filesystem.predictDirectIo(.cwd(), remote, .on));
+    try std.testing.expectEqual(null, try filesystem.predictDirectIo(dir, "missing.bin", .on));
+}
+
 test "auto keeps reading a cold file direct after probing it" {
     if (comptime !direct_io.supported) return error.SkipZigTest;
     const testing_io = std.testing.io;
@@ -837,7 +912,7 @@ test "auto keeps reading a cold file direct after probing it" {
     // The testing io, but the probes draw shifts a quarter window apart,
     // 512 KiB from each other's samples. At random shifts a probe may sample
     // the pages an earlier one's misses read, and find the file cached
-    // (`direct_io.cachedFraction`): about once in window / page pairs of probes.
+    // (`direct_io.predict`): about once in window / page pairs of probes.
     const Shifts = struct {
         var drawn: u64 = 0;
 
@@ -855,20 +930,23 @@ test "auto keeps reading a cold file direct after probing it" {
     defer filesystem.deinit();
     const vfs_io = filesystem.io();
     for (0..2) |open| {
+        // Predicted first, as a reader placing memory before it plans.
+        const predicted = (try filesystem.predictDirectIo(.cwd(), path, .auto)).?;
         const file = try std.Io.Dir.openFile(.cwd(), vfs_io, path, .{ .mode = .read_only });
         defer file.close(vfs_io);
         const direct = filesystem.useDirectIo(file, .auto);
         // A filesystem that kept the file cached (tmpfs) or refused direct
         // reads says nothing here.
         if (open == 0 and !direct) return error.SkipZigTest;
-        // The first probe's misses queued reads of the pages it sampled;
+        try std.testing.expect(predicted.direct);
+        // The first probes' misses queued reads of the pages they sampled;
         // once they landed, sampling the same pages would find the file
         // cached.
         if (open == 0) try testing_io.sleep(.fromMilliseconds(250), .awake);
         try std.testing.expect(direct);
     }
     // Each probe drew a shift of its own.
-    try std.testing.expectEqual(@as(u64, 2), Shifts.drawn);
+    try std.testing.expectEqual(@as(u64, 4), Shifts.drawn);
 }
 
 test "standard streams resolve to their own descriptors" {
