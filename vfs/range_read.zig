@@ -70,8 +70,10 @@ pub fn performRangeRead(
         data: []const []u8,
         offset: u64,
         size: usize,
+        progress: *std.atomic.Value(u64) = undefined,
 
         fn attempt(self: *@This(), current: request.Attempt) anyerror!request.Outcome(void) {
+            self.progress = current.progress;
             const prepared = try prepare(self.context, current, self.range);
             if (prepared.extra_headers.len > max_extra_headers) @panic("performRangeRead: prepare returned more than max_extra_headers headers");
             var headers: [max_extra_headers + 1]std.http.Header = undefined;
@@ -93,6 +95,7 @@ pub fn performRangeRead(
                 .offset = self.offset,
                 .data = self.data,
                 .read_size = self.size,
+                .progress = self.progress,
             });
         }
     };
@@ -153,13 +156,15 @@ fn readSize(spec: RangeSpec) usize {
 }
 
 /// Validates the response against the requested range, discards the prefix
-/// of a `200` that ignored `Range`, then scatters `read_size` bytes.
+/// of a `200` that ignored `Range`, then scatters `read_size` bytes, counting
+/// what it receives in `progress`.
 fn readResponse(reader: *std.Io.Reader, args: struct {
     status: std.http.Status,
     content_range: ?ContentRange,
     offset: u64,
     data: []const []u8,
     read_size: usize,
+    progress: *std.atomic.Value(u64),
 }) !void {
     std.debug.assert(args.read_size != 0);
 
@@ -174,16 +179,30 @@ fn readResponse(reader: *std.Io.Reader, args: struct {
         else => return error.UnexpectedStatus,
     };
 
-    try reader.discardAll64(args.offset - response_start);
-    try readScatter(reader, args.data, args.read_size);
+    var skip = args.offset - response_start;
+    while (skip != 0) {
+        const len = @min(skip, progress_slice);
+        try reader.discardAll(len);
+        _ = args.progress.fetchAdd(len, .monotonic);
+        skip -= len;
+    }
+    try readScatter(reader, args.data, args.read_size, args.progress);
 }
 
-fn readScatter(reader: *std.Io.Reader, data: []const []u8, len: usize) !void {
+/// Bytes read between two progress counts.
+const progress_slice = 1 << 20;
+
+fn readScatter(reader: *std.Io.Reader, data: []const []u8, len: usize, progress: *std.atomic.Value(u64)) !void {
     var remaining = len;
     for (data) |buf| {
-        const destination = buf[0..@min(remaining, buf.len)];
+        var destination = buf[0..@min(remaining, buf.len)];
         remaining -= destination.len;
-        try reader.readSliceAll(destination);
+        while (destination.len != 0) {
+            const slice = destination[0..@min(destination.len, progress_slice)];
+            try reader.readSliceAll(slice);
+            _ = progress.fetchAdd(slice.len, .monotonic);
+            destination = destination[slice.len..];
+        }
     }
     if (remaining != 0) return error.UnexpectedEndOfOutput;
 }
@@ -208,41 +227,50 @@ test "range responses fill scatter buffers" {
     var reader: std.Io.Reader = .fixed("23456789");
     var first: [2]u8 = undefined;
     var second: [3]u8 = undefined;
+    var progress: std.atomic.Value(u64) = .init(0);
     try readResponse(&reader, .{
         .status = .partial_content,
         .content_range = .{ .start = 2, .end = 9, .total = 10 },
         .offset = 3,
         .data = &.{ &first, &second },
         .read_size = 5,
+        .progress = &progress,
     });
     try std.testing.expectEqualStrings("34", &first);
     try std.testing.expectEqualStrings("567", &second);
+    // The byte before the offset, discarded, counts as received.
+    try std.testing.expectEqual(@as(u64, 6), progress.load(.monotonic));
 }
 
 test "200 responses that ignore Range are positioned and scattered" {
     var reader: std.Io.Reader = .fixed("0123456789");
     var first: [1]u8 = undefined;
     var second: [4]u8 = undefined;
+    var progress: std.atomic.Value(u64) = .init(0);
     try readResponse(&reader, .{
         .status = .ok,
         .content_range = null,
         .offset = 3,
         .data = &.{ &first, &second },
         .read_size = 5,
+        .progress = &progress,
     });
     try std.testing.expectEqualStrings("3", &first);
     try std.testing.expectEqualStrings("4567", &second);
+    try std.testing.expectEqual(@as(u64, 8), progress.load(.monotonic));
 }
 
 test "partial responses require a covering Content-Range" {
     var reader: std.Io.Reader = .fixed("3456");
     var output: [4]u8 = undefined;
+    var progress: std.atomic.Value(u64) = .init(0);
     try std.testing.expectError(error.InvalidContentRange, readResponse(&reader, .{
         .status = .partial_content,
         .content_range = null,
         .offset = 3,
         .data = &.{&output},
         .read_size = 4,
+        .progress = &progress,
     }));
 
     reader = .fixed("4567");
@@ -254,6 +282,7 @@ test "partial responses require a covering Content-Range" {
             .offset = 3,
             .data = &.{&output},
             .read_size = 4,
+            .progress = &progress,
         }),
     );
 
@@ -266,6 +295,7 @@ test "partial responses require a covering Content-Range" {
             .offset = 3,
             .data = &.{&output},
             .read_size = 4,
+            .progress = &progress,
         }),
     );
 }
