@@ -791,7 +791,7 @@ fn backendOptions(opts: Loader.Options) error{InvalidOptions}!backend.Options {
         load_log.err("invalid loader options: read_parallelism={d}, expected 1..{d}: InvalidOptions", .{ opts.read_parallelism, Loader.max_read_parallelism });
         return error.InvalidOptions;
     }
-    return .{ .read_parallelism = opts.read_parallelism, .read_hints = .local };
+    return .{ .read_parallelism = opts.read_parallelism, .read_hints = .local, .direct_io = .auto };
 }
 
 /// A program must compute one tensor of `expected`, placed on the same
