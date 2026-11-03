@@ -33,6 +33,7 @@ zig_library(
         "flashinfer_cutlass/runtime.zig",
         "floats.zig",
         "io.zig",
+        "io/TensorStore.zig",
         "mem.zig",
         "mlirx.zig",
         "ops.zig",
