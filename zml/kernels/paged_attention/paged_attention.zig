@@ -435,7 +435,7 @@ test pagedAttention {
             backend_options_args.backend = backend;
             const parameters: Parameters = .init(.fromBackend(backend_options_args));
 
-            const head_spec: zml.Sharding.Partitioning.Logical = .parse(.{ .hkv = .model });
+            const head_spec: zml.Sharding.Partitioning.Logical = .init(.{ .hkv = .model });
             const partitioning: Partitioning = .{
                 .in_specs = .{
                     .parameters = try zml.ops.partitionSpecsAlloc(arena, parameters, .replicated),

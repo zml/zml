@@ -40,7 +40,7 @@ const DemoModel = struct {
 
         const gate = y.scale(0.01).sigmoid();
 
-        const spec: zml.Sharding.Partitioning.Logical = .parse(.{ .batch = .data, .hidden = .model });
+        const spec: zml.Sharding.Partitioning.Logical = .init(.{ .batch = .data, .hidden = .model });
 
         return zml.ops.manualComputation(
             (struct {

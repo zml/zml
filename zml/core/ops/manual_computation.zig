@@ -30,8 +30,8 @@ pub fn PartitionSpecs(comptime T: type) type {
 ///
 /// ```zig
 /// .in_specs = .{
-///     .query = .parse(.{ .h = .model }),
-///     .cache = partitionSpecs(cache, .parse(.{ .h = .model })),
+///     .query = .init(.{ .h = .model }),
+///     .cache = partitionSpecs(cache, .init(.{ .h = .model })),
 ///     .metadata = partitionSpecs(metadata, .replicated),
 /// }
 /// ```
@@ -63,7 +63,7 @@ pub fn partitionSpecsAlloc(allocator: std.mem.Allocator, tensors: anytype, spec:
 ///   It follows the output shapes' structure and can be omitted for a `void` argument.
 ///
 /// Each spec is a `Sharding.Partitioning.Logical`. A mapping such as
-/// `.parse(.{ .hidden = .model })` splits the tensor's `.hidden` dimension across
+/// `.init(.{ .hidden = .model })` splits the tensor's `.hidden` dimension across
 /// the mesh's `.model` axis. Omitted dimensions are replicated; `.replicated`
 /// replicates the entire tensor. The specs must not contain open dimensions.
 /// Slice lengths, optional presence and active union tags must match the arguments.
@@ -73,8 +73,8 @@ pub fn partitionSpecsAlloc(allocator: std.mem.Allocator, tensors: anytype, spec:
 ///
 /// ```zig
 /// const partitioning: ManualPartitioning(body) = .{
-///     .in_specs = .{ .x = .parse(.{ .hidden = .model }), .bias = .replicated },
-///     .out_specs = .parse(.{ .hidden = .model }),
+///     .in_specs = .{ .x = .init(.{ .hidden = .model }), .bias = .replicated },
+///     .out_specs = .init(.{ .hidden = .model }),
 /// };
 /// ```
 pub fn ManualPartitioning(comptime body_fn: anytype) type {
@@ -397,7 +397,7 @@ test manualComputation {
                 .{ .x = x, .bias = .scalar(10, .i32), .scale = 2 },
                 x.shape(),
                 mesh_,
-                .{ .in_specs = .{ .x = .parse(.{ .x = .model }), .bias = .replicated }, .out_specs = .parse(.{ .x = .model }) },
+                .{ .in_specs = .{ .x = .init(.{ .x = .model }), .bias = .replicated }, .out_specs = .init(.{ .x = .model }) },
             );
         }
     };
@@ -450,8 +450,8 @@ test "manualComputation composes across logical and physical meshes" {
 
         fn forward(x: Tensor, mesh: *const Sharding.Mesh) Tensor {
             const partitioning: ManualPartitioning(increment) = .{
-                .in_specs = partitionSpecs(x, .parse(.{ .x = .model })),
-                .out_specs = .parse(.{ .x = .model }),
+                .in_specs = partitionSpecs(x, .init(.{ .x = .model })),
+                .out_specs = .init(.{ .x = .model }),
             };
 
             const first = manualComputation(increment, x, x.shape(), mesh, partitioning);
@@ -524,7 +524,7 @@ test "partitionSpecs preserves optional tensors and active cache variants" {
         .cache = .{ .values = .{ tensor, tensor } },
         .scale = 2,
     };
-    const heads: Logical = .parse(.{ .h = .model });
+    const heads: Logical = .init(.{ .h = .model });
     const specs = try zml.ops.partitionSpecsAlloc(arena.allocator(), inputs, heads);
     const expected: zml.ops.PartitionSpecs(Inputs) = .{
         .layers = &.{ heads, heads },

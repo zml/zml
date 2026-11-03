@@ -90,7 +90,7 @@ pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@
 ///
 /// Each expert shard now has the complete output for its data shard. To expose
 /// this result through `manualComputation`, an output spec such as
-/// `.parse(.{ .t = .data })` keeps tokens split across `.data` and declares the
+/// `.init(.{ .t = .data })` keeps tokens split across `.data` and declares the
 /// result replicated along `.experts`.
 pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
     const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical reduction axis");
@@ -3008,8 +3008,8 @@ test customCall {
         }
     };
     const output = manualComputation(Local.body, input, shape, tp, .{
-        .in_specs = .parse(.{ ._0 = .model }),
-        .out_specs = .parse(.{ ._0 = .model }),
+        .in_specs = .init(.{ ._0 = .model }),
+        .out_specs = .init(.{ ._0 = .model }),
     });
 
     try zml.testing.expectEqualShapes(input.shape(), output.shape());

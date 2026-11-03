@@ -30,7 +30,7 @@ const Case = struct {
 
     fn inputShape(c: Case) Shape {
         const shape = Shape.init(.{ .t = c.tokens, .d = c.width }, c.activation_dtype);
-        const spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .parse(.{ .t = .data }) else .replicated;
+        const spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .init(.{ .t = .data }) else .replicated;
         return shape.withPartitioning(c.expert_mesh, spec);
     }
 
@@ -312,8 +312,8 @@ fn forward(input: Tensor, c: Case) Outputs {
         .routing_weight_placement = c.placement,
     };
 
-    const data_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .parse(.{ .t = .data }) else .replicated;
-    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null) .parse(.{ .expert = .experts }) else .replicated;
+    const data_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .init(.{ .t = .data }) else .replicated;
+    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null) .init(.{ .expert = .experts }) else .replicated;
     const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, .{
         .in_specs = .{
             .input = data_spec,

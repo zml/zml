@@ -169,7 +169,7 @@ pub const Partitioning = struct {
     /// Shards the `.expert` dimension of both projections over `mesh_axis`.
     /// Other dimensions, input tokens, routing IDs/weights and output are replicated.
     pub fn expert(comptime mesh_axis: @EnumLiteral()) Partitioning {
-        const experts: Logical = .parse(.{ .expert = mesh_axis });
+        const experts: Logical = .init(.{ .expert = mesh_axis });
         return .{
             .in_specs = .{
                 .input = .replicated,
@@ -281,10 +281,8 @@ pub fn forwardMoe(
                 // Packed scales may be untagged; experts are their leading dimension.
                 const dim = tensor.shape().hasTag(.expert) orelse 0;
                 stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
-                return .{ .mapping = .{
-                    .src = .init(&.{if (tensor.shape().hasTag(.expert) != null) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
-                    .tgt = .init(&.{axis}),
-                } };
+                const on_axis: Logical.Spec = .{ .axis = axis };
+                return if (tensor.shape().hasTag(.expert) != null) .init(.{ .expert = on_axis }) else .init(.{ ._0 = on_axis });
             }
         }.spec, zml.Compiler.current().arena.allocator(), .{
             .experts = linear.weight.dim(.expert),

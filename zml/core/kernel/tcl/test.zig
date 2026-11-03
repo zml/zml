@@ -97,8 +97,8 @@ test "tcl multi-chip kernels run on two furiosa chips" {
     const Mod = struct {
         pub fn forward(x: zml.Tensor, mesh: *const zml.Sharding.Mesh) [2]zml.Tensor {
             const r = zml.ops.manualComputation(TclSplitExp.body, .{ .x = x }, .{ x.shape(), zml.Shape.init(.{ .c = 2, .a = 1024 }, .f32) }, mesh, .{
-                .in_specs = .{ .x = .parse(.{ .c = .model }) },
-                .out_specs = .{ .parse(.{ .c = .model }), .replicated },
+                .in_specs = .{ .x = .init(.{ .c = .model }) },
+                .out_specs = .{ .init(.{ .c = .model }), .replicated },
             });
             return .{ r[0], r[1] };
         }
