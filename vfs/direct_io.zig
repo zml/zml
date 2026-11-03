@@ -78,7 +78,7 @@ pub const Mode = struct {
             .undecided => {},
         }
         const stat = file.stat(io) catch return self.settle(io, file, false);
-        if (stat.kind != .file or stat.size < alignment) return self.settle(io, file, false);
+        if (!fits(stat)) return self.settle(io, file, false);
         if (policy == .auto) {
             const name: Name = .{ .io = io, .file = file };
             const cached = sampleResidency(io, file, stat.size) orelse {
@@ -163,6 +163,39 @@ pub const Mode = struct {
         return true;
     }
 };
+
+/// A file's size, and whether `Mode.decide` would read it direct
+/// (`predict`).
+pub const Prediction = struct { size: u64, direct: bool };
+
+/// `Mode.decide`'s answer for `file` under `policy`, deciding and logging
+/// nothing: the same rule, then the flag set on `file` and left set, so
+/// `file` must be a read-only descriptor of the caller's own, which the
+/// caller closes. Under `auto` the sample caches what it misses, as
+/// `decide`'s does: a missed sample queues the read of its page and of the
+/// kernel's readahead. A decision that follows and samples those pages
+/// once the reads have landed finds the file cached and reads it buffered,
+/// which may happen to any file, the likelier the fewer pages it has per
+/// sample (`cachedFraction`). Null when `file` cannot be stat-ed.
+pub fn predict(io: std.Io, file: std.Io.File, policy: Policy) error{Canceled}!?Prediction {
+    if (comptime !supported) return null;
+    const stat = file.stat(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    const direct = fits(stat) and switch (policy) {
+        .off => false,
+        .on => true,
+        .auto => if (sampleResidency(io, file, stat.size)) |cached| cached <= cold_fraction else false,
+    };
+    return .{ .size = stat.size, .direct = direct and enable(file.handle) == .SUCCESS };
+}
+
+/// A regular file at least one unit long: the only kind read direct
+/// (`Mode.decide`, `predict`).
+fn fits(stat: std.Io.File.Stat) bool {
+    return stat.kind == .file and stat.size >= alignment;
+}
 
 /// A local file's path in a log line, resolved only when the line is
 /// written.
