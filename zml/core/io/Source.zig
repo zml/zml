@@ -1,8 +1,9 @@
 //! A tensor the loader assembles from checkpoint bytes by moving them, never
-//! by computing: a checkpoint tensor, or slices, reshapes, concatenations
-//! and stacks of checkpoint tensors. The ops are `zml.Tensor`'s shape ops,
-//! with the same names, tags and argument conventions; slices are static
-//! and contiguous.
+//! by computing: a checkpoint tensor, or slices, reshapes, transposes,
+//! broadcasts, paddings, concatenations and stacks of checkpoint tensors.
+//! The ops are `zml.Tensor`'s shape ops, with the same names, tags and
+//! argument conventions; slices are static and contiguous, and padding is
+//! zeros only.
 //!
 //! A source comes from its store (`View.source`) and its pieces live in
 //! the store's arena, where the ops that rewrite them allocate. Nothing is
@@ -56,6 +57,9 @@ const Dim = struct {
     /// Bits of the checkpoint tensor between two steps; zero repeats them.
     stride: u64,
 };
+
+/// `pad`'s per-axis options, as for `Tensor.pad`.
+pub const Pad = Tensor.Pad;
 
 /// The checkpoint tensor `subkey` of `view`, with `tags` (null keeps the
 /// checkpoint's); null when the checkpoint has no such tensor.
@@ -153,6 +157,49 @@ fn reshaped(self: Source, new_shape: Shape) Source {
     return res;
 }
 
+/// Reinterprets the bits as `dt`, like `Tensor.bitCast`: to a narrower type,
+/// each element becomes the elements of a new last axis `.bitcast`; to a
+/// wider one, the last axis must hold one element of `dt`.
+pub fn bitCast(self: Source, dt: DataType) Source {
+    const src_bits: u64 = self.dtype().bitSizeOf();
+    const tgt_bits: u64 = dt.bitSizeOf();
+    if (src_bits == tgt_bits) return .{ .store = self.store, ._shape = self._shape.withDtype(dt), ._pieces = self._pieces };
+    var ctx: Rewrite = .init(self.store);
+    defer ctx.deinit();
+    if (src_bits > tgt_bits) {
+        const ratio = std.math.divExact(u64, src_bits, tgt_bits) catch std.debug.panic("bitCast from {t} to {t}: bit sizes are not multiples", .{ self.dtype(), dt });
+        const res_shape = self._shape.append(.{ .bitcast = @as(i64, @intCast(ratio)) }).withDtype(dt);
+        for (self._pieces) |piece| {
+            var flat: Flat = .fromPiece(piece);
+            flat.origin *= ratio;
+            for (flat.dims.slice()) |*d| d.step *= ratio;
+            flat.dims.append(.{ .count = ratio, .step = 1, .stride = tgt_bits }) catch tooManyDims();
+            ctx.emitFlat(flat);
+        }
+        return ctx.finish(res_shape);
+    }
+    const ratio = std.math.divExact(u64, tgt_bits, src_bits) catch std.debug.panic("bitCast from {t} to {t}: bit sizes are not multiples", .{ self.dtype(), dt });
+    const last: u3 = @intCast(self.rank() - 1);
+    stdx.debug.assert(self.dim(last) == @as(i64, @intCast(ratio)), "bitCast from {f} to {t} expects a last axis of {d} elements", .{ self._shape, dt, ratio });
+    const res_shape = self._shape.remove(last).withDtype(dt);
+    for (self._pieces) |piece| {
+        for (ctx.decompose(self._shape, piece)) |*axis_piece| {
+            // The elements merged into one must be one contiguous run of bits.
+            const inner: ?usize = for (axis_piece.dims.constSlice(), 0..) |d, k| {
+                if (d.axis == last) break k;
+            } else null;
+            const whole = axis_piece.origin[last] == 0 and inner != null and blk: {
+                const d = axis_piece.dims.get(inner.?);
+                break :blk d.count == ratio and d.step == 1 and d.stride == src_bits;
+            };
+            if (!whole) std.debug.panic("bitCast of {f} to {t}: an element of {t} would gather bits that are not contiguous in the checkpoint", .{ self._shape, dt, dt });
+            _ = axis_piece.dims.orderedRemove(inner.?);
+            ctx.emit(res_shape, axis_piece.*);
+        }
+    }
+    return ctx.finish(res_shape);
+}
+
 // Ops that move elements.
 
 /// Like `Tensor.slice`, for a static, contiguous slice (`step` 1).
@@ -186,6 +233,112 @@ pub fn split(self: Source, axis_: anytype, split_sizes: []const i64) []Source {
         start += n;
     }
     return res;
+}
+
+/// Like `Tensor.transpose`: no axes reverses them.
+pub fn transpose(self: Source, axes_: anytype) Source {
+    const given = self._shape.axes(axes_);
+    const r = self.rank();
+    var permutation: [constants.MAX_RANK]u3 = undefined;
+    if (given.len == 0) {
+        for (0..r) |i| permutation[i] = @intCast(r - 1 - i);
+    } else {
+        stdx.debug.assert(given.len == r, "transpose expects {d} axes for {f}, got {d}", .{ r, self._shape, given.len });
+        @memcpy(permutation[0..r], given.constSlice());
+    }
+    var as_i64: [constants.MAX_RANK]i64 = undefined;
+    for (permutation[0..r], as_i64[0..r]) |p, *q| q.* = p;
+    const res_shape = self._shape.transpose(as_i64[0..r]);
+    // Axes of one element move nothing: when the others keep their order,
+    // the row-major order is unchanged, so are the pieces.
+    var previous: ?u3 = null;
+    const moves = for (permutation[0..r]) |p| {
+        if (self.dim(p) == 1) continue;
+        if (previous) |q| if (p < q) break true;
+        previous = p;
+    } else false;
+    if (!moves) return self.reshaped(res_shape);
+    var inverse: [constants.MAX_RANK]u3 = undefined;
+    for (permutation[0..r], 0..) |p, i| inverse[p] = @intCast(i);
+    var ctx: Rewrite = .init(self.store);
+    defer ctx.deinit();
+    for (self._pieces) |piece| {
+        for (ctx.decompose(self._shape, piece)) |axis_piece| {
+            var moved = axis_piece;
+            for (0..r) |i| moved.origin[i] = axis_piece.origin[permutation[i]];
+            for (moved.dims.slice()) |*d| d.axis = inverse[d.axis];
+            ctx.emit(res_shape, moved);
+        }
+    }
+    return ctx.finish(res_shape);
+}
+
+/// Like `Tensor.pad`, with zero as the only padding value.
+pub fn pad(self: Source, padding_value: anytype, paddings: anytype) Source {
+    stdx.debug.assert(isZero(padding_value), "Source.pad pads with zeros, got {any}", .{padding_value});
+    const options = self._shape.parseAxesOptions(Tensor.Pad, paddings, .{});
+    var res_shape = self._shape;
+    var moves = false;
+    for (options.constSlice(), 0..) |p, a| {
+        stdx.debug.assert(p.low >= 0 and p.high >= 0 and p.interior >= 0, "Source.pad cannot crop, got {any} on axis {d}", .{ p, a });
+        const d = self.dim(a);
+        res_shape._dims.set(a, p.low + d + @max(d - 1, 0) * p.interior + p.high);
+        if (p.low != 0 or p.interior != 0 or (a != 0 and p.high != 0)) moves = true;
+    }
+    // Rows appended after the last one move no element.
+    if (!moves) return .{ .store = self.store, ._shape = res_shape, ._pieces = self._pieces };
+    var ctx: Rewrite = .init(self.store);
+    defer ctx.deinit();
+    for (self._pieces) |piece| {
+        for (ctx.decompose(self._shape, piece)) |*axis_piece| {
+            for (options.constSlice(), 0..) |p, a| {
+                axis_piece.origin[a] = @as(u64, @intCast(p.low)) + axis_piece.origin[a] * @as(u64, @intCast(p.interior + 1));
+            }
+            for (axis_piece.dims.slice()) |*d| d.step *= @intCast(options.get(d.axis).interior + 1);
+            ctx.emit(res_shape, axis_piece.*);
+        }
+    }
+    return ctx.finish(res_shape);
+}
+
+/// Like `Tensor.broad`: repeats the elements along the axes `other` adds or
+/// grows from 1. The loader reads a few large repetitions once each, and
+/// copies many small ones from one read of the source per job.
+pub fn broad(self: Source, other: Shape) Source {
+    stdx.debug.assert(self._shape.canBroadcastTo(other), "Can't broadcast {f} to {f}", .{ self._shape, other });
+    if (std.mem.eql(i64, self.dims(), other.dims())) return self;
+    const r = self.rank();
+    var axes_map: [constants.MAX_RANK]u3 = undefined;
+    if (r == 0 or r == other.rank()) {
+        for (0..r) |i| axes_map[i] = @intCast(i);
+    } else {
+        for (self._shape.tags(), 0..) |t, i| axes_map[i] = other.axis(t);
+    }
+    const res_shape = other.withDtype(self.dtype());
+    // The axes the elements repeat along: new ones and those grown from 1.
+    var repeated: [constants.MAX_RANK]bool = @splat(true);
+    for (0..r) |i| {
+        if (self.dim(i) != 1) repeated[axes_map[i]] = false;
+    }
+    var ctx: Rewrite = .init(self.store);
+    defer ctx.deinit();
+    for (self._pieces) |piece| {
+        for (ctx.decompose(self._shape, piece)) |axis_piece| {
+            var moved: AxisPiece = .{ .tensor = axis_piece.tensor, .offset = axis_piece.offset };
+            for (0..r) |i| moved.origin[axes_map[i]] = axis_piece.origin[i];
+            for (axis_piece.dims.constSlice()) |d| {
+                var mapped = d;
+                mapped.axis = axes_map[d.axis];
+                moved.dims.append(mapped) catch tooManyDims();
+            }
+            for (0..other.rank()) |b| {
+                if (!repeated[b] or other.dim(b) == 1) continue;
+                moved.dims.append(.{ .count = @intCast(other.dim(b)), .axis = @intCast(b), .step = 1, .stride = 0 }) catch tooManyDims();
+            }
+            ctx.emit(res_shape, moved);
+        }
+    }
+    return ctx.finish(res_shape);
 }
 
 /// Like `Tensor.concatenate`; the sources must share every dimension but
@@ -659,6 +812,13 @@ fn elementStrides(shape_: Shape) [constants.MAX_RANK]u64 {
     return strides;
 }
 
+fn isZero(value: anytype) bool {
+    return switch (@typeInfo(@TypeOf(value))) {
+        .comptime_int, .int, .comptime_float, .float => value == 0,
+        else => false,
+    };
+}
+
 fn oom() noreturn {
     @panic("OOM");
 }
@@ -872,6 +1032,23 @@ test "Source interleaves expert vectors as Tensor does" {
     }.build);
 }
 
+test "Source transposes as Tensor does" {
+    try expectCase(.{.{ .row = 3, .col = 4 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].transpose(.{ .col, .row });
+        }
+    }.build);
+}
+
+test "Source interleaves rows of three as Tensor does" {
+    // lfm2's in_proj: rows [B; C; x] become b0 c0 x0 b1 c1 x1.
+    try expectCase(.{.{ .row = 6, .col = 4 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].splitAxis(.row, .{ .m = 3, .c = 2 }).transpose(.{ .c, .m, .col }).merge(.{ .row = .{ .c, .m } });
+        }
+    }.build);
+}
+
 test "Source slices rows as Tensor does" {
     try expectCase(.{.{ .row = 5, .col = 4 }}, struct {
         fn build(comptime T: type, x: []const T) T {
@@ -908,6 +1085,70 @@ test "Source takes a single row as Tensor does" {
     try expectCase(.{.{ .row = 5, .col = 4 }}, struct {
         fn build(comptime T: type, x: []const T) T {
             return x[0].slice(.row, .single(2));
+        }
+    }.build);
+}
+
+test "Source pads as Tensor does" {
+    try expectCase(.{.{ .row = 4, .col = 4 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].pad(0, .{ .row = Tensor.Pad{ .high = 4 }, .col = Tensor.Pad{ .low = 1, .interior = 1 } });
+        }
+    }.build);
+}
+
+test "Source pads rows as Tensor does" {
+    try expectCase(.{.{ .row = 5, .col = 4 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].pad(0, .{ .row = Tensor.Pad{ .high = 3 } });
+        }
+    }.build);
+}
+
+test "Source broadcasts a scalar as Tensor does" {
+    try expectCase(.{.{}}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].broad(Shape.init(.{ .row = 3, .col = 2 }, .u16));
+        }
+    }.build);
+}
+
+test "Source broadcasts a column as Tensor does" {
+    // A per-tensor scale repeated over each member's rows.
+    try expectCase(.{ .{ .row = 1, .col = 1 }, .{ .row = 1, .col = 1 } }, struct {
+        fn build(comptime T: type, x: []const T) T {
+            const members = [2]T{ x[0].broad(Shape.init(.{ .row = 4, .col = 1 }, .u16)), x[1].broad(Shape.init(.{ .row = 2, .col = 1 }, .u16)) };
+            return interleave(T, &members, 2);
+        }
+    }.build);
+}
+
+test "Source bitcasts to a narrower type as Tensor does" {
+    try expectCase(.{.{ .row = 3, .col = 4 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].bitCast(.u8).merge(.{ .col = .{ .col, .bitcast } });
+        }
+    }.build);
+}
+
+test "Source bitcasts to a wider type as Tensor does" {
+    try expectCase(.{.{ .row = 2, .col = 6 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].bitCast(.u8).splitAxis(.col, .{ .col = 3, .pair = 2 }).merge(.{ .pair = .{ .pair, .bitcast } }).bitCast(.u32);
+        }
+    }.build);
+}
+
+test "Source swizzles block scales as Tensor does" {
+    // The 128x4 block-scale layout, at 8x4: rows padded to 8 and tiled
+    // by 2x4, columns padded to 4.
+    try expectCase(.{.{ .e = 2, .m = 7, .k = 6 }}, struct {
+        fn build(comptime T: type, x: []const T) T {
+            return x[0].pad(0, .{ .m = Tensor.Pad{ .high = 1 }, .k = Tensor.Pad{ .high = 2 } })
+                .splitAxis(.m, .{ .mo = -1, .m4 = 2, .mi = 4 })
+                .splitAxis(.k, .{ .ko = -1, .ki = 4 })
+                .transpose(.{ .e, .mo, .ko, .mi, .m4, .ki })
+                .merge(.{ .flat = .{ .mo, .ko, .mi, .m4, .ki } });
         }
     }.build);
 }
@@ -976,6 +1217,15 @@ test "a source binds as its pieces, which the loader lowers to byte parts" {
         .{ .source = entries[1], .lattice = .{ .src_offset = 0, .dst_offset = 12, .width = 6, .dims = &.{.{ .count = 2, .src_stride = 6, .dst_stride = 24 }} } },
         .{ .source = entries[2], .lattice = .{ .src_offset = 0, .dst_offset = 18, .width = 6, .dims = &.{.{ .count = 2, .src_stride = 6, .dst_stride = 24 }} } },
     }, try fused.lower(arena.allocator()));
+
+    // A transpose is one part of single elements.
+    const transposed = q.transpose(.{}).withPartitioning(.replicated, .{});
+    try std.testing.expectEqualDeep(&[_]backend.LoadPart{
+        .{ .source = entries[0], .lattice = .{ .src_offset = 0, .dst_offset = 0, .width = 2, .dims = &.{
+            .{ .count = 3, .src_stride = 2, .dst_stride = 8 },
+            .{ .count = 4, .src_stride = 6, .dst_stride = 2 },
+        } } },
+    }, try transposed.lower(arena.allocator()));
 }
 
 test "assembling fails on a byte two pieces write" {
@@ -995,17 +1245,17 @@ test "a source is placed last, by as or withPartitioning, and binds in its place
     try checkpoint.init(allocator, &.{.{ .name = "w", .shape = .init(.{ 4, 6 }, .u16) }});
     defer checkpoint.deinit();
     const mesh: Sharding.Mesh = .initTest(.tp, .{.model});
-    const w = checkpoint.store.view().source("w", .{ .row, .col });
+    const transposed = checkpoint.store.view().source("w", .{ .row, .col }).transpose(.{});
 
     // `as` takes a shape built elsewhere, here of another rank: its
     // dimensions, tags and sharding, for the same elements.
     const placed = Shape.init(.{ .flat = 24 }, .u16).withPartitioning(&mesh, .{ .flat = .model });
-    const placed_source = w.as(placed);
+    const placed_source = transposed.as(placed);
     const flat = placed_source.bind();
     try std.testing.expect(flat.shape().eqlWithTagsAndPartitioning(placed));
     try std.testing.expect(checkpoint.store.bindingOf(flat.id).?.load.source.shape.eqlWithTagsAndPartitioning(placed));
-    const replicated = w.withPartitioning(.replicated, .{}).bind();
-    try std.testing.expect(replicated.shape().eqlWithTags(w.shape()));
+    const replicated = transposed.withPartitioning(.replicated, .{}).bind();
+    try std.testing.expect(replicated.shape().eqlWithTags(transposed.shape()));
     try std.testing.expectEqual(null, replicated.shape()._sharding.mesh);
     // `unplaced` keeps the placed dimensions and tags, without the sharding.
     const dropped = placed_source.unplaced();
