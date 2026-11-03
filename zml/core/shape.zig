@@ -916,6 +916,26 @@ pub const Shape = struct {
         try testing.expectEqualSlices(Sharding.PartitionSpec, &.{ .sharded(0), .open, .sharded(1) }, shape._sharding.toArray()[0..shape.rank()]);
     }
 
+    /// This shape partitioned as `layout` is, on `layout`'s mesh; a `layout`
+    /// without a mesh leaves it as it is (`Tensor.withPartitioningOf`).
+    /// `layout` has this shape's rank, its axes in the same order.
+    pub fn withPartitioningOf(self: Shape, layout: Shape) Shape {
+        stdx.debug.assert(self.rank() == layout.rank(), "{f}.withPartitioningOf({f}) expects a layout of the same rank", .{ self, layout });
+        const mesh = layout._sharding.mesh orelse return self;
+        return self.withPartitioning(mesh, layout._sharding.partition);
+    }
+
+    test withPartitioningOf {
+        const layout = Shape.init(.{ .out = 8, .in = 16 }, .f32).withPartitioning(&test_mesh, .{ .out = .feature });
+        const placed = Shape.init(.{ .a = 8, .b = 16 }, .bf16).withPartitioningOf(layout);
+        try testing.expectEqual(&test_mesh, placed._sharding.mesh);
+        try testing.expectEqualSlices(Sharding.PartitionSpec, &.{ .sharded(1), .replicated }, placed._sharding.toArray()[0..placed.rank()]);
+        try testing.expectEqual(DataType.bf16, placed.dtype());
+
+        // A layout without a mesh leaves the shape as it is.
+        try testing.expect(placed.withPartitioningOf(Shape.init(.{ 8, 16 }, .f32)).eqlWithTagsAndPartitioning(placed));
+    }
+
     pub fn mapPartitioningAxes(self: Shape, mesh: *const Sharding.Mesh, mapping: anytype) Shape {
         const T = @TypeOf(mapping);
         stdx.debug.assertComptime(stdx.meta.isStruct(T), "Mapping must be a struct, e.g., .{ .old_axis = .new_axis }", .{});
