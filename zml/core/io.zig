@@ -26,6 +26,7 @@ const log = std.log.scoped(.@"zml/io");
 // The new loader's files under io/, which zml does not export: only their
 // tests reach them, from here.
 test {
+    _ = @import("io/Source.zig");
     _ = @import("io/TensorStore.zig");
     _ = @import("io/backend.zig");
 }
