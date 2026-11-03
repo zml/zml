@@ -5,8 +5,6 @@ const stdx = zml.stdx;
 
 const safetensors = @import("safetensors.zig");
 
-const log = std.log.scoped(.vfs);
-
 pub const std_options: std.Options = .{
     .log_level = .info,
 };
@@ -144,6 +142,11 @@ pub fn main(init: std.process.Init) !void {
             const platform: *zml.Platform = try .auto(allocator, io, .{});
             defer platform.deinit(allocator, io);
 
+            // Returns at once: the loader sets its backend up while the
+            // checkpoint's headers are read and its tensors bound.
+            var loader: zml.io.Loader = try .init(allocator, io, platform, .{ .checkpoint = args.path });
+            defer loader.deinit();
+
             var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.path);
             defer registry.deinit();
 
@@ -153,58 +156,36 @@ pub fn main(init: std.process.Init) !void {
             );
             const tp_partitioning: zml.Sharding.Partitioning = .init(&.{.sharded(@intCast(tensor_parallel.resolveLogicalAxis("model").?))});
 
-            var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{tensor_parallel});
+            // The store takes the registry's entries.
+            var store: zml.io.TensorStore = .init(allocator, &registry, .{ .meshes = &.{tensor_parallel} });
             defer store.deinit();
 
             const AllTensorsModel = struct {
                 tensors: []zml.Tensor,
             };
 
-            const tensor_count = registry.tensors.count();
-
-            const tensors = try allocator.alloc(zml.Tensor, tensor_count);
+            const tensors = try allocator.alloc(zml.Tensor, store.registry.tensors.count());
             defer allocator.free(tensors);
 
-            var load_count: usize = 0;
-            for (registry.tensors.keys(), registry.tensors.values()) |name, tensor| {
-                tensors[load_count] = switch (args.mesh_type) {
-                    .replicated => store.view().createReplicatedTensor(name, null),
-                    .sharded => if (tensor.shape.rank() > 0)
-                        store.view().createTensor(name, null, .tp, tp_partitioning)
+            for (tensors, store.registry.tensors.keys(), store.registry.tensors.values()) |*tensor, key, entry| {
+                tensor.* = switch (args.mesh_type) {
+                    .replicated => store.view().createReplicatedTensor(key, null),
+                    .sharded => if (entry.shape.rank() > 0)
+                        store.view().createTensor(key, null, .tp, tp_partitioning)
                     else
-                        store.view().createReplicatedTensor(name, null),
+                        store.view().createReplicatedTensor(key, null),
                 };
-                load_count += 1;
             }
 
             const model: AllTensorsModel = .{ .tensors = tensors };
 
             var progress = std.Progress.start(io, .{ .root_name = "zml.examples.load" });
-            progress.increaseEstimatedTotalItems(load_count);
             defer progress.end();
 
-            const now: std.Io.Timestamp = .now(io, .awake);
-
             var buffers = try zml.mem.bufferize(allocator, &model);
-            defer {
-                for (buffers.tensors) |*b| b.deinit();
-                allocator.free(buffers.tensors);
-            }
-
-            var loader: zml.io.Loader = try .init(allocator, platform, .{
-                .parallelism = 8,
-                .dma_chunks = 16,
-                .dma_chunk_size = 256 * zml.MiB,
-            });
-            defer loader.deinit();
-
-            try loader.load(io, AllTensorsModel, &model, &buffers, &store, .{ .progress = &progress });
-            try loader.await(io);
-
-            const took = now.untilNow(io, .awake);
-            const total_bytes: u64 = loader.bytes_loaded.raw;
-            const bytes_per_sec: u64 = @intFromFloat(@as(f64, @floatFromInt(total_bytes)) / (@as(f64, @floatFromInt(took.nanoseconds)) / std.time.ns_per_s));
-            log.info("Loaded weights [{Bi:.2}, {f}, {Bi:.2}/s]", .{ total_bytes, took, bytes_per_sec });
+            defer zml.mem.deinitBufferized(allocator, &buffers);
+            try loader.start(&model, &buffers, &store, progress);
+            try loader.wait(); // logs "Loaded weights"
         },
     }
 }
