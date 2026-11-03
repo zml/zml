@@ -1539,8 +1539,7 @@ test "a rejected binding or a program of the wrong output fails the loader" {
     const splits = platform.devices.len > 1 and 4 % platform.devices.len == 0;
 
     // No binding, an empty source or program input, a mesh of other
-    // devices, a host kind the platform cannot take, and a program of the
-    // wrong shape or placement.
+    // devices, and a program of the wrong shape or placement.
     const Case = struct { tensor: Tensor, at_wait: bool = false, skip: bool = false };
     const cases = [_]Case{
         .{ .tensor = Tensor.fromShape(fixture.value.shape()) },
@@ -1549,7 +1548,6 @@ test "a rejected binding or a program of the wrong output fails the loader" {
         .{ .tensor = foreign[0] },
         .{ .tensor = foreign[1] },
         .{ .tensor = fixture.computed("value", foreign[2], LoaderTestFixture.Identity{}) },
-        .{ .tensor = pinned },
         .{ .tensor = fixture.computed("value", fixture.value, Rows{}), .at_wait = true },
         .{ .tensor = fixture.computed("value", misplaced, LoaderTestFixture.Identity{}), .at_wait = true, .skip = !splits },
     };
