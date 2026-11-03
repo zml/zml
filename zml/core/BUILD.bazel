@@ -36,6 +36,8 @@ zig_library(
         "io/Source.zig",
         "io/TensorStore.zig",
         "io/backend.zig",
+        "io/buffered_loader.zig",
+        "io/log.zig",
         "mem.zig",
         "mlirx.zig",
         "ops.zig",
