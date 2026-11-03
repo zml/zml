@@ -264,7 +264,9 @@ pub const Loader = struct {
     /// programs compiled and no other program group is pending (`admit`),
     /// and retires every submission in publish order, running a group's
     /// programs on this task once its inputs landed. Returns once every
-    /// started load is in its buffers, and logs one info line: the
+    /// started load is in its buffers, with the freed device memory, its
+    /// programs' inputs and temporaries among it, given back to the devices
+    /// (`Platform.releaseFreedDeviceMemory`), and logs one info line: the
     /// bytes loaded, the time since the first `start` and their rate, then
     /// what the programs computed and how long publishing waited for their
     /// compiles. A program that fails to compile or run fails it; one that
@@ -273,11 +275,13 @@ pub const Loader = struct {
     /// once and logs nothing.
     pub fn wait(self: *Loader) !void {
         if (self.failure) |err| return err;
+        const started = self.loadsStarted();
         self.drain() catch |err| {
             self.fail(err);
             return err;
         };
         self.releasePrograms();
+        if (started) self.platform.releaseFreedDeviceMemory();
     }
 
     fn drain(self: *Loader) !void {
