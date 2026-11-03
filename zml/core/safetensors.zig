@@ -4,8 +4,11 @@ const stdx = @import("stdx");
 
 const DataType = @import("dtype.zig").DataType;
 const Shape = @import("shape.zig").Shape;
+const testing = @import("testing.zig");
 
 const log = std.log.scoped(.@"zml/safetensors");
+
+const BYTES_HEADER = 8;
 
 // TODO: consider promoting this to the top level struct
 // TODO: Feels like we are missing a mapping file -> tensors that would be helfpful for loading weights
@@ -129,7 +132,10 @@ pub const TensorRegistry = struct {
         return total;
     }
 
-    /// Parse a given .safetensors file and create entries for each tensor
+    /// Parse a given .safetensors file and create entries for each tensor.
+    /// A header that is not an object of tensors, each with a `dtype`, a
+    /// `shape` and `data_offsets` spanning exactly its bytes within the
+    /// file, is `InvalidSafetensorsHeader`, logged.
     pub fn parseSafetensors(
         self: *TensorRegistry,
         io: std.Io,
@@ -150,30 +156,58 @@ pub const TensorRegistry = struct {
         const header_buf = try tmp_arena.alloc(u8, 64 * 1024);
         var file_reader: std.Io.File.Reader = file.reader(io, header_buf);
 
-        const json_header_length: u64 = try file_reader.interface.takeInt(u64, .little);
-        const BYTES_HEADER = 8;
+        // `File.Reader` returns `ReadFailed` with its cause in `err`, which a
+        // failed seek leaves unset.
+        const json_header_length: u64 = file_reader.interface.takeInt(u64, .little) catch |err| switch (err) {
+            error.EndOfStream => {
+                log.warn("Invalid safetensors header in {s}: shorter than its {d}-byte header length", .{ owned_file_name, BYTES_HEADER });
+                return error.InvalidSafetensorsHeader;
+            },
+            error.ReadFailed => return file_reader.err orelse err,
+        };
+        // The header and every tensor's data must lie inside the file.
+        const file_length = try file.length(io);
+        if (json_header_length > file_length -| BYTES_HEADER) {
+            log.warn("Invalid safetensors header in {s}: {d} bytes of header in a file of {d}", .{ owned_file_name, json_header_length, file_length });
+            return error.InvalidSafetensorsHeader;
+        }
         const data_start_offset = BYTES_HEADER + json_header_length;
         const json_data = try tmp_arena.alloc(u8, @intCast(json_header_length));
 
-        try file_reader.interface.readSliceAll(json_data);
-        const headers: std.json.Value = try std.json.parseFromSliceLeaky(
-            std.json.Value,
-            tmp_arena,
-            json_data,
-            .{},
-        );
+        file_reader.interface.readSliceAll(json_data) catch |err| return switch (err) {
+            error.ReadFailed => file_reader.err orelse err,
+            error.EndOfStream => err,
+        };
+        const headers = std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), tmp_arena, json_data, .{}) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => {
+                log.warn("Invalid safetensors header in {s}: not a JSON object ({t})", .{ owned_file_name, err });
+                return error.InvalidSafetensorsHeader;
+            },
+        };
+        const data_len = file_length - data_start_offset;
 
-        try self.tensors.ensureUnusedCapacity(self_arena, headers.object.count());
-        for (headers.object.keys(), headers.object.values()) |key, value| {
+        try self.tensors.ensureUnusedCapacity(self_arena, headers.map.count());
+        for (headers.map.keys(), headers.map.values()) |key, value| {
             // Free-form strings, which nothing reads.
             if (std.mem.eql(u8, key, "__metadata__")) continue;
 
+            const entry = std.json.parseFromValueLeaky(HeaderEntry, tmp_arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => {
+                    log.warn("Invalid safetensors header in {s}: tensor {s} needs a string dtype, an integer shape and two unsigned data_offsets ({t})", .{ owned_file_name, key, err });
+                    return error.InvalidSafetensorsHeader;
+                },
+            };
             const owned_name = try self_arena.dupe(u8, key);
-            const tensor: Tensor = try .parse(value.object, owned_file_name, owned_name, data_start_offset);
+            const tensor = try entry.tensor(owned_file_name, owned_file_name, owned_name, data_start_offset, data_len);
             self.tensors.putAssumeCapacity(owned_name, tensor);
         }
     }
 
+    /// Parse a `.safetensors.index.json` and the safetensors files its
+    /// `weight_map` names, each once. An index without a `weight_map` from
+    /// tensor names to file names is `InvalidSafetensorsHeader`, logged.
     pub fn parseIndexJson(
         self: *TensorRegistry,
         io: std.Io,
@@ -185,26 +219,27 @@ pub const TensorRegistry = struct {
         defer tmp_state.deinit();
         const tmp = tmp_state.allocator();
 
+        var index_uri_buf: [1024]u8 = undefined;
+        const index_uri = index_uri_buf[0..try index_json_file.realPath(io, &index_uri_buf)];
+
         const file_reader_buf = try tmp.alloc(u8, 64 * 1024);
         var file_reader: std.Io.File.Reader = index_json_file.reader(io, file_reader_buf);
         var json_reader: std.json.Reader = .init(tmp, &file_reader.interface);
-        const index = try std.json.parseFromTokenSourceLeaky(
-            std.json.Value,
-            tmp,
-            &json_reader,
-            .{ .allocate = .alloc_if_needed },
-        );
+        // The default allocation, `.alloc_always` over a `json.Reader`, copies
+        // every string out of `file_reader`'s buffer, which the next refill
+        // overwrites.
+        const Index = struct { weight_map: std.json.ArrayHashMap([]const u8) };
+        const index = std.json.parseFromTokenSourceLeaky(Index, tmp, &json_reader, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.ReadFailed => return file_reader.err orelse err,
+            else => {
+                log.warn("Invalid safetensors index {s}: needs a weight_map from tensor names to file names ({t})", .{ index_uri, err });
+                return error.InvalidSafetensorsHeader;
+            },
+        };
 
         var safetensors_files: std.StringArrayHashMapUnmanaged(void) = .empty;
-        try safetensors_files.ensureUnusedCapacity(tmp, 64);
-        if (index.object.get("weight_map")) |wm| {
-            for (wm.object.values()) |file_name| {
-                try safetensors_files.put(tmp, file_name.string, {});
-            }
-        } else {
-            log.warn("No weight_map attribute found in index", .{});
-        }
-
+        for (index.weight_map.map.values()) |file_name| try safetensors_files.put(tmp, file_name, {});
         for (safetensors_files.keys()) |file_name| {
             const file = try repo.openFile(io, file_name, .{});
             defer file.close(io);
@@ -212,6 +247,11 @@ pub const TensorRegistry = struct {
         }
     }
 
+    /// Parse a `.safetensors.full_index.json`, which `saveAsFullIndexJson`
+    /// writes: each tensor's header entry and the file of `repo` holding it,
+    /// so no safetensors header is read. An index that is not a `weight_map`
+    /// of such entries, each spanning exactly its tensor's bytes, is
+    /// `InvalidSafetensorsHeader`, logged; the files are not opened.
     pub fn parseFullIndexJson(
         self: *TensorRegistry,
         io: std.Io,
@@ -227,41 +267,35 @@ pub const TensorRegistry = struct {
 
         var repo_uri_buf = try tmp.alloc(u8, 1024);
         const repo_name = repo_uri_buf[0..try repo.realPath(io, repo_uri_buf)];
+        var index_uri_buf: [1024]u8 = undefined;
+        const index_uri = index_uri_buf[0..try index_json_file.realPath(io, &index_uri_buf)];
 
-        // Note: this is relatively inefficient, we read the full file, copy most of it's content,
-        // then reduce to TensorRegistry format.
-        // We could update TensorRegistry as we stream the json.
-        // Zig std json API are a bit awkward around streaming though.
         const file_reader_buf = try tmp.alloc(u8, 64 * 1024);
         var file_reader = index_json_file.reader(io, file_reader_buf);
         var json_reader: std.json.Reader = .init(tmp, &file_reader.interface);
-        const index = try std.json.parseFromTokenSourceLeaky(
-            std.json.Value,
-            tmp,
-            &json_reader,
-            .{ .allocate = .alloc_if_needed },
-        );
+        // `.alloc_always` copies every string out of `file_reader`'s buffer
+        // (`parseIndexJson`).
+        const FullIndex = struct { weight_map: std.json.ArrayHashMap(FullIndexEntry) };
+        const index = std.json.parseFromTokenSourceLeaky(FullIndex, tmp, &json_reader, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.ReadFailed => return file_reader.err orelse err,
+            else => {
+                log.warn("Invalid safetensors full index {s}: needs a weight_map from tensor names to a filename, a dtype, a shape and two data_offsets ({t})", .{ index_uri, err });
+                return error.InvalidSafetensorsHeader;
+            },
+        };
 
-        var realpaths: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-        try realpaths.ensureUnusedCapacity(tmp, 64);
-        const wm = index.object.get("weight_map") orelse return error.InvalidJson;
-
-        try self.tensors.ensureUnusedCapacity(self_arena, wm.object.count());
-        for (wm.object.keys(), wm.object.values()) |key, value| {
+        var file_uris: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        try self.tensors.ensureUnusedCapacity(self_arena, index.weight_map.map.count());
+        for (index.weight_map.map.keys(), index.weight_map.map.values()) |key, entry| {
+            const file_uri_entry = try file_uris.getOrPut(tmp, entry.filename);
+            if (!file_uri_entry.found_existing) {
+                file_uri_entry.value_ptr.* = try std.fs.path.join(self_arena, &.{ repo_name, entry.filename });
+            }
             const tensor_name = try self_arena.dupe(u8, key);
-            const object = value.object;
-            const filename = value.object.get("filename").?.string;
-            const filename_entry = try realpaths.getOrPut(tmp, filename);
-            const file_uri = if (filename_entry.found_existing)
-                filename_entry.value_ptr.*
-            else uri: {
-                const uri = try std.fs.path.join(self_arena, &.{ repo_name, filename });
-                filename_entry.value_ptr.* = uri;
-                break :uri uri;
-            };
-
-            const tensor_info: Tensor = try .parse(object, file_uri, tensor_name, 0);
-            self.tensors.putAssumeCapacity(tensor_name, tensor_info);
+            const header: HeaderEntry = .{ .dtype = entry.dtype, .shape = entry.shape, .data_offsets = entry.data_offsets };
+            const tensor = try header.tensor(index_uri, file_uri_entry.value_ptr.*, tensor_name, 0, null);
+            self.tensors.putAssumeCapacity(tensor_name, tensor);
         }
     }
 
@@ -507,30 +541,6 @@ pub const Tensor = struct {
         return TensorReader.init(io, self, buffer, opts);
     }
 
-    pub fn parse(object: std.json.ObjectMap, file_uri: []const u8, name: []const u8, base_offset: u64) !Tensor {
-        const shape_field = object.get("shape").?.array;
-        if (shape_field.items.len > Shape.MAX_RANK) {
-            log.warn("Can't load tensor {s}, too many dims: {}", .{ name, shape_field.items.len });
-            return error.TooManyDimensions;
-        }
-
-        const offset_field = object.get("data_offsets").?;
-        const start: u64 = @intCast(offset_field.array.items[0].integer);
-        const dtype = try stringToDtype(object.get("dtype").?.string);
-
-        var dims: Shape.DimsArray = .empty;
-        for (shape_field.items) |d| {
-            dims.appendAssumeCapacity(d.integer);
-        }
-
-        return .{
-            .file_uri = file_uri,
-            .name = name,
-            .shape = .init(dims.slice(), dtype),
-            .offset = base_offset + start,
-        };
-    }
-
     pub fn format(self: Tensor, writer: *std.Io.Writer) !void {
         try writer.print("Tensor(name={s} shape={f} size={d}, offset={d}, file_uri={s})", .{
             self.name,
@@ -541,6 +551,217 @@ pub const Tensor = struct {
         });
     }
 };
+
+/// A tensor's entry in a safetensors header: its `data_offsets` are
+/// `[start, end)` from where its file's data starts.
+const HeaderEntry = struct {
+    dtype: []const u8,
+    shape: []const i64,
+    data_offsets: [2]u64,
+
+    /// The tensor `name` this entry of `source` describes in `file_uri`,
+    /// whose data starts at `data_start` and holds `data_len` bytes, when
+    /// known. More dims than zml supports are `TooManyDimensions`, a dtype it
+    /// does not support `UnsupportedDataType`, and `data_offsets` that do not
+    /// span exactly the bytes of its shape within the data
+    /// `InvalidSafetensorsHeader`, all logged.
+    fn tensor(self: HeaderEntry, source: []const u8, file_uri: []const u8, name: []const u8, data_start: u64, data_len: ?u64) !Tensor {
+        if (self.shape.len > Shape.MAX_RANK) {
+            log.warn("Cannot load {s}: tensor {s} has {d} dims, more than {d}", .{ source, name, self.shape.len, Shape.MAX_RANK });
+            return error.TooManyDimensions;
+        }
+        const dtype = stringToDtype(self.dtype) orelse {
+            log.warn("Cannot load {s}: tensor {s} has dtype {s}, which zml does not support", .{ source, name, self.dtype });
+            return error.UnsupportedDataType;
+        };
+
+        const start, const end = self.data_offsets;
+        const byte_size = checkedByteSize(self.shape, dtype);
+        if (byte_size == null or start > end or end > (data_len orelse std.math.maxInt(u64)) or end - start != byte_size.?) {
+            if (data_len) |len| {
+                log.warn("Invalid safetensors header in {s}: tensor {s} has data_offsets [{d},{d}], which must span the bytes of its {s} shape {any} within the file's {d} data bytes", .{ source, name, start, end, self.dtype, self.shape, len });
+            } else {
+                log.warn("Invalid safetensors header in {s}: tensor {s} has data_offsets [{d},{d}], which must span the bytes of its {s} shape {any}", .{ source, name, start, end, self.dtype, self.shape });
+            }
+            return error.InvalidSafetensorsHeader;
+        }
+        return .{
+            .file_uri = file_uri,
+            .name = name,
+            .shape = .init(self.shape, dtype),
+            .offset = data_start + start,
+        };
+    }
+};
+
+/// A tensor's entry in a full index: its header entry, with `data_offsets`
+/// from the start of the file `filename` names.
+const FullIndexEntry = struct {
+    filename: []const u8,
+    dtype: []const u8,
+    shape: []const i64,
+    data_offsets: [2]u64,
+};
+
+/// The bytes of `dims` of `dtype`, as `Shape.byteSize` counts them, or null
+/// on a negative dim or a bit count past u64.
+fn checkedByteSize(dims: []const i64, dtype: DataType) ?u64 {
+    var bits: u64 = dtype.bitSizeOf();
+    for (dims) |d| bits = std.math.mul(u64, bits, std.math.cast(u64, d) orelse return null) catch return null;
+    return std.math.divCeil(u64, bits, 8) catch unreachable;
+}
+
+test "parseSafetensors rejects a malformed header or data_offsets that do not span their tensor within the file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const max = "18446744073709551615";
+    // One U8 tensor over the file's 4 data bytes. `header` overrides the
+    // whole header, `header_len` the header's length field.
+    const cases = [_]struct { offsets: []const u8 = "[0,4]", shape: []const u8 = "[4]", header: ?[]const u8 = null, header_len: ?u64 = null, valid: bool = false }{
+        .{ .valid = true },
+        .{ .offsets = "[4,0]" },
+        .{ .offsets = "[0,3]" },
+        .{ .offsets = "[0,5]" },
+        .{ .offsets = "[-4,4]" },
+        .{ .offsets = "[0," ++ max ++ "]" },
+        .{ .offsets = "[" ++ max ++ "," ++ max ++ "]" },
+        .{ .offsets = "[0,18446744073709551616]" },
+        .{ .offsets = "[0]" },
+        .{ .shape = "[-4]" },
+        .{ .shape = "[4294967296,4294967296]" },
+        .{ .header = "{\"x\":{\"dtype\":\"U8\",\"shape\":[4]}}" },
+        .{ .header = "{\"x\":{\"dtype\":\"U8\",\"shape\":4,\"data_offsets\":[0,4]}}" },
+        .{ .header = "[]" },
+        .{ .header = "{\"x\":" },
+        .{ .header_len = 1 << 20 },
+        .{ .header_len = std.math.maxInt(u64) },
+    };
+    for (cases, 0..) |case, index| {
+        var header_buffer: [128]u8 = undefined;
+        const header = case.header orelse try std.fmt.bufPrint(&header_buffer, "{{\"x\":{{\"dtype\":\"U8\",\"shape\":{s},\"data_offsets\":{s}}}}}", .{ case.shape, case.offsets });
+        var name_buffer: [32]u8 = undefined;
+        const file = try tmp.dir.createFile(io, try std.fmt.bufPrint(&name_buffer, "{d}.safetensors", .{index}), .{ .read = true });
+        defer file.close(io);
+        var length: [BYTES_HEADER]u8 = undefined;
+        std.mem.writeInt(u64, &length, case.header_len orelse header.len, .little);
+        try file.writePositionalAll(io, &length, 0);
+        try file.writePositionalAll(io, header, length.len);
+        try file.writePositionalAll(io, &.{ 1, 2, 3, 4 }, length.len + header.len);
+
+        var registry: TensorRegistry = .init(allocator);
+        defer registry.deinit();
+        const result = registry.parseSafetensors(io, allocator, file);
+        if (case.valid) {
+            try result;
+            try std.testing.expectEqual(@as(u64, BYTES_HEADER + header.len), registry.tensors.get("x").?.offset);
+        } else {
+            try std.testing.expectError(error.InvalidSafetensorsHeader, result);
+        }
+    }
+}
+
+test "parsing refuses a file shorter than its header length or an index without a weight_map" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "short.safetensors", &.{ 1, 2, 3 } },
+        .{ "list.safetensors.index.json", "[]" },
+        .{ "unmapped.safetensors.index.json", "{\"metadata\":{\"total_size\":4}}" },
+        .{ "unnamed.safetensors.index.json", "{\"weight_map\":{\"w\":4}}" },
+        .{ "list.safetensors.full_index.json", "[]" },
+        .{ "unmapped.safetensors.full_index.json", "{\"metadata\":{\"total_size\":4}}" },
+        .{ "named.safetensors.full_index.json", "{\"weight_map\":{\"w\":\"a.safetensors\"}}" },
+        .{ "unspanned.safetensors.full_index.json", "{\"weight_map\":{\"w\":{\"filename\":\"a.safetensors\",\"shape\":[4],\"data_offsets\":[8,11],\"dtype\":\"U8\"}}}" },
+    };
+    for (files) |file| {
+        const name, const data = file;
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
+        const model = try tmp.dir.openFile(io, name, .{});
+        defer model.close(io);
+        var registry: TensorRegistry = .init(allocator);
+        defer registry.deinit();
+        const result = if (std.mem.endsWith(u8, name, ".full_index.json"))
+            registry.parseFullIndexJson(io, allocator, tmp.dir, model)
+        else if (std.mem.endsWith(u8, name, ".index.json"))
+            registry.parseIndexJson(io, allocator, tmp.dir, model)
+        else
+            registry.parseSafetensors(io, allocator, model);
+        try std.testing.expectError(error.InvalidSafetensorsHeader, result);
+    }
+}
+
+test "fromRepo reads every file an index longer than its read buffer names" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    // About 90 KiB of weight map, read through a 64 KiB buffer: file names
+    // straddle refills.
+    const shards = 16;
+    const tensors_per_shard = 64;
+    var index: std.Io.Writer.Allocating = .init(scratch);
+    try index.writer.writeAll("{\"metadata\":{\"total_size\":1024},\"weight_map\":{");
+    for (0..shards) |shard| {
+        const file_name = try std.fmt.allocPrint(scratch, "model-{d:0>5}-of-{d:0>5}.safetensors", .{ shard + 1, shards });
+        var tensors: [tensors_per_shard]testing.TensorBytes = undefined;
+        for (&tensors, 0..) |*tensor, expert| {
+            const name = try std.fmt.allocPrint(scratch, "model.layers.{d}.mlp.experts.{d}.down_proj.weight", .{ shard, expert });
+            tensor.* = .{ .name = name, .dtype = "U8", .dims = &.{1}, .bytes = &.{0} };
+            try index.writer.print("{s}\"{s}\":\"{s}\"", .{ if (shard + expert == 0) "" else ",", name, file_name });
+        }
+        try testing.writeSafetensorsFile(allocator, io, tmp.dir, file_name, &tensors);
+    }
+    try index.writer.writeAll("}}");
+    try std.testing.expect(index.written().len > 64 * 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.written() });
+
+    var registry: TensorRegistry = try .fromRepo(allocator, io, tmp.dir);
+    defer registry.deinit();
+    // Each file holds its own tensors: a misread file name would lose some.
+    try std.testing.expectEqual(@as(usize, shards * tensors_per_shard), registry.tensors.count());
+}
+
+test "a full index reads back the tensors saveAsFullIndexJson writes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "a.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 1, 2, 3, 4 } },
+        .{ .name = "x", .dtype = "U16", .dims = &.{ 1, 2 }, .bytes = &.{ 5, 6, 7, 8 } },
+    });
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "b.safetensors", &.{
+        .{ .name = "y", .dtype = "BF16", .dims = &.{1}, .bytes = &.{ 9, 10 } },
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"a.safetensors\",\"x\":\"a.safetensors\",\"y\":\"b.safetensors\"}}" });
+
+    var headers: TensorRegistry = try .fromRepo(allocator, io, tmp.dir);
+    defer headers.deinit();
+    var full_index: std.Io.Writer.Allocating = .init(allocator);
+    defer full_index.deinit();
+    try headers.saveAsFullIndexJson(io, allocator, tmp.dir, &full_index.writer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.full_index.json", .data = full_index.written() });
+
+    // The full index comes first.
+    var indexed: TensorRegistry = try .fromRepo(allocator, io, tmp.dir);
+    defer indexed.deinit();
+    try std.testing.expectEqual(headers.tensors.count(), indexed.tensors.count());
+    for (headers.tensors.values()) |expected| {
+        const tensor = indexed.tensors.get(expected.name).?;
+        try std.testing.expectEqualStrings(expected.name, tensor.name);
+        try std.testing.expectEqualStrings(expected.file_uri, tensor.file_uri);
+        try std.testing.expect(expected.shape.eql(tensor.shape) and expected.shape.dtype() == tensor.shape.dtype());
+        try std.testing.expectEqual(expected.offset, tensor.offset);
+    }
+}
 
 pub const FileType = enum {
     full_index,
@@ -633,9 +854,6 @@ const safetensors_dtype_to_zml_dtype = std.StaticStringMap(DataType).initComptim
     .{ "BOOL", .bool },
 });
 
-fn stringToDtype(safetensor_dtype: []const u8) !DataType {
-    return safetensors_dtype_to_zml_dtype.get(safetensor_dtype) orelse {
-        log.err("Unsupported safetensor data type: {s}", .{safetensor_dtype});
-        return error.UnsupportedDataType;
-    };
+fn stringToDtype(safetensor_dtype: []const u8) ?DataType {
+    return safetensors_dtype_to_zml_dtype.get(safetensor_dtype);
 }
