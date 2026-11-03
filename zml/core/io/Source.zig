@@ -452,8 +452,8 @@ pub const Placed = struct {
     _pieces: []const Piece,
 
     /// Makes the model tensor the loader fills from this source, in default
-    /// memory. The binding keeps the source as it is; the loader lowers it
-    /// to bytes (`lower`).
+    /// memory unless `View.setMemory` names another. The binding keeps the
+    /// source as it is; the loader lowers it to bytes (`lower`).
     pub fn bind(self: Placed) Tensor {
         return bindNew(self.store, self.shape, .{ .load = .{ .source = self } });
     }

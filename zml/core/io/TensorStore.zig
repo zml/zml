@@ -6,9 +6,11 @@
 //!
 //! The store owns those entries, the bindings, and every source (its
 //! arena). Views and sources point to it: once `view` was called it must
-//! not move, and it must outlive them. It borrows the meshes of
-//! `Options.meshes`, which belong to the platform. Binding cannot fail: a
-//! missing key panics with the key.
+//! not move, and it must outlive them and every load started from it
+//! (`Loader.start` borrows it until `wait` or `cancel`). It borrows the
+//! meshes of `Options.meshes`, which belong to the platform. Binding cannot
+//! fail: a missing key panics with the key, and what the loader cannot fill
+//! is its error (`Loader.start`'s `InvalidBinding`).
 const std = @import("std");
 
 const stdx = @import("stdx");
@@ -22,9 +24,9 @@ const Tensor = @import("../tensor.zig").Tensor;
 
 const TensorStore = @This();
 
-/// Where the loader delivers a loaded tensor, on every device of its mesh.
-/// The destination is allocated once per device whatever its pieces; the
-/// host kinds take no device memory.
+/// Where the loader delivers a loaded tensor, on every device of its mesh
+/// (`View.setMemory`). The destination is allocated once per device
+/// whatever its pieces; the host kinds take no device memory.
 pub const Memory = enum {
     /// Device memory.
     default,
@@ -64,7 +66,7 @@ pub const Binding = union(enum) {
 
     pub const Load = struct {
         source: Source.Placed,
-        /// Where the loader delivers this tensor.
+        /// Where the loader delivers this tensor (`View.setMemory`).
         memory: Memory = .default,
     };
 };
@@ -110,7 +112,8 @@ pub fn init(allocator: std.mem.Allocator, registry: *safetensors.TensorRegistry,
 }
 
 /// Frees the bindings and the sources, then the registry entries `init`
-/// took.
+/// took. No load started from the store may still run: `wait` or `cancel`
+/// it first.
 pub fn deinit(self: *TensorStore) void {
     self.id_to_sources.deinit(self.allocator);
     self.arena.deinit();
@@ -146,8 +149,9 @@ pub fn mesh(store: *const TensorStore, name: @EnumLiteral()) *const Sharding.Mes
 }
 
 /// What model code holds: a key prefix over the store's checkpoint, to look
-/// tensors up and bind them. A value that keeps its own copy of the prefix
-/// (256 bytes at most, longer panics) and points to the store.
+/// tensors up, bind them and set their memory. A value that keeps its own
+/// copy of the prefix (256 bytes at most, longer panics) and points to the
+/// store.
 pub const View = struct {
     store: *TensorStore,
 
@@ -221,6 +225,17 @@ pub const View = struct {
         return self.createTensor(subkey, tags, .replicated, .{});
     }
 
+    /// Changes where the loader delivers `tensor` (`Memory`), for a
+    /// decision made after the tensor was bound. `tensor` must be bound in
+    /// this store.
+    pub fn setMemory(self: View, tensor: Tensor, kind: Memory) void {
+        const binding = self.store.id_to_sources.getPtr(tensor.id) orelse
+            stdx.debug.panic("Tensor {} {f} has no binding in this store", .{ tensor.id, tensor.shape() });
+        switch (binding.*) {
+            .load => |*load| load.memory = kind,
+        }
+    }
+
     /// See `TensorStore.mesh`.
     pub fn mesh(self: View, name: @EnumLiteral()) *const Sharding.Mesh {
         return self.store.mesh(name);
@@ -289,4 +304,20 @@ test "get finds exact keys, the registry's own entries, and count the keys under
     // Every binding of the entry holds the entry itself.
     const tensor = layer.createReplicatedTensor("experts.0.down_proj.weight", null);
     try std.testing.expectEqual(entry, store.bindingOf(tensor.id).?.load.source.whole().?);
+}
+
+test "setMemory changes where the loader delivers a bound tensor" {
+    var registry: safetensors.TensorRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.registerTensor(.{ .file_uri = "weights", .name = "table", .shape = .init(.{ 4, 2 }, .u8), .offset = 0 });
+    var store: TensorStore = .init(std.testing.allocator, &registry, .{});
+    defer store.deinit();
+
+    const view_ = store.view();
+    const tensor = view_.createReplicatedTensor("table", null);
+    try std.testing.expectEqual(Memory.default, store.bindingOf(tensor.id).?.load.memory);
+    view_.setMemory(tensor, .host_mapped);
+    try std.testing.expectEqual(Memory.host_mapped, store.bindingOf(tensor.id).?.load.memory);
+    view_.setMemory(tensor, .default);
+    try std.testing.expectEqual(Memory.default, store.bindingOf(tensor.id).?.load.memory);
 }
