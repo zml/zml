@@ -442,16 +442,11 @@ pub const Backend = union(enum) {
     pub const StridedRead = struct { read: u64, limit: u64 };
 
     /// Whether this backend can deliver into `kind`. The buffered backend
-    /// takes only `.default`; the direct one also takes `host_pinned` when
+    /// takes only `.default`; the direct one also takes the host kinds when
     /// every device has a pinned host memory space (CPU's plugin resolves
-    /// every kind to its one memory space). `host_mapped` needs views of
-    /// host memory in device memory, which no backend makes.
+    /// every kind to its one memory space).
     pub fn supportsMemory(self: Backend, kind: Memory) bool {
-        switch (kind) {
-            .default => return true,
-            .host_pinned => {},
-            .host_mapped => return false,
-        }
+        if (kind == .default) return true;
         return switch (self) {
             .direct => |loader| for (loader.platform.devices) |*device| {
                 if (device.memory(.host_pinned) == null) break false;
