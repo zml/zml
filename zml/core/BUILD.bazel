@@ -34,6 +34,7 @@ zig_library(
         "floats.zig",
         "io.zig",
         "io/TensorStore.zig",
+        "io/backend.zig",
         "mem.zig",
         "mlirx.zig",
         "ops.zig",
