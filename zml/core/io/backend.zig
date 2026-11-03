@@ -1,9 +1,40 @@
-//! The seam between the loader's front end and its backends: the byte
-//! runs of a load's parts (`Lattice`).
+//! The seam between the loader's front end and its backends: the
+//! `LoadSpec` contract they trust and its parts' byte runs (`Lattice`).
 const std = @import("std");
 
+const VFS = @import("vfs");
+
+const Buffer = @import("../buffer.zig").Buffer;
 const safetensors = @import("../safetensors.zig");
+const Shape = @import("../shape.zig").Shape;
+const Memory = @import("TensorStore.zig").Memory;
 const constants = @import("zml/constants");
+
+/// The loader's options as its front end checked them, for the backends.
+pub const Options = struct {
+    /// Source reads in flight at once.
+    read_parallelism: usize,
+};
+
+/// One destination, its caller-owned output and the source ranges that fill
+/// it, as the front end checked them (`checkParts`): backends trust them.
+/// Everything a spec names (its parts, their dimensions, the sources, the
+/// output) stays alive until its await; backends borrow it.
+pub const LoadSpec = struct {
+    /// The destination's global shape, which the output buffer keeps. Its
+    /// sharding places the bytes on the devices; a shape without a mesh is
+    /// replicated over every device (`Platform.placedShape`).
+    shape: Shape,
+    /// Where the bytes go. A host kind comes only with contiguous parts
+    /// (`Lattice.dims` empty).
+    memory: Memory = .default,
+    /// Written whole once the destination's buffers exist, and not touched
+    /// before: a failure leaves it as it was or holding those buffers.
+    output: *Buffer,
+    /// What fills the destination's logical bytes, in ascending, disjoint
+    /// destination order; every byte no part covers is zero.
+    parts: []const LoadPart,
+};
 
 /// The bytes of `source` that `lattice` moves: its source offsets relative
 /// to the tensor's data, its destination offsets into the destination's
@@ -150,6 +181,36 @@ pub const Lattice = struct {
     }
 };
 
+/// Whether `parts` keep the `LoadSpec` contract for a destination of
+/// `destination_bytes`: there is at least one, each is non-empty and inside
+/// its source and the destination, and they come in ascending destination
+/// order, each starting at or after the previous contiguous part's end or
+/// strided part's start. Each part's bytes end in their file at least
+/// `VFS.direct_io_alignment` below `maxInt(u64)`, so a read of them widened
+/// to the alignment does not overflow. Strided parts must land in index
+/// order (`Lattice.dstOrdered`); interleaving ones are only checked against
+/// each other by the bytes they cover together, since only `Source` makes
+/// them, disjoint by construction.
+pub fn checkParts(parts: []const LoadPart, destination_bytes: u64) bool {
+    if (parts.len == 0) return false;
+    var floor: u64 = 0;
+    var covered: u64 = 0;
+    for (parts) |part| {
+        const lattice = part.lattice;
+        if (lattice.width == 0 or lattice.dims.len > max_part_dims) return false;
+        const spans = lattice.spans() orelse return false;
+        if (!lattice.dstOrdered()) return false;
+        const source_end = std.math.add(u64, lattice.src_offset, spans.src) catch return false;
+        const file_end = std.math.add(u64, part.source.offset, source_end) catch return false;
+        const end = std.math.add(u64, lattice.dst_offset, spans.dst) catch return false;
+        if (source_end > part.source.byteSize() or file_end > std.math.maxInt(u64) - VFS.direct_io_alignment) return false;
+        if (end > destination_bytes or lattice.dst_offset < floor) return false;
+        floor = if (lattice.dims.len == 0) end else lattice.dst_offset;
+        covered +|= lattice.runs() * lattice.width;
+    }
+    return covered <= destination_bytes;
+}
+
 /// A random lattice whose runs land in order (`Lattice.dstOrdered`), its
 /// source strides anything, zero (a broadcast) included.
 fn randomLattice(random: std.Random, dims: []Lattice.Dim) Lattice {
@@ -197,4 +258,55 @@ test "the cursor walks a range's runs where at places them, and copyRuns copies 
         lattice.copyRuns(first, end, @intFromPtr(&actual), @intFromPtr(&source));
         try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
+}
+
+test "checkParts refuses parts outside their source or destination, out of order or overlapping" {
+    // A source of 16 bytes into a destination of 32.
+    const source: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = 0 };
+    // Sixteen bytes ending at the largest file offset a read widened to the
+    // alignment can reach, and one byte later.
+    const last: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = std.math.maxInt(u64) - VFS.direct_io_alignment - 16 };
+    const past_last: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = last.offset + 1 };
+    // Runs of 4 bytes, every other 4 bytes of the destination.
+    const every_other: []const Lattice.Dim = &.{.{ .count = 4, .src_stride = 4, .dst_stride = 8 }};
+    const refused = [_][]const LoadPart{
+        &.{},
+        &.{.{ .source = &source, .lattice = .{ .width = 0 } }},
+        // Past the source, past the destination, an overflow, and past the
+        // largest file offset.
+        &.{.{ .source = &source, .lattice = .{ .src_offset = 8, .width = 9 } }},
+        &.{.{ .source = &source, .lattice = .{ .dst_offset = 24, .width = 9 } }},
+        &.{.{ .source = &source, .lattice = .{ .src_offset = std.math.maxInt(u64), .width = 1 } }},
+        &.{.whole(&past_last)},
+        // Overlapping, and descending.
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 8 } } },
+        &.{ .{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4 } }, .{ .source = &source, .lattice = .{ .width = 4 } } },
+        // Strided: runs that overlap on the destination, a dimension of no
+        // step, strides whose span overflows, past the source, past the
+        // destination, and descending.
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 2 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 0, .src_stride = 4, .dst_stride = 8 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 1 << 40, .src_stride = 0, .dst_stride = 1 << 40 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .src_offset = 4, .width = 4, .dims = every_other } }},
+        &.{.{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4, .dims = every_other } }},
+        &.{ .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } } },
+        // Interleaving strided parts that cover more than the destination,
+        // and contiguous parts overlapping beside a strided one.
+        &.{ .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } } },
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 16, .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 8 }} } } },
+    };
+    for (refused) |parts| try std.testing.expect(!checkParts(parts, 32));
+    const accepted = [_][]const LoadPart{
+        // Back to back.
+        &.{ .{ .source = &source, .lattice = .{ .width = 16 } }, .{ .source = &source, .lattice = .{ .dst_offset = 16, .width = 16 } } },
+        // Two strided parts interleaving their runs.
+        &.{ .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } } },
+        // A contiguous part, then a strided one.
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 8 }} } } },
+        // A broadcast: one source run repeated over the destination.
+        &.{.{ .source = &source, .lattice = .{ .width = 8, .dims = &.{.{ .count = 4, .src_stride = 0, .dst_stride = 8 }} } }},
+        // Ending at the largest file offset.
+        &.{.whole(&last)},
+    };
+    for (accepted) |parts| try std.testing.expect(checkParts(parts, 32));
 }

@@ -213,9 +213,23 @@ pub const Tensor = struct {
         if (buffer.len != self.byteSize()) return error.OutOfBounds;
         const file = try std.Io.Dir.openFile(.cwd(), io, self.file_uri, .{ .mode = .read_only });
         defer file.close(io);
+        return self.readRange(io, file, buffer, 0);
+    }
+
+    pub const RangeError = std.Io.File.ReadPositionalError || error{ OutOfBounds, UnexpectedEndOfFile };
+
+    /// Reads `buffer.len` bytes of the tensor from `tensor_offset`, relative
+    /// to its data, out of `file`, which the caller opened at `file_uri`. A
+    /// range past the tensor is `OutOfBounds`, a file that ends inside it
+    /// `UnexpectedEndOfFile`. The reads are positional, so concurrent calls
+    /// may share one file.
+    pub fn readRange(self: Tensor, io: std.Io, file: std.Io.File, buffer: []u8, tensor_offset: u64) RangeError!void {
+        const tensor_size = self.byteSize();
+        if (tensor_offset > tensor_size or buffer.len > tensor_size - tensor_offset) return error.OutOfBounds;
         if (buffer.len == 0) return;
-        _ = std.math.add(u64, self.offset, buffer.len) catch return error.OutOfBounds;
-        if (try file.readPositionalAll(io, buffer, self.offset) != buffer.len) return error.UnexpectedEndOfFile;
+        const file_offset = std.math.add(u64, self.offset, tensor_offset) catch return error.OutOfBounds;
+        _ = std.math.add(u64, file_offset, buffer.len) catch return error.OutOfBounds;
+        if (try file.readPositionalAll(io, buffer, file_offset) != buffer.len) return error.UnexpectedEndOfFile;
     }
 
     pub fn format(self: Tensor, writer: *std.Io.Writer) !void {
@@ -228,6 +242,43 @@ pub const Tensor = struct {
         });
     }
 };
+
+test "Tensor.readRange reads tensor-relative ranges within the tensor and its file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "tensor.bin", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "prefix0123456789", 0);
+
+    var tensor: Tensor = .{
+        .file_uri = "unused",
+        .name = "tensor",
+        .shape = .init(.{10}, .u8),
+        .offset = "prefix".len,
+    };
+    var middle: [4]u8 = undefined;
+    try tensor.readRange(io, file, &middle, 3);
+    try std.testing.expectEqualStrings("3456", &middle);
+
+    var empty: [0]u8 = .{};
+    try tensor.readRange(io, file, &empty, 10);
+    try std.testing.expectError(error.OutOfBounds, tensor.readRange(io, file, &empty, 11));
+
+    var too_large: [2]u8 = undefined;
+    try std.testing.expectError(error.OutOfBounds, tensor.readRange(io, file, &too_large, 9));
+
+    // A file that ends inside the tensor.
+    tensor.shape = .init(.{12}, .u8);
+    var tail: [3]u8 = undefined;
+    try std.testing.expectError(error.UnexpectedEndOfFile, tensor.readRange(io, file, &tail, 9));
+
+    tensor.offset = std.math.maxInt(u64);
+    var overflow: [1]u8 = undefined;
+    try std.testing.expectError(error.OutOfBounds, tensor.readRange(io, file, &overflow, 0));
+    try std.testing.expectError(error.OutOfBounds, tensor.readRange(io, file, &overflow, 1));
+}
 
 test "Tensor.read reads the whole tensor from its file" {
     const io = std.testing.io;
