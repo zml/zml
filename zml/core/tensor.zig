@@ -236,6 +236,20 @@ pub const Tensor = struct {
         return res;
     }
 
+    /// This tensor partitioned as `layout` is, on `layout`'s mesh, as
+    /// `withPartitioning` does. A `layout` without a mesh (replicated or
+    /// unspecified) constrains nothing: the partitioning propagated to this
+    /// tensor stays, so a replicated result of partitioned operands still
+    /// needs `replicate`. `layout` has this tensor's rank, its axes in the
+    /// same order. A program computing a tensor while loading places its
+    /// result so: `withPartitioningOf(output)`
+    /// (`zml.io.TensorStore.Source.bindProgram`).
+    pub fn withPartitioningOf(self: Tensor, layout: Shape) Tensor {
+        stdx.debug.assert(self.rank() == layout.rank(), "{f}.withPartitioningOf({f}) expects a layout of the same rank", .{ self, layout });
+        const mesh_ = layout._sharding.mesh orelse return self;
+        return self.withPartitioning(mesh_, layout._sharding.partition);
+    }
+
     /// Emits a graph constraint requiring a complete copy on every device.
     /// Requires active compilation. For a replicated input or buffer description,
     /// use the default sharding from `Tensor.init` or `Shape.init`.
