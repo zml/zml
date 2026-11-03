@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     var remotes: VFS.Remotes = undefined;
     try remotes.init(allocator, &vfs, init.environ_map);
     defer remotes.deinit();
-    var http_vfs: VFS.HTTP = try .init(allocator, init.io, &remotes.client, .http);
+    var http_vfs: VFS.HTTP = try .init(allocator, init.io, &remotes.client, .{ .protocol = .http });
     defer http_vfs.deinit();
     try vfs.registerBackend("http", http_vfs.backend());
 
