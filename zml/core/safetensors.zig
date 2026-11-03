@@ -87,9 +87,8 @@ pub const TensorRegistry = struct {
         }
     }
 
-    /// Register a tensor, duplicate tensor name and uri.
-    /// If you create a lot of tensors sharing the same uri,
-    /// considere calling `registry.tensors` directly and avoid duplicated uris.
+    /// Registers `tensor`, its name and URI copied; a name already here is
+    /// `DuplicateTensor`, logged.
     pub fn registerTensor(self: *TensorRegistry, tensor: Tensor) !void {
         const allocator = self.arena.allocator();
 
@@ -104,7 +103,20 @@ pub const TensorRegistry = struct {
             .shape = tensor.shape,
             .offset = tensor.offset,
         };
-        try self.tensors.put(allocator, owned_name, owned_tensor);
+        try self.tensors.ensureUnusedCapacity(allocator, 1);
+        try self.putTensor(owned_tensor);
+    }
+
+    /// Adds `tensor`, whose name and URI the registry owns, in capacity
+    /// reserved for it: the tensors of one file share its URI. A name
+    /// already here is `DuplicateTensor`, logged.
+    fn putTensor(self: *TensorRegistry, tensor: Tensor) error{DuplicateTensor}!void {
+        const entry = self.tensors.getOrPutAssumeCapacity(tensor.name);
+        if (entry.found_existing) {
+            log.warn("Tensor {s} of {s} is already registered from {s}", .{ tensor.name, tensor.file_uri, entry.value_ptr.file_uri });
+            return error.DuplicateTensor;
+        }
+        entry.value_ptr.* = tensor;
     }
 
     pub fn reader(
@@ -135,7 +147,8 @@ pub const TensorRegistry = struct {
     /// Parse a given .safetensors file and create entries for each tensor.
     /// A header that is not an object of tensors, each with a `dtype`, a
     /// `shape` and `data_offsets` spanning exactly its bytes within the
-    /// file, is `InvalidSafetensorsHeader`, logged.
+    /// file, is `InvalidSafetensorsHeader`, and a name already registered
+    /// `DuplicateTensor`, both logged.
     pub fn parseSafetensors(
         self: *TensorRegistry,
         io: std.Io,
@@ -201,7 +214,7 @@ pub const TensorRegistry = struct {
             };
             const owned_name = try self_arena.dupe(u8, key);
             const tensor = try entry.tensor(owned_file_name, owned_file_name, owned_name, data_start_offset, data_len);
-            self.tensors.putAssumeCapacity(owned_name, tensor);
+            try self.putTensor(tensor);
         }
     }
 
@@ -251,7 +264,8 @@ pub const TensorRegistry = struct {
     /// writes: each tensor's header entry and the file of `repo` holding it,
     /// so no safetensors header is read. An index that is not a `weight_map`
     /// of such entries, each spanning exactly its tensor's bytes, is
-    /// `InvalidSafetensorsHeader`, logged; the files are not opened.
+    /// `InvalidSafetensorsHeader`, and a name already registered
+    /// `DuplicateTensor`, both logged; the files are not opened.
     pub fn parseFullIndexJson(
         self: *TensorRegistry,
         io: std.Io,
@@ -295,7 +309,7 @@ pub const TensorRegistry = struct {
             const tensor_name = try self_arena.dupe(u8, key);
             const header: HeaderEntry = .{ .dtype = entry.dtype, .shape = entry.shape, .data_offsets = entry.data_offsets };
             const tensor = try header.tensor(index_uri, file_uri_entry.value_ptr.*, tensor_name, 0, null);
-            self.tensors.putAssumeCapacity(tensor_name, tensor);
+            try self.putTensor(tensor);
         }
     }
 
@@ -611,7 +625,7 @@ fn checkedByteSize(dims: []const i64, dtype: DataType) ?u64 {
     return std.math.divCeil(u64, bits, 8) catch unreachable;
 }
 
-test "parseSafetensors rejects a malformed header or data_offsets that do not span their tensor within the file" {
+test "parseSafetensors rejects a malformed header, data_offsets that do not span their tensor within the file, or a name already registered" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -656,6 +670,9 @@ test "parseSafetensors rejects a malformed header or data_offsets that do not sp
         if (case.valid) {
             try result;
             try std.testing.expectEqual(@as(u64, BYTES_HEADER + header.len), registry.tensors.get("x").?.offset);
+            // A name already registered, as one repeated across a checkpoint's
+            // shards.
+            try std.testing.expectError(error.DuplicateTensor, registry.parseSafetensors(io, allocator, file));
         } else {
             try std.testing.expectError(error.InvalidSafetensorsHeader, result);
         }
