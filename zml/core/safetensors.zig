@@ -15,16 +15,10 @@ pub const TensorRegistry = struct {
 
     tensors: std.StringArrayHashMapUnmanaged(Tensor),
 
-    /// Metadata found in `__metadata__` field of the safetensors header.
-    /// This is rarely use and the information there is not standardized, so we let user code handle it.
-    /// Here we just store the plain bytes, reach out if you need this to be already parsed.
-    metadata: []const u8,
-
     pub fn init(allocator: std.mem.Allocator) TensorRegistry {
         return .{
             .arena = std.heap.ArenaAllocator.init(allocator),
             .tensors = .{},
-            .metadata = "",
         };
     }
 
@@ -171,13 +165,8 @@ pub const TensorRegistry = struct {
 
         try self.tensors.ensureUnusedCapacity(self_arena, headers.object.count());
         for (headers.object.keys(), headers.object.values()) |key, value| {
-            if (std.mem.eql(u8, key, "__metadata__")) {
-                // value belong to tmp arena, duplicate it into self arena.
-                var owned_metadata: std.Io.Writer.Allocating = .init(self_arena);
-                try std.json.fmt(value, .{ .whitespace = .minified }).format(&owned_metadata.writer);
-                self.metadata = owned_metadata.written();
-                continue;
-            }
+            // Free-form strings, which nothing reads.
+            if (std.mem.eql(u8, key, "__metadata__")) continue;
 
             const owned_name = try self_arena.dupe(u8, key);
             const tensor: Tensor = try .parse(value.object, owned_file_name, owned_name, data_start_offset);
@@ -273,13 +262,6 @@ pub const TensorRegistry = struct {
 
             const tensor_info: Tensor = try .parse(object, file_uri, tensor_name, 0);
             self.tensors.putAssumeCapacity(tensor_name, tensor_info);
-        }
-
-        if (index.object.get("metadata")) |metadata| {
-            // value belong to tmp arena, duplicate it into self arena.
-            var owned_metadata: std.Io.Writer.Allocating = .init(self_arena);
-            try std.json.fmt(metadata, .{ .whitespace = .minified }).format(&owned_metadata.writer);
-            self.metadata = owned_metadata.written();
         }
     }
 
