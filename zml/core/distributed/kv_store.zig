@@ -1,0 +1,759 @@
+const std = @import("std");
+
+const pjrt = @import("pjrt");
+const stdx = @import("stdx");
+
+const log = std.log.scoped(.zml_distributed);
+
+const magic = "ZMKV";
+const protocol_version: u16 = 1;
+
+pub const Error = error{
+    Canceled,
+    DeadlineExceeded,
+    Internal,
+    InvalidConfiguration,
+    InvalidLifecycle,
+    InvalidRequest,
+    OutOfMemory,
+    ResourceExhausted,
+    Unavailable,
+    UnsupportedVersion,
+};
+
+pub const Options = struct {
+    startup_timeout: std.Io.Duration,
+    operation_timeout: std.Io.Duration,
+    retry_delay: std.Io.Duration,
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+    max_connections: usize,
+};
+
+const Operation = enum(u8) {
+    get = 1,
+    put = 2,
+};
+
+const Status = enum(u8) {
+    ok = 0,
+    not_found = 1,
+    invalid_request = 2,
+    resource_exhausted = 3,
+    unsupported_version = 4,
+    internal = 5,
+};
+
+const Selection = union(enum) {
+    request: Error!?[]u8,
+    timeout: std.Io.Cancelable!void,
+};
+
+pub const Client = struct {
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    options: Options,
+
+    pub fn init(
+        io: std.Io,
+        address: std.Io.net.IpAddress,
+        options: Options,
+    ) Client {
+        return .{
+            .io = io,
+            .address = address,
+            .options = options,
+        };
+    }
+
+    pub fn keyValueStore(self: *Client) pjrt.KeyValueStore {
+        return .{
+            .user_arg = self,
+            .get = getCallback,
+            .try_get = tryGetCallback,
+            .put = putCallback,
+        };
+    }
+
+    pub fn get(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        timeout: std.Io.Duration,
+    ) Error![]u8 {
+        return self.getUntil(
+            allocator,
+            key,
+            std.Io.Clock.awake.now(self.io).addDuration(timeout),
+        );
+    }
+
+    pub fn getUntil(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        deadline: std.Io.Timestamp,
+    ) Error![]u8 {
+        const started = std.Io.Clock.awake.now(self.io);
+        const value = self.getUntilInner(allocator, key, deadline) catch |err| {
+            self.logOperation(.get, key.len, 0, started, @errorName(err));
+            return err;
+        };
+        self.logOperation(.get, key.len, 0, started, "ok");
+        return value;
+    }
+
+    fn getUntilInner(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        deadline: std.Io.Timestamp,
+    ) Error![]u8 {
+        while (true) {
+            const result = self.requestUntil(
+                .get,
+                key,
+                "",
+                allocator,
+                deadline,
+            ) catch |cause| switch (cause) {
+                error.Unavailable => {
+                    try self.waitToRetry(deadline);
+                    continue;
+                },
+                else => return @as(Error![]u8, cause),
+            };
+            if (result) |value| return value;
+            try self.waitToRetry(deadline);
+        }
+    }
+
+    pub fn tryGet(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+    ) Error!?[]u8 {
+        const started = std.Io.Clock.awake.now(self.io);
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(
+            self.options.operation_timeout,
+        );
+        const result = self.tryGetUntil(allocator, key, deadline) catch |err| {
+            self.logOperation(.get, key.len, 0, started, @errorName(err));
+            return err;
+        };
+        self.logOperation(
+            .get,
+            key.len,
+            0,
+            started,
+            if (result == null) "not_found" else "ok",
+        );
+        return result;
+    }
+
+    /// Like `getUntilInner`, retries while the server is unreachable, but
+    /// returns null as soon as the server answers that the key is missing.
+    /// PJRT fails compilation on any error from `TryGet`, and transient
+    /// connection failures happen while many processes poll the store.
+    fn tryGetUntil(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        deadline: std.Io.Timestamp,
+    ) Error!?[]u8 {
+        while (true) {
+            return self.requestUntil(
+                .get,
+                key,
+                "",
+                allocator,
+                deadline,
+            ) catch |cause| switch (cause) {
+                error.Unavailable => {
+                    try self.waitToRetry(deadline);
+                    continue;
+                },
+                else => return cause,
+            };
+        }
+    }
+
+    pub fn put(
+        self: *const Client,
+        key: []const u8,
+        value: []const u8,
+    ) Error!void {
+        return self.putUntil(
+            key,
+            value,
+            std.Io.Clock.awake.now(self.io).addDuration(
+                self.options.operation_timeout,
+            ),
+        );
+    }
+
+    pub fn putUntil(
+        self: *const Client,
+        key: []const u8,
+        value: []const u8,
+        deadline: std.Io.Timestamp,
+    ) Error!void {
+        const started = std.Io.Clock.awake.now(self.io);
+        self.putUntilInner(key, value, deadline) catch |err| {
+            self.logOperation(.put, key.len, value.len, started, @errorName(err));
+            return err;
+        };
+        self.logOperation(.put, key.len, value.len, started, "ok");
+    }
+
+    fn putUntilInner(
+        self: *const Client,
+        key: []const u8,
+        value: []const u8,
+        deadline: std.Io.Timestamp,
+    ) Error!void {
+        while (true) {
+            _ = self.requestUntil(
+                .put,
+                key,
+                value,
+                null,
+                deadline,
+            ) catch |cause| switch (cause) {
+                error.Unavailable => {
+                    try self.waitToRetry(deadline);
+                    continue;
+                },
+                else => return @as(Error!void, cause),
+            };
+            return;
+        }
+    }
+
+    fn getCallback(
+        user_arg: *anyopaque,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        timeout_ms: c_int,
+    ) pjrt.KeyValueStoreError![]u8 {
+        const self: *const Client = @ptrCast(@alignCast(user_arg));
+        const timeout = if (timeout_ms <= 0)
+            self.options.startup_timeout
+        else
+            std.Io.Duration.fromMilliseconds(timeout_ms);
+        return self.get(allocator, key, timeout) catch |err| {
+            return pjrtError(err);
+        };
+    }
+
+    fn tryGetCallback(
+        user_arg: *anyopaque,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+    ) pjrt.KeyValueStoreError!?[]u8 {
+        const self: *const Client = @ptrCast(@alignCast(user_arg));
+        return self.tryGet(allocator, key) catch |err| {
+            return pjrtError(err);
+        };
+    }
+
+    fn putCallback(
+        user_arg: *anyopaque,
+        key: []const u8,
+        value: []const u8,
+    ) pjrt.KeyValueStoreError!void {
+        const self: *const Client = @ptrCast(@alignCast(user_arg));
+        return self.putUntil(
+            key,
+            value,
+            std.Io.Clock.awake.now(self.io).addDuration(
+                self.options.startup_timeout,
+            ),
+        ) catch |err| {
+            return pjrtError(err);
+        };
+    }
+
+    fn logOperation(
+        self: *const Client,
+        operation: Operation,
+        key_bytes: usize,
+        value_bytes: usize,
+        started: std.Io.Timestamp,
+        status: []const u8,
+    ) void {
+        log.debug(
+            "operation={s} endpoint={f}" ++
+                " key_bytes={d} value_bytes={d}" ++
+                " duration_ms={d} status={s}",
+            .{
+                @tagName(operation),
+                self.address,
+                key_bytes,
+                value_bytes,
+                started.untilNow(self.io, .awake).toMilliseconds(),
+                status,
+            },
+        );
+    }
+
+    fn requestUntil(
+        self: *const Client,
+        operation: Operation,
+        key: []const u8,
+        value: []const u8,
+        allocator: ?std.mem.Allocator,
+        deadline: std.Io.Timestamp,
+    ) Error!?[]u8 {
+        try self.validateRequest(key, value);
+        if (std.Io.Clock.awake.now(self.io).nanoseconds >=
+            deadline.nanoseconds)
+        {
+            return error.DeadlineExceeded;
+        }
+
+        var result_buffer: [2]Selection = undefined;
+        var select: std.Io.Select(Selection) = .init(
+            self.io,
+            &result_buffer,
+        );
+        // Both tasks need their own unit of concurrency: `async` may run a task
+        // on this thread, and a timer run inline sleeps until the deadline
+        // without ever starting the request.
+        select.concurrent(.timeout, waitUntil, .{ self.io, deadline }) catch {
+            return error.ResourceExhausted;
+        };
+        select.concurrent(
+            .request,
+            requestOnce,
+            .{ self, operation, key, value, allocator },
+        ) catch {
+            cancelRequest(&select, allocator);
+            return error.ResourceExhausted;
+        };
+
+        const selected = select.await() catch {
+            cancelRequest(&select, allocator);
+            return error.Canceled;
+        };
+        switch (selected) {
+            .request => |result| {
+                select.cancelDiscard();
+                return result;
+            },
+            .timeout => |result| {
+                result catch {
+                    cancelRequest(&select, allocator);
+                    return error.Canceled;
+                };
+                cancelRequest(&select, allocator);
+                return error.DeadlineExceeded;
+            },
+        }
+    }
+
+    fn requestOnce(
+        self: *const Client,
+        operation: Operation,
+        key: []const u8,
+        value: []const u8,
+        allocator: ?std.mem.Allocator,
+    ) Error!?[]u8 {
+        const stream = self.address.connect(self.io, .{
+            .mode = .stream,
+        }) catch |err| return transportError(err);
+        defer stream.close(self.io);
+
+        var write_buffer: [1024]u8 = undefined;
+        var stream_writer = stream.writer(self.io, &write_buffer);
+        var read_buffer: [1024]u8 = undefined;
+        var stream_reader = stream.reader(self.io, &read_buffer);
+        return self.exchange(
+            &stream_writer.interface,
+            &stream_reader.interface,
+            operation,
+            key,
+            value,
+            allocator,
+        ) catch |err| switch (err) {
+            error.WriteFailed => writerError(stream_writer.err),
+            error.ReadFailed, error.EndOfStream => readerError(stream_reader.err),
+            else => |e| e,
+        };
+    }
+
+    /// Sends one request and reads its response. Stream failures surface as
+    /// `WriteFailed`, `ReadFailed` or `EndOfStream`; `requestOnce` maps them.
+    fn exchange(
+        self: *const Client,
+        writer: *std.Io.Writer,
+        reader: *std.Io.Reader,
+        operation: Operation,
+        key: []const u8,
+        value: []const u8,
+        allocator: ?std.mem.Allocator,
+    ) !?[]u8 {
+        try writer.writeAll(magic);
+        try writer.writeInt(u16, protocol_version, .big);
+        try writer.writeInt(u8, @backingInt(operation), .big);
+        try writer.writeInt(u8, 0, .big);
+        try writer.writeInt(u32, @intCast(key.len), .big);
+        try writer.writeInt(u32, @intCast(value.len), .big);
+        try writer.writeAll(key);
+        try writer.writeAll(value);
+        try writer.flush();
+
+        var response_magic: [magic.len]u8 = undefined;
+        try reader.readSliceAll(&response_magic);
+        if (!std.mem.eql(u8, magic, &response_magic)) {
+            return error.InvalidRequest;
+        }
+        if (try reader.takeInt(u16, .big) != protocol_version) {
+            return error.UnsupportedVersion;
+        }
+        const status_int = try reader.takeInt(u8, .big);
+        if (try reader.takeInt(u8, .big) != 0) return error.InvalidRequest;
+        const result_size = try reader.takeInt(u32, .big);
+        const status = std.enums.fromInt(Status, status_int) orelse {
+            return error.InvalidRequest;
+        };
+        if (result_size > self.options.max_value_bytes) {
+            return error.ResourceExhausted;
+        }
+        if (status != .ok and result_size != 0) {
+            return error.InvalidRequest;
+        }
+
+        switch (status) {
+            .not_found => if (operation == .get) return null else {
+                return error.InvalidRequest;
+            },
+            .invalid_request => return error.InvalidRequest,
+            .resource_exhausted => return error.ResourceExhausted,
+            .unsupported_version => return error.UnsupportedVersion,
+            .internal => return error.Internal,
+            .ok => {},
+        }
+        if (operation == .put and result_size != 0) {
+            return error.InvalidRequest;
+        }
+        const result_allocator = allocator orelse {
+            return @constCast(&[_]u8{});
+        };
+        const result = try result_allocator.alloc(u8, result_size);
+        errdefer result_allocator.free(result);
+        try reader.readSliceAll(result);
+        return result;
+    }
+
+    fn validateRequest(
+        self: *const Client,
+        key: []const u8,
+        value: []const u8,
+    ) Error!void {
+        if (key.len == 0 or key.len > self.options.max_key_bytes or
+            key.len > std.math.maxInt(u32) or
+            value.len > self.options.max_value_bytes or
+            value.len > std.math.maxInt(u32))
+        {
+            return error.ResourceExhausted;
+        }
+    }
+
+    fn waitToRetry(
+        self: *const Client,
+        deadline: std.Io.Timestamp,
+    ) Error!void {
+        const now = std.Io.Clock.awake.now(self.io);
+        if (now.nanoseconds >= deadline.nanoseconds) {
+            return error.DeadlineExceeded;
+        }
+        const remaining = now.durationTo(deadline);
+        const delay = std.Io.Duration.fromNanoseconds(@min(
+            remaining.nanoseconds,
+            self.options.retry_delay.nanoseconds,
+        ));
+        self.io.sleep(delay, .awake) catch |err| {
+            return transportError(err);
+        };
+    }
+};
+
+pub const Server = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    listener: std.Io.net.Server,
+    options: Options,
+    values: std.StringHashMap([]u8),
+    values_mutex: std.Io.Mutex = .init,
+    error_mutex: std.Io.Mutex = .init,
+    run_error: ?Error = null,
+    accept_group: std.Io.Group = .init,
+    connection_group: stdx.Io.LimitedGroup,
+    started: std.atomic.Value(bool) = .init(false),
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        bind_address: std.Io.net.IpAddress,
+        options: Options,
+    ) Error!Server {
+        const listener = bind_address.listen(io, .{
+            .reuse_address = true,
+        }) catch |err| return transportError(err);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .listener = listener,
+            .options = options,
+            .values = .init(allocator),
+            .connection_group = .init(options.max_connections),
+        };
+    }
+
+    pub fn start(self: *Server) Error!void {
+        if (self.started.swap(true, .acq_rel)) {
+            return error.InvalidLifecycle;
+        }
+        self.accept_group.concurrent(
+            self.io,
+            acceptLoop,
+            .{self},
+        ) catch {
+            self.started.store(false, .release);
+            return error.Unavailable;
+        };
+    }
+
+    pub fn stop(self: *Server) void {
+        if (!self.started.load(.acquire)) return;
+        if (self.stopped.swap(true, .acq_rel)) return;
+        self.accept_group.cancel(self.io);
+        self.connection_group.cancel(self.io);
+    }
+
+    pub fn deinit(self: *Server) void {
+        self.stop();
+        var iterator = self.values.iterator();
+        while (iterator.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.values.deinit();
+        self.listener.deinit(self.io);
+    }
+
+    pub fn address(self: *const Server) std.Io.net.IpAddress {
+        return self.listener.socket.address;
+    }
+
+    pub fn check(self: *Server) Error!void {
+        self.error_mutex.lockUncancelable(self.io);
+        defer self.error_mutex.unlock(self.io);
+        if (self.run_error) |err| return err;
+    }
+
+    fn acceptLoop(self: *Server) std.Io.Cancelable!void {
+        while (true) {
+            const stream = self.listener.accept(self.io) catch |err| {
+                switch (err) {
+                    error.Canceled, error.SocketNotListening => return,
+                    else => {
+                        self.recordError(error.Unavailable);
+                        return;
+                    },
+                }
+            };
+            self.connection_group.async(
+                self.io,
+                handleConnection,
+                .{ self, stream },
+            );
+        }
+    }
+
+    fn handleConnection(
+        self: *Server,
+        stream: std.Io.net.Stream,
+    ) std.Io.Cancelable!void {
+        defer stream.close(self.io);
+        self.handle(stream) catch |err| {
+            log.debug("connection error={s}", .{@errorName(err)});
+        };
+    }
+
+    fn handle(self: *Server, stream: std.Io.net.Stream) !void {
+        var read_buffer: [1024]u8 = undefined;
+        var stream_reader = stream.reader(self.io, &read_buffer);
+        const reader = &stream_reader.interface;
+        var write_buffer: [1024]u8 = undefined;
+        var stream_writer = stream.writer(self.io, &write_buffer);
+        const writer = &stream_writer.interface;
+
+        var request_magic: [magic.len]u8 = undefined;
+        reader.readSliceAll(&request_magic) catch return;
+        if (!std.mem.eql(u8, magic, &request_magic)) {
+            try writeResponse(writer, .invalid_request, "");
+            return;
+        }
+        const version = reader.takeInt(u16, .big) catch return;
+        if (version != protocol_version) {
+            try writeResponse(writer, .unsupported_version, "");
+            return;
+        }
+        const operation_int = reader.takeInt(u8, .big) catch return;
+        const reserved = reader.takeInt(u8, .big) catch return;
+        const key_size = reader.takeInt(u32, .big) catch return;
+        const value_size = reader.takeInt(u32, .big) catch return;
+        const operation = std.enums.fromInt(
+            Operation,
+            operation_int,
+        ) orelse {
+            try writeResponse(writer, .invalid_request, "");
+            return;
+        };
+        if (reserved != 0 or key_size == 0 or
+            (operation == .get and value_size != 0))
+        {
+            try writeResponse(writer, .invalid_request, "");
+            return;
+        }
+        if (key_size > self.options.max_key_bytes or
+            value_size > self.options.max_value_bytes)
+        {
+            try writeResponse(writer, .resource_exhausted, "");
+            return;
+        }
+
+        const payload = self.allocator.alloc(u8, @as(usize, key_size) + value_size) catch
+            return writeResponse(writer, .resource_exhausted, "");
+        defer self.allocator.free(payload);
+        reader.readSliceAll(payload) catch return;
+
+        const key = payload[0..key_size];
+        const value = payload[key_size..];
+
+        switch (operation) {
+            .get => {
+                const result = self.get(key) catch {
+                    try writeResponse(writer, .resource_exhausted, "");
+                    return;
+                };
+                defer if (result) |bytes| self.allocator.free(bytes);
+                if (result) |bytes| {
+                    try writeResponse(writer, .ok, bytes);
+                } else {
+                    try writeResponse(writer, .not_found, "");
+                }
+            },
+            .put => {
+                self.put(key, value) catch {
+                    try writeResponse(writer, .resource_exhausted, "");
+                    return;
+                };
+                try writeResponse(writer, .ok, "");
+            },
+        }
+    }
+
+    fn get(
+        self: *Server,
+        key: []const u8,
+    ) std.mem.Allocator.Error!?[]u8 {
+        self.values_mutex.lockUncancelable(self.io);
+        defer self.values_mutex.unlock(self.io);
+        const value = self.values.get(key) orelse return null;
+        return try self.allocator.dupe(u8, value);
+    }
+
+    fn put(
+        self: *Server,
+        key: []const u8,
+        value: []const u8,
+    ) std.mem.Allocator.Error!void {
+        const stored_value = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(stored_value);
+
+        self.values_mutex.lockUncancelable(self.io);
+        defer self.values_mutex.unlock(self.io);
+        const result = try self.values.getOrPut(key);
+        if (result.found_existing) {
+            self.allocator.free(result.value_ptr.*);
+        } else {
+            result.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
+                self.values.removeByPtr(result.key_ptr);
+                return err;
+            };
+        }
+        result.value_ptr.* = stored_value;
+    }
+
+    fn recordError(self: *Server, err: Error) void {
+        self.error_mutex.lockUncancelable(self.io);
+        defer self.error_mutex.unlock(self.io);
+        if (self.run_error == null) self.run_error = err;
+    }
+};
+
+fn writeResponse(
+    writer: *std.Io.Writer,
+    status: Status,
+    value: []const u8,
+) !void {
+    try writer.writeAll(magic);
+    try writer.writeInt(u16, protocol_version, .big);
+    try writer.writeInt(u8, @backingInt(status), .big);
+    try writer.writeInt(u8, 0, .big);
+    try writer.writeInt(u32, @intCast(value.len), .big);
+    try writer.writeAll(value);
+    try writer.flush();
+}
+
+fn waitUntil(
+    io: std.Io,
+    deadline: std.Io.Timestamp,
+) std.Io.Cancelable!void {
+    return deadline.withClock(.awake).wait(io);
+}
+
+fn cancelRequest(
+    select: *std.Io.Select(Selection),
+    allocator: ?std.mem.Allocator,
+) void {
+    while (select.cancel()) |selected| switch (selected) {
+        .timeout => {},
+        .request => |result| {
+            const value = result catch continue;
+            if (value) |bytes| {
+                if (allocator) |result_allocator| {
+                    result_allocator.free(bytes);
+                }
+            }
+        },
+    };
+}
+
+fn transportError(err: anyerror) Error {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        else => error.Unavailable,
+    };
+}
+
+fn readerError(err: ?std.Io.net.Stream.Reader.Error) Error {
+    return if (err) |value| transportError(value) else error.InvalidRequest;
+}
+
+inline fn writerError(err: ?std.Io.net.Stream.Writer.Error) Error {
+    return if (err) |value| transportError(value) else error.Unavailable;
+}
+
+fn pjrtError(err: Error) pjrt.KeyValueStoreError {
+    return switch (err) {
+        error.DeadlineExceeded => error.DeadlineExceeded,
+        error.OutOfMemory, error.ResourceExhausted => error.OutOfMemory,
+        error.Canceled, error.Unavailable => error.Unavailable,
+        else => error.Internal,
+    };
+}
