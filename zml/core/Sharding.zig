@@ -566,8 +566,15 @@ pub const Device = struct {
     }
 };
 
+/// Global device ownership used to build a multi-process physical mesh.
+pub const ProcessDevice = struct {
+    id: u32,
+    process_index: usize,
+};
+
 /// Physical axis tags represent hardware interconnect tiers.
 pub const PhysicalAxisTag = enum {
+    network, // Inter-host network, slowest tier
     link, // Intra-device / island-local 1D interconnect
     link_x, // Torus/Mesh Dim X (TPU, Trainium)
     link_y, // Torus/Mesh Dim Y (TPU, Trainium)
@@ -628,9 +635,13 @@ pub const PhysicalNode = union(enum) {
     }
 
     pub fn device(device_: PlatformDevice) PhysicalNode {
+        return deviceId(device_.id());
+    }
+
+    pub fn deviceId(id: u32) PhysicalNode {
         return .{
             .leaf = .{
-                .id = @intCast(device_.id()),
+                .id = id,
                 .coords = Device.undefined_coords,
             },
         };
@@ -1051,7 +1062,7 @@ pub const PhysicalMesh = struct {
         return switch (self.target) {
             .tpu => &.{ .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
-            .cuda, .rocm => &.{.link},
+            .cuda, .rocm => if (self.hasAxis(.network)) &.{ .link, .network } else &.{.link},
             .cpu, .metal, .furiosa => &.{.bus},
             .oneapi => &.{ .link, .bus },
         };
@@ -1270,6 +1281,52 @@ pub const PhysicalMesh = struct {
         }
 
         return mesh;
+    }
+
+    /// Builds a two-tier mesh for multi-process CUDA and ROCm jobs: a `.network` axis
+    /// over processes, each holding a `.link` axis over its local devices.
+    /// Every process must own the same number of devices.
+    /// `devices` must have unique ids and be sorted by id, as `Platform.init` provides.
+    pub fn distributedGpu(
+        allocator: std.mem.Allocator,
+        target: Target,
+        devices: []const ProcessDevice,
+        process_count: usize,
+    ) !PhysicalMesh {
+        switch (target) {
+            .cuda, .rocm => {},
+            else => return error.UnsupportedPlatform,
+        }
+
+        if (process_count == 0 or devices.len % process_count != 0) return error.InvalidDeviceTopology;
+
+        const hosts = try allocator.alloc(PhysicalNode, process_count);
+        var hosts_built: usize = 0;
+        errdefer {
+            for (hosts[0..hosts_built]) |host| freeNode(allocator, host);
+            allocator.free(hosts);
+        }
+
+        const devices_per_process = devices.len / process_count;
+        for (hosts, 0..) |*host, process_index| {
+            const local_devices = try allocator.alloc(PhysicalNode, devices_per_process);
+            errdefer allocator.free(local_devices);
+
+            // Also rejects uneven splits and out-of-range process indices: some process comes up short.
+            var count: usize = 0;
+            for (devices) |device| {
+                if (device.process_index != process_index) continue;
+                if (count == devices_per_process) return error.InvalidDeviceTopology;
+                local_devices[count] = .deviceId(device.id);
+                count += 1;
+            }
+
+            if (count != devices_per_process) return error.InvalidDeviceTopology;
+            host.* = .axis(.link, .point_to_point, local_devices);
+            hosts_built += 1;
+        }
+
+        return fromOwnedTree(allocator, target, .axis(.network, .tree, hosts));
     }
 
     pub fn cpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
