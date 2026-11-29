@@ -9,20 +9,47 @@ pub const std_options: std.Options = .{
     .log_level = .info,
 };
 
-const Command = enum { cat, tree, ls, cp, stat, realpath, safetensors, load };
+const CliArgs = union(enum) {
+    cat: struct { path: []const u8 },
+    tree: struct { path: []const u8 },
+    ls: struct { path: []const u8 },
+    cp: struct {
+        source: []const u8,
+        destination: []const u8,
+    },
+    stat: struct { path: []const u8 },
+    realpath: struct { path: []const u8 },
+    safetensors: struct { path: []const u8 },
+    load: struct {
+        path: []const u8,
+        mesh_type: enum { replicated, sharded } = .sharded,
+    },
 
-// -- ls hf://openai/gpt-oss-20b@6cee5e8
-// -- ls hf://Qwen/Qwen3-235B-A22B-Instruct-2507
-// -- ls hf://meta-llama/Llama-3.1-8B-Instruct@0e9e39f
-// -- tree s3://noaa-goes19/ABI-Flood-Day-Shapefiles/2025/08
-// -- cat https://iprs.fly.dev
+    pub const help =
+        \\Usage: playground <command> [options]
+        \\
+        \\Commands:
+        \\  cat         --path=<path>                                        Print file contents.
+        \\  tree        --path=<path>                                        List directories recursively (up to 10 levels).
+        \\  ls          --path=<path>                                        List directory entries.
+        \\  cp          --source=<source> --destination=<path>               Copy a file.
+        \\  stat        --path=<path>                                        Print file or directory size and kind.
+        \\  realpath    --path=<path>                                        Resolve a directory's absolute path.
+        \\  safetensors --path=<path>                                        Print the tensor tree of a safetensors registry.
+        \\  load        --path=<path> --mesh-type=<replicated|sharded>       Load tensors; mode is replicated or sharded.
+        \\
+        \\Paths support local files and file://, https://, hf://, s3://, and gs:// URLs.
+        \\All listed command options are required.
+        \\
+        \\Use -h or --help before the command to show this help.
+        \\
+    ;
+};
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
-    var it = init.minimal.args.iterate();
-    _ = it.next(); // skip program name
-    const command: Command = std.meta.stringToEnum(Command, it.next() orelse return error.MissingCommand) orelse return error.CommandInvalid;
-    const path = it.next() orelse return error.MissingPath;
+    const cli_args = stdx.flags.parseProcessArgs(init.minimal, CliArgs);
 
     var http_client: std.http.Client = .{ .allocator = allocator, .io = init.io };
 
@@ -55,15 +82,15 @@ pub fn main(init: std.process.Init) !void {
 
     const io = vfs.io();
 
-    const buffer = try allocator.alignedAlloc(u8, .fromByteUnits(4 * 1024), 16 * 1024 * 1024);
+    const buffer = try allocator.alignedAlloc(u8, .fromByteUnits(4 * zml.KiB), 16 * zml.MiB);
     defer allocator.free(buffer);
 
     var stdout_writer = std.Io.File.stdout().writer(io, buffer);
     defer stdout_writer.interface.flush() catch {};
 
-    switch (command) {
-        .cat => {
-            var file = try std.Io.Dir.openFile(.cwd(), io, path, .{ .mode = .read_only });
+    switch (cli_args) {
+        .cat => |args| {
+            var file = try std.Io.Dir.openFile(.cwd(), io, args.path, .{ .mode = .read_only });
             defer file.close(io);
 
             var reader: std.Io.File.Reader = .initStreaming(file, io, &.{});
@@ -71,29 +98,35 @@ pub fn main(init: std.process.Init) !void {
             const read = try reader.interface.streamRemaining(&stdout_writer.interface);
             _ = try stdout_writer.interface.write("\n");
 
-            try stdout_writer.interface.print("Wrote {B:.2} to stdout from {s}\n", .{ read, path });
+            try stdout_writer.interface.print("Wrote {B:.2} to stdout from {s}\n", .{ read, args.path });
         },
-        .ls, .tree => {
-            var dir = try std.Io.Dir.openDir(.cwd(), io, path, .{ .iterate = true });
+        .ls => |args| {
+            var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{ .iterate = true });
             defer dir.close(io);
 
             const dir_stat = try dir.stat(io);
-            try stdout_writer.interface.print("{s} - {B:.2}\n", .{ path, dir_stat.size });
+            try stdout_writer.interface.print("{s} - {B:.2}\n", .{ args.path, dir_stat.size });
 
             var counts: TreeCounts = .{};
-            try printTree(io, &stdout_writer.interface, dir, "", if (command == .tree) 10 else 1, &counts);
+            try printTree(io, &stdout_writer.interface, dir, "", 1, &counts);
             try stdout_writer.interface.print("\n{d} directories, {d} files\n", .{ counts.dirs, counts.files });
         },
-        .cp => {
-            const destination_path = it.next() orelse {
-                try stdout_writer.interface.print("Usage: cp <source> <destination>\n", .{});
-                return error.InvalidArgument;
-            };
+        .tree => |args| {
+            var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{ .iterate = true });
+            defer dir.close(io);
 
-            const source = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+            const dir_stat = try dir.stat(io);
+            try stdout_writer.interface.print("{s} - {B:.2}\n", .{ args.path, dir_stat.size });
+
+            var counts: TreeCounts = .{};
+            try printTree(io, &stdout_writer.interface, dir, "", 10, &counts);
+            try stdout_writer.interface.print("\n{d} directories, {d} files\n", .{ counts.dirs, counts.files });
+        },
+        .cp => |args| {
+            const source = try std.Io.Dir.openFile(.cwd(), io, args.source, .{});
             defer source.close(io);
 
-            const destination = try std.Io.Dir.createFile(.cwd(), io, destination_path, .{});
+            const destination = try std.Io.Dir.createFile(.cwd(), io, args.destination, .{});
             defer destination.close(io);
 
             var reader: std.Io.File.Reader = .initStreaming(source, io, &.{});
@@ -102,12 +135,12 @@ pub fn main(init: std.process.Init) !void {
             const read = try reader.interface.streamRemaining(&writer.interface);
             try writer.interface.flush();
 
-            try stdout_writer.interface.print("Copied {B:.2} from {s} to {s}\n", .{ read, path, destination_path });
+            try stdout_writer.interface.print("Copied {B:.2} from {s} to {s}\n", .{ read, args.source, args.destination });
         },
-        .stat => {
-            const stat = std.Io.Dir.statFile(.cwd(), io, path, .{}) catch |err| blk: {
+        .stat => |args| {
+            const stat = std.Io.Dir.statFile(.cwd(), io, args.path, .{}) catch |err| blk: {
                 if (err == error.IsDir) {
-                    var dir = try std.Io.Dir.openDir(.cwd(), io, path, .{});
+                    var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{});
                     defer dir.close(io);
 
                     break :blk try dir.stat(io);
@@ -115,10 +148,10 @@ pub fn main(init: std.process.Init) !void {
                 return err;
             };
 
-            try stdout_writer.interface.print("{s}: {B:.2} ({s})\n", .{ path, stat.size, @tagName(stat.kind) });
+            try stdout_writer.interface.print("{s}: {B:.2} ({s})\n", .{ args.path, stat.size, @tagName(stat.kind) });
         },
-        .realpath => {
-            var dir = try std.Io.Dir.openDir(.cwd(), io, path, .{});
+        .realpath => |args| {
+            var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{});
             defer dir.close(io);
 
             var real_path_buf: [256]u8 = undefined;
@@ -126,8 +159,8 @@ pub fn main(init: std.process.Init) !void {
 
             try stdout_writer.interface.print("{s}\n", .{real_path_buf[0..len]});
         },
-        .safetensors => {
-            var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
+        .safetensors => |args| {
+            var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.path);
             defer registry.deinit();
 
             const root = try TensorNode.init(init.arena.allocator(), "");
@@ -146,19 +179,15 @@ pub fn main(init: std.process.Init) !void {
                 current.tensor = tensor;
             }
 
-            try stdout_writer.interface.print("{s}\n", .{path});
+            try stdout_writer.interface.print("{s}\n", .{args.path});
             try printTensorTree(&stdout_writer.interface, root, "", true, true);
             try stdout_writer.interface.flush();
         },
-        .load => {
-            const MeshType = enum { replicated, sharded };
-
-            const mesh_type: MeshType = std.meta.stringToEnum(MeshType, it.next() orelse "sharded") orelse return error.InvalidMesheKind;
-
+        .load => |args| {
             const platform: *zml.Platform = try .auto(allocator, io, .{});
             defer platform.deinit(allocator, io);
 
-            var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
+            var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.path);
             defer registry.deinit();
 
             const tensor_parallel: *const zml.Mesh = try platform.registerMesh(
@@ -181,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
 
             var load_count: usize = 0;
             for (registry.tensors.keys(), registry.tensors.values()) |name, tensor| {
-                tensors[load_count] = switch (mesh_type) {
+                tensors[load_count] = switch (args.mesh_type) {
                     .replicated => store.view().createReplicatedTensor(name, null),
                     .sharded => if (tensor.shape.rank() > 0)
                         store.view().createTensor(name, null, .tp, tp_partitioning)
