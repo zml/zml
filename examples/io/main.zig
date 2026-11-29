@@ -3,6 +3,8 @@ const std = @import("std");
 const zml = @import("zml");
 const stdx = zml.stdx;
 
+const safetensors = @import("safetensors.zig");
+
 const log = std.log.scoped(.vfs);
 
 pub const std_options: std.Options = .{
@@ -19,7 +21,7 @@ const CliArgs = union(enum) {
     },
     stat: struct { path: []const u8 },
     realpath: struct { path: []const u8 },
-    safetensors: struct { path: []const u8 },
+    safetensors: safetensors.Args,
     load: struct {
         path: []const u8,
         mesh_type: enum { replicated, sharded } = .sharded,
@@ -159,30 +161,7 @@ pub fn main(init: std.process.Init) !void {
 
             try stdout_writer.interface.print("{s}\n", .{real_path_buf[0..len]});
         },
-        .safetensors => |args| {
-            var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.path);
-            defer registry.deinit();
-
-            const root = try TensorNode.init(init.arena.allocator(), "");
-
-            for (registry.tensors.values()) |tensor| {
-                var current = root;
-                var parts = std.mem.tokenizeScalar(u8, tensor.name, '.');
-                while (parts.next()) |part| {
-                    const gop = try current.children.getOrPut(current.allocator, part);
-                    if (!gop.found_existing) {
-                        gop.value_ptr.* = try TensorNode.init(init.arena.allocator(), part);
-                    }
-                    current = gop.value_ptr.*;
-                }
-
-                current.tensor = tensor;
-            }
-
-            try stdout_writer.interface.print("{s}\n", .{args.path});
-            try printTensorTree(&stdout_writer.interface, root, "", true, true);
-            try stdout_writer.interface.flush();
-        },
+        .safetensors => |args| try safetensors.call(allocator, io, args),
         .load => |args| {
             const platform: *zml.Platform = try .auto(allocator, io, .{});
             defer platform.deinit(allocator, io);
@@ -317,75 +296,3 @@ const TensorNode = struct {
         return node;
     }
 };
-
-fn getSortedChildren(allocator: std.mem.Allocator, node: *TensorNode) ![]*TensorNode {
-    const children_nodes = try allocator.alloc(*TensorNode, node.children.count());
-    var it = node.children.iterator();
-    var idx: usize = 0;
-    while (it.next()) |entry| : (idx += 1) {
-        children_nodes[idx] = entry.value_ptr.*;
-    }
-
-    std.mem.sort(*TensorNode, children_nodes, {}, struct {
-        fn lessThan(_: void, a: *TensorNode, b: *TensorNode) bool {
-            const a_num = std.fmt.parseInt(usize, a.name, 10) catch null;
-            const b_num = std.fmt.parseInt(usize, b.name, 10) catch null;
-            if (a_num != null and b_num != null) return a_num.? < b_num.?;
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan);
-    return children_nodes;
-}
-
-fn printTensorTree(
-    writer: anytype,
-    node: *TensorNode,
-    prefix: []const u8,
-    is_last: bool,
-    is_root: bool,
-) !void {
-    const allocator = node.allocator;
-
-    if (is_root) {
-        const children_nodes = try getSortedChildren(allocator, node);
-        for (children_nodes, 0..) |child, i| {
-            try printTensorTree(writer, child, "", i == children_nodes.len - 1, false);
-        }
-        return;
-    }
-
-    var compacted_name = node.name;
-    var walk = node;
-    while (walk.children.count() == 1 and walk.tensor == null) {
-        const next = walk.children.values()[0];
-        compacted_name = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ compacted_name, next.name });
-        walk = next;
-    }
-
-    const connector = if (is_last) "└── " else "├── ";
-    try writer.print("{s}{s}{s}", .{ prefix, connector, compacted_name });
-
-    if (walk.tensor) |t| {
-        try writer.print(" [shape={f} size={B:.2}]", .{ t.shape, t.byteSize() });
-    }
-    try writer.print("\n", .{});
-
-    const extension = if (is_last) "    " else "│   ";
-    const child_prefix = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, extension });
-    const children_nodes = try getSortedChildren(allocator, walk);
-
-    const show_count = 2;
-    const skip_threshold = 8;
-
-    for (children_nodes, 0..) |child, i| {
-        if (children_nodes.len > skip_threshold) {
-            if (i >= show_count and i < children_nodes.len - show_count) {
-                if (i == show_count) {
-                    try writer.print("{s}├── ...\n", .{child_prefix});
-                }
-                continue;
-            }
-        }
-        try printTensorTree(writer, child, child_prefix, i == children_nodes.len - 1, false);
-    }
-}
