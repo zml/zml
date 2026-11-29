@@ -11,6 +11,7 @@ PLATFORMS = {
     "oneapi": False,
     "metal": False,
     "furiosa": False,
+    "synapse": False,
 }
 
 [
@@ -70,6 +71,7 @@ zig_options(
         "neuron",
         "oneapi",
         "furiosa",
+        "synapse",
     ]
 ]
 

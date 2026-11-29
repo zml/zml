@@ -42,6 +42,7 @@ const Options = struct {
 pub const LoadedModel = struct {
     inner: Model,
     parsed_config: std.json.Parsed(Config),
+    decode_chunk_size: u32 = 1,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -61,6 +62,7 @@ pub const LoadedModel = struct {
         return .{
             .inner = try .init(allocator, store, parsed_config.value, options),
             .parsed_config = parsed_config,
+            .decode_chunk_size = generation.decode_chunk_size,
         };
     }
 
@@ -90,6 +92,7 @@ pub const LoadedModel = struct {
         });
         defer loader.deinit();
 
+        try loadWeightLayouts(allocator, io, platform, &loader, &self.inner, &buffers, store, progress);
         try loader.load(io, Model, &self.inner, &buffers, store, .{ .progress = progress });
         try loader.await(io);
 
@@ -116,13 +119,92 @@ pub const LoadedModel = struct {
         seqlen: usize,
         progress: *std.Progress.Node,
     ) !inference.CompiledModel {
-        const params = inference.CompilationParameters.init(self.inner, self.parsed_config.value, @intCast(seqlen), backend, meshes);
+        var params = inference.CompilationParameters.init(self.inner, self.parsed_config.value, @intCast(seqlen), backend, meshes);
+        params.decode_chunk_size = self.decode_chunk_size;
 
         return inference.CompiledModel.init(allocator, io, platform, self, self.inner, params, progress);
     }
 };
 
 pub const Buffers = zml.Bufferized(Model);
+
+fn layoutWeight(store: zml.io.TensorStore.View, name: []const u8, weight: zml.Tensor) zml.Tensor {
+    const flag = std.c.getenv("ZML_SYNAPSE_TRANSPOSE_WEIGHTS") orelse return weight;
+    const mode = std.mem.span(flag);
+    if (!std.mem.eql(u8, mode, "1") and !std.mem.eql(u8, mode, "all") and !std.mem.eql(u8, mode, "down") and !std.mem.eql(u8, mode, "qkv") and !std.mem.eql(u8, mode, "mlp") and !std.mem.eql(u8, mode, "vocab")) return weight;
+    const mesh = store.store.mesh(.model);
+    if (mesh.physical.target != .synapse or mesh.numDevices() != 1 or weight.rank() != 2 or weight.dtype() != .bf16) return weight;
+    const qkv = std.mem.eql(u8, name, "q_proj.weight") or std.mem.eql(u8, name, "k_proj.weight") or std.mem.eql(u8, name, "v_proj.weight");
+    const mlp = std.mem.eql(u8, name, "up_proj.weight") or std.mem.eql(u8, name, "gate_proj.weight") or std.mem.eql(u8, name, "down_proj.weight");
+    if (std.mem.eql(u8, mode, "down") and !std.mem.eql(u8, name, "down_proj.weight")) return weight;
+    if (std.mem.eql(u8, mode, "qkv") and !qkv) return weight;
+    if (std.mem.eql(u8, mode, "mlp") and !mlp) return weight;
+    if (std.mem.eql(u8, mode, "vocab") and !std.mem.eql(u8, name, "weight")) return weight;
+    return store.maybeCreateBinding(&.{name}, weight.shape().transpose(.{ 1, 0 })) orelse weight;
+}
+
+// Transpose each selected BF16 weight once at load time. Cache executables by
+// source shape; the timed forward then uses the transposed tagged dimension.
+fn loadWeightLayouts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    loader: *zml.io.Loader,
+    model: *const Model,
+    buffers: *Buffers,
+    store: *zml.io.TensorStore,
+    progress: *std.Progress.Node,
+) !void {
+    var cached: std.ArrayList(zml.Exe) = .empty;
+    defer {
+        for (cached.items) |*exe| exe.deinit();
+        cached.deinit(allocator);
+    }
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const count = zml.meta.count(zml.Tensor, model);
+    const tensors = try arena.allocator().alloc(*const zml.Tensor, count);
+    const weights = try arena.allocator().alloc(*zml.Buffer, count);
+    zml.meta.forEachVisit(model, *const zml.Tensor, struct {
+        fn call(i: usize, tensor: *const zml.Tensor, output: []*const zml.Tensor) void {
+            output[i] = tensor;
+        }
+    }.call, .{tensors});
+    zml.meta.forEachVisit(buffers, *zml.Buffer, struct {
+        fn call(i: usize, buffer: *zml.Buffer, output: []*zml.Buffer) void {
+            output[i] = buffer;
+        }
+    }.call, .{weights});
+    for (tensors, weights) |tensor, buffer| {
+        const sources = store.getSourcesById(tensor.id) orelse continue;
+        if (!sources.transformed) continue;
+        if (sources.tensors.len != 1) return error.InvalidWeightLayout;
+        const source_shape = sources.tensors[0].shape;
+        const result_shape = tensor.shape();
+        if (source_shape.rank() != 2 or result_shape.rank() != 2 or
+            source_shape.dtype() != .bf16 or result_shape.dtype() != .bf16 or
+            source_shape.dim(0) != result_shape.dim(1) or source_shape.dim(1) != result_shape.dim(0)) return error.InvalidWeightLayout;
+        const index = found: {
+            for (cached.items, 0..) |*exe, i| {
+                const shape = exe.input_shapes[0];
+                if (source_shape.dtype() == shape.dtype() and std.mem.eql(i64, source_shape.dims(), shape.dims())) break :found i;
+            }
+            const Transpose = struct {
+                fn forward(inputs: [1]zml.Tensor) zml.Tensor {
+                    return inputs[0].transpose(.{ 1, 0 }).withTags(.{ .d, .dout });
+                }
+            };
+            const inputs: [1]zml.Tensor = .{.fromShape(source_shape)};
+            try cached.ensureUnusedCapacity(allocator, 1);
+            const exe = try platform.compileFn(allocator, io, Transpose.forward, .{inputs}, .{ .meshes = store.meshes });
+            cached.appendAssumeCapacity(exe);
+            break :found cached.items.len - 1;
+        };
+        var scratch: std.heap.ArenaAllocator = .init(allocator);
+        defer scratch.deinit();
+        try loader.loadExecute(scratch.allocator(), io, tensor.*, buffer, store, &cached.items[index], .{ .progress = progress });
+    }
+}
 
 /// Llama architecture, using huggingface transformers naming.
 /// Dimensions of activations: {.b, .s, .d}
@@ -145,7 +227,7 @@ pub const Model = struct {
             .model,
             .{ .dout = .model, .d = .replicated },
         )) |weight|
-            .init(weight, null, .d)
+            .init(layoutWeight(store.withPrefix("lm_head"), "weight", weight), null, .d)
         else
             null;
 
@@ -182,7 +264,8 @@ pub const Model = struct {
         });
         defer loader.deinit();
 
-        loader.load(io, Model, self, &buffers, store);
+        try loadWeightLayouts(allocator, io, platform, &loader, self, &buffers, store, progress);
+        try loader.load(io, Model, self, &buffers, store, .{ .progress = progress });
         try loader.await(io);
 
         const took = now.untilNow(io, .awake);
@@ -480,9 +563,9 @@ const Mlp = struct {
 
     pub fn init(store: zml.io.TensorStore.View) Mlp {
         return .{
-            .up_proj = .init(store.createTensor("up_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model }), null, .d),
-            .gate_proj = .init(store.createTensor("gate_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model }), null, .d),
-            .down_proj = .init(store.createTensor("down_proj.weight", .{ .dout, .d }, .model, .{ .d = .model }), null, .d),
+            .up_proj = .init(layoutWeight(store, "up_proj.weight", store.createTensor("up_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model })), null, .d),
+            .gate_proj = .init(layoutWeight(store, "gate_proj.weight", store.createTensor("gate_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model })), null, .d),
+            .down_proj = .init(layoutWeight(store, "down_proj.weight", store.createTensor("down_proj.weight", .{ .dout, .d }, .model, .{ .d = .model })), null, .d),
         };
     }
 
@@ -515,10 +598,10 @@ const SelfAttn = struct {
         var rope_scaling = config.rope_scaling;
         rope_scaling.setRopeTheta(config.rope_theta);
         return .{
-            .q_proj = .init(store.createTensor("q_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model }), null, .d),
-            .k_proj = .init(store.createTensor("k_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model }), null, .d),
-            .v_proj = .init(store.createTensor("v_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model }), null, .d),
-            .o_proj = .init(store.createTensor("o_proj.weight", .{ .dout, .d }, .model, .{ .d = .model }), null, .d),
+            .q_proj = .init(layoutWeight(store, "q_proj.weight", store.createTensor("q_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model })), null, .d),
+            .k_proj = .init(layoutWeight(store, "k_proj.weight", store.createTensor("k_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model })), null, .d),
+            .v_proj = .init(layoutWeight(store, "v_proj.weight", store.createTensor("v_proj.weight", .{ .dout, .d }, .model, .{ .dout = .model })), null, .d),
+            .o_proj = .init(layoutWeight(store, "o_proj.weight", store.createTensor("o_proj.weight", .{ .dout, .d }, .model, .{ .d = .model })), null, .d),
             // TODO(Corentin): fix that
             .q_norm = null,
             .k_norm = null,

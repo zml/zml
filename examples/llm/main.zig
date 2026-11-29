@@ -20,6 +20,9 @@ const Args = struct {
     topk: u32 = 4,
     backend: ?enum { stablehlo, cute, nki, metal } = null,
     profile: bool = false,
+    benchmark_runs: u32 = 0,
+    benchmark_warmup: u32 = 1,
+    decode_chunk_size: u32 = 1,
 
     pub const help =
         \\ Use llm --model=<path> [options]
@@ -33,6 +36,9 @@ const Args = struct {
         \\   --topk=<number>     Top-k sampling cutoff (default: 4)
         \\   --backend=<text>    Attention backend to use ([stablehlo, cute, nki, metal], default: auto-selection)
         \\   --profile           Capture a PJRT profile for non-interactive runs and write a Perfetto trace
+        \\   --benchmark-runs=<n>   Measure n independent decode runs without terminal output
+        \\   --benchmark-warmup=<n> Warmup runs before measurement (default: 1)
+        \\   --decode-chunk-size=<n> Llama greedy token steps per graph (1–16, default: 1)
         \\
     ;
 };
@@ -49,6 +55,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const args = stdx.flags.parse(init.minimal.args, Args);
+    if (args.decode_chunk_size < 1 or args.decode_chunk_size > 16) return error.InvalidDecodeChunkSize;
+    if (args.decode_chunk_size > 1 and args.topk != 1) return error.DecodeChunksRequireGreedySampling;
 
     //
     // Virtual File Systems
@@ -111,6 +119,7 @@ pub fn main(init: std.process.Init) !void {
     defer store.deinit();
 
     const generation: models.GenerationOptions = .{
+        .decode_chunk_size = args.decode_chunk_size,
         .sampling_strategy = .{
             .topk = args.topk,
         },
@@ -118,6 +127,7 @@ pub fn main(init: std.process.Init) !void {
 
     var model = try models.LoadedModel.load(allocator, io, repo, store.view(), generation);
     defer model.deinit(allocator);
+    if (args.decode_chunk_size > 1 and std.meta.activeTag(model) != .llama) return error.DecodeChunksRequireLlama;
 
     //
     // Load the model and compile it
@@ -142,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
     //
     // We're ready to go! Let's start a chat...
     //
-    try printZmlLogo(io, init.environ_map);
+    try printZmlLogo(init.io, init.environ_map);
 
     const interactive = args.prompt == null;
     const prompt = if (args.prompt) |prompt_arg| b: {
@@ -156,9 +166,38 @@ pub fn main(init: std.process.Init) !void {
     };
     defer allocator.free(prompt);
 
+    if (args.benchmark_runs != 0) {
+        const total_runs = args.benchmark_warmup + args.benchmark_runs;
+        var total_ns: u64 = 0;
+        var total_steps: u64 = 0;
+        var reference_hash: ?u64 = null;
+        for (0..total_runs) |run| {
+            var benchmark_chat = try chat.Chat.init(allocator, init.io, platform, tokenizer, compiled_model, &model_buffers);
+            defer benchmark_chat.deinit();
+            const result = try benchmark_chat.benchmarkOnce(prompt);
+            if (reference_hash) |hash| {
+                if (hash != result.token_hash) return error.NonDeterministicBenchmark;
+            } else reference_hash = result.token_hash;
+            const warmup = run < args.benchmark_warmup;
+            log.info("benchmark run={} warmup={} decode_steps={} generated_tokens={} elapsed_ns={} ns_per_step={d:.0} token_hash={x} graph_calls={} computed_decode_steps={}", .{
+                run,                                                                                       warmup,            result.decode_steps, result.generated_tokens,      result.elapsed_ns,
+                @as(f64, @floatFromInt(result.elapsed_ns)) / @as(f64, @floatFromInt(result.decode_steps)), result.token_hash, result.graph_calls,  result.computed_decode_steps,
+            });
+            if (!warmup) {
+                total_ns += result.elapsed_ns;
+                total_steps += result.decode_steps;
+            }
+        }
+        log.info("benchmark summary runs={} decode_steps={} elapsed_ns={} steps_per_second={d:.2}", .{
+            args.benchmark_runs,                                                            total_steps, total_ns,
+            1e9 * @as(f64, @floatFromInt(total_steps)) / @as(f64, @floatFromInt(total_ns)),
+        });
+        return;
+    }
+
     var llm_chat = try chat.Chat.init(
         allocator,
-        io,
+        init.io,
         platform,
         tokenizer,
         compiled_model,

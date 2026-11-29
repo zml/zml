@@ -151,6 +151,7 @@ pub fn attentionOpts(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: z
                     .cute => .{ .cute = {} },
                     .nki => .{ .nki = {} },
                     .metal => .{ .metal = .{ .num_tokens = .replicated } },
+                    .tpc => .{ .tpc = {} },
                 } },
             },
         },

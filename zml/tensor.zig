@@ -282,7 +282,7 @@ pub const Tensor = struct {
     pub fn toMemory(self: Tensor, kind: Memory.Kind) Tensor {
         const ctx = Compiler.current();
         switch (ctx.platform.target) {
-            .cpu, .neuron, .metal => return self,
+            .cpu, .neuron, .metal, .synapse => return self,
             .cuda, .rocm, .tpu, .oneapi, .furiosa => {},
         }
 
@@ -349,7 +349,7 @@ pub const Tensor = struct {
     pub fn toMemoryAll(flat_tensors: anytype, kind: Memory.Kind) @TypeOf(flat_tensors) {
         const ctx = Compiler.current();
         switch (ctx.platform.target) {
-            .cpu, .neuron, .metal => return flat_tensors,
+            .cpu, .neuron, .metal, .synapse => return flat_tensors,
             .cuda, .rocm, .tpu, .oneapi, .furiosa => {},
         }
 
@@ -367,7 +367,7 @@ pub const Tensor = struct {
     pub fn onMemory(self: Tensor, kind: Memory.Kind) Tensor {
         const ctx = Compiler.current();
         switch (ctx.platform.target) {
-            .cpu, .neuron, .metal => return self,
+            .cpu, .neuron, .metal, .synapse => return self,
             .cuda, .rocm, .tpu, .oneapi, .furiosa => {},
         }
 
@@ -386,7 +386,7 @@ pub const Tensor = struct {
         const ctx = Compiler.current();
         switch (ctx.platform.target) {
             // Only one memory kind on those platform
-            .cpu, .neuron, .metal => return,
+            .cpu, .neuron, .metal, .synapse => return,
             .cuda, .rocm, .tpu, .oneapi, .furiosa => {},
         }
 
@@ -3865,7 +3865,7 @@ pub const Tensor = struct {
                 }
                 break :blk .{ .values = values, .indices = indices };
             },
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => blk: {
+            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa, .synapse => blk: {
                 var sorted = self.sort(a, .{ .descending = opts.descending });
                 sorted.values = sorted.values.slice(a, .{ .end = k });
                 sorted.indices = sorted.indices.slice(a, .{ .end = k });
@@ -4822,7 +4822,7 @@ pub const Tensor = struct {
                     }
                 }).body, .{ .input = input, .name = full_name }, {}, ctx.platform.replicated_mesh, .{ .in_specs = .{ .input = .replicated } });
             },
-            .oneapi, .neuron, .furiosa => {},
+            .oneapi, .neuron, .furiosa, .synapse => {},
         }
     }
 

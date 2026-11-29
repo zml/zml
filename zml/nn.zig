@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const mlir = @import("mlir");
+const mlirx = @import("mlirx.zig");
 const stdx = @import("stdx");
 
 const constants = @import("constants.zig");
@@ -1645,6 +1646,24 @@ pub fn sdpa(q_: Tensor, k_: Tensor, v_: Tensor, opts: SdpaOpts) Tensor {
     const head_scaling = if (opts.scale) |s| s else Tensor.scalar(sqrtHeadDim, k.dtype());
     k = k.mul(head_scaling.convert(k.dtype()));
 
+    if (zml.Compiler.current().platform.target == .synapse and
+        q.rank() == 4 and k.rank() == 3 and v.rank() == 3 and
+        (q.dtype() == .bf16 or q.dtype() == .f32) and
+        k.dtype() == q.dtype() and v.dtype() == q.dtype() and opts.softmax_bias == null)
+    {
+        const mask_supported = if (attn_mask) |mask|
+            mask.dtype() == q.dtype() and
+                ((mask.rank() == 1 and mask.shape().hasTag(.k) != null) or
+                    (mask.rank() == 2 and mask.shape().hasTags(.{ .q, .k })))
+        else
+            true;
+        const enabled = if (std.c.getenv("ZML_SYNAPSE_SDPA")) |flag|
+            !std.mem.eql(u8, std.mem.span(flag), "0")
+        else
+            true;
+        if (mask_supported and enabled) return synapseSdpa(q, k, v, attn_mask);
+    }
+
     var attn_weights = q.dot(k, .hd);
     if (attn_mask) |mask| attn_weights = attn_weights.add(mask.broad(attn_weights.shape()));
     attn_weights = attn_weights.convert(.f32);
@@ -1657,6 +1676,46 @@ pub fn sdpa(q_: Tensor, k_: Tensor, v_: Tensor, opts: SdpaOpts) Tensor {
 
     var attn = attn_weights.dot(v, .k);
     return attn.transpose(q.shape()).merge(.{ .h = .{ .h, .hq } });
+}
+
+fn synapseSdpa(q: Tensor, k: Tensor, v: Tensor, attn_mask: ?Tensor) Tensor {
+    const compiler = zml.Compiler.current();
+    const allocator = compiler.allocator;
+    const decode_tpc = attn_mask != null and q.dim(.q) == 1 and q.dim(.hd) == 128 and
+        (k.dim(.k) == 16 or k.dim(.k) == 128) and
+        if (std.c.getenv("ZML_SYNAPSE_TPC_DECODE_SDPA")) |flag|
+            !std.mem.eql(u8, std.mem.span(flag), "0")
+        else
+            std.c.getenv("GAUDI_TPC_KERNEL_DIR") != null;
+    const ordered_q = q.transpose(.{ .h, .hq, .q, .hd });
+    const ordered_k = if (decode_tpc) k.transpose(.{ .k, .h, .hd }) else k.transpose(.{ .h, .k, .hd }).insertAxes(.k, .{.hq});
+    const ordered_v = if (decode_tpc) v.transpose(.{ .k, .h, .hd }) else v.transpose(.{ .h, .k, .hd }).insertAxes(.k, .{.hq});
+    const q_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, ordered_q.shape());
+    const k_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, ordered_k.shape());
+    const v_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, ordered_v.shape());
+    const result = if (attn_mask) |mask| masked: {
+        const mask_shape = Shape.init(.{ .h = 1, .hq = 1, .q = q.dim(.q), .k = k.dim(.k) }, q.dtype());
+        const ordered_mask = mask.convert(q.dtype()).broad(mask_shape);
+        const mask_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, mask_shape);
+        const ir = std.fmt.allocPrint(allocator,
+            \\module {{ func.func @main(%q: {f}, %k: {f}, %v: {f}, %m: {f}) -> {f} {{
+            \\ %r = "{s}"(%q,%k,%v,%m) {s} : ({f}, {f}, {f}, {f}) -> {f}
+            \\ return %r : {f}
+            \\}} }}
+        , .{ q_type, k_type, v_type, mask_type, q_type, if (decode_tpc) "gaudi.sdpa_decode_tpc" else "gaudi.sdpa", if (decode_tpc) "" else "{scale = 1.0 : f32, causal = false, fp32_softmax = true}", q_type, k_type, v_type, mask_type, q_type, q_type }) catch unreachable;
+        defer allocator.free(ir);
+        break :masked ops.synapseGraph(.{ ordered_q, ordered_k, ordered_v, ordered_mask }, .{ordered_q.shape()}, .{ .ir = ir })[0];
+    } else unmasked: {
+        const ir = std.fmt.allocPrint(allocator,
+            \\module {{ func.func @main(%q: {f}, %k: {f}, %v: {f}) -> {f} {{
+            \\ %r = "gaudi.sdpa"(%q,%k,%v) {{scale = 1.0 : f32, causal = false, fp32_softmax = true}} : ({f}, {f}, {f}) -> {f}
+            \\ return %r : {f}
+            \\}} }}
+        , .{ q_type, k_type, v_type, q_type, q_type, k_type, v_type, q_type, q_type }) catch unreachable;
+        defer allocator.free(ir);
+        break :unmasked ops.synapseGraph(.{ ordered_q, ordered_k, ordered_v }, .{ordered_q.shape()}, .{ .ir = ir })[0];
+    };
+    return result.transpose(q.shape()).merge(.{ .h = .{ .h, .hq } });
 }
 
 pub const GatedDeltaNet = struct {

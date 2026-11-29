@@ -1118,7 +1118,7 @@ pub fn neuronNki(inputs: anytype, outputs: anytype, opts: NeuronNkiOps) [outputs
     const ctx = Compiler.current();
     switch (ctx.platform.target) {
         .neuron => {},
-        .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => {
+        .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa, .synapse => {
             stdx.debug.panic("neuronNki is only available on Neuron, got {s}", .{@tagName(ctx.platform.target)});
         },
     }
@@ -1362,6 +1362,56 @@ pub fn tcl(inputs: anytype, outputs: anytype, opts: TclOps) [outputs.len]Tensor 
     var outputs_: [outputs.len]Tensor = undefined;
     inline for (outputs, 0..) |output, i| outputs_[i] = Tensor._result(output, op.result(i));
     return outputs_;
+}
+
+pub const SynapseGraphOptions = struct {
+    ir: []const u8,
+};
+
+/// Inline a native graph encoded as MLIR bytecode into the Synapse recipe.
+pub fn synapseGraph(inputs: anytype, outputs: anytype, opts: SynapseGraphOptions) [outputs.len]Tensor {
+    comptime {
+        if (outputs.len != 1) @compileError("Synapse graph calls require exactly one result");
+    }
+    const compiler = Compiler.current();
+    const mlir_ctx = compiler.mlir_ctx;
+    var arena = std.heap.ArenaAllocator.init(compiler.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const registry = mlir.DialectRegistry.init() catch unreachable;
+    defer registry.deinit();
+    func.registerDialect(registry);
+    const bytecode_ctx = mlir.Context.init(.{ .registry = registry }) catch unreachable;
+    defer bytecode_ctx.deinit();
+    bytecode_ctx.setAllowUnregisteredDialects(true);
+    bytecode_ctx.loadAllAvailableDialects();
+    const module = mlir.Module.parse(bytecode_ctx, opts.ir) catch
+        stdx.debug.panic("Invalid Synapse graph IR: {s}", .{opts.ir});
+    defer module.deinit();
+    var bytes: std.Io.Writer.Allocating = .init(allocator);
+    module.operation().writeBytecode(.{ .desired_emit_version = 6 }, &bytes.writer) catch unreachable;
+    const envelope: *const mlir.Attribute = .dict(mlir_ctx, &.{
+        .named(mlir_ctx, "schema_version", .int(mlir_ctx, .i64, 1)),
+        .named(mlir_ctx, "dialect_abi", .int(mlir_ctx, .i64, 1)),
+        .named(mlir_ctx, "target", .string(mlir_ctx, "gaudi2")),
+        .named(mlir_ctx, "entry", .string(mlir_ctx, "main")),
+        .named(mlir_ctx, "ir_format", .string(mlir_ctx, "mlir-bytecode")),
+        .named(mlir_ctx, "ir", .string(mlir_ctx, bytes.written())),
+    });
+    const config = std.fmt.allocPrint(allocator, "{f}", .{envelope}) catch unreachable;
+    var values: [inputs.len]*const mlir.Value = undefined;
+    inline for (0..inputs.len) |i| values[i] = inputs[i].value();
+    var result_types: [outputs.len]*const mlir.Type = undefined;
+    inline for (outputs, 0..) |output, i| result_types[i] = mlirx.Type.rankedTensor(mlir_ctx, output);
+    const op = stablehlo.custom_call(mlir_ctx, &values, &result_types, .{
+        .call_target_name = "gaudi.graph",
+        .backend_config = .{ .original = config },
+        .has_side_effect = false,
+    }, compiler.location).appendTo(compiler.currentScope().block);
+    var results: [outputs.len]Tensor = undefined;
+    inline for (outputs, 0..) |output, i| results[i] = Tensor._result(output, op.result(i));
+    return results;
 }
 
 pub const MetalOps = struct {
@@ -2226,7 +2276,7 @@ pub const LoweringCompatibility = struct {
     pub fn preserveIntegerScalarBroadcast(self: Tensor, output_shape: Shape) ?Tensor {
         switch (Compiler.current().platform.target) {
             .neuron => {},
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => return null,
+            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa, .synapse => return null,
         }
 
         if (self.rank() != 0 or output_shape.rank() == 0 or !self.dtype().isInteger()) return null;
@@ -2245,7 +2295,7 @@ pub const LoweringCompatibility = struct {
     pub fn preserveGatherFillSemantics(indices: []Tensor) void {
         switch (Compiler.current().platform.target) {
             .neuron => {},
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => return,
+            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa, .synapse => return,
         }
 
         const active_lanes = activeLanesForFillDropIndices(indices) orelse return;
@@ -2257,7 +2307,7 @@ pub const LoweringCompatibility = struct {
     pub fn preserveScatterDropSemantics(indices: []Tensor, updates: anytype, opts: Tensor.ScatterOpts, update_values: *[updates.len]*const mlir.Value) void {
         const active_lanes: ?Tensor = switch (Compiler.current().platform.target) {
             .neuron => if (opts.update_fn == Tensor.ScatterOpts.increment) activeLanesForFillDropIndices(indices) else null,
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => null,
+            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa, .synapse => null,
         };
 
         if (active_lanes) |active| replaceInactiveIndirectIndices(indices, active);

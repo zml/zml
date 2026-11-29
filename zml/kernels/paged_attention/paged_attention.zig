@@ -35,7 +35,7 @@ pub const Backend = enum {
             .oneapi => .triton,
             .tpu => .mosaic_tpu,
             .metal => .metal,
-            .cpu => .stablehlo,
+            .cpu, .synapse => .stablehlo,
             .furiosa => .tcl,
             .neuron => stdx.debug.panic("Paged attention is not supported on {s} yet", .{@tagName(platform.target)}),
         };
@@ -48,7 +48,7 @@ pub const Backend = enum {
             .tcl => platform.target == .furiosa,
             .triton => switch (platform.target) {
                 .cuda, .rocm, .oneapi => true,
-                .cpu, .tpu, .neuron, .metal, .furiosa => false,
+                .cpu, .tpu, .neuron, .metal, .furiosa, .synapse => false,
             },
             .metal => platform.target == .metal,
             .mosaic_tpu => platform.target == .tpu,

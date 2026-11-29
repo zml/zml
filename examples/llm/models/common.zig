@@ -9,6 +9,7 @@ pub const SessionOptions = struct {
 
 pub const GenerationOptions = struct {
     sampling_strategy: zml.nn.SamplingStrategy = .{},
+    decode_chunk_size: u32 = 1,
 };
 
 pub const Phase = enum {
@@ -63,7 +64,7 @@ pub const Meshes = struct {
                     .experts = try platform.registerMeshWithStrategy("experts", .mesh(.{ .experts = .high_bandwidth }), strategy_experts),
                 };
             },
-            .cuda, .rocm, .oneapi, .neuron, .metal, .cpu, .furiosa => return .{
+            .cuda, .rocm, .oneapi, .neuron, .metal, .cpu, .furiosa, .synapse => return .{
                 .model = try platform.registerMesh("model", .mesh(.{ .model = .high_bandwidth })),
                 .experts = try platform.registerMesh("experts", .mesh(.{ .experts = .high_bandwidth })),
             },

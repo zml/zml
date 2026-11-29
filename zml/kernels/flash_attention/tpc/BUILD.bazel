@@ -1,0 +1,20 @@
+load("@rules_zig//zig:defs.bzl", "zig_test")
+
+package(default_visibility = ["//zml:__pkg__"])
+
+filegroup(
+    name = "tpc",
+    srcs = [
+        "tpc.zig",
+    ],
+)
+
+zig_test(
+    name = "tpc_test",
+    main = "tpc_test.zig",
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    deps = ["//zml"],
+)

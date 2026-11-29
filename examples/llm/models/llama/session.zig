@@ -12,6 +12,7 @@ pub const Session = struct {
     compiled_model: *inference.CompiledModel,
     prefill: inference.KernelRunner,
     decode: inference.KernelRunner,
+    decode_chunk: ?inference.KernelRunner = null,
     kv_cache_buffers: zml.Bufferized(model.KvCache),
     token_index_buffers: []zml.Buffer,
     rng_buffers: zml.Bufferized(zml.Tensor.Rng),
@@ -20,6 +21,8 @@ pub const Session = struct {
     seqlen: u32,
     last_generated_token: u32 = 0,
     conversation_id: u64,
+    decode_graph_calls: usize = 0,
+    decode_computed_steps: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -53,7 +56,12 @@ pub const Session = struct {
 
         var prefill = try inference.KernelRunner.init(allocator, &compiled_model.prefill, model_buffers);
         errdefer prefill.deinit(allocator);
-        const decode = try inference.KernelRunner.init(allocator, &compiled_model.decode, model_buffers);
+        var decode = try inference.KernelRunner.init(allocator, &compiled_model.decode, model_buffers);
+        errdefer decode.deinit(allocator);
+        const decode_chunk = if (compiled_model.decode_chunk) |*chunk|
+            try inference.KernelRunner.init(allocator, chunk, model_buffers)
+        else
+            null;
 
         return .{
             .allocator = allocator,
@@ -62,6 +70,7 @@ pub const Session = struct {
             .compiled_model = compiled_model,
             .prefill = prefill,
             .decode = decode,
+            .decode_chunk = decode_chunk,
             .kv_cache_buffers = kv_cache_buffers,
             .token_index_buffers = token_index_buffers,
             .rng_buffers = rng_buffers,
@@ -75,6 +84,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.prefill.deinit(self.allocator);
         self.decode.deinit(self.allocator);
+        if (self.decode_chunk) |*chunk| chunk.deinit(self.allocator);
         model.KvCache.deinitBuffer(&self.kv_cache_buffers);
         for (self.token_index_buffers) |*token_index_buffer| {
             token_index_buffer.deinit();
@@ -169,6 +179,8 @@ pub const Session = struct {
     }
 
     pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer) !void {
+        self.decode_graph_calls = 0;
+        self.decode_computed_steps = 0;
         var decoder: zml.tokenizer.Tokenizer.Decoder = try self.tokenizer.decoder();
         defer decoder.deinit();
 
@@ -176,8 +188,18 @@ pub const Session = struct {
         defer self.allocator.free(decoder_out_buffer);
 
         var last_token_id: u32 = self.last_generated_token;
-        var current_token_buffer: zml.Buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
-        defer current_token_buffer.deinit();
+        var current_token_buffer: zml.Buffer = undefined;
+        var current_token_initialized = false;
+        defer if (current_token_initialized) current_token_buffer.deinit();
+        var pending_tokens: [16]u32 = @splat(last_token_id);
+        var pending_count: usize = 1;
+        var pending_index: usize = 0;
+        const chunk_size = self.compiled_model.params.decode_chunk_size;
+        var chunk_token_buffer: ?zml.Buffer = if (self.decode_chunk != null)
+            try .fromBytes(self.io, self.platform, .init(.{ .s = chunk_size }, .u32), std.mem.sliceAsBytes(pending_tokens[0..chunk_size]))
+        else
+            null;
+        defer if (chunk_token_buffer) |*buffer| buffer.deinit();
         var active_length_buffer: zml.Buffer = try .scalar(self.io, self.platform, 1, .u32);
         defer active_length_buffer.deinit();
 
@@ -186,13 +208,46 @@ pub const Session = struct {
         defer zml.attention.Metadata.deinitBuffer(&attention_metadata_buffers);
 
         generation: while (true) {
-            if (isEosToken(self.config, last_token_id)) break :generation;
+            if (pending_index < pending_count) {
+                last_token_id = pending_tokens[pending_index];
+                pending_index += 1;
+                if (isEosToken(self.config, last_token_id)) break :generation;
 
-            try stdout.writeAll(try decoder.feedOne(last_token_id, decoder_out_buffer));
-            try stdout.flush();
+                try stdout.writeAll(try decoder.feedOne(last_token_id, decoder_out_buffer));
+                try stdout.flush();
 
-            try all_tokens.append(self.allocator, last_token_id);
-            if (all_tokens.items.len >= self.seqlen) break :generation;
+                try all_tokens.append(self.allocator, last_token_id);
+                if (all_tokens.items.len >= self.seqlen) break :generation;
+                continue;
+            }
+
+            pending_index = 0;
+            if (self.decode_chunk != null and self.seqlen - all_tokens.items.len >= chunk_size) {
+                // Delay EOS inspection until readback, then discard the suffix
+                // after the first EOS. Greedy sampling needs no RNG rollback;
+                // future prefills overwrite these extra KV positions.
+                const chunk_buffer = &chunk_token_buffer.?;
+                inference.run(&self.decode_chunk.?, .{
+                    .io = self.io,
+                    .tokens_buf = chunk_buffer,
+                    .next_token_buf = chunk_buffer,
+                    .token_index_buf = &self.token_index_buffers[all_tokens.items.len],
+                    .active_length_buf = &active_length_buffer,
+                    .kv_cache_buffers = &self.kv_cache_buffers,
+                    .rng_buffers = &self.rng_buffers,
+                    .attention_metadata_buffers = &attention_metadata_buffers,
+                });
+                self.decode_graph_calls += 1;
+                self.decode_computed_steps += chunk_size;
+                try chunk_buffer.toSlice(self.io, .init(chunk_buffer.shape(), std.mem.sliceAsBytes(pending_tokens[0..chunk_size])));
+                pending_count = chunk_size;
+                continue;
+            }
+
+            if (!current_token_initialized) {
+                current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                current_token_initialized = true;
+            }
 
             inference.run(&self.decode, .{
                 .io = self.io,
@@ -204,7 +259,10 @@ pub const Session = struct {
                 .rng_buffers = &self.rng_buffers,
                 .attention_metadata_buffers = &attention_metadata_buffers,
             });
-            last_token_id = try current_token_buffer.getValue(u32, self.io);
+            self.decode_graph_calls += 1;
+            self.decode_computed_steps += 1;
+            pending_tokens[0] = try current_token_buffer.getValue(u32, self.io);
+            pending_count = 1;
         }
 
         try stdout.writeAll(try decoder.finalize(decoder_out_buffer));

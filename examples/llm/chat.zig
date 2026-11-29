@@ -66,6 +66,46 @@ pub const Chat = struct {
         profile: bool = false,
     };
 
+    pub const BenchmarkResult = struct {
+        generated_tokens: usize,
+        decode_steps: usize,
+        elapsed_ns: u64,
+        token_hash: u64,
+        graph_calls: usize,
+        computed_decode_steps: usize,
+    };
+
+    pub fn benchmarkOnce(self: *Chat, prompt: []const u8) !BenchmarkResult {
+        const prompt_tokens = try self.session.tokenizePrompt(self.allocator, prompt);
+        defer self.allocator.free(prompt_tokens);
+        if (prompt_tokens.len >= self.session.maxTokens()) return error.PromptTooLong;
+        try self.tokens.appendSlice(self.allocator, prompt_tokens);
+        try self.session.runPrefill(self.tokens.items);
+
+        var discard_buffer: [4096]u8 = undefined;
+        var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+        const start: std.Io.Timestamp = .now(self.io, .awake);
+        try self.session.runDecode(&self.tokens, &discard.writer);
+        const elapsed_ns: u64 = @intCast(start.untilNow(self.io, .awake).toNanoseconds());
+        const generated = self.tokens.items[prompt_tokens.len..];
+        // The first token comes from prefill. At the sequence limit, decoding
+        // stops before running another forward pass; otherwise it computes EOS.
+        const decode_steps = generated.len - @intFromBool(self.tokens.items.len == self.session.maxTokens());
+        if (decode_steps == 0) return error.NoDecodeSteps;
+        const graph_calls, const computed_steps = switch (self.session.inner) {
+            .llama => |session| .{ session.decode_graph_calls, session.decode_computed_steps },
+            else => .{ decode_steps, decode_steps },
+        };
+        return .{
+            .generated_tokens = generated.len,
+            .decode_steps = decode_steps,
+            .elapsed_ns = elapsed_ns,
+            .token_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(generated)),
+            .graph_calls = graph_calls,
+            .computed_decode_steps = computed_steps,
+        };
+    }
+
     pub fn runOnce(self: *Chat, prompt: []const u8, opts: RunOnceOptions) !void {
         const prompt_tokens = try self.session.tokenizePrompt(self.allocator, prompt);
         defer self.allocator.free(prompt_tokens);

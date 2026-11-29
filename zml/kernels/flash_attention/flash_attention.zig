@@ -5,6 +5,7 @@ const stdx = @import("stdx");
 pub const cute = @import("cute/cute.zig");
 pub const metal = @import("metal/metal.zig");
 pub const nki = @import("nki/nki.zig");
+pub const tpc = @import("tpc/tpc.zig");
 const zml = @import("../../zml.zig");
 
 test {
@@ -15,6 +16,7 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
     return switch (platform.target) {
         .neuron => true,
         .metal => true,
+        .synapse => true,
         .cuda => if (cute.isAvailable(platform)) true else false,
         .cpu, .rocm, .tpu, .oneapi, .furiosa => false,
     };
@@ -24,11 +26,13 @@ pub const Backend = enum {
     cute,
     nki,
     metal,
+    tpc,
 
     pub fn auto(platform: *const zml.Platform) Backend {
         return switch (platform.target) {
             .neuron => .nki,
             .metal => .metal,
+            .synapse => .tpc,
             .cuda => .cute,
             .cpu, .rocm, .tpu, .oneapi, .furiosa => stdx.debug.panic("Flash attention is not available on the {} platform", .{platform.target}),
         };
@@ -39,6 +43,7 @@ pub const Backend = enum {
             .cute => cute.isAvailable(platform),
             .nki => platform.target == .neuron,
             .metal => platform.target == .metal,
+            .tpc => platform.target == .synapse,
         };
     }
 };
@@ -47,17 +52,20 @@ pub const Parameters = union(Backend) {
     cute: void,
     nki: nki.Parameters,
     metal: void,
+    tpc: void,
 
     pub const InitOptions = union(Backend) {
         cute: void,
         nki: nki.Parameters,
         metal: void,
+        tpc: void,
 
         pub fn fromBackend(backend: Backend) InitOptions {
             return switch (backend) {
                 .cute => .{ .cute = {} },
                 .nki => .{ .nki = .init() },
                 .metal => .{ .metal = {} },
+                .tpc => .{ .tpc = {} },
             };
         }
     };
@@ -67,6 +75,7 @@ pub const Parameters = union(Backend) {
             .cute => .{ .cute = {} },
             .nki => |v| .{ .nki = v },
             .metal => .{ .metal = {} },
+            .tpc => .{ .tpc = {} },
         };
     }
 };
@@ -75,17 +84,20 @@ pub const Metadata = union(Backend) {
     cute: void,
     nki: void,
     metal: metal.Metadata,
+    tpc: void,
 
     pub const InitOptions = union(Backend) {
         cute: void,
         nki: void,
         metal: void,
+        tpc: void,
 
         pub fn fromBackend(backend: Backend) InitOptions {
             return switch (backend) {
                 .cute => .{ .cute = {} },
                 .nki => .{ .nki = {} },
                 .metal => .{ .metal = {} },
+                .tpc => .{ .tpc = {} },
             };
         }
     };
@@ -95,6 +107,7 @@ pub const Metadata = union(Backend) {
             .cute => .{ .cute = {} },
             .nki => .{ .nki = {} },
             .metal => .{ .metal = .init() },
+            .tpc => .{ .tpc = {} },
         };
     }
 
@@ -102,6 +115,7 @@ pub const Metadata = union(Backend) {
         return switch (self) {
             .cute => .{ .cute = {} },
             .nki => .{ .nki = {} },
+            .tpc => .{ .tpc = {} },
             inline else => |v, tag| @unionInit(zml.Bufferized(Metadata), @tagName(tag), try v.initBuffer(io, platform)),
         };
     }
@@ -110,6 +124,7 @@ pub const Metadata = union(Backend) {
         switch (self.*) {
             .cute => {},
             .nki => {},
+            .tpc => {},
             .metal => |*v| metal.Metadata.deinitBuffer(v),
         }
     }
@@ -133,6 +148,7 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
         // The NKI and Metal kernels are causal only.
         .nki => if (opts.causal) nki.attention(q, k, v, token_index, parameters.nki) else zml.nn.sdpa(q, k, v, .{}),
         .metal => if (opts.causal) metal.attention(q, k, v, token_index, metadata.metal) else zml.nn.sdpa(q, k, v, .{}),
+        .tpc => tpc.attention(q, k, v, token_index, opts.causal),
     };
 }
 

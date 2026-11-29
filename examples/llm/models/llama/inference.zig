@@ -19,6 +19,7 @@ pub const CompilationParameters = struct {
     decode_attention_parameters: zml.attention.Parameters,
     seqlen: usize,
     meshes: common.Meshes,
+    decode_chunk_size: u32 = 1,
 
     pub fn init(mdl: model.Model, config: model.Config, seqlen: u32, backend: zml.attention.Backend, meshes: common.Meshes) CompilationParameters {
         const head_dim = config.head_dim orelse @divExact(config.hidden_size, config.num_attention_heads);
@@ -60,6 +61,7 @@ pub const CompiledModel = struct {
     loaded_model: *const model.LoadedModel,
     prefill: KernelExe,
     decode: KernelExe,
+    decode_chunk: ?KernelExe = null,
     params: CompilationParameters,
 
     pub fn init(
@@ -74,11 +76,17 @@ pub const CompiledModel = struct {
         const prefill = try compileKernel(allocator, io, platform, llama_model, parameters, @intCast(parameters.prefill_tokens.dim(.s)), parameters.prefill_attention_parameters, .prefill, progress);
         errdefer prefill.deinit();
         const decode = try compileKernel(allocator, io, platform, llama_model, parameters, @intCast(parameters.decode_tokens.dim(.s)), parameters.decode_attention_parameters, .decode, progress);
+        errdefer decode.deinit();
+        const decode_chunk = if (parameters.decode_chunk_size > 1)
+            try compileKernel(allocator, io, platform, llama_model, parameters, parameters.decode_chunk_size, parameters.decode_attention_parameters, .decode, progress)
+        else
+            null;
 
         return .{
             .loaded_model = loaded_model,
             .prefill = prefill,
             .decode = decode,
+            .decode_chunk = decode_chunk,
             .params = parameters,
         };
     }
@@ -86,6 +94,7 @@ pub const CompiledModel = struct {
     pub fn deinit(self: *CompiledModel) void {
         self.prefill.deinit();
         self.decode.deinit();
+        if (self.decode_chunk) |*chunk| chunk.deinit();
     }
 };
 
@@ -101,6 +110,7 @@ const Forward = struct {
         rng: zml.Tensor.Rng,
         attention_metadata: zml.attention.Metadata,
         attention_parameters: zml.attention.Parameters,
+        decode_steps: usize = 1,
     };
 
     pub const Output = struct {
@@ -110,6 +120,26 @@ const Forward = struct {
     };
 
     pub fn forward(input: Input) Output {
+        if (input.decode_steps == 1) return step(input);
+        // Trace dependent token steps into one ordinary StableHLO graph. XLA
+        // optimizes the whole region, including shared constants and weights.
+        var state = input;
+        state.tokens = input.tokens.slice(.s, .{ .start = @as(i64, @intCast(input.decode_steps)) - 1, .len = 1 });
+        var tokens: [16]zml.Tensor = undefined;
+        var output: Output = undefined;
+        for (0..input.decode_steps) |i| {
+            state.token_index = input.token_index.add(zml.Tensor.scalar(i, input.token_index.dtype()));
+            output = step(state);
+            tokens[i] = output.tokens;
+            state.tokens = output.tokens;
+            state.kv_cache = output.kv_cache;
+            state.rng = output.rng;
+        }
+        output.tokens = zml.Tensor.concatenate(tokens[0..input.decode_steps], .s).reuseBuffer(input.tokens);
+        return output;
+    }
+
+    fn step(input: Input) Output {
         var hidden = model.EmbedTokens.forward(.{
             .embedding = .{ .embed_tokens = input.weights.model.embed_tokens },
             .tokens = input.tokens,
@@ -195,7 +225,7 @@ fn compileKernel(
 
     return KernelExe.compile(allocator, io, platform, .{
         .meshes = &parameters.meshes.all(),
-        .program_name = phase.programName("llama", "forward"),
+        .program_name = if (phase == .decode and seqlen > 1) "llm_llama_decode_chunk" else phase.programName("llama", "forward"),
     }, .{.{
         .weights = llama_model,
         .tokens = zml.Tensor.init(.{ .s = seqlen }, .u32),
@@ -205,5 +235,6 @@ fn compileKernel(
         .rng = parameters.rng,
         .attention_metadata = parameters.attention_metadata,
         .attention_parameters = attention_parameters,
+        .decode_steps = if (phase == .decode) seqlen else 1,
     }});
 }
