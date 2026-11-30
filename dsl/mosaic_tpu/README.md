@@ -580,6 +580,17 @@ const y2 = k.matmulOpts(lhs, rhs, acc, .{
 `matmulOpts` to set transposes, `tpu.contract_precision`, or a custom
 `#tpu.dot_dimension_numbers<…>` attribute.
 
+For explicit multi-MXU pipelining (matching JAX's `pltpu.ACC` / `matmul_push_rhs` / `matmul_acc_lhs` / `matmul_pop` / FIFO ops) and elementwise packing:
+
+| Helper | MLIR op |
+|---|---|
+| `b.allocAcc(.{ m, n }, dtype, mxu_id)` | Allocate a tracked `AccRef` (reclaimed on `closeRegion`). |
+| `b.matmulPushRhs(rhs, mxu_index, .{ .staging_register, .transpose })` | `tpu.matmul_push_rhs`. |
+| `b.matmulAccLhs(acc, lhs, .{ .load_staged_rhs })` | `tpu.matmul_acc_lhs`. |
+| `b.matmulPop(acc)` | `tpu.matmul_pop`. |
+| `b.matmulLhsFifo(lhs, mxu_index, .{ .load_staged_rhs })` / `b.matmulPopFifo(.{ m, n }, dtype, mxu_index)` | `tpu.matmul_lhs_fifo` / `tpu.matmul_pop_fifo`. |
+| `b.packElementwise(sources, packed_dtype)` / `b.unpackElementwise(src, index, packed_dtype, unpacked_dtype)` | `tpu.pack_elementwise` / `tpu.unpack_elementwise`. |
+
 ### Selects / where
 
 | Helper                          | MLIR op                  |
@@ -628,6 +639,8 @@ For multi-core / async DMA orchestration:
 | `b.barrier(barrier_id)`                                                      | `tpu.barrier`.         |
 | `b.enqueueDma(src, dst, target_sem, .{ .source_semaphore, .device_id, .core_id, .subcore_id, .priority, .strict_ordering })` | `tpu.enqueue_dma`. |
 | `b.waitDma2(sem, src, dst, .{ .device_id, .core_id, .strict_ordering })`     | `tpu.wait_dma2`.       |
+| `b.enqueueIndirectDma(src, dst, offsets, sem, .{ .offset_filter, .add })`    | `tpu.enqueue_indirect_dma` (SC vector subcore). |
+| `b.waitIndirectDma(sem, src, dst)`                                           | `tpu.wait_indirect_dma` (SC vector subcore). |
 | `b.deviceId()`                                                               | `tpu.device_id`.       |
 | `b.delay(cycles)`                                                            | `tpu.delay`.           |
 | `b.traceStart(level, message)` / `b.traceStop()`                             | `tpu.trace_start` / `tpu.trace_stop` — Pallas's einsum boundaries. |

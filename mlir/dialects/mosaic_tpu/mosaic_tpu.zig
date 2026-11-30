@@ -921,6 +921,154 @@ pub fn matmul(
     });
 }
 
+pub const MatmulPushRhsOpts = struct {
+    staging_register: i32 = 0,
+    transpose: bool = false,
+};
+
+/// `tpu.matmul_push_rhs` — stage an RHS tile into a specific MXU staging register.
+pub fn matmul_push_rhs(
+    ctx: *mlir.Context,
+    rhs: *const mlir.Value,
+    mxu_index: i32,
+    opts: MatmulPushRhsOpts,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.matmul_push_rhs", .{
+        .operands = .{ .flat = &.{rhs} },
+        .attributes = &.{
+            .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
+            .named(ctx, "staging_register", .int(ctx, .i32, opts.staging_register)),
+            .named(ctx, "transpose", .boolean(ctx, opts.transpose)),
+        },
+        .location = location,
+    });
+}
+
+pub const MatmulAccLhsOpts = struct {
+    /// Staging register index to load RHS from before executing the matmul.
+    /// Leave null to reuse the RHS already loaded in the MXU.
+    load_staged_rhs: ?i32 = null,
+};
+
+/// `tpu.matmul_acc_lhs` — multiply `lhs` against the active (or staged) RHS on
+/// `mxu_index` and accumulate into accumulator offset `acc`.
+pub fn matmul_acc_lhs(
+    ctx: *mlir.Context,
+    acc: i32,
+    lhs: *const mlir.Value,
+    mxu_index: i32,
+    opts: MatmulAccLhsOpts,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 3) = .empty;
+    attrs.appendSliceAssumeCapacity(&.{
+        .named(ctx, "acc", .int(ctx, .i32, acc)),
+        .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
+    });
+    if (opts.load_staged_rhs) |reg| {
+        attrs.appendAssumeCapacity(.named(ctx, "load_staged_rhs", .int(ctx, .i32, reg)));
+    }
+    return mlir.Operation.make(ctx, "tpu.matmul_acc_lhs", .{
+        .operands = .{ .flat = &.{lhs} },
+        .attributes = attrs.constSlice(),
+        .location = location,
+    });
+}
+
+/// `tpu.matmul_pop` — dequeue and zero accumulator offset `acc` on `mxu_index`.
+pub fn matmul_pop(
+    ctx: *mlir.Context,
+    acc: i32,
+    mxu_index: i32,
+    result_type: *const mlir.Type,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.matmul_pop", .{
+        .results = .{ .flat = &.{result_type} },
+        .attributes = &.{
+            .named(ctx, "acc", .int(ctx, .i32, acc)),
+            .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
+        },
+        .location = location,
+    });
+}
+
+/// `tpu.matmul_lhs_fifo` — multiply `lhs` on `mxu_index` and push result into the MXU result FIFO.
+pub fn matmul_lhs_fifo(
+    ctx: *mlir.Context,
+    lhs: *const mlir.Value,
+    mxu_index: i32,
+    opts: MatmulAccLhsOpts,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
+    attrs.appendAssumeCapacity(.named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)));
+    if (opts.load_staged_rhs) |reg| {
+        attrs.appendAssumeCapacity(.named(ctx, "load_staged_rhs", .int(ctx, .i32, reg)));
+    }
+    return mlir.Operation.make(ctx, "tpu.matmul_lhs_fifo", .{
+        .operands = .{ .flat = &.{lhs} },
+        .attributes = attrs.constSlice(),
+        .location = location,
+    });
+}
+
+/// `tpu.matmul_pop_fifo` — pop a 2D result vector from the MXU result FIFO on `mxu_index`.
+pub fn matmul_pop_fifo(
+    ctx: *mlir.Context,
+    mxu_index: i32,
+    result_type: *const mlir.Type,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.matmul_pop_fifo", .{
+        .results = .{ .flat = &.{result_type} },
+        .attributes = &.{
+            .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
+        },
+        .location = location,
+    });
+}
+
+/// `tpu.pack_elementwise` — pack `sources` elementwise into a narrower `target_type`,
+/// returning a signless integer vector of the same element bitwidth as `sources`.
+pub fn pack_elementwise(
+    ctx: *mlir.Context,
+    sources: []const *const mlir.Value,
+    target_type: *const mlir.Type,
+    result_type: *const mlir.Type,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.pack_elementwise", .{
+        .operands = .{ .flat = sources },
+        .results = .{ .flat = &.{result_type} },
+        .attributes = &.{
+            .named(ctx, "target_type", .typeAttr(target_type)),
+        },
+        .location = location,
+    });
+}
+
+/// `tpu.unpack_elementwise` — unpack element `index` of packed `source_type` words from `source`.
+pub fn unpack_elementwise(
+    ctx: *mlir.Context,
+    source: *const mlir.Value,
+    source_type: *const mlir.Type,
+    index: i32,
+    result_type: *const mlir.Type,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.unpack_elementwise", .{
+        .operands = .{ .flat = &.{source} },
+        .results = .{ .flat = &.{result_type} },
+        .attributes = &.{
+            .named(ctx, "source_type", .typeAttr(source_type)),
+            .named(ctx, "index", .int(ctx, .i32, index)),
+        },
+        .location = location,
+    });
+}
+
 pub const IotaOpts = struct {
     dimensions: ?[]const i32 = null,
 };
@@ -1409,6 +1557,56 @@ pub fn wait_dma2(
             .named(ctx, "operandSegmentSizes", .denseArray(ctx, .i32, &seg_sizes)),
             .named(ctx, "strict_ordering", .boolean(ctx, opts.strict_ordering)),
         },
+        .location = location,
+    });
+}
+
+pub const EnqueueIndirectDmaOpts = struct {
+    /// Optional i32 sentinel value; offsets equal to this value are skipped.
+    offset_filter: ?*const mlir.Value = null,
+    /// If true, atomically add source values into target (scatter) instead of overwriting.
+    add: bool = false,
+};
+
+/// `tpu.enqueue_indirect_dma` — SparseCore vector-subcore indirect gather/scatter DMA.
+pub fn enqueue_indirect_dma(
+    ctx: *mlir.Context,
+    source: *const mlir.Value,
+    target: *const mlir.Value,
+    offsets: *const mlir.Value,
+    semaphore: *const mlir.Value,
+    opts: EnqueueIndirectDmaOpts,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    var operands_buf: stdx.BoundedArray(*const mlir.Value, 5) = .empty;
+    operands_buf.appendSliceAssumeCapacity(&.{ source, target, offsets, semaphore });
+    if (opts.offset_filter) |filter| {
+        operands_buf.appendAssumeCapacity(filter);
+    }
+    return mlir.Operation.make(ctx, "tpu.enqueue_indirect_dma", .{
+        .operands = .{ .flat = operands_buf.constSlice() },
+        .attributes = &.{
+            .named(ctx, "add", .boolean(ctx, opts.add)),
+        },
+        // Verifier inspects the enclosing function's `tpu.core_type` attribute,
+        // so the op cannot be verified while detached from its parent block.
+        .verify = false,
+        .location = location,
+    });
+}
+
+/// `tpu.wait_indirect_dma` — wait for a SparseCore indirect gather/scatter DMA to complete.
+pub fn wait_indirect_dma(
+    ctx: *mlir.Context,
+    semaphore: *const mlir.Value,
+    src: *const mlir.Value,
+    dst: *const mlir.Value,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "tpu.wait_indirect_dma", .{
+        .operands = .{ .flat = &.{ semaphore, src, dst } },
+        // Verifier inspects the enclosing function's `tpu.core_type` attribute.
+        .verify = false,
         .location = location,
     });
 }

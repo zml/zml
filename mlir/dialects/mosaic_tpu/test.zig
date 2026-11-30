@@ -17,6 +17,7 @@ const operation_names: []const []const u8 = &.{
     "tpu.device_id",
     "tpu.dynamic_rotate",
     "tpu.enqueue_dma",
+    "tpu.enqueue_indirect_dma",
     "tpu.erase_memref_layout",
     "tpu.extf",
     "tpu.fptosi",
@@ -25,10 +26,16 @@ const operation_names: []const []const u8 = &.{
     "tpu.load",
     "tpu.mask_cast",
     "tpu.matmul",
+    "tpu.matmul_acc_lhs",
+    "tpu.matmul_lhs_fifo",
+    "tpu.matmul_pop",
+    "tpu.matmul_pop_fifo",
+    "tpu.matmul_push_rhs",
     "tpu.memref_bitcast",
     "tpu.memref_reshape",
     "tpu.memref_slice",
     "tpu.memref_squeeze",
+    "tpu.pack_elementwise",
     "tpu.reciprocal",
     "tpu.reduce_index",
     "tpu.region",
@@ -51,9 +58,11 @@ const operation_names: []const []const u8 = &.{
     "tpu.transpose",
     "tpu.truncf",
     "tpu.uitofp",
+    "tpu.unpack_elementwise",
     "tpu.vector_load",
     "tpu.vector_store",
     "tpu.wait_dma2",
+    "tpu.wait_indirect_dma",
     "tpu.yield",
 };
 
@@ -160,6 +169,112 @@ test "matmul and reinterpret cast satisfy current required properties" {
     defer cast.deinit();
     try expectSegments(cast, &.{ 1, 0, 0, 0 });
     try std.testing.expect(cast.verify());
+}
+
+test "explicit MXU matmul and FIFO operations verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc = mlir.Location.unknown(ctx);
+    const args = mlir.Block.init(&.{}, &.{});
+    defer args.deinit();
+
+    const rhs = args.addArgument(mlir.Type.vector(&.{ 256, 256 }, .float(ctx, .bf16)), loc);
+    const lhs = args.addArgument(mlir.Type.vector(&.{ 16, 256 }, .float(ctx, .bf16)), loc);
+    const out_ty = mlir.Type.vector(&.{ 16, 256 }, .float(ctx, .f32));
+
+    const push = mosaic_tpu.matmul_push_rhs(ctx, rhs, 1, .{ .staging_register = 1, .transpose = true }, loc);
+    defer push.deinit();
+    try std.testing.expect(push.verify());
+    try std.testing.expectEqual(@as(i32, 1), push.attributeByName("mxu_index").?.isA(mlir.IntegerAttribute).?.value(i32));
+    try std.testing.expectEqual(@as(i32, 1), push.attributeByName("staging_register").?.isA(mlir.IntegerAttribute).?.value(i32));
+    try std.testing.expect(push.attributeByName("transpose").?.isA(mlir.BoolAttribute).?.value());
+
+    const acc_staged = mosaic_tpu.matmul_acc_lhs(ctx, 4, lhs, 1, .{ .load_staged_rhs = 1 }, loc);
+    defer acc_staged.deinit();
+    try std.testing.expect(acc_staged.verify());
+    try std.testing.expectEqual(@as(i32, 4), acc_staged.attributeByName("acc").?.isA(mlir.IntegerAttribute).?.value(i32));
+    try std.testing.expectEqual(@as(i32, 1), acc_staged.attributeByName("load_staged_rhs").?.isA(mlir.IntegerAttribute).?.value(i32));
+
+    const acc_reuse = mosaic_tpu.matmul_acc_lhs(ctx, 4, lhs, 1, .{}, loc);
+    defer acc_reuse.deinit();
+    try std.testing.expect(acc_reuse.verify());
+    try std.testing.expectEqual(@as(?*const mlir.Attribute, null), acc_reuse.attributeByName("load_staged_rhs"));
+
+    const pop = mosaic_tpu.matmul_pop(ctx, 4, 1, out_ty, loc);
+    defer pop.deinit();
+    try std.testing.expect(pop.verify());
+
+    const lhs_fifo = mosaic_tpu.matmul_lhs_fifo(ctx, lhs, 0, .{ .load_staged_rhs = 0 }, loc);
+    defer lhs_fifo.deinit();
+    try std.testing.expect(lhs_fifo.verify());
+
+    const pop_fifo = mosaic_tpu.matmul_pop_fifo(ctx, 0, out_ty, loc);
+    defer pop_fifo.deinit();
+    try std.testing.expect(pop_fifo.verify());
+}
+
+test "pack_elementwise and unpack_elementwise verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc = mlir.Location.unknown(ctx);
+    const args = mlir.Block.init(&.{}, &.{});
+    defer args.deinit();
+
+    // f32 <-> bf16
+    const f32_vec_ty = mlir.Type.vector(&.{ 8, 128 }, .float(ctx, .f32));
+    const i32_vec_ty = mlir.Type.vector(&.{ 8, 128 }, .int(ctx, .i32));
+    const a = args.addArgument(f32_vec_ty, loc);
+    const b = args.addArgument(f32_vec_ty, loc);
+
+    const pack_bf16 = mosaic_tpu.pack_elementwise(ctx, &.{ a, b }, .float(ctx, .bf16), i32_vec_ty, loc);
+    defer pack_bf16.deinit();
+    try std.testing.expect(pack_bf16.verify());
+
+    const unpack_bf16 = mosaic_tpu.unpack_elementwise(ctx, pack_bf16.result(0), .float(ctx, .bf16), 1, f32_vec_ty, loc);
+    defer unpack_bf16.deinit();
+    try std.testing.expect(unpack_bf16.verify());
+
+    // i8 <-> i4
+    const i8_vec_ty = mlir.Type.vector(&.{ 8, 128 }, .int(ctx, .i8));
+    const lo = args.addArgument(i8_vec_ty, loc);
+    const hi = args.addArgument(i8_vec_ty, loc);
+
+    const pack_i4 = mosaic_tpu.pack_elementwise(ctx, &.{ lo, hi }, .int(ctx, .i4), i8_vec_ty, loc);
+    defer pack_i4.deinit();
+    try std.testing.expect(pack_i4.verify());
+
+    const unpack_i4 = mosaic_tpu.unpack_elementwise(ctx, pack_i4.result(0), .int(ctx, .i4), 0, i8_vec_ty, loc);
+    defer unpack_i4.deinit();
+    try std.testing.expect(unpack_i4.verify());
+}
+
+test "indirect DMA wrappers build expected operands and attributes" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc = mlir.Location.unknown(ctx);
+    const args = mlir.Block.init(&.{}, &.{});
+    defer args.deinit();
+
+    const hbm = args.addArgument(try mlir.Type.parse(ctx, "memref<64x128xf32, #tpu.memory_space<hbm>>"), loc);
+    const vmem = args.addArgument(try mlir.Type.parse(ctx, "memref<8x128xf32, #tpu.memory_space<vmem>>"), loc);
+    const offsets = args.addArgument(try mlir.Type.parse(ctx, "memref<8xi32, #tpu.memory_space<vmem>>"), loc);
+    const dma_sem = args.addArgument(try mlir.Type.parse(ctx, "memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore_mem>>"), loc);
+    const filter = args.addArgument(.int(ctx, .i32), loc);
+
+    const gather = mosaic_tpu.enqueue_indirect_dma(ctx, hbm, vmem, offsets, dma_sem, .{}, loc);
+    defer gather.deinit();
+    try std.testing.expectEqual(@as(usize, 4), gather.numOperands());
+    try std.testing.expect(!gather.attributeByName("add").?.isA(mlir.BoolAttribute).?.value());
+
+    const scatter = mosaic_tpu.enqueue_indirect_dma(ctx, vmem, hbm, offsets, dma_sem, .{ .offset_filter = filter, .add = true }, loc);
+    defer scatter.deinit();
+    try std.testing.expectEqual(@as(usize, 5), scatter.numOperands());
+    try std.testing.expect(scatter.operand(4).eql(filter));
+    try std.testing.expect(scatter.attributeByName("add").?.isA(mlir.BoolAttribute).?.value());
+
+    const wait = mosaic_tpu.wait_indirect_dma(ctx, dma_sem, hbm, vmem, loc);
+    defer wait.deinit();
+    try std.testing.expectEqual(@as(usize, 3), wait.numOperands());
 }
 
 test "legacy reduction extrema and scan axis preserve their semantics" {

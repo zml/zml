@@ -386,6 +386,46 @@ pub const MatmulOpts = struct {
     dimension_numbers: ?*const mlir.Attribute = null,
 };
 
+pub const MatmulPushRhsOpts = struct {
+    staging_register: i32 = 0,
+    transpose: bool = false,
+};
+
+pub const MatmulAccLhsOpts = struct {
+    /// Staging register index to load RHS from before the matmul.
+    /// Leave `null` to reuse the RHS already loaded in the MXU.
+    load_staged_rhs: ?i32 = null,
+};
+
+/// MXU accumulator geometry used by `Builder.allocAcc`, matching JAX's
+/// `tpu_info.TPUInfo` accumulator sizing (`lowering.py:alloc_accumulator`).
+/// Defaults to TPU v7x (`TPU7x`: 2x 256x256 MXUs, 128 lanes, 8 sublanes,
+/// 128 accumulator entries per MXU).
+pub const AccConfig = struct {
+    num_mxus: usize = 2,
+    mxu_column_size: i64 = 256,
+    num_lanes: i64 = 128,
+    num_sublanes: i64 = 8,
+    num_accumulators: i32 = 128,
+};
+
+/// Handle to an allocated MXU accumulator slice, matching JAX's `AccRef`
+/// (`pltpu.ACC(mxu)` in `jax/_src/pallas/mosaic/lowering.py`).
+pub const AccRef = struct {
+    /// Offset in units of vregs from the start of the MXU's accumulator memory space.
+    base_address: i32,
+    shape: [2]i64,
+    dtype: DType,
+    mxu_id: i32,
+};
+
+pub const EnqueueIndirectDmaOpts = struct {
+    /// Optional i32 sentinel value; offsets equal to this value are skipped.
+    offset_filter: ?Value = null,
+    /// If true, add source values to target values (scatter) instead of overwriting.
+    add: bool = false,
+};
+
 pub const ReduceOpts = struct {
     /// Reduction dim. Defaults to 0.
     dim: i64 = 0,
@@ -487,6 +527,17 @@ pub const Builder = struct {
     transform_name_prefix: ?[]const u8 = null,
     /// Whether generated transform functions carry `{sc.is_transform_indices}`.
     sc_transform_indices: bool = false,
+    /// MXU accumulator geometry for `allocAcc`.
+    acc_config: AccConfig = .{},
+    /// Per-MXU accumulator allocation cursor (in accumulator entries, each
+    /// covering `num_sublanes x mxu_column_size`), matching JAX's
+    /// `LoweringContext.accumulator_offsets`.
+    accumulator_offsets: [MAX_MXUS]i32 = @splat(0),
+    /// Saved `accumulator_offsets` stack across `openRegion`/`closeRegion`
+    /// (mirrors JAX's `_run_scoped_lowering_rule`).
+    accumulator_offset_stack: stdx.BoundedArray([MAX_MXUS]i32, 16) = .empty,
+
+    pub const MAX_MXUS: usize = 8;
 
     /// Per-ref-arg snapshot for `finish`-time `transform_N` stub emission.
     /// `skipped` = ANY/HBM/SEMAPHORE memory space (empty window, no transform).
@@ -538,6 +589,8 @@ pub const Builder = struct {
         transform_name_prefix: ?[]const u8 = null,
         /// Add `{sc.is_transform_indices}` to generated transform stubs.
         sc_transform_indices: bool = false,
+        /// MXU accumulator geometry for `allocAcc`. Defaults to TPU v7x.
+        acc_config: AccConfig = .{},
     };
 
     /// Create a sub-module containing a single public `func.func` of the
@@ -652,6 +705,7 @@ pub const Builder = struct {
         opts: Opts,
     ) !void {
         std.debug.assert(self.entry_block == null);
+        self.acc_config = opts.acc_config;
         const ctx = self.ctx;
         const unknown_loc: *const mlir.Location = .unknown(ctx);
         const scratch = self.arena.allocator();
@@ -1593,6 +1647,164 @@ pub const Builder = struct {
         ));
     }
 
+    /// Allocate an MXU accumulator slice on `mxu_id`, matching JAX's
+    /// `pltpu.ACC(mxu)` + `LoweringContext.alloc_accumulator`.
+    /// Accumulator allocations made inside `openRegion`/`closeRegion` are
+    /// automatically reclaimed on `closeRegion`.
+    pub fn allocAcc(self: *Builder, shape: [2]i64, dtype: DType, mxu_id: i32) AccRef {
+        const cfg = self.acc_config;
+        std.debug.assert(dtype == .f32 or dtype == .i32);
+        std.debug.assert(cfg.num_accumulators > 0);
+        std.debug.assert(mxu_id >= 0 and @as(usize, @intCast(mxu_id)) < cfg.num_mxus and cfg.num_mxus <= MAX_MXUS);
+        std.debug.assert(shape[1] == cfg.mxu_column_size);
+        std.debug.assert(shape[0] > 0 and @rem(shape[0], cfg.num_sublanes) == 0);
+        std.debug.assert(@rem(cfg.mxu_column_size, cfg.num_lanes) == 0);
+
+        const idx: usize = @intCast(mxu_id);
+        const base_entry = self.accumulator_offsets[idx];
+        const num_entries: i32 = @intCast(@divExact(shape[0], cfg.num_sublanes));
+        if (base_entry + num_entries > cfg.num_accumulators) {
+            std.debug.panic(
+                "Builder.allocAcc: accumulator space overflow on MXU {d} for shape [{d}, {d}] (offset {d}, need {d}, capacity {d})",
+                .{ mxu_id, shape[0], shape[1], base_entry, num_entries, cfg.num_accumulators },
+            );
+        }
+        self.accumulator_offsets[idx] += num_entries;
+        const vregs_per_entry: i32 = @intCast(@divExact(cfg.mxu_column_size, cfg.num_lanes));
+        return .{
+            .base_address = base_entry * vregs_per_entry,
+            .shape = shape,
+            .dtype = dtype,
+            .mxu_id = mxu_id,
+        };
+    }
+
+    /// `tpu.matmul_push_rhs` — stage an RHS tile into `opts.staging_register` on `mxu_index`.
+    /// Matches JAX's `pltpu.matmul_push_rhs`.
+    pub fn matmulPushRhs(self: *Builder, rhs: Value, mxu_index: i32, opts: MatmulPushRhsOpts) void {
+        std.debug.assert(rhs.isVector() and rhs.rank() >= 1);
+        _ = mosaic_tpu.matmul_push_rhs(
+            self.ctx,
+            rhs.inner,
+            mxu_index,
+            .{ .staging_register = opts.staging_register, .transpose = opts.transpose },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.matmul_acc_lhs` — multiply `lhs` against the active (or staged) RHS on
+    /// `acc.mxu_id` and accumulate into `acc`. Matches JAX's `pltpu.matmul_acc_lhs`.
+    pub fn matmulAccLhs(self: *Builder, acc: AccRef, lhs: Value, opts: MatmulAccLhsOpts) void {
+        std.debug.assert(lhs.isVector() and lhs.rank() == 2);
+        std.debug.assert(lhs.dim(0) == acc.shape[0]);
+        _ = mosaic_tpu.matmul_acc_lhs(
+            self.ctx,
+            acc.base_address,
+            lhs.inner,
+            acc.mxu_id,
+            .{ .load_staged_rhs = opts.load_staged_rhs },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.matmul_pop` — dequeue and zero `acc` from `acc.mxu_id`.
+    /// Matches JAX's `pltpu.matmul_pop`.
+    pub fn matmulPop(self: *Builder, acc: AccRef) Value {
+        return self.emit(mosaic_tpu.matmul_pop(
+            self.ctx,
+            acc.base_address,
+            acc.mxu_id,
+            self.vectorTy(&acc.shape, acc.dtype),
+            self.loc(),
+        ));
+    }
+
+    /// `tpu.matmul_lhs_fifo` — multiply `lhs` on `mxu_index` and push to the result FIFO.
+    /// Matches JAX's `pltpu.matmul_lhs_fifo`.
+    pub fn matmulLhsFifo(self: *Builder, lhs: Value, mxu_index: i32, opts: MatmulAccLhsOpts) void {
+        std.debug.assert(lhs.isVector() and lhs.rank() >= 1);
+        _ = mosaic_tpu.matmul_lhs_fifo(
+            self.ctx,
+            lhs.inner,
+            mxu_index,
+            .{ .load_staged_rhs = opts.load_staged_rhs },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.matmul_pop_fifo` — pop a 2D result vector from the MXU result FIFO.
+    /// Matches JAX's `pltpu.matmul_pop_fifo`.
+    pub fn matmulPopFifo(self: *Builder, shape: [2]i64, dtype: DType, mxu_index: i32) Value {
+        std.debug.assert(dtype == .f32 or dtype == .i32);
+        return self.emit(mosaic_tpu.matmul_pop_fifo(
+            self.ctx,
+            mxu_index,
+            self.vectorTy(&shape, dtype),
+            self.loc(),
+        ));
+    }
+
+    /// `tpu.pack_elementwise` — pack `sources` elementwise into `packed_dtype`,
+    /// returning a signless integer vector of the same shape and element bitwidth
+    /// as `sources`. Matches JAX's `pltpu.pack_elementwise` (`f32 -> bf16` and
+    /// integer -> narrower integer).
+    pub fn packElementwise(self: *Builder, sources: []const Value, packed_dtype: DType) Value {
+        std.debug.assert(sources.len > 0);
+        const first = sources[0];
+        std.debug.assert(first.isVector() and first.rank() >= 1);
+        const src_dtype = self.mlirElemToDType(first.elemType());
+        for (sources[1..]) |s| {
+            std.debug.assert(s.type_().eql(first.type_()));
+        }
+        const valid_pair = (src_dtype == .f32 and packed_dtype == .bf16) or
+            (!isFloatDtype(src_dtype) and !isFloatDtype(packed_dtype));
+        std.debug.assert(valid_pair);
+        const src_bw = dtypeBitwidth(src_dtype);
+        const packed_bw = dtypeBitwidth(packed_dtype);
+        std.debug.assert(src_bw > packed_bw and src_bw % packed_bw == 0);
+        const packing_factor = src_bw / packed_bw;
+        std.debug.assert(sources.len == packing_factor);
+
+        const out_dtype = dtypes.signlessIntForBitwidth(src_bw);
+        const out_ty = self.vectorTy(first.shape().constSlice(), out_dtype);
+        return self.emit(mosaic_tpu.pack_elementwise(
+            self.ctx,
+            self.innerSlice(sources),
+            packed_dtype.toMlir(self.ctx),
+            out_ty,
+            self.loc(),
+        ));
+    }
+
+    /// `tpu.unpack_elementwise` — extract element `index` of `packed_dtype` from
+    /// an elementwise-packed signless integer vector `source` into `unpacked_dtype`.
+    /// Matches JAX's `pltpu.unpack_elementwise`.
+    pub fn unpackElementwise(self: *Builder, source: Value, index: i32, packed_dtype: DType, unpacked_dtype: DType) Value {
+        std.debug.assert(source.isVector() and source.rank() >= 1);
+        const src_dtype = self.mlirElemToDType(source.elemType());
+        std.debug.assert(!isFloatDtype(src_dtype));
+        const src_bw = dtypeBitwidth(src_dtype);
+        const unpacked_bw = dtypeBitwidth(unpacked_dtype);
+        const packed_bw = dtypeBitwidth(packed_dtype);
+        std.debug.assert(src_bw == unpacked_bw);
+        const valid_pair = (unpacked_dtype == .f32 and packed_dtype == .bf16) or
+            (!isFloatDtype(unpacked_dtype) and !isFloatDtype(packed_dtype));
+        std.debug.assert(valid_pair);
+        std.debug.assert(unpacked_bw > packed_bw and unpacked_bw % packed_bw == 0);
+        const packing_factor: i32 = @intCast(unpacked_bw / packed_bw);
+        std.debug.assert(index >= 0 and index < packing_factor);
+
+        const out_ty = self.vectorTy(source.shape().constSlice(), unpacked_dtype);
+        return self.emit(mosaic_tpu.unpack_elementwise(
+            self.ctx,
+            source.inner,
+            packed_dtype.toMlir(self.ctx),
+            index,
+            out_ty,
+            self.loc(),
+        ));
+    }
+
     /// `tpu.iota` over the given shape / dimensions. Pass `null` for
     /// `dimensions` to use the default.
     pub fn iota(self: *Builder, shape: []const i64, dtype: DType, dimensions: ?[]const i32) Value {
@@ -1976,6 +2188,42 @@ pub const Builder = struct {
         }, self.loc()).appendTo(self.currentBlock());
     }
 
+    /// `tpu.enqueue_indirect_dma` — SparseCore vector-subcore indirect gather/scatter DMA.
+    /// Gather when `source` is in HBM/VMEM_SHARED and `target` is in VMEM;
+    /// scatter when `source` is in VMEM and `target` is in HBM/VMEM_SHARED.
+    /// Matches JAX's `sc_lowering._dma_start_lowering_rule` indirect path.
+    pub fn enqueueIndirectDma(
+        self: *Builder,
+        source: Value,
+        target: Value,
+        offsets: Value,
+        semaphore: Value,
+        opts: EnqueueIndirectDmaOpts,
+    ) void {
+        const filter: ?*const mlir.Value = if (opts.offset_filter) |f| f.inner else null;
+        _ = mosaic_tpu.enqueue_indirect_dma(
+            self.ctx,
+            source.inner,
+            target.inner,
+            offsets.inner,
+            semaphore.inner,
+            .{ .offset_filter = filter, .add = opts.add },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.wait_indirect_dma` — wait for a SparseCore indirect gather/scatter DMA.
+    /// Matches JAX's `sc_lowering._dma_wait_lowering_rule` indirect path.
+    pub fn waitIndirectDma(self: *Builder, semaphore: Value, src: Value, dst: Value) void {
+        _ = mosaic_tpu.wait_indirect_dma(
+            self.ctx,
+            semaphore.inner,
+            src.inner,
+            dst.inner,
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
     pub fn deviceId(self: *Builder) Value {
         return self.emit(mosaic_tpu.device_id(self.ctx, self.loc()));
     }
@@ -2023,6 +2271,7 @@ pub const Builder = struct {
     }
 
     pub fn openRegion(self: *Builder) *mlir.Block {
+        self.accumulator_offset_stack.appendAssumeCapacity(self.accumulator_offsets);
         const block = mlir.Block.init(&.{}, &.{});
         self.pushBlock(block);
         return block;
@@ -2031,6 +2280,7 @@ pub const Builder = struct {
     pub fn closeRegion(self: *Builder, block: *mlir.Block) void {
         _ = mosaic_tpu.yield(self.ctx, &.{}, self.loc()).appendTo(block);
         self.popBlock();
+        self.accumulator_offsets = self.accumulator_offset_stack.pop().?;
         _ = mosaic_tpu.region(self.ctx, block, &.{}, self.loc()).appendTo(self.currentBlock());
     }
 
@@ -2245,4 +2495,193 @@ test "static rotate uses the current dynamic rotate operation" {
     try std.testing.expectEqual(@as(?i64, 3), amount.asConstantInt());
     const ir = try b.finish(&.{});
     defer std.testing.allocator.free(ir);
+}
+
+fn testContext() !*mlir.Context {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    func.registerExtensions(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    ctx.loadAllAvailableDialects();
+    return ctx;
+}
+
+fn verifyMosaicSerde(ctx: *mlir.Context, module: *mlir.Module) !void {
+    mosaic_tpu.registerMosaicSerdePass();
+    // `mosaic-serde{serialize=true}` rewrites `tpu.*` ops into unregistered `stable_mosaic.*` ops.
+    ctx.setAllowUnregisteredDialects(true);
+    const pm = mlir.PassManager.init(ctx);
+    defer pm.deinit();
+    try pm.asOpPassManager().addPipeline("mosaic-serde{serialize=true}");
+    try pm.runOnOp(module.operation());
+}
+
+test "extended sub-byte and MX dtypes round-trip through MLIR" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    inline for (.{
+        .{ DType.i2, false, 2 },
+        .{ DType.i4, false, 4 },
+        .{ DType.f4e2m1, true, 4 },
+        .{ DType.f8e8m0, true, 8 },
+    }) |entry| {
+        const dt, const is_float, const bw = entry;
+        try std.testing.expectEqual(is_float, isFloatDtype(dt));
+        try std.testing.expectEqual(@as(usize, bw), dtypeBitwidth(dt));
+        try std.testing.expectEqual(dt, dtypes.mlirElemToDType(ctx, dt.toMlir(ctx)));
+    }
+    try std.testing.expectEqual(DType.i4, dtypes.signlessIntForBitwidth(4));
+    try std.testing.expectEqual(DType.i8, dtypes.signlessIntForBitwidth(8));
+    try std.testing.expectEqual(DType.i32, dtypes.signlessIntForBitwidth(32));
+
+    var b = try Builder.open(std.testing.allocator, ctx, "mx_dtypes");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .weights = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f4e2m1, .memory_space = .vmem } },
+        .scales = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f8e8m0, .memory_space = .vmem } },
+        .i4_buf = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i4, .memory_space = .vmem } },
+    });
+    _ = b.refLoad(args.weights);
+    _ = b.refLoad(args.scales);
+    _ = b.refLoad(args.i4_buf);
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "f4E2M1FN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "f8E8M0FNU") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "i4") != null);
+}
+
+test "explicit dual-MXU matmul push/acc/pop, FIFO, and region accumulator scoping" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "dual_mxu");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .lhs = .{ .ref = .{ .shape = &.{ 16, 256 }, .dtype = .bf16, .memory_space = .vmem } },
+        .rhs = .{ .ref = .{ .shape = &.{ 256, 256 }, .dtype = .bf16, .memory_space = .vmem } },
+        .out = .{ .ref = .{ .shape = &.{ 16, 256 }, .dtype = .f32, .memory_space = .vmem, .role = .output } },
+    });
+
+    const lhs = b.refLoad(args.lhs);
+    const rhs = b.refLoad(args.rhs);
+
+    // TPU7x defaults: mxu_column_size=256, num_lanes=128 => vregs_per_entry=2,
+    // 16 rows / 8 sublanes = 2 entries => 4 vregs per [16, 256] accumulator.
+    const acc0_a = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    const acc0_b = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    const acc1_a = b.allocAcc(.{ 16, 256 }, .f32, 1);
+    try std.testing.expectEqual(@as(i32, 0), acc0_a.base_address);
+    try std.testing.expectEqual(@as(i32, 4), acc0_b.base_address);
+    try std.testing.expectEqual(@as(i32, 0), acc1_a.base_address);
+
+    b.matmulPushRhs(rhs, 0, .{ .staging_register = 0, .transpose = true });
+    b.matmulPushRhs(rhs, 1, .{ .staging_register = 1, .transpose = false });
+    b.matmulAccLhs(acc0_a, lhs, .{ .load_staged_rhs = 0 });
+    b.matmulAccLhs(acc0_b, lhs, .{}); // reuse active RHS
+    b.matmulAccLhs(acc1_a, lhs, .{ .load_staged_rhs = 1 });
+    const res0 = b.matmulPop(acc0_a).add(b.matmulPop(acc0_b));
+    const res1 = b.matmulPop(acc1_a);
+
+    // Scoped region reclaims its accumulator allocations on closeRegion.
+    const region = b.openRegion();
+    const scoped_acc = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    try std.testing.expectEqual(@as(i32, 8), scoped_acc.base_address);
+    b.matmulAccLhs(scoped_acc, lhs, .{});
+    _ = b.matmulPop(scoped_acc);
+    b.closeRegion(region);
+
+    const after_region = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    try std.testing.expectEqual(@as(i32, 8), after_region.base_address);
+    b.matmulAccLhs(after_region, lhs, .{});
+    const res_after = b.matmulPop(after_region);
+
+    // FIFO path.
+    b.matmulLhsFifo(lhs, 0, .{ .load_staged_rhs = 0 });
+    const res_fifo = b.matmulPopFifo(.{ 16, 256 }, .f32, 0);
+
+    b.refStore(args.out, res0.add(res1).add(res_after).add(res_fifo));
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_push_rhs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_acc_lhs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_pop") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_lhs_fifo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_pop_fifo") != null);
+    try verifyMosaicSerde(ctx, b.module);
+}
+
+test "packElementwise and unpackElementwise round-trip and serialize" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "pack_unpack");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .a = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem } },
+        .b = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem } },
+        .lo = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i8, .memory_space = .vmem } },
+        .hi = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i8, .memory_space = .vmem } },
+        .out_f = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem, .role = .output } },
+        .out_i = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i8, .memory_space = .vmem, .role = .output } },
+    });
+
+    // f32 -> packed bf16 (i32) -> f32
+    const packed_bf16 = b.packElementwise(&.{ b.refLoad(args.a), b.refLoad(args.b) }, .bf16);
+    try std.testing.expectEqual(DType.i32, dtypes.mlirElemToDType(ctx, packed_bf16.elemType()));
+    const uf0 = b.unpackElementwise(packed_bf16, 0, .bf16, .f32);
+    const uf1 = b.unpackElementwise(packed_bf16, 1, .bf16, .f32);
+    b.refStore(args.out_f, uf0.add(uf1));
+
+    // i8 -> packed i4 (i8) -> i8
+    const packed_i4 = b.packElementwise(&.{ b.refLoad(args.lo), b.refLoad(args.hi) }, .i4);
+    try std.testing.expectEqual(DType.i8, dtypes.mlirElemToDType(ctx, packed_i4.elemType()));
+    const ui0 = b.unpackElementwise(packed_i4, 0, .i4, .i8);
+    const ui1 = b.unpackElementwise(packed_i4, 1, .i4, .i8);
+    b.refStore(args.out_i, ui0.add(ui1));
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.pack_elementwise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.unpack_elementwise") != null);
+    try verifyMosaicSerde(ctx, b.module);
+}
+
+test "enqueueIndirectDma and waitIndirectDma verify and serialize on SC vector subcore" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "sc_indirect_dma");
+    defer b.deinit();
+    const args = try b.declareArgsOpts(.{
+        .hbm_src = .{ .ref = .{ .shape = &.{ 64, 128 }, .dtype = .f32, .memory_space = .hbm } },
+        .hbm_dst = .{ .ref = .{ .shape = &.{ 64, 128 }, .dtype = .f32, .memory_space = .hbm, .role = .output } },
+        .offsets = .{ .ref = .{ .shape = &.{8}, .dtype = .i32, .memory_space = .vmem } },
+    }, &.{}, .{
+        .core_type = .sc_vector_subcore,
+    });
+
+    const vmem_buf = b.memRefAlloca(&.{ 8, 128 }, .f32, .vmem);
+    const dma_sem = b.semAlloc(.dma);
+
+    // Gather HBM -> VMEM with memref offsets.
+    b.enqueueIndirectDma(args.hbm_src, vmem_buf, args.offsets, dma_sem, .{});
+    b.waitIndirectDma(dma_sem, args.hbm_src, vmem_buf);
+
+    // Scatter VMEM -> HBM with vector offsets, offset_filter, and atomic add.
+    const offsets_vec = b.refLoad(args.offsets);
+    const filter = b.constant(.i32, -1);
+    b.enqueueIndirectDma(vmem_buf, args.hbm_dst, offsets_vec, dma_sem, .{
+        .offset_filter = filter,
+        .add = true,
+    });
+    b.waitIndirectDma(dma_sem, vmem_buf, args.hbm_dst);
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.enqueue_indirect_dma") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.wait_indirect_dma") != null);
+    try verifyMosaicSerde(ctx, b.module);
 }
