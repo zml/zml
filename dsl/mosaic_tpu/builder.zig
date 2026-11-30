@@ -468,6 +468,43 @@ pub const RotateOpts = struct {
     stride_dimension: ?i32 = null,
 };
 
+pub const DynamicRotateOpts = struct {
+    dimension: i32,
+    stride: ?i32 = null,
+    stride_dimension: ?i32 = null,
+};
+
+pub const LoadGatherOpts = struct {
+    mask: ?Value = null,
+};
+
+pub const StoreScatterOpts = struct {
+    mask: ?Value = null,
+    add: bool = false,
+};
+
+pub const CompressStoreOpts = struct {
+    /// Dimension along which enabled elements are stored consecutively.
+    /// Defaults to the innermost dimension (`rank - 1`), matching JAX's `plsc.store_compressed`.
+    compress_dim: ?i32 = null,
+    add: bool = false,
+};
+
+pub const ExpandLoadOpts = struct {
+    /// Dimension along which enabled elements are loaded consecutively.
+    /// Defaults to the innermost dimension (`rank - 1`), matching JAX's `plsc.load_expanded`.
+    expand_dim: ?i32 = null,
+};
+
+pub const AnnotateOpts = mosaic_tpu.AnnotateOpts;
+
+pub const ScanCountResult = struct {
+    /// Running duplicate occurrence counts (`i32` vector, matching `values` shape).
+    counts: Value,
+    /// Boolean mask indicating one unique occurrence per counted duplicate (`i1` vector).
+    mask: Value,
+};
+
 pub const CastOpts = struct {
     /// Forwarded to `tpu.fptosi` / `tpu.fptoui` / etc.
     rounding: ?RoundingMode = null,
@@ -562,8 +599,13 @@ pub const Builder = struct {
         /// `tpu.core_type` on the `func.func`. `null` skips the attr.
         core_type: ?CoreType = .tc,
         /// One entry per grid dim. Empty list emits an empty array attr
-        /// (matching Pallas's `dimension_semantics = []`).
+        /// (matching Pallas's `dimension_semantics = []`) when
+        /// `emit_dimension_semantics_attr` is true.
         dimension_semantics: []const DimensionSemantics = &.{},
+        /// Emit `dimension_semantics = [...]`. Set to `false` for SparseCore
+        /// kernels calling `coreId()` / `subcoreId()`, whose MLIR verifiers
+        /// forbid a `dimension_semantics` attribute on the enclosing function.
+        emit_dimension_semantics_attr: bool = true,
         /// Number of leading scalar-prefetch operands.
         scalar_prefetch: i64 = 0,
         /// Number of trailing scratch refs (memrefs holding kernel-local
@@ -773,9 +815,11 @@ pub const Builder = struct {
 
         // Kernel-level func.func attributes. MLIR sorts attrs alphabetically on print.
         var extra_attrs: stdx.BoundedArray(mlir.NamedAttribute, 12) = .empty;
-        const dim_sem_buf = try scratch.alloc(*const mlir.Attribute, opts.dimension_semantics.len);
-        for (opts.dimension_semantics, 0..) |s, i| dim_sem_buf[i] = s.attribute(ctx);
-        extra_attrs.appendAssumeCapacity(.named(ctx, "dimension_semantics", .array(ctx, dim_sem_buf)));
+        if (opts.emit_dimension_semantics_attr) {
+            const dim_sem_buf = try scratch.alloc(*const mlir.Attribute, opts.dimension_semantics.len);
+            for (opts.dimension_semantics, 0..) |s, i| dim_sem_buf[i] = s.attribute(ctx);
+            extra_attrs.appendAssumeCapacity(.named(ctx, "dimension_semantics", .array(ctx, dim_sem_buf)));
+        }
         if (opts.iteration_bounds) |bounds| {
             extra_attrs.appendAssumeCapacity(.named(ctx, "iteration_bounds", .denseArray(ctx, .i64, bounds)));
         }
@@ -1621,6 +1665,110 @@ pub const Builder = struct {
         _ = mosaic_tpu.strided_store(self.ctx, value.inner, ref.inner, self.innerSlice(indices), strides, self.loc()).appendTo(self.currentBlock());
     }
 
+    /// `tpu.vector_load_idx` — SparseCore indirect gather from a VMEM memref
+    /// (`plsc.load_gather` in JAX). Pass one `i32` index vector per dimension of `ref`.
+    pub fn loadGather(self: *Builder, ref: Value, indices: []const Value, opts: LoadGatherOpts) Value {
+        const mr = ref.type_().isA(mlir.MemRefType) orelse @panic("Builder.loadGather: not a memref");
+        std.debug.assert(indices.len == mr.rank() and indices.len > 0);
+        const first_idx = indices[0];
+        std.debug.assert(first_idx.isVector());
+        for (indices[1..]) |idx| std.debug.assert(idx.type_().eql(first_idx.type_()));
+        const result_ty = mlir.Type.vector(first_idx.shape().constSlice(), mr.elementType());
+        const mask_inner: ?*const mlir.Value = if (opts.mask) |m| m.inner else null;
+        return self.emit(mosaic_tpu.vector_load_idx(
+            self.ctx,
+            ref.inner,
+            self.innerSlice(indices),
+            result_ty,
+            .{ .mask = mask_inner },
+            self.loc(),
+        ));
+    }
+
+    /// `tpu.vector_store_idx` — SparseCore indirect scatter to a VMEM memref
+    /// (`plsc.store_scatter` / `plsc.addupdate_scatter` in JAX).
+    pub fn storeScatter(self: *Builder, ref: Value, indices: []const Value, value: Value, opts: StoreScatterOpts) void {
+        const mr = ref.type_().isA(mlir.MemRefType) orelse @panic("Builder.storeScatter: not a memref");
+        std.debug.assert(indices.len == mr.rank() and indices.len > 0);
+        const mask_inner: ?*const mlir.Value = if (opts.mask) |m| m.inner else null;
+        _ = mosaic_tpu.vector_store_idx(
+            self.ctx,
+            value.inner,
+            ref.inner,
+            self.innerSlice(indices),
+            .{ .mask = mask_inner, .add = opts.add },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.vector_store_idx` with `add = true` — mirrors JAX's `plsc.addupdate_scatter`.
+    pub fn addUpdateScatter(self: *Builder, ref: Value, indices: []const Value, value: Value, mask: ?Value) void {
+        self.storeScatter(ref, indices, value, .{ .mask = mask, .add = true });
+    }
+
+    /// `tpu.vector_compress_store` — SparseCore masked compressed store
+    /// (`plsc.store_compressed` in JAX). Pass `&.{}` for `indices` to start at zero.
+    pub fn storeCompressed(
+        self: *Builder,
+        ref: Value,
+        value: Value,
+        indices: []const Value,
+        mask: Value,
+        opts: CompressStoreOpts,
+    ) void {
+        std.debug.assert(ref.isMemRef() and value.isVector() and mask.isVector());
+        const idx_inner = self.indicesOrZero(ref, indices);
+        const compress_dim: i32 = opts.compress_dim orelse @as(i32, @intCast(value.rank())) - 1;
+        _ = mosaic_tpu.vector_compress_store(
+            self.ctx,
+            value.inner,
+            ref.inner,
+            idx_inner,
+            mask.inner,
+            .{ .compress_dim = compress_dim, .add = opts.add },
+            self.loc(),
+        ).appendTo(self.currentBlock());
+    }
+
+    /// `tpu.vector_compress_store` with `add = true` — mirrors JAX's `plsc.addupdate_compressed`.
+    pub fn addUpdateCompressed(
+        self: *Builder,
+        ref: Value,
+        value: Value,
+        indices: []const Value,
+        mask: Value,
+        opts: CompressStoreOpts,
+    ) void {
+        var o = opts;
+        o.add = true;
+        self.storeCompressed(ref, value, indices, mask, o);
+    }
+
+    /// `tpu.vector_expand_load` — SparseCore masked expanded load
+    /// (`plsc.load_expanded` in JAX). Pass `&.{}` for `indices` to start at zero.
+    pub fn loadExpanded(
+        self: *Builder,
+        ref: Value,
+        indices: []const Value,
+        mask: Value,
+        opts: ExpandLoadOpts,
+    ) Value {
+        const mr = ref.type_().isA(mlir.MemRefType) orelse @panic("Builder.loadExpanded: not a memref");
+        std.debug.assert(mask.isVector());
+        const idx_inner = self.indicesOrZero(ref, indices);
+        const expand_dim: i32 = opts.expand_dim orelse @as(i32, @intCast(mask.rank())) - 1;
+        const result_ty = mlir.Type.vector(mask.shape().constSlice(), mr.elementType());
+        return self.emit(mosaic_tpu.vector_expand_load(
+            self.ctx,
+            ref.inner,
+            idx_inner,
+            mask.inner,
+            expand_dim,
+            result_ty,
+            self.loc(),
+        ));
+    }
+
     // ==================== TPU compute: matmul / iota / reciprocal ====================
 
     /// `tpu.matmul(lhs, rhs, acc)`. Result type is taken from `acc`. Use
@@ -1977,6 +2125,25 @@ pub const Builder = struct {
         }, self.loc()));
     }
 
+    /// `tpu.dynamic_rotate` with a runtime (or static) `i32` shift amount
+    /// (mirrors dynamic `pltpu.roll`).
+    pub fn dynamicRotate(self: *Builder, value: Value, amount: anytype, opts: DynamicRotateOpts) Value {
+        const amt = if (@TypeOf(amount) == Value) amount else self.constant(.i32, amount);
+        return self.emit(mosaic_tpu.dynamic_rotate(self.ctx, value.inner, amt.inner, .{
+            .dimension = opts.dimension,
+            .stride = opts.stride,
+            .stride_dimension = opts.stride_dimension,
+        }, self.loc()));
+    }
+
+    /// `tpu.dynamic_gather` — gather elements from `source` along `dimensions`
+    /// indexed by `indices` (for a single dimension, equivalent to `jnp.take_along_axis`).
+    pub fn dynamicGather(self: *Builder, source: Value, indices: Value, dimensions: []const i32) Value {
+        std.debug.assert(source.isVector() and indices.isVector());
+        const result_ty = mlir.Type.vector(indices.shape().constSlice(), source.elemType());
+        return self.emit(mosaic_tpu.dynamic_gather(self.ctx, source.inner, indices.inner, dimensions, result_ty, self.loc()));
+    }
+
     // ==================== TPU reductions / scan / sort ====================
 
     /// `tpu.all_reduce(input, dim, kind)` over a single dim.
@@ -1986,6 +2153,26 @@ pub const Builder = struct {
         for (0..in_shape.len) |i| out.appendAssumeCapacity(if (i == @as(usize, @intCast(dim))) 1 else in_shape.get(i));
         const ty = mlir.Type.vector(out.constSlice(), input.elemType());
         return self.emit(mosaic_tpu.all_reduce(self.ctx, input.inner, dim, kind, ty, self.loc()));
+    }
+
+    /// SparseCore mask population count (`plsc.all_reduce_population_count` in JAX):
+    /// reduces a 1D `i1` mask vector to `vector<(N / reduce_factor) x i32>` with `kind = .sum`.
+    pub fn allReducePopCount(self: *Builder, mask: Value, reduce_factor: i64) Value {
+        return self.maskAllReduce(mask, reduce_factor, .sum);
+    }
+
+    /// SparseCore mask find-first-set (`plsc.all_reduce_ffs` in JAX):
+    /// reduces a 1D `i1` mask vector to `vector<(N / reduce_factor) x i32>` with `kind = .find_first_set`.
+    pub fn allReduceFfs(self: *Builder, mask: Value, reduce_factor: i64) Value {
+        return self.maskAllReduce(mask, reduce_factor, .find_first_set);
+    }
+
+    fn maskAllReduce(self: *Builder, mask: Value, reduce_factor: i64, kind: ReductionKind) Value {
+        std.debug.assert(mask.isVector() and mask.rank() == 1);
+        std.debug.assert(self.mlirElemToDType(mask.elemType()) == .i1);
+        std.debug.assert(reduce_factor >= 1 and @rem(mask.dim(0), reduce_factor) == 0);
+        const out_ty = self.vectorTy(&.{@divExact(mask.dim(0), reduce_factor)}, .i32);
+        return self.emit(mosaic_tpu.all_reduce(self.ctx, mask.inner, 0, kind, out_ty, self.loc()));
     }
 
     /// `tpu.reduce_index(input, kind, axis)` — drop axis, replace with
@@ -2005,6 +2192,22 @@ pub const Builder = struct {
     pub fn scan(self: *Builder, input: Value, kind: ReductionKind, mask: ?Value) Value {
         const m_inner: ?*const mlir.Value = if (mask) |m| m.inner else null;
         return self.emit(mosaic_tpu.scan(self.ctx, input.inner, kind, input.type_(), .{ .mask = m_inner }, self.loc()));
+    }
+
+    /// `tpu.scan_count` — SparseCore running duplicate occurrence count
+    /// (`plsc.scan_count` in JAX). If `mask` is `null`, all elements are counted.
+    /// Returns `.{ .counts, .mask }` (matching JAX's `(counts, mask)` order).
+    pub fn scanCount(self: *Builder, values: Value, mask: ?Value) ScanCountResult {
+        std.debug.assert(values.isVector() and values.rank() >= 1);
+        const shape = values.shape();
+        const in_mask = mask orelse self.splat(@as(i64, 1), shape.constSlice(), .i1);
+        const mask_ty = self.vectorTy(shape.constSlice(), .i1);
+        const counts_ty = self.vectorTy(shape.constSlice(), .i32);
+        const res = self.emitMulti(
+            mosaic_tpu.scan_count(self.ctx, in_mask.inner, values.inner, mask_ty, counts_ty, self.loc()),
+            2,
+        );
+        return .{ .counts = res[1], .mask = res[0] };
     }
 
     /// `tpu.sort(keys, values, mask?)` — returns (output_mask, sorted_keys, sorted_values).
@@ -2099,6 +2302,12 @@ pub const Builder = struct {
         // Result drops the layout but keeps shape, element type, memory space.
         const result_ty = .memRef(mr.elementType(), s.constSlice(), null, mr.memorySpace());
         return self.emit(mosaic_tpu.erase_memref_layout(self.ctx, mem_ref.inner, result_ty, self.loc()));
+    }
+
+    /// `tpu.annotate` — attach access/hazard assumptions to a memref (mirrors `pltpu.annotate`).
+    pub fn annotate(self: *Builder, mem_ref: Value, opts: AnnotateOpts) Value {
+        std.debug.assert(mem_ref.isMemRef());
+        return self.emit(mosaic_tpu.annotate(self.ctx, mem_ref.inner, opts, self.loc()));
     }
 
     // ==================== Mask building ====================
@@ -2226,6 +2435,18 @@ pub const Builder = struct {
 
     pub fn deviceId(self: *Builder) Value {
         return self.emit(mosaic_tpu.device_id(self.ctx, self.loc()));
+    }
+
+    /// `tpu.core_id` — logical SparseCore core ID. Requires a SparseCore
+    /// `core_type` and `.emit_dimension_semantics_attr = false`.
+    pub fn coreId(self: *Builder) Value {
+        return self.emit(mosaic_tpu.core_id(self.ctx, self.loc()));
+    }
+
+    /// `tpu.subcore_id` — logical SparseCore subcore ID. Requires a SparseCore
+    /// `core_type` and `.emit_dimension_semantics_attr = false`.
+    pub fn subcoreId(self: *Builder) Value {
+        return self.emit(mosaic_tpu.subcore_id(self.ctx, self.loc()));
     }
 
     /// `tpu.trace_start` — pair with `traceStop`. Used by Pallas to mark
@@ -2683,5 +2904,92 @@ test "enqueueIndirectDma and waitIndirectDma verify and serialize on SC vector s
     defer std.testing.allocator.free(ir);
     try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.enqueue_indirect_dma") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.wait_indirect_dma") != null);
+    try verifyMosaicSerde(ctx, b.module);
+}
+
+test "dynamicGather, dynamicRotate, and annotate verify and serialize" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "indexer_tc_helpers");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .scores = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem } },
+        .idx = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i32, .memory_space = .vmem } },
+        .shift = .{ .scalar = .i32 },
+        .out = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem, .role = .output } },
+    });
+
+    const ro_scores = b.annotate(args.scores, .{ .no_store = true });
+    const gathered = b.dynamicGather(b.refLoad(ro_scores), b.refLoad(args.idx), &.{1});
+    const rotated = b.dynamicRotate(gathered, args.shift, .{ .dimension = 1 });
+    b.refStore(args.out, rotated);
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.annotate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.dynamic_gather") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.dynamic_rotate") != null);
+    try verifyMosaicSerde(ctx, b.module);
+}
+
+test "SparseCore vector gather/scatter, compress/expand, scanCount, mask reductions, core/subcore IDs, and parallel loop verify and serialize" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "sc_radix_topk_ops");
+    defer b.deinit();
+    const args = try b.declareArgsOpts(.{
+        .hist = .{ .ref = .{ .shape = &.{256}, .dtype = .i32, .memory_space = .vmem } },
+        .vals = .{ .ref = .{ .shape = &.{16}, .dtype = .i32, .memory_space = .vmem } },
+        .out = .{ .ref = .{ .shape = &.{16}, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+    }, &.{}, .{
+        .core_type = .sc_vector_subcore,
+        .emit_dimension_semantics_attr = false,
+        .emit_scalar_prefetch_attr = false,
+    });
+
+    const core = b.coreId();
+    const subcore = b.subcoreId();
+    const lane_base = core.mul(16).add(subcore);
+
+    var loop = b.openForOpts(0, 32, 16, .{}, .{
+        .sc_parallel_access = true,
+        .sc_loop_unroll_factor = 2,
+    });
+    {
+        const vals = b.refLoad(args.vals);
+        const mask = vals.ge(0);
+        const sc_res = b.scanCount(vals, mask);
+        const popcnt = b.allReducePopCount(sc_res.mask, 1);
+        const ffs = b.allReduceFfs(sc_res.mask, 1);
+
+        // Indirect VMEM gather + atomic scatter add (histogram update).
+        const idx = vals.bitAnd(255);
+        const prev = b.loadGather(args.hist, &.{idx}, .{ .mask = sc_res.mask });
+        b.addUpdateScatter(args.hist, &.{idx}, sc_res.counts, sc_res.mask);
+        b.storeScatter(args.hist, &.{idx}, prev.add(popcnt).add(ffs), .{ .mask = mask });
+
+        // Compressed store + expanded load.
+        b.storeCompressed(args.out, vals, &.{}, sc_res.mask, .{});
+        b.addUpdateCompressed(args.out, sc_res.counts, &.{}, sc_res.mask, .{});
+        const expanded = b.loadExpanded(args.out, &.{}, mask, .{});
+        const lane_vec = b.splat(lane_base, &.{16}, .i32);
+        b.refStore(args.out, expanded.add(lane_vec));
+        loop.close();
+    }
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.core_id") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.subcore_id") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "sc.parallel_access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "sc.loop_unroll_factor = 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.scan_count") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_load_idx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_store_idx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_compress_store") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_expand_load") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "find_first_set") != null);
     try verifyMosaicSerde(ctx, b.module);
 }

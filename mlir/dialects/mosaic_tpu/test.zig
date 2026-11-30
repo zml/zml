@@ -5,6 +5,7 @@ const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
 
 const operation_names: []const []const u8 = &.{
     "tpu.all_reduce",
+    "tpu.annotate",
     "tpu.assume_layout",
     "tpu.assume_multiple",
     "tpu.barrier",
@@ -12,9 +13,11 @@ const operation_names: []const []const u8 = &.{
     "tpu.bitcast_vreg",
     "tpu.broadcast_in_sublanes",
     "tpu.concatenate",
+    "tpu.core_id",
     "tpu.create_mask",
     "tpu.delay",
     "tpu.device_id",
+    "tpu.dynamic_gather",
     "tpu.dynamic_rotate",
     "tpu.enqueue_dma",
     "tpu.enqueue_indirect_dma",
@@ -42,6 +45,7 @@ const operation_names: []const []const u8 = &.{
     "tpu.reinterpret_cast",
     "tpu.reshape",
     "tpu.scan",
+    "tpu.scan_count",
     "tpu.sem_alloc",
     "tpu.sem_barrier",
     "tpu.sem_read",
@@ -52,6 +56,7 @@ const operation_names: []const []const u8 = &.{
     "tpu.store",
     "tpu.strided_load",
     "tpu.strided_store",
+    "tpu.subcore_id",
     "tpu.trace",
     "tpu.trace_start",
     "tpu.trace_stop",
@@ -59,8 +64,12 @@ const operation_names: []const []const u8 = &.{
     "tpu.truncf",
     "tpu.uitofp",
     "tpu.unpack_elementwise",
+    "tpu.vector_compress_store",
+    "tpu.vector_expand_load",
     "tpu.vector_load",
+    "tpu.vector_load_idx",
     "tpu.vector_store",
+    "tpu.vector_store_idx",
     "tpu.wait_dma2",
     "tpu.wait_indirect_dma",
     "tpu.yield",
@@ -275,6 +284,70 @@ test "indirect DMA wrappers build expected operands and attributes" {
     const wait = mosaic_tpu.wait_indirect_dma(ctx, dma_sem, hbm, vmem, loc);
     defer wait.deinit();
     try std.testing.expectEqual(@as(usize, 3), wait.numOperands());
+}
+
+test "SparseCore gather/scatter, compress/expand, scan_count, dynamic_gather, and annotate verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc = mlir.Location.unknown(ctx);
+    const args = mlir.Block.init(&.{}, &.{});
+    defer args.deinit();
+
+    const vmem = args.addArgument(try mlir.Type.parse(ctx, "memref<256xi32, #tpu.memory_space<vmem>>"), loc);
+    const idx_vec = args.addArgument(mlir.Type.vector(&.{16}, .int(ctx, .i32)), loc);
+    const val_vec = args.addArgument(mlir.Type.vector(&.{16}, .int(ctx, .i32)), loc);
+    const mask_vec = args.addArgument(mlir.Type.vector(&.{16}, .int(ctx, .i1)), loc);
+    const scalar_idx = args.addArgument(.index(ctx), loc);
+
+    // vector_load_idx / vector_store_idx
+    const load_idx = mosaic_tpu.vector_load_idx(ctx, vmem, &.{idx_vec}, val_vec.type_(), .{ .mask = mask_vec }, loc);
+    defer load_idx.deinit();
+    try expectSegments(load_idx, &.{ 1, 1, 1 });
+    try std.testing.expect(load_idx.verify());
+
+    const store_idx = mosaic_tpu.vector_store_idx(ctx, val_vec, vmem, &.{idx_vec}, .{ .mask = mask_vec, .add = true }, loc);
+    defer store_idx.deinit();
+    try expectSegments(store_idx, &.{ 1, 1, 1, 1 });
+    try std.testing.expect(store_idx.attributeByName("add").?.isA(mlir.BoolAttribute).?.value());
+    try std.testing.expect(store_idx.verify());
+
+    // vector_compress_store / vector_expand_load
+    const compress = mosaic_tpu.vector_compress_store(ctx, val_vec, vmem, &.{scalar_idx}, mask_vec, .{ .compress_dim = 0, .add = false }, loc);
+    defer compress.deinit();
+    try std.testing.expect(compress.verify());
+
+    const expand = mosaic_tpu.vector_expand_load(ctx, vmem, &.{scalar_idx}, mask_vec, 0, val_vec.type_(), loc);
+    defer expand.deinit();
+    try std.testing.expect(expand.verify());
+
+    // scan_count
+    const sc = mosaic_tpu.scan_count(ctx, mask_vec, val_vec, mask_vec.type_(), val_vec.type_(), loc);
+    defer sc.deinit();
+    try std.testing.expectEqual(@as(usize, 2), sc.numResults());
+    try std.testing.expect(sc.verify());
+
+    // dynamic_gather (e.g. take_along_axis along dim 1)
+    const src_2d = args.addArgument(mlir.Type.vector(&.{ 8, 128 }, .float(ctx, .f32)), loc);
+    const idx_2d = args.addArgument(mlir.Type.vector(&.{ 8, 128 }, .int(ctx, .i32)), loc);
+    const dg = mosaic_tpu.dynamic_gather(ctx, src_2d, idx_2d, &.{1}, src_2d.type_(), loc);
+    defer dg.deinit();
+    try std.testing.expect(dg.verify());
+
+    // annotate
+    const ann = mosaic_tpu.annotate(ctx, vmem, .{ .no_store = true, .no_bank_conflict = true }, loc);
+    defer ann.deinit();
+    try std.testing.expect(ann.verify());
+    try std.testing.expect(ann.attributeByName("no_store").?.isA(mlir.BoolAttribute).?.value());
+    try std.testing.expect(ann.attributeByName("no_bank_conflict").?.isA(mlir.BoolAttribute).?.value());
+
+    // core_id / subcore_id (built detached, verified in context in dsl/mosaic_tpu/builder.zig)
+    const cid = mosaic_tpu.core_id(ctx, loc);
+    defer cid.deinit();
+    try std.testing.expect(cid.result(0).type_().eql(.int(ctx, .i32)));
+
+    const scid = mosaic_tpu.subcore_id(ctx, loc);
+    defer scid.deinit();
+    try std.testing.expect(scid.result(0).type_().eql(.int(ctx, .i32)));
 }
 
 test "legacy reduction extrema and scan axis preserve their semantics" {
