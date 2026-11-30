@@ -118,6 +118,7 @@ common:zig_direct --define=zig_elf2_compat=true
 common:zig_direct --//bazel:zig_direct=true
 build:zig_direct --strategy=ZigIncrementalCompile=worker
 build:zig_direct --worker_max_instances=ZigIncrementalCompile=1
+build:zig_direct --experimental_fsvc_threads=8
 
 common:release  --compilation_mode=opt
 common:release  --copt=-Ofast
