@@ -19,6 +19,7 @@ patchelf(
 zig_binary(
     name = "merge_amdgpu_ids",
     main = "@zml//platforms/rocm:merge_amdgpu_ids.zig",
+    deps = ["@rules_zig//zig/lib:libc"],
 )
 
 run_binary(
