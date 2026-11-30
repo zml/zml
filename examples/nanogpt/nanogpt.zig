@@ -9,16 +9,16 @@ const Mlp = struct {
     c_fc: zml.nn.Linear,
     c_proj: zml.nn.Linear,
 
-    pub fn init(view: zml.io.TensorStore.View) Mlp {
+    pub fn init(view: zml.io.TensorStore.View, config: Config) Mlp {
         return .{
             .c_fc = .init(
                 view.createReplicatedTensor("c_fc.weight", .{ .dout, .d }),
-                view.maybeCreateTensor("c_fc.bias", .{.dout}, .replicated, .{}),
+                if (config.bias) view.createReplicatedTensor("c_fc.bias", .{.dout}) else null,
                 .d,
             ),
             .c_proj = .init(
                 view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
-                view.maybeCreateTensor("c_proj.bias", .{.d}, .replicated, .{}),
+                if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
                 .dout,
             ),
         };
@@ -27,7 +27,8 @@ const Mlp = struct {
     pub fn forward(self: Mlp, input: zml.Tensor) zml.Tensor {
         const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
         const fc = self.c_fc.forward(x, x.dtype());
-        var output = fc.gelu();
+        const output = geluExact(fc);
+        //const output = fc.gelu();
         // Omit dropout as it doesn't exist in ZML
         return self.c_proj.forward(output, output.dtype());
     }
@@ -41,8 +42,16 @@ const Attn = struct {
 
     pub fn init(view: zml.io.TensorStore.View, config: Config) Attn {
         return .{
-            .c_attn = .init(view.createReplicatedTensor("c_attn.weight", .{ .dout, .d }), null, .d),
-            .c_proj = .init(view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }), null, .dout),
+            .c_attn = .init(
+                view.createReplicatedTensor("c_attn.weight", .{ .dout, .d }),
+                if (config.bias) view.createReplicatedTensor("c_attn.bias", .{.dout}) else null,
+                .d,
+            ),
+            .c_proj = .init(
+                view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
+                if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
+                .dout,
+            ),
             .n_head = config.n_head,
             .n_embd = config.n_embd,
         };
@@ -82,10 +91,16 @@ const Block = struct {
 
     pub fn init(view: zml.io.TensorStore.View, config: Config) Block {
         return .{
-            .ln_1 = .{ .weight = view.withPrefix("ln_1").createReplicatedTensor("weight", .{.d}) },
+            .ln_1 = .{
+                .weight = view.withPrefix("ln_1").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_1").createReplicatedTensor("bias", .{.d}) else null,
+            },
             .attn = Attn.init(view.withPrefix("attn"), config),
-            .ln_2 = .{ .weight = view.withPrefix("ln_2").createReplicatedTensor("weight", .{.d}) },
-            .mlp = Mlp.init(view.withPrefix("mlp")),
+            .ln_2 = .{
+                .weight = view.withPrefix("ln_2").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_2").createReplicatedTensor("bias", .{.d}) else null,
+            },
+            .mlp = Mlp.init(view.withPrefix("mlp"), config),
         };
     }
 
@@ -112,7 +127,10 @@ const Transformer = struct {
             .wte = .{ .weight = view.withPrefix("wte").createReplicatedTensor("weight", .{ .voc, .d }) },
             .wpe = .{ .weight = view.withPrefix("wpe").createReplicatedTensor("weight", .{ .voc, .d }) },
             .h = h,
-            .ln_f = .{ .weight = view.withPrefix("ln_f").createReplicatedTensor("weight", .{.d}) },
+            .ln_f = .{
+                .weight = view.withPrefix("ln_f").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_f").createReplicatedTensor("bias", .{.d}) else null,
+            },
         };
     }
 };
@@ -260,6 +278,10 @@ const Config = struct {
     bias: bool,
 };
 
+fn Backward(comptime Layer: type) type {
+    return struct { dx: zml.Tensor, grad: Layer };
+}
+
 pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
     const file = try dir.openFile(io, "config.json", .{});
     defer file.close(io);
@@ -270,6 +292,28 @@ pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, d
     defer reader.deinit();
 
     return try std.json.parseFromTokenSource(T, allocator, &reader, .{ .ignore_unknown_fields = true });
+}
+
+/// Exact GELU function
+/// 0.5 · x · (1 + erf(x / √2))
+pub fn geluExact(x: zml.Tensor) zml.Tensor {
+    return x.scale(1.0 / std.math.sqrt2).erf().addConstant(1).mul(x).scale(0.5);
+}
+
+pub fn geluDerivative(x: zml.Tensor) zml.Tensor {
+    const sqrt_2_pi: f64 = @sqrt(2.0 * std.math.pi);
+
+    // Phi(x) = 0.5 * (1 + erf(x / sqrt(2)))  cumulative distribution fn
+    const cdf = x.scale(1.0 / std.math.sqrt2).erf().addConstant(1).scale(0.5);
+    // phi(x) = exp(-x^2 / 2) / sqrt(2*pi)  probability density fn
+    const pdf = x.mul(x).scale(-0.5).exp().scale(1.0 / sqrt_2_pi);
+
+    // GELU'(x) = Phi(x) + x * phi(x)
+    return cdf.add(x.mul(pdf));
+}
+
+pub fn geluBackward(x: zml.Tensor, dy: zml.Tensor) zml.Tensor {
+    return dy.mul(geluDerivative(x));
 }
 
 pub fn loadWeights(
@@ -293,7 +337,8 @@ pub fn loadWeights(
     return buffers;
 }
 
-/// Cross-entropy loss = (softmax(logits) - onehot(targets)) / N.
+/// Gradient of the mean cross-entropy loss with respect to the logits.
+/// Differentiation formula: dL/dlogits = (softmax(logits) - onehot(targets)) / N,  N = B * T
 pub fn crossEntropyBackward(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor {
     const l = logits.withTags(.{ .b, .t, .voc });
     const y = targets.withTags(.{ .b, .t }).convert(.i32);
@@ -307,33 +352,159 @@ pub fn crossEntropyBackward(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor 
     return l.softmax(.voc).sub(onehot).scale(1.0 / n);
 }
 
+/// Manual differentiation for linear backward:
+/// y = x · Wᵀ + b.   {b, t, dout}
+/// dx = dy · W.      {b, t, d}
+/// dW = dyᵀ· x.      {dout, d}
+/// dB = ∑dy.         {dout}
+pub fn linearBackward(linear: zml.nn.Linear, x: zml.Tensor, dy: zml.Tensor) Backward(zml.nn.Linear) {
+    const in_ax = linear.weight.axis(linear.tag); // 0 or 1
+    const out_tag = linear.weight.shape().tag(1 - in_ax);
+    const b = zml.Shape.toTag(.b);
+    const t = zml.Shape.toTag(.t);
+    const x_ = x.withTags(.{ b, t, linear.tag });
+    const dy_ = dy.withTags(.{ b, t, out_tag });
+
+    const dx = dy_.dot(linear.weight, out_tag); // {b, t, d}
+    const dw = dy_.dot(x_, .{ .b, .t }); // {dout, d}
+    const db: ?zml.Tensor = if (linear.bias != null) dy_.sum(.b).sum(.t).squeeze(.b).squeeze(.t) else null;
+
+    return .{
+        .dx = dx,
+        .grad = .{ .weight = dw, .bias = db, .tag = linear.tag },
+    };
+}
+
+// Not yet generic
+fn testBackward(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    layer: zml.nn.Linear,
+    layer_weights: zml.Bufferized(zml.nn.Linear),
+    opts: zml.testing.CompareOpts,
+) !void {
+    const prefix = "transformer.h.5.mlp.c_proj";
+
+    // X
+    const x_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".in.0").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".in.0");
+    defer x_buffer.deinit();
+
+    // dY
+    const dy_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".grad_out.0").?);
+    var dy_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_out.0");
+    defer dy_buffer.deinit();
+
+    // PyTorch results
+    var expected_dx = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_in.0");
+    defer expected_dx.deinit();
+    var expected_dw = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".weight.grad");
+    defer expected_dw.deinit();
+
+    const exe = try platform.compileFn(
+        allocator,
+        io,
+        linearBackward,
+        .{ layer, x_tensor, dy_tensor },
+        .{ .meshes = &.{} },
+    );
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ layer_weights, x_buffer, dy_buffer });
+
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+    var out = res.get(zml.Bufferized(Backward(zml.nn.Linear))); // { .dx, .grad = { .weight, ... } }
+    defer out.dx.deinit();
+    defer out.grad.weight.deinit();
+
+    try zml.testing.expectClose(io, out.dx, expected_dx, opts);
+    try zml.testing.expectClose(io, out.grad.weight, expected_dw, opts);
+}
+
+// Make sure a ZML function yields the same result as PyTorch
+// Loads tensor + buffer from the PyTorch capture
+// Loads the expected answer
+// Compiles the ZML function for the device
+// Runs it on the buffers
+// Compares the result and report the difference / error
 fn testLoss(
-    // logits <- lm_head.out.0
-    // compilefn crossEntropyBackward(logits, targets)
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *const zml.Platform,
     activation_store: zml.io.TensorStore.View,
     opts: zml.testing.CompareOpts,
 ) !void {
-    var logits = try loadBufferFromStore(allocator, io, platform, activation_store, "lm_head.out.0");
-    defer logits.deinit();
-    const logits_shape = activation_store.getShape("lm_head.out.0") orelse return;
+    const logits_shape = activation_store.getShape("lm_head.out.0").?;
     const logits_tensor = zml.Tensor.fromShape(logits_shape);
-    const logits_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, "lm_head.out.0");
+    var logits_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, "lm_head.out.0");
+    defer logits_buffer.deinit();
 
-    var targets = try loadBufferFromStore(allocator, io, platform, activation_store, "y");
-    defer targets.deinit();
-    const targets_shape = activation_store.getShape("y") orelse return;
+    const targets_shape = activation_store.getShape("y").?;
     const targets_tensor = zml.Tensor.fromShape(targets_shape);
-    const targets_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, "y");
+    var targets_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, "y");
+    defer targets_buffer.deinit();
 
-    const expected = try loadBufferFromStore(allocator, io, platform, activation_store, "lm_head.grad_out.0");
+    var expected = try loadBufferFromStore(allocator, io, platform, activation_store, "lm_head.grad_out.0");
+    defer expected.deinit();
 
     const exe = try platform.compileFn(
         allocator,
         io,
-        crossEntropyBackward(logits, targets),
+        crossEntropyBackward,
+        .{ logits_tensor, targets_tensor },
+        .{ .meshes = &.{} },
+    );
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ logits_buffer, targets_buffer });
+
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+    var out_result = res.get(zml.Buffer);
+
+    defer out_result.deinit();
+    try zml.testing.expectClose(io, out_result, expected, opts);
+}
+
+fn testFn(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    activation_store: zml.io.TensorStore.View,
+    comptime func: anytype,
+    in0_key: []const u8,
+    in1_key: []const u8,
+    expected_key: []const u8,
+    opts: zml.testing.CompareOpts,
+) !void {
+    const logits_shape = activation_store.getShape(in0_key).?;
+    const logits_tensor = zml.Tensor.fromShape(logits_shape);
+    var logits_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, in0_key);
+    defer logits_buffer.deinit();
+
+    const targets_shape = activation_store.getShape(in1_key).?;
+    const targets_tensor = zml.Tensor.fromShape(targets_shape);
+    var targets_buffer = try loadBufferFromStore(allocator, io, platform, activation_store, in1_key);
+    defer targets_buffer.deinit();
+
+    var expected = try loadBufferFromStore(allocator, io, platform, activation_store, expected_key);
+    defer expected.deinit();
+
+    const exe = try platform.compileFn(
+        allocator,
+        io,
+        func,
         .{ logits_tensor, targets_tensor },
         .{ .meshes = &.{} },
     );
@@ -406,7 +577,10 @@ fn testLayer(
 }
 
 fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, store: zml.io.TensorStore.View, key: []const u8) !zml.Buffer {
-    const shape = store.getShape(key) orelse return error.NotFound;
+    const shape = store.getShape(key) orelse {
+        log.err("key not found: {s}", .{key});
+        return error.NotFound;
+    };
 
     const host_bytes = try allocator.alloc(u8, shape.byteSize());
     defer allocator.free(host_bytes);
@@ -486,14 +660,24 @@ pub fn main(init: std.process.Init) !void {
     );
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(Gpt, &gpt_weights); // MUST DIE
 
-    // try testLoss(init.arena.allocator(), io, platform, activations_store.view(), .{ .absolute_tolerance = 1e-2 });
-    try Gpt.generate(
-        arena,
-        io,
-        gpt,
-        platform,
-        "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n",
-        gpt_weights,
-        config,
-    );
+    // try Gpt.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
+
+    //try testLoss(init.arena.allocator(), io, platform, activations_store.view(), .{ .absolute_tolerance = 1e-6 });
+    //std.log.info("———— linear backward ————", .{});
+    //try testBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-6 });
+
+    // deux entrées (...mlp.gelu.in.0 et ...mlp.gelu.grad_out.0), une sortie (...mlp.gelu.grad_in.0) et pas de couche
+    //std.log.info("———— gelu backward ————", .{});
+    //mlp.gelu.{in.0, grad_out.0, grad_in.0}
+    //
+    try testFn(allocator, io, platform, activations_store.view(), crossEntropyBackward, "lm_head.out.0", "y", "lm_head.grad_out.0", .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
+
+    const p = "transformer.h.5.mlp.gelu";
+    try testFn(allocator, io, platform, activations_store.view(), geluBackward, p ++ ".in.0", p ++ ".grad_out.0", p ++ ".grad_in.0", .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
 }
+
+const GeluExact = struct {
+    pub fn forward(_: GeluExact, x: zml.Tensor) zml.Tensor {
+        return geluExact(x);
+    }
+};
