@@ -4823,7 +4823,7 @@ pub const Tensor = struct {
         const full_name = std.fmt.allocPrint(ctx.arena.allocator(), "{s}: {f}", .{ name, input.shape() }) catch @panic("OOM");
         defer ctx.arena.allocator().free(full_name);
         switch (ctx.platform.target) {
-            .cpu, .cuda, .rocm, .tpu, .metal => {
+            .cpu, .cuda, .rocm, .metal => {
                 ops.manualComputation((struct {
                     input: Tensor,
                     name: []const u8,
@@ -4833,7 +4833,7 @@ pub const Tensor = struct {
                     }
                 }).body, .{ .input = input, .name = full_name }, {}, ctx.platform.replicated_mesh, .{ .in_specs = .{ .input = .replicated } });
             },
-            .oneapi, .neuron, .furiosa => {},
+            .oneapi, .neuron, .furiosa, .tpu => {},
         }
     }
 
