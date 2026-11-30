@@ -1,4 +1,1 @@
-exports_files([
-    "repair-eh-frame.patch",
-    "zls-runner-libc.patch",
-])
+exports_files(["repair-eh-frame.patch"])

@@ -55,14 +55,11 @@ bazel_dep(name = "rules_zig", version = "0.17.0")
 # Zig 0.17 ZLS support is not yet released.
 archive_override(
     module_name = "rules_zig",
-    integrity = "sha256-d5Y1OiQHtT624LAwftZ8fNkDXfY7EtjjFhfgSslJG3k=",
+    integrity = "sha256-KRKSg/sRmFxG4g+KFf/Z05dlr8uBZhqAxpmbo1E9bU8=",
     patch_strip = 1,
-    patches = [
-        "//third_party/rules_zig:repair-eh-frame.patch",
-        "//third_party/rules_zig:zls-runner-libc.patch",
-    ],
-    strip_prefix = "rules_zig-4a75185e7ef38940776b16cdbc8e2ec9dc355f82",
-    urls = ["https://github.com/hermeticbuild/rules_zig/archive/4a75185e7ef38940776b16cdbc8e2ec9dc355f82.tar.gz"],
+    patches = ["//third_party/rules_zig:repair-eh-frame.patch"],
+    strip_prefix = "rules_zig-357c9910bbd6b688da999278eea49cce70d1b16c",
+    urls = ["https://github.com/hermeticbuild/rules_zig/archive/357c9910bbd6b688da999278eea49cce70d1b16c.tar.gz"],
 )
 
 bazel_dep(name = "tar.bzl", version = "0.10.4")
