@@ -20,7 +20,6 @@ zig_library(
         "@iree//runtime/src/iree/tokenizer/normalizer:strip",
         "@iree//runtime/src/iree/tokenizer/normalizer:strip_accents",
         "@iree//runtime/src/iree/tokenizer/vocab",
-        "@rules_zig//zig/lib:libc",
     ],
 )
 

@@ -1,5 +1,4 @@
 exports_files([
     "repair-eh-frame.patch",
     "static-cpp-runtime.patch",
-    "zls-runner-libc.patch",
 ])

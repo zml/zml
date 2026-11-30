@@ -36,7 +36,6 @@ zig_binary(
     deps = [
         ":build_config",
         ":config",
-        "@rules_zig//zig/lib:libc",
     ],
 )
 
