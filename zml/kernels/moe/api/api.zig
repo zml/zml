@@ -9,9 +9,9 @@ const log = std.log.scoped(.@"zml/moe");
 
 pub const Options = struct {
     activation: Activation,
-    /// Quantize activations for Triton FP8 GEMMs, and emulate quantized NVFP4 and MXFP8
-    /// activations on Metal; false keeps BF16 activations. Triton and Fly NVFP4 experts
-    /// always quantize their activations.
+    /// Quantize activations for Triton FP8 GEMMs, using a scalar checkpoint input
+    /// scale for per-tensor FP8 when provided. Also emulate quantized NVFP4 and MXFP8
+    /// activations on Metal. Triton and Fly NVFP4 experts always quantize their activations.
     quantize_input: bool,
     /// Where routing weights are applied; FlashInfer, Mosaic and TCL require after_down.
     routing_weight_placement: RoutingWeightPlacement,
@@ -24,6 +24,8 @@ pub const ActivationKind = enum {
     gelu,
     /// ReLU activation function
     relu,
+    /// Squared ReLU activation function
+    relu2,
     /// SiLU activation function
     silu,
     /// SwiGLU activation function (including clamped/clipped/scaled/biased variants)
@@ -41,6 +43,7 @@ pub const ActivationKind = enum {
 pub const Activation = union(ActivationKind) {
     gelu: void,
     relu: void,
+    relu2: void,
     silu: void,
     swiglu: struct {
         limit: ?f32 = null,
@@ -59,11 +62,23 @@ pub const Activation = union(ActivationKind) {
         up_cap: f32,
     },
 
+    /// Ratio of the projection width to the activated width
+    pub fn widthDivisor(self: Activation) i64 {
+        return switch (self) {
+            .gelu, .relu, .relu2, .silu => 1,
+            .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => 2,
+        };
+    }
+
     pub fn applyActivation(self: Activation, input: Tensor, layout: ProjectionLayout) Tensor {
         const x = input.convert(.f32);
         return switch (self) {
             .gelu => x.gelu(),
             .relu => x.relu(),
+            .relu2 => b: {
+                const relu = input.relu();
+                break :b relu.mul(relu).convert(.f32);
+            },
             .silu => x.silu(),
             .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => b: {
                 const mid = @divFloor(x.dim(.out), 2);
