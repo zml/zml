@@ -493,6 +493,18 @@ const Operand = struct {
     output_scale: ?Tensor = null,
 };
 
+fn staticFp8InputScale(linear: nn.Linear, opts: Options) ?Tensor {
+    if (!opts.quantize_input or linear.quantizationScheme() != .fp8_per_tensor)
+        return null;
+
+    const input_scale = linear.quantization.?.input_scale orelse return null;
+    const scale = input_scale.asMultiplier();
+
+    stdx.debug.assert(scale.rank() == 0, "Triton per-tensor FP8 input scale must be scalar", .{});
+
+    return scale;
+}
+
 /// The operand of `linear` for the rows of `x` after `prologue`, whose routes select the
 /// local experts `ids`.
 fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prologue: RowPrologue) Operand {
@@ -505,6 +517,14 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prol
         .mxfp4 => return .{ .input = rows.convert(.bf16) },
         .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => |fp8| {
             if (!opts.quantize_input) return .{ .input = rows.convert(.bf16) };
+
+            if (staticFp8InputScale(linear, opts)) |scale| {
+                const dtype = linear.weight.dtype();
+                const limit: f32 = if (dtype == .f8e4m3fnuz) 224 else 448;
+                const input = rows.convert(.f32).div(scale).clamp(.scalar(-limit, .f32), .scalar(limit, .f32)).convert(dtype);
+                return .{ .input = input, .input_scale = scale };
+            }
+
             const input, const scale = quantizeFp8Input(rows, fp8, linear.weight.dtype());
             return .{ .input = input, .input_scale = scale };
         },
