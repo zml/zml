@@ -23,7 +23,10 @@ zig_library(
     main = "smi.zig",
     tags = ["manual"],
     visibility = ["//bin/zml-smi:__subpackages__"],
-    deps = ["@rules_zig//zig/runfiles"],
+    deps = [
+        "@rules_zig//zig/lib:libc",
+        "@rules_zig//zig/runfiles",
+    ],
 )
 
 zig_test(

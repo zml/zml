@@ -108,7 +108,10 @@ zig_library(
     main = "python_launcher.zig",
     tags = ["manual"],
     visibility = ["//platforms/neuron:__subpackages__"],
-    deps = [":libpython"],
+    deps = [
+        ":libpython",
+        "@rules_zig//zig/lib:libc",
+    ],
 )
 
 zig_binary(
