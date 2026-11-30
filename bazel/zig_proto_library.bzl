@@ -1,108 +1,84 @@
-"""Starlark implementation of zig_proto_library"""
+"""Generates one Zig module from the transitive closure of proto_library targets."""
 
 load("@com_google_protobuf//bazel/common:proto_info.bzl", "ProtoInfo")
-load("@rules_proto//proto:defs.bzl", "proto_common")
-load(
-    "@rules_zig//zig/private/providers:zig_module_info.bzl",
-    "ZigModuleInfo",
-    "zig_module_info",
-)
+load("@rules_zig//zig/private/common:escape_label.bzl", "escape_label")
+load("@rules_zig//zig/private/providers:zig_module_info.bzl", "ZigModuleInfo", "zig_module_info")
+
+def _import_path(proto_info, src):
+    root = proto_info.proto_source_root
+    if root == "" or root == ".":
+        return src.path
+    return src.path.removeprefix(root + "/")
 
 def _zig_proto_library_impl(ctx):
-    if len(ctx.attr.deps) != 1:
-        fail("zig_proto_library '{}' requires exactly one 'deps'".format(ctx.label.name))
+    # protoc-gen-zig writes one file per proto package, and the files import
+    # each other by relative path, so every package of the closure is generated
+    # by one action into one directory.
+    root = ctx.actions.declare_file("{0}/{0}.zig".format(ctx.label.name))
+    outputs = []
+    root_lines = []
+    for package in ctx.attr.packages:
+        output_path = package.replace(".", "/") + ".pb.zig"
+        outputs.append(ctx.actions.declare_file("{}/{}".format(ctx.label.name, output_path)))
+        root_lines.append('pub const {} = @import("{}");\n'.format(package.replace(".", "_"), output_path))
+    ctx.actions.write(root, "".join(root_lines))
 
-    (dep,) = ctx.attr.deps
+    proto_infos = [dep[ProtoInfo] for dep in ctx.attr.deps]
+    descriptor_sets = depset(transitive = [info.transitive_descriptor_sets for info in proto_infos])
 
-    # the aspect already generated for us the Zig module
-    # we just change the import name to make it match what the user chose.
-    module = dep[ZigModuleInfo]
-    import_name = ctx.attr.import_name or ctx.label.name
+    args = ctx.actions.args()
+    args.add(ctx.executable._generator, format = "--plugin=protoc-gen-zig=%s")
+    args.add(root.dirname, format = "--zig_out=%s")
+    args.add_joined(descriptor_sets, join_with = ctx.configuration.host_path_separator, format_joined = "--descriptor_set_in=%s")
+    for info in proto_infos:
+        args.add_all([_import_path(info, src) for src in info.direct_sources])
 
-    if import_name:
-        keys = ["canonical_name", "cdeps", "copts", "deps", "extra_srcs", "linkopts", "main", "srcs"]
-        args = {k: getattr(module, k) for k in keys}
-        args["name"] = import_name
-        module = zig_module_info(**args)
-    return [module]
-
-def zig_proto_library_aspect_impl(target, ctx):
-    """
-    For each `.proto` in the given target dependencies,
-    generate a `.pb.zig` file, and a `zig_module` to import it.
-    """
-    toolchain = ctx.attr._zig_proto_toolchain[proto_common.ProtoLangToolchainInfo]
-    proto_info = target[ProtoInfo]
-
-    # assert len(proto_info.direct_sources) == 1, "Can only compile .proto files one by one"
-    (proto_src,) = proto_info.direct_sources
-    pb_zig_name = proto_src.basename[:-len(".proto")] + ".pb.zig"
-    zig_src = ctx.actions.declare_file(pb_zig_name, sibling = proto_src)
-
-    proto_common.compile(
-        ctx.actions,
-        proto_info = proto_info,
-        proto_lang_toolchain_info = toolchain,
-        generated_files = [zig_src],
+    ctx.actions.run(
+        executable = ctx.executable._protoc,
+        arguments = [args],
+        inputs = descriptor_sets,
+        tools = [ctx.executable._generator],
+        outputs = outputs,
+        mnemonic = "ZigProtoGen",
+        progress_message = "Generating Zig protos %{label}",
     )
 
-    zig_proto_modules = [p[ZigModuleInfo] for p in ctx.rule.attr.deps]
-    import_name = get_import_name(target, proto_src)
-
-    module = zig_module_info(
-        name = import_name,
-        canonical_name = str(target.label),
-        main = zig_src,
-        srcs = [],
-        extra_srcs = [],
-        copts = [],
-        linkopts = [],
-        deps = [toolchain.runtime[ZigModuleInfo]] + zig_proto_modules,
-        cdeps = [],
-    )
-    return [module]
-
-def get_import_name(target, proto_src):
-    """
-    When the Zig protoc plugin is generating .pb.zig files,
-    it generates import names based on the path received from protoc.
-    We need to create Zig modules with the same name.
-    """
-    name = str(target.label)
-
-    # special handling of builtin types
-    if "com_google_protobuf" in name:
-        return "google_protobuf_" + proto_src.basename.replace(".", "_")
-
-    name = name.rsplit("//")[-1]
-    return name.replace(".", "_").replace(":", "_").replace("/", "_")
-
-zig_proto_library_aspect = aspect(
-    attrs = {
-        "_zig_proto_toolchain": attr.label(
-            default = "@zig-protobuf//:zig_toolchain",
-            providers = [proto_common.ProtoLangToolchainInfo],
-        ),
-    },
-    implementation = zig_proto_library_aspect_impl,
-    provides = [ZigModuleInfo],
-    attr_aspects = ["deps"],
-)
+    return [DefaultInfo(files = depset([root] + outputs)), zig_module_info(
+        name = ctx.attr.import_name or ctx.label.name,
+        canonical_name = escape_label(label = ctx.label),
+        main = root,
+        srcs = outputs,
+        deps = [ctx.attr._runtime[ZigModuleInfo]],
+    )]
 
 zig_proto_library = rule(
     doc = """
-    Converts a single `proto_library` into a zig module.
+    Generates a Zig module with zig-protobuf from proto_library targets and
+    everything they import. The module exposes each package in `packages`
+    as a declaration named after it, dots replaced by underscores.
     """,
     implementation = _zig_proto_library_impl,
     attrs = {
-        "deps": attr.label_list(
-            aspects = [zig_proto_library_aspect],
-            providers = [ProtoInfo],
+        "deps": attr.label_list(providers = [ProtoInfo], mandatory = True),
+        "packages": attr.string_list(
+            doc = "Every proto package of the transitive closure of deps. Bazel fails on a missing one.",
+            mandatory = True,
         ),
-        "import_name": attr.string(
-            doc = "The import name of the Zig module.",
-            default = "",
+        "import_name": attr.string(doc = "The import name of the Zig module."),
+        "_protoc": attr.label(
+            default = "@com_google_protobuf//:protoc",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_generator": attr.label(
+            default = "@zig-protobuf//:protoc-gen-zig",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_runtime": attr.label(
+            default = "@zig-protobuf//:protobuf",
+            providers = [ZigModuleInfo],
         ),
     },
-    provides = [ZigModuleInfo],
+    provides = [DefaultInfo, ZigModuleInfo],
 )

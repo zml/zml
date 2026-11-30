@@ -354,6 +354,7 @@ use_repo(
     "translate-c",
     "uucode",
     "xla",
+    "zig-protobuf",
     "zio",
 )
 

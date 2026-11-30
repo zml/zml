@@ -1,0 +1,16 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library")
+
+zig_library(
+    name = "protobuf",
+    main = "src/protobuf.zig",
+    srcs = glob(["src/**/*.zig"]),
+    visibility = ["//visibility:public"],
+)
+
+zig_binary(
+    name = "protoc-gen-zig",
+    main = "bootstrapped-generator/main.zig",
+    srcs = glob(["bootstrapped-generator/**/*.zig"]),
+    deps = [":protobuf"],
+    visibility = ["//visibility:public"],
+)

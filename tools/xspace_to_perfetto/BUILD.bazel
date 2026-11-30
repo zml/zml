@@ -1,22 +1,22 @@
-load("@com_google_protobuf//bazel:upb_c_proto_library.bzl", "upb_c_proto_library")
 load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library")
+load("//bazel:zig_proto_library.bzl", "zig_proto_library")
 
-upb_c_proto_library(
-    name = "xplane_upb",
-    deps = ["@tsl//tsl/profiler/protobuf:xplane_proto"],
+zig_proto_library(
+    name = "xplane_proto",
+    packages = ["tensorflow.profiler"],
     tags = ["manual"],
+    deps = ["@tsl//tsl/profiler/protobuf:xplane_proto"],
 )
 
 zig_library(
     name = "xspace_to_perfetto_lib",
-    tags = ["manual"],
     import_name = "tools/xspace_to_perfetto",
     main = "xspace_to_perfetto.zig",
+    tags = ["manual"],
     visibility = ["//visibility:public"],
     zigopts = ["-lc"],
     deps = [
-        ":xplane_upb",
-        "//upb",
+        ":xplane_proto",
     ],
 )
 

@@ -1,15 +1,20 @@
-load("@com_google_protobuf//bazel:upb_c_proto_library.bzl", "upb_c_proto_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("//bazel:zig_proto_library.bzl", "zig_proto_library")
 
-upb_c_proto_library(
-    name = "xla_data_upb",
-    tags = ["manual"],
-    deps = ["@xla//xla:xla_data_proto"],
-)
-
-upb_c_proto_library(
-    name = "xla_compile_options_upb",
+zig_proto_library(
+    name = "xla_proto",
+    packages = [
+        "google.protobuf",
+        "stream_executor",
+        "stream_executor.cuda",
+        "stream_executor.dnn",
+        "stream_executor.gpu",
+        "xla",
+        "xla.autotuner",
+        "xla.buffer_assignment",
+        "xla.cpu",
+    ],
     tags = ["manual"],
     deps = ["@xla//xla/pjrt/proto:compile_options_proto"],
 )
@@ -56,8 +61,7 @@ zig_library(
     ],
     deps = [
         ":posix",
-        ":xla_compile_options_upb",
-        ":xla_data_upb",
+        ":xla_proto",
         "//bazel",
         "//dsl/cuda_tile:builder",
         "//dsl/cute:builder",
@@ -75,7 +79,6 @@ zig_library(
         "//pjrt",
         "//platforms",
         "//stdx",
-        "//upb",
         "//vfs",
         "//zml/constants",
         "//zml/meta",

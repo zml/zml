@@ -1,9 +1,10 @@
-load("@com_google_protobuf//bazel:upb_c_proto_library.bzl", "upb_c_proto_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("//bazel:zig_proto_library.bzl", "zig_proto_library")
 
-upb_c_proto_library(
-    name = "profiler_options",
+zig_proto_library(
+    name = "profiler_options_proto",
+    packages = ["tensorflow"],
     tags = ["manual"],
     deps = ["@tsl//tsl/profiler/protobuf:profiler_options_proto"],
 )
@@ -59,7 +60,7 @@ zig_library(
     visibility = ["//visibility:public"],
     zigopts = ["-lc"],
     deps = [
-        ":profiler_options",
+        ":profiler_options_proto",
         ":profiling_traceme_lib",
         "//bazel",
         "//ffi:zig",
@@ -67,7 +68,6 @@ zig_library(
         "//platforms",
         "//stdx",
         "//tools/xspace_to_perfetto:xspace_to_perfetto_lib",
-        "//upb",
     ],
 )
 
