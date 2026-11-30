@@ -9,5 +9,8 @@ zig_library(
 
 zig_test(
     name = "test",
-    deps = [":constants"],
+    deps = [
+        ":constants",
+        "@rules_zig//zig/lib:libc",
+    ],
 )

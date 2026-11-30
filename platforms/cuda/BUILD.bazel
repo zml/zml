@@ -5,6 +5,7 @@ zig_binary(
     name = "compat_probe",
     main = "compat_probe.zig",
     visibility = ["//visibility:public"],
+    deps = ["@rules_zig//zig/lib:libc"],
 )
 
 zig_shared_library(

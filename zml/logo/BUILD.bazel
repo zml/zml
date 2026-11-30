@@ -10,5 +10,8 @@ zig_library(
 
 zig_test(
     name = "test",
-    deps = [":logo"],
+    deps = [
+        ":logo",
+        "@rules_zig//zig/lib:libc",
+    ],
 )

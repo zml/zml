@@ -1,0 +1,17 @@
+diff --git a/zig/zls/zls_completion.bzl b/zig/zls/zls_completion.bzl
+--- a/zig/zls/zls_completion.bzl
++++ b/zig/zls/zls_completion.bzl
+@@ -116,4 +116,5 @@
+         }),
+         deps = [
++            Label("//zig/lib:libc"),
+             Label("//zig/zls:zls_runner_common"),
+         ] + select({
+@@ -123,7 +124,4 @@
+             ],
+             "//conditions:default": [],
+-        }) + select({
+-            Label("//zig/zls:native_protocol_macos"): [Label("//zig/lib:libc")],
+-            "//conditions:default": [],
+         }),
+         testonly = testonly,
