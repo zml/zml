@@ -25,12 +25,26 @@ const Mlp = struct {
     }
 
     pub fn forward(self: Mlp, input: zml.Tensor) zml.Tensor {
+        // x ──c_fc──> h ──gelu──> g ──c_proj──> y
         const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
         const fc = self.c_fc.forward(x, x.dtype());
         const output = geluExact(fc);
         //const output = fc.gelu();
         // Omit dropout as it doesn't exist in ZML
         return self.c_proj.forward(output, output.dtype());
+    }
+
+    pub fn backward(self: Mlp, input: zml.Tensor, dy: zml.Tensor) Backward(Mlp) {
+        // dx <─c_fc── dh <─gelu── dg <─c_proj── dy
+        const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
+        const h = self.c_fc.forward(x, x.dtype());
+        const g = geluExact(h);
+
+        const dg = linearBackward(self.c_proj, g, dy);
+        const dh = geluBackward(h, dg.dx);
+        const dx = linearBackward(self.c_fc, x, dh);
+
+        return .{ .dx = dx.dx, .grad = .{ .c_fc = dx.grad, .c_proj = dg.grad } };
     }
 };
 
@@ -428,6 +442,62 @@ fn testBackward(
     try zml.testing.expectClose(io, out.grad.weight, expected_dw, opts);
 }
 
+fn testMlpBackward(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    layer: Mlp,
+    layer_weights: zml.Bufferized(Mlp),
+    opts: zml.testing.CompareOpts,
+) !void {
+    const prefix = "transformer.h.5.mlp";
+
+    // X
+    const x_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".in.0").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".in.0");
+    defer x_buffer.deinit();
+
+    // dY
+    const dy_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".grad_out.0").?);
+    var dy_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_out.0");
+    defer dy_buffer.deinit();
+
+    // PyTorch results
+    var expected_dx = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_in.0");
+    defer expected_dx.deinit();
+    var expected_dw_fc = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".c_fc.weight.grad");
+    defer expected_dw_fc.deinit();
+    var expected_dw_proj = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".c_proj.weight.grad");
+    defer expected_dw_proj.deinit();
+
+    const exe = try platform.compileFn(
+        allocator,
+        io,
+        Mlp.backward,
+        .{ layer, x_tensor, dy_tensor },
+        .{ .meshes = &.{} },
+    );
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ layer_weights, x_buffer, dy_buffer });
+
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+    var out = res.get(zml.Bufferized(Backward(Mlp)));
+    defer out.dx.deinit();
+    defer out.grad.c_fc.weight.deinit();
+    defer out.grad.c_proj.weight.deinit();
+
+    try zml.testing.expectClose(io, out.dx, expected_dx, opts);
+    try zml.testing.expectClose(io, out.grad.c_fc.weight, expected_dw_fc, opts);
+    try zml.testing.expectClose(io, out.grad.c_proj.weight, expected_dw_proj, opts);
+}
+
 // Make sure a ZML function yields the same result as PyTorch
 // Loads tensor + buffer from the PyTorch capture
 // Loads the expected answer
@@ -660,20 +730,20 @@ pub fn main(init: std.process.Init) !void {
     );
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(Gpt, &gpt_weights); // MUST DIE
 
-    // try Gpt.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
+    //try Gpt.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
 
     //try testLoss(init.arena.allocator(), io, platform, activations_store.view(), .{ .absolute_tolerance = 1e-6 });
     //std.log.info("———— linear backward ————", .{});
     //try testBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-6 });
 
-    // deux entrées (...mlp.gelu.in.0 et ...mlp.gelu.grad_out.0), une sortie (...mlp.gelu.grad_in.0) et pas de couche
-    //std.log.info("———— gelu backward ————", .{});
-    //mlp.gelu.{in.0, grad_out.0, grad_in.0}
-    //
     try testFn(allocator, io, platform, activations_store.view(), crossEntropyBackward, "lm_head.out.0", "y", "lm_head.grad_out.0", .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
 
+    std.log.info("———— gelu backward ————", .{});
     const p = "transformer.h.5.mlp.gelu";
     try testFn(allocator, io, platform, activations_store.view(), geluBackward, p ++ ".in.0", p ++ ".grad_out.0", p ++ ".grad_in.0", .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
+
+    std.log.info("———— mlp backward ————", .{});
+    try testMlpBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp, gpt_weights.transformer.h[5].mlp, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
 }
 
 const GeluExact = struct {
