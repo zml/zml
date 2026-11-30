@@ -103,6 +103,17 @@ common:alldebug --compilation_mode=dbg
 common:alldebug --@rules_zig//zig/settings:mode=debug
 common:alldebug --strategy=local
 
+# Linux x86-64 development with a persistent Zig compiler and the C++ linker.
+common:incremental --platforms=//platforms:linux_amd64
+common:incremental --compilation_mode=dbg
+common:incremental --@rules_zig//zig/settings:mode=debug
+common:incremental --@rules_zig//zig/settings:incremental=true
+# Repair Zig's padding CIEs before the C++ linker reads the object (ziglang/zig#37493).
+common:incremental --define=zig_repair_eh_frame=true
+build:incremental --strategy=ZigIncrementalCompile=worker
+# Keep one worker per key so repeated edits reuse the same in-memory Zig compiler state.
+build:incremental --worker_max_instances=ZigIncrementalCompile=1
+
 common:release  --compilation_mode=opt
 common:release  --copt=-Ofast
 common:release  --strip=always
