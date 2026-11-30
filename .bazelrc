@@ -115,9 +115,10 @@ build:incremental --strategy=ZigIncrementalCompile=worker
 build:incremental --worker_max_instances=ZigIncrementalCompile=1
 
 # Experimental Linux x86-64 development build with a persistent Zig linker.
-# Optimized C++ objects avoid extended ELF section indexes in large dialects.
 # Restart Bazel after changing native link inputs.
 common:zig_direct --config=incremental
+# Optimize C++ so large MLIR dialect objects avoid extended section indexes that Zig 0.17 ELF2 cannot read.
+# The inherited Zig compilation mode stays Debug.
 common:zig_direct --compilation_mode=opt
 common:zig_direct --@rules_zig//zig/settings:use_cc_common_link=false
 common:zig_direct --@rules_zig//zig/settings:zigopt=-fno-llvm
