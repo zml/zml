@@ -1,1 +1,4 @@
-exports_files(["static-cpp-runtime.patch"])
+exports_files([
+    "repair-eh-frame.patch",
+    "static-cpp-runtime.patch",
+])
