@@ -52,12 +52,14 @@ bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_swift", version = "3.6.1", repo_name = None)
 bazel_dep(name = "rules_zig", version = "0.17.0")
 
-# Zig 0.17 ZLS support is not yet released.
+# Pinned to rules_zig main.
 archive_override(
     module_name = "rules_zig",
-    integrity = "sha256-VbmdSIShN+sogoD3yI7yrvdZNXEf2a0MNLtxLAo1vDo=",
-    strip_prefix = "rules_zig-fdad034e362e5de4190bd704cc8d17907117c57e",
-    urls = ["https://github.com/hermeticbuild/rules_zig/archive/fdad034e362e5de4190bd704cc8d17907117c57e.tar.gz"],
+    integrity = "sha256-YrYWPqxghMgRqOk7XIwbtqa2T3xtVUOVWyCKLpEyP58=",
+    patch_strip = 1,
+    patches = ["//third_party/rules_zig:repair-eh-frame.patch"],
+    strip_prefix = "rules_zig-bd810a6746104a815189f22b33c938002ed11317",
+    urls = ["https://github.com/hermeticbuild/rules_zig/archive/bd810a6746104a815189f22b33c938002ed11317.tar.gz"],
 )
 
 bazel_dep(name = "tar.bzl", version = "0.10.4")
