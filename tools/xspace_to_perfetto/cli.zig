@@ -10,9 +10,6 @@ pub fn main(init: std.process.Init) !void {
     defer threaded.deinit();
     const io = threaded.io();
 
-    var upb_arena = std.heap.ArenaAllocator.init(allocator);
-    defer upb_arena.deinit();
-
     const args = stdx.flags.parseProcessArgs(init.minimal, xspace_to_perfetto.Args);
     const input_path = args.positional.input;
     const output_path = args.positional.output orelse try std.fmt.allocPrint(allocator, "{s}.trace.json", .{input_path});

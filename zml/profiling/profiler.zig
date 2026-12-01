@@ -3,7 +3,7 @@ const log = std.log;
 
 const c = @import("c");
 const pjrt = @import("pjrt");
-const upb = @import("upb");
+const ProfileOptionsProto = @import("profiler_options_proto").tensorflow.ProfileOptions;
 const xspace_to_perfetto = @import("tools/xspace_to_perfetto");
 const zffi = @import("ffi");
 
@@ -11,15 +11,12 @@ pub fn profiler(api: *const pjrt.Api, allocator: std.mem.Allocator, io: std.Io, 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var upb_alloc: upb.Allocator = .init(arena.allocator());
-    const upb_arena = c.upb_Arena_Init(null, 0, upb_alloc.inner());
-    defer c.upb_Arena_Free(upb_arena);
+    var profile_options: ProfileOptionsProto = .{};
+    try options.writeProto(arena.allocator(), &profile_options);
 
-    const profile_options = try upb.new(c.tensorflow_ProfileOptions, upb_arena);
-    try options.writeProto(upb_arena, profile_options);
-
-    const serialized_options = try upb.serialize(profile_options, upb_arena);
-    const inner = try api.profiler(serialized_options);
+    var serialized_options: std.Io.Writer.Allocating = .init(arena.allocator());
+    try profile_options.encode(&serialized_options.writer, arena.allocator());
+    const inner = try api.profiler(serialized_options.written());
 
     return try .init(allocator, io, inner, options);
 }
@@ -28,11 +25,11 @@ pub const ProfilerOptions = struct {
     pub const default_version: u32 = 1;
 
     pub const DeviceType = enum(i32) {
-        unspecified = c.tensorflow_ProfileOptions_UNSPECIFIED,
-        cpu = c.tensorflow_ProfileOptions_CPU,
-        gpu = c.tensorflow_ProfileOptions_GPU,
-        tpu = c.tensorflow_ProfileOptions_TPU,
-        pluggable_device = c.tensorflow_ProfileOptions_PLUGGABLE_DEVICE,
+        unspecified = @backingInt(ProfileOptionsProto.DeviceType.UNSPECIFIED),
+        cpu = @backingInt(ProfileOptionsProto.DeviceType.CPU),
+        gpu = @backingInt(ProfileOptionsProto.DeviceType.GPU),
+        tpu = @backingInt(ProfileOptionsProto.DeviceType.TPU),
+        pluggable_device = @backingInt(ProfileOptionsProto.DeviceType.PLUGGABLE_DEVICE),
     };
 
     pub const TraceOptions = struct {
@@ -42,9 +39,9 @@ pub const ProfilerOptions = struct {
             return self.host_traceme_filter_mask == null;
         }
 
-        fn writeProto(self: TraceOptions, proto: *c.tensorflow_ProfileOptions_TraceOptions) void {
+        fn writeProto(self: TraceOptions, proto: *ProfileOptionsProto.TraceOptions) void {
             if (self.host_traceme_filter_mask) |value| {
-                c.tensorflow_ProfileOptions_TraceOptions_set_host_traceme_filter_mask(proto, value);
+                proto.host_traceme_filter_mask = value;
             }
         }
     };
@@ -54,11 +51,11 @@ pub const ProfilerOptions = struct {
         boolean: bool,
         int64: i64,
 
-        fn writeProto(self: AdvancedConfigValue, proto: *c.tensorflow_ProfileOptions_AdvancedConfigValue) void {
+        fn writeProto(self: AdvancedConfigValue, proto: *ProfileOptionsProto.AdvancedConfigValue) void {
             switch (self) {
-                .string => |value| c.tensorflow_ProfileOptions_AdvancedConfigValue_set_string_value(proto, upb.stringView(value)),
-                .boolean => |value| c.tensorflow_ProfileOptions_AdvancedConfigValue_set_bool_value(proto, value),
-                .int64 => |value| c.tensorflow_ProfileOptions_AdvancedConfigValue_set_int64_value(proto, value),
+                .string => |value| proto.value = .{ .string_value = value },
+                .boolean => |value| proto.value = .{ .bool_value = value },
+                .int64 => |value| proto.value = .{ .int64_value = value },
             }
         }
     };
@@ -86,54 +83,52 @@ pub const ProfilerOptions = struct {
     raise_error_on_start_failure: ?bool = null,
     override_hostname: ?[]const u8 = null,
 
-    pub fn writeProto(self: ProfilerOptions, upb_arena: *c.upb_Arena, proto: *c.tensorflow_ProfileOptions) !void {
-        c.tensorflow_ProfileOptions_set_version(proto, self.version);
-        c.tensorflow_ProfileOptions_set_session_id(proto, upb.stringView(self.session_id));
-        c.tensorflow_ProfileOptions_set_repository_path(proto, upb.stringView(self.repository_path));
+    pub fn writeProto(self: ProfilerOptions, allocator: std.mem.Allocator, proto: *ProfileOptionsProto) !void {
+        proto.version = self.version;
+        proto.session_id = self.session_id;
+        proto.repository_path = self.repository_path;
 
         if (self.device_type) |value| {
-            c.tensorflow_ProfileOptions_set_device_type(proto, @backingInt(value));
+            proto.device_type = @fromBackingInt(@backingInt(value));
         }
         if (self.include_dataset_ops) |value| {
-            c.tensorflow_ProfileOptions_set_include_dataset_ops(proto, value);
+            proto.include_dataset_ops = value;
         }
         if (self.host_tracer_level) |value| {
-            c.tensorflow_ProfileOptions_set_host_tracer_level(proto, value);
+            proto.host_tracer_level = value;
         }
         if (self.device_tracer_level) |value| {
-            c.tensorflow_ProfileOptions_set_device_tracer_level(proto, value);
+            proto.device_tracer_level = value;
         }
         if (self.python_tracer_level) |value| {
-            c.tensorflow_ProfileOptions_set_python_tracer_level(proto, value);
+            proto.python_tracer_level = value;
         }
         if (self.enable_hlo_proto) |value| {
-            c.tensorflow_ProfileOptions_set_enable_hlo_proto(proto, value);
+            proto.enable_hlo_proto = value;
         }
         if (self.start_timestamp_ns) |value| {
-            c.tensorflow_ProfileOptions_set_start_timestamp_ns(proto, value);
+            proto.start_timestamp_ns = value;
         }
         if (self.duration_ms) |value| {
-            c.tensorflow_ProfileOptions_set_duration_ms(proto, value);
+            proto.duration_ms = value;
         }
         if (self.trace_options) |trace_options| {
             if (!trace_options.isEmpty()) {
-                const trace_proto = try upb.new(c.tensorflow_ProfileOptions_TraceOptions, upb_arena);
-                trace_options.writeProto(trace_proto);
-                c.tensorflow_ProfileOptions_set_trace_options(proto, trace_proto);
+                var trace_proto: ProfileOptionsProto.TraceOptions = .{};
+                trace_options.writeProto(&trace_proto);
+                proto.trace_options = trace_proto;
             }
         }
         for (self.advanced_configuration) |entry| {
-            const value_proto = try upb.new(c.tensorflow_ProfileOptions_AdvancedConfigValue, upb_arena);
-            entry.value.writeProto(value_proto);
-            if (!c.tensorflow_ProfileOptions_advanced_configuration_set(proto, upb.stringView(entry.key), value_proto, upb_arena)) {
-                return error.OutOfMemory;
-            }
+            var value_proto: ProfileOptionsProto.AdvancedConfigValue = .{};
+            entry.value.writeProto(&value_proto);
+            try proto.advanced_configuration.append(allocator, .{ .key = entry.key, .value = value_proto });
         }
         if (self.raise_error_on_start_failure) |value| {
-            c.tensorflow_ProfileOptions_set_raise_error_on_start_failure(proto, value);
+            proto.raise_error_on_start_failure = value;
         }
         if (self.override_hostname) |value| {
-            c.tensorflow_ProfileOptions_set_override_hostname(proto, upb.stringView(value));
+            proto.override_hostname = value;
         }
     }
 };

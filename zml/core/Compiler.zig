@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const c = @import("c");
 const func = @import("mlir/dialects/func");
 const meta = @import("zml/meta");
 const mlir = @import("mlir");
@@ -9,7 +8,7 @@ const shardy = @import("mlir/dialects/shardy");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
 const tracer = @import("zml/profiling").tracer;
-const upb = @import("upb");
+const xla = @import("xla_proto").xla;
 const zio = @import("zio");
 
 const Buffer = @import("buffer.zig").Buffer;
@@ -101,7 +100,6 @@ pub const Options = struct {
 pub const Error = std.mem.Allocator.Error ||
     std.Io.Writer.Error ||
     mlir.Error ||
-    upb.SerializeError ||
     pjrtx.Client.CompileError ||
     error{ MissingDeviceInTile, OpenShardingAtBoundaries };
 
@@ -853,26 +851,14 @@ pub fn tensorShardingAttr(
     };
 }
 
-fn setXlaOverrideFlag(map: *c.upb_Map, flag: []const u8, value: anytype, upb_arena: *c.upb_Arena) !void {
-    const result = c.upb_Map_Set(
-        map,
-        .{ .str_val = upb.stringView(flag) },
-        .{ .msg_val = blk: {
-            const field = try upb.new(c.xla_OptionOverrideProto, upb_arena);
-            switch (@typeInfo(@TypeOf(value))) {
-                .bool => c.xla_OptionOverrideProto_set_bool_field(field, value),
-                .comptime_int, .int => c.xla_OptionOverrideProto_set_int_field(field, @intCast(value)),
-                .comptime_float, .float => c.xla_OptionOverrideProto_set_double_field(field, @floatCast(value)),
-                else => c.xla_OptionOverrideProto_set_string_field(field, upb.stringView(value)),
-            }
-            break :blk @ptrCast(field);
-        } },
-        upb_arena,
-    );
-
-    if (result == false) {
-        return std.mem.Allocator.Error.OutOfMemory;
-    }
+fn setXlaOverrideFlag(overrides_map: *std.ArrayList(xla.CompileOptionsProto.EnvOptionOverridesEntry), flag: []const u8, value: anytype, allocator: std.mem.Allocator) !void {
+    const override_value: xla.OptionOverrideProto.value_union = switch (@typeInfo(@TypeOf(value))) {
+        .bool => .{ .bool_field = value },
+        .comptime_int, .int => .{ .int_field = @intCast(value) },
+        .comptime_float, .float => .{ .double_field = @floatCast(value) },
+        else => .{ .string_field = value },
+    };
+    try overrides_map.append(allocator, .{ .key = flag, .value = .{ .value = override_value } });
 }
 
 fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.LoadedExecutable {
@@ -892,140 +878,131 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
 
     var arena = std.heap.ArenaAllocator.init(compiler.allocator);
     defer arena.deinit();
-    var upb_alloc: upb.Allocator = .init(arena.allocator());
-    const upb_arena = c.upb_Arena_Init(null, 0, upb_alloc.inner());
-    defer c.upb_Arena_Free(upb_arena);
+    const arena_allocator = arena.allocator();
     const options = blk: {
-        const options = try upb.new(c.xla_CompileOptionsProto, upb_arena);
-        c.xla_CompileOptionsProto_set_executable_build_options(options, executable_build_options_blk: {
-            const exec_build_options = try upb.new(c.xla_ExecutableBuildOptionsProto, upb_arena);
-            c.xla_ExecutableBuildOptionsProto_set_device_ordinal(exec_build_options, -1);
-            c.xla_ExecutableBuildOptionsProto_set_num_replicas(exec_build_options, num_replicas);
-            c.xla_ExecutableBuildOptionsProto_set_num_partitions(exec_build_options, num_partitions);
-            c.xla_ExecutableBuildOptionsProto_set_use_spmd_partitioning(exec_build_options, true);
-            c.xla_ExecutableBuildOptionsProto_set_use_shardy_partitioner(exec_build_options, use_shardy_partitioner);
-
-            // Tell XLA how much device memory PJRT actually made available.
-            // Without this, the GPU scheduler falls back to 80% of physical
-            // memory. Programs whose donated inputs and outputs exceed that
-            // artificial limit get a zero-byte temporary-memory budget and
-            // can trigger excessive rematerialization.
-            var device_memory_size: ?u64 = null;
-            for (platform.devices) |device| {
-                const bytes_limit = device.memoryStats().bytes_limit orelse {
-                    device_memory_size = null;
-                    break;
+        var options: xla.CompileOptionsProto = .{
+            .executable_build_options = executable_build_options_blk: {
+                var exec_build_options: xla.ExecutableBuildOptionsProto = .{
+                    .device_ordinal = -1,
+                    .num_replicas = num_replicas,
+                    .num_partitions = num_partitions,
+                    .use_spmd_partitioning = true,
+                    .use_shardy_partitioner = use_shardy_partitioner,
                 };
-                device_memory_size = @min(device_memory_size orelse bytes_limit, bytes_limit);
-            }
-            if (device_memory_size) |bytes_limit| {
-                // HACK: See `Options.extra_device_memory_bytes`.
-                c.xla_ExecutableBuildOptionsProto_set_device_memory_size(exec_build_options, @intCast(bytes_limit + opts.extra_device_memory_bytes));
-            }
 
-            c.xla_ExecutableBuildOptionsProto_set_device_assignment(exec_build_options, device_assignment_blk: {
-                const device_assignment_proto = try upb.new(c.xla_DeviceAssignmentProto, upb_arena);
-
-                c.xla_DeviceAssignmentProto_set_replica_count(device_assignment_proto, num_replicas);
-                c.xla_DeviceAssignmentProto_set_computation_count(device_assignment_proto, num_partitions);
-
-                const computation_devices = c.xla_DeviceAssignmentProto_resize_computation_devices(
-                    device_assignment_proto,
-                    @intCast(num_partitions),
-                    upb_arena,
-                );
-
-                for (computation_devices[0..@intCast(num_partitions)], 0..) |*computation_device, i| {
-                    computation_device.* = try upb.new(c.xla_DeviceAssignmentProto_ComputationDevice, upb_arena);
-                    _ = c.xla_DeviceAssignmentProto_ComputationDevice_add_replica_device_ids(
-                        computation_device.*,
-                        @intCast(device_assignment[@intCast(i)]),
-                        upb_arena,
-                    );
+                // Tell XLA how much device memory PJRT actually made available.
+                // Without this, the GPU scheduler falls back to 80% of physical
+                // memory. Programs whose donated inputs and outputs exceed that
+                // artificial limit get a zero-byte temporary-memory budget and
+                // can trigger excessive rematerialization.
+                var device_memory_size: ?u64 = null;
+                for (platform.devices) |device| {
+                    const bytes_limit = device.memoryStats().bytes_limit orelse {
+                        device_memory_size = null;
+                        break;
+                    };
+                    device_memory_size = @min(device_memory_size orelse bytes_limit, bytes_limit);
+                }
+                if (device_memory_size) |bytes_limit| {
+                    // HACK: See `Options.extra_device_memory_bytes`.
+                    exec_build_options.device_memory_size = @intCast(bytes_limit + opts.extra_device_memory_bytes);
                 }
 
-                break :device_assignment_blk device_assignment_proto;
-            });
+                exec_build_options.device_assignment = device_assignment_blk: {
+                    const computation_devices = try arena_allocator.alloc(xla.DeviceAssignmentProto.ComputationDevice, @intCast(num_partitions));
+                    for (computation_devices, 0..) |*computation_device, i| {
+                        const replica_device_ids = try arena_allocator.alloc(i64, 1);
+                        replica_device_ids[0] = @intCast(device_assignment[i]);
+                        computation_device.* = .{ .replica_device_ids = .fromOwnedSlice(replica_device_ids) };
+                    }
 
-            break :executable_build_options_blk exec_build_options;
-        });
+                    break :device_assignment_blk .{
+                        .replica_count = num_replicas,
+                        .computation_count = num_partitions,
+                        .computation_devices = .fromOwnedSlice(computation_devices),
+                    };
+                };
 
-        const overrides_map = c._xla_CompileOptionsProto_env_option_overrides_mutable_upb_map(options, upb_arena);
+                break :executable_build_options_blk exec_build_options;
+            },
+        };
+
+        const overrides_map = &options.env_option_overrides;
         switch (platform.target) {
             .cuda => {
                 // NVIDIA recommends these settings
                 // https://github.com/NVIDIA/JAX-Toolbox?tab=readme-ov-file#environment-variables
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_scaled_dot_with_tile_ir", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_enable_subchannel_dequantisation_fusion", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_scaled_dot_with_tile_ir", true, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_enable_subchannel_dequantisation_fusion", true, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", arena_allocator);
                 // Add collectives to the default list
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", arena_allocator);
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
                 // if VMM reclaims their backing under memory pressure, causing silent corruption.
                 // Enable user buffers to assign color 1 and receive the reclaim exemption:
                 // https://github.com/openxla/xla/pull/46029
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, arena_allocator);
                 // Enable for both Blackwell+ and Ampere+
-                // try setXlaOverrideFlag(overrides_map, "xla_gpu_cudnn_gemm_fusion_level", 2, upb_arena);
+                // try setXlaOverrideFlag(overrides_map, "xla_gpu_cudnn_gemm_fusion_level", 2, arena_allocator);
             },
             .rocm => {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", arena_allocator);
                 // Only capture all-reduce and all-gather collectives in HIP graphs; other collective types execute outside command buffers since they are unsupported in HIP graphs.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_collectives_command_buffer_filter", "ALLREDUCE,ALLGATHER", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_collectives_command_buffer_filter", "ALLREDUCE,ALLGATHER", arena_allocator);
                 // Add collectives to the default list
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", arena_allocator);
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
                 // if VMM reclaims their backing under memory pressure, causing silent corruption.
                 // Enable user buffers to assign color 1 and receive the reclaim exemption:
                 // https://github.com/openxla/xla/pull/46029
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, arena_allocator);
                 // Enables fusion to produce output for multiple separate output.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, arena_allocator);
                 // Rearranges operations so that communication between GPUs happens in the background while the compute units are busy doing computation.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, arena_allocator);
             },
             .metal => {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, arena_allocator);
             },
             .oneapi => {
                 // More efficient for the allgather/broadcast implementation of the collective permute.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_collective_permute_connected_components", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", 0, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_collective_permute_connected_components", true, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", 0, arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION", arena_allocator);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
                 // FIXME: Probably a problem in the Intel plugin.
                 // Small SYCL graphs consume device memory outside the XLA buffer pool.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_graph_min_graph_size", 16, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_graph_min_graph_size", 16, arena_allocator);
 
                 // Grouped GEMM still needs a oneDNN lowering.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, arena_allocator);
             },
             else => {},
         }
 
         if (opts.xla_dump_to) |xla_dump_to| {
-            try setXlaOverrideFlag(overrides_map, "xla_dump_to", xla_dump_to, upb_arena);
-            try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_as_proto", true, upb_arena);
+            try setXlaOverrideFlag(overrides_map, "xla_dump_to", xla_dump_to, arena_allocator);
+            try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_as_proto", true, arena_allocator);
             if (opts.xla_dump_fusion_visualization) {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_fusion_visualization", true, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_dump_fusion_visualization", true, arena_allocator);
             }
             if (opts.xla_dump_hlo_pass_re) |re| {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_pass_re", re, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_pass_re", re, arena_allocator);
             }
             if (opts.xla_dump_emitter_re) |re| {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_emitter_re", re, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_dump_emitter_re", re, arena_allocator);
             }
         }
 
         switch (platform.target) {
             .rocm, .cuda, .oneapi => if (std.c.getenv("ZML_AUTOTUNE_CACHE_DIR")) |path| {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path), upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path), arena_allocator);
             },
             else => {},
         }
@@ -1033,13 +1010,16 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         break :blk options;
     };
 
+    var serialized_options: std.Io.Writer.Allocating = .init(arena_allocator);
+    try options.encode(&serialized_options.writer, arena_allocator);
+
     const loaded_executable = try pjrtx.Client.compile(
         platform.pjrt_client,
         platform.pjrt_api,
         compiler.allocator,
         compiler.io,
         compiler.module,
-        try upb.serialize(options, upb_arena),
+        serialized_options.written(),
     );
     errdefer loaded_executable.deinit();
 

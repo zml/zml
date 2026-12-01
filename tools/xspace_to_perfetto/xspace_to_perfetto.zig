@@ -1,7 +1,16 @@
 const std = @import("std");
 
-const c = @import("c");
-const upb = @import("upb");
+const profiler_proto = @import("xplane_proto").tensorflow_profiler;
+
+const XEvent = profiler_proto.XEvent;
+const XEventMetadata = profiler_proto.XEventMetadata;
+const XLine = profiler_proto.XLine;
+const XPlane = profiler_proto.XPlane;
+const XSpace = profiler_proto.XSpace;
+const XStat = profiler_proto.XStat;
+const XStatMetadata = profiler_proto.XStatMetadata;
+
+extern "c" fn snprintf(buffer: [*]u8, size: usize, format: [*:0]const u8, ...) c_int;
 
 pub const Args = struct {
     positional: struct {
@@ -81,23 +90,38 @@ const EventScratch = struct {
 };
 
 const PlaneContext = struct {
-    plane: *const c.tensorflow_profiler_XPlane,
+    plane: *const XPlane,
     device_id: u32,
     is_host: bool,
-    event_metadata_by_id: std.AutoHashMapUnmanaged(i64, *const c.tensorflow_profiler_XEventMetadata) = .{},
-    stat_metadata_by_id: std.AutoHashMapUnmanaged(i64, *const c.tensorflow_profiler_XStatMetadata) = .{},
+    event_metadata_by_id: std.AutoHashMapUnmanaged(i64, *const XEventMetadata) = .{},
+    stat_metadata_by_id: std.AutoHashMapUnmanaged(i64, *const XStatMetadata) = .{},
     event_is_internal_by_id: std.AutoHashMapUnmanaged(i64, bool) = .{},
     stat_behavior_by_id: std.AutoHashMapUnmanaged(i64, StatBehavior) = .{},
 
     // Metadata caching mirrors the role of XPlaneVisitor lookups in:
     // ../../xla/xla/tsl/profiler/utils/xplane_visitor.h
     // ../../xla/xla/tsl/profiler/utils/xplane_visitor.cc
-    fn init(plane: *const c.tensorflow_profiler_XPlane, device_id: u32, is_host: bool) PlaneContext {
-        return .{
+    fn init(allocator: std.mem.Allocator, plane: *const XPlane, device_id: u32, is_host: bool) !PlaneContext {
+        var result: PlaneContext = .{
             .plane = plane,
             .device_id = device_id,
             .is_host = is_host,
         };
+        errdefer result.deinit(allocator);
+
+        // zig-protobuf decodes maps as entry lists, so index them once per plane.
+        // A later entry overwrites an earlier one, as in a protobuf map.
+        for (plane.event_metadata.items) |*entry| {
+            if (entry.value) |*metadata| {
+                try result.event_metadata_by_id.put(allocator, entry.key, metadata);
+            }
+        }
+        for (plane.stat_metadata.items) |*entry| {
+            if (entry.value) |*metadata| {
+                try result.stat_metadata_by_id.put(allocator, entry.key, metadata);
+            }
+        }
+        return result;
     }
 
     fn deinit(self: *PlaneContext, allocator: std.mem.Allocator) void {
@@ -107,42 +131,12 @@ const PlaneContext = struct {
         self.stat_behavior_by_id.deinit(allocator);
     }
 
-    fn getEventMetadata(
-        self: *PlaneContext,
-        allocator: std.mem.Allocator,
-        metadata_id: i64,
-    ) !?*const c.tensorflow_profiler_XEventMetadata {
-        if (self.event_metadata_by_id.get(metadata_id)) |metadata| {
-            return metadata;
-        }
-
-        var metadata: ?*c.tensorflow_profiler_XEventMetadata = null;
-        if (!c.tensorflow_profiler_XPlane_event_metadata_get(self.plane, metadata_id, &metadata)) {
-            return null;
-        }
-        const resolved = metadata orelse return null;
-        const result: *const c.tensorflow_profiler_XEventMetadata = resolved;
-        try self.event_metadata_by_id.put(allocator, metadata_id, result);
-        return result;
+    fn getEventMetadata(self: *const PlaneContext, metadata_id: i64) ?*const XEventMetadata {
+        return self.event_metadata_by_id.get(metadata_id);
     }
 
-    fn getStatMetadata(
-        self: *PlaneContext,
-        allocator: std.mem.Allocator,
-        metadata_id: i64,
-    ) !?*const c.tensorflow_profiler_XStatMetadata {
-        if (self.stat_metadata_by_id.get(metadata_id)) |metadata| {
-            return metadata;
-        }
-
-        var metadata: ?*c.tensorflow_profiler_XStatMetadata = null;
-        if (!c.tensorflow_profiler_XPlane_stat_metadata_get(self.plane, metadata_id, &metadata)) {
-            return null;
-        }
-        const resolved = metadata orelse return null;
-        const result: *const c.tensorflow_profiler_XStatMetadata = resolved;
-        try self.stat_metadata_by_id.put(allocator, metadata_id, result);
-        return result;
+    fn getStatMetadata(self: *const PlaneContext, metadata_id: i64) ?*const XStatMetadata {
+        return self.stat_metadata_by_id.get(metadata_id);
     }
 
     fn isInternalEvent(
@@ -154,8 +148,8 @@ const PlaneContext = struct {
             return is_internal;
         }
 
-        const is_internal = if (try self.getEventMetadata(allocator, metadata_id)) |metadata|
-            isInternalEventName(stringView(c.tensorflow_profiler_XEventMetadata_name(metadata)))
+        const is_internal = if (self.getEventMetadata(metadata_id)) |metadata|
+            isInternalEventName(metadata.name)
         else
             false;
         try self.event_is_internal_by_id.put(allocator, metadata_id, is_internal);
@@ -171,8 +165,8 @@ const PlaneContext = struct {
             return behavior;
         }
 
-        const behavior = if (try self.getStatMetadata(allocator, metadata_id)) |metadata|
-            classifyStatName(stringView(c.tensorflow_profiler_XStatMetadata_name(metadata)))
+        const behavior = if (self.getStatMetadata(metadata_id)) |metadata|
+            classifyStatName(metadata.name)
         else
             .emit;
         try self.stat_behavior_by_id.put(allocator, metadata_id, behavior);
@@ -186,22 +180,22 @@ pub fn dumpXSpaceProtoToTraceJsonFile(
     xspace_proto: []const u8,
     output_path: []const u8,
 ) !void {
-    var upb_backing_arena = std.heap.ArenaAllocator.init(allocator);
-    defer upb_backing_arena.deinit();
+    // The decoded XSpace is freed at once: deinit of every message is slow.
+    var xspace_arena = std.heap.ArenaAllocator.init(allocator);
+    defer xspace_arena.deinit();
 
-    var upb_allocator: upb.Allocator = .init(upb_backing_arena.allocator());
-    const upb_arena = c.upb_Arena_Init(null, 0, upb_allocator.inner());
-    defer c.upb_Arena_Free(upb_arena);
-
-    const xspace = c.tensorflow_profiler_XSpace_parse(xspace_proto.ptr, xspace_proto.len, upb_arena) orelse
-        return error.MalformedXSpace;
-    try writeTraceJsonFile(allocator, io, xspace, output_path);
+    var reader: std.Io.Reader = .fixed(xspace_proto);
+    const xspace = XSpace.decode(&reader, xspace_arena.allocator()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedXSpace,
+    };
+    try writeTraceJsonFile(allocator, io, &xspace, output_path);
 }
 
 fn writeTraceJsonFile(
     allocator: std.mem.Allocator,
     io: std.Io,
-    xspace: *const c.tensorflow_profiler_XSpace,
+    xspace: *const XSpace,
     output_path: []const u8,
 ) !void {
     var output_file = try std.Io.Dir.createFile(.cwd(), io, output_path, .{});
@@ -219,7 +213,7 @@ fn writeTraceJsonFile(
 
 fn streamXSpaceToTraceJson(
     allocator: std.mem.Allocator,
-    xspace: *const c.tensorflow_profiler_XSpace,
+    xspace: *const XSpace,
     writer: *std.Io.Writer,
 ) !void {
     // Keep the same trace JSON envelope as the streaming C++ implementation in:
@@ -247,7 +241,7 @@ fn streamXSpaceToTraceJson(
 
 fn collectSelectedPlanes(
     allocator: std.mem.Allocator,
-    xspace: *const c.tensorflow_profiler_XSpace,
+    xspace: *const XSpace,
 ) !std.ArrayListUnmanaged(PlaneContext) {
     // Plane selection intentionally follows:
     // ../../xla/xla/tsl/profiler/convert/xplane_to_trace_events.cc
@@ -259,21 +253,18 @@ fn collectSelectedPlanes(
         result.deinit(allocator);
     }
 
-    var plane_count: usize = 0;
-    const planes = c.tensorflow_profiler_XSpace_planes(xspace, &plane_count) orelse return result;
-    const plane_slice = planes[0..plane_count];
+    const plane_slice = xspace.planes.items;
 
-    var host_plane: ?*const c.tensorflow_profiler_XPlane = null;
-    for (plane_slice) |plane_c| {
-        const plane: *const c.tensorflow_profiler_XPlane = plane_c orelse continue;
-        if (std.mem.eql(u8, stringView(c.tensorflow_profiler_XPlane_name(plane)), kHostThreadsPlaneName)) {
-            host_plane = plane;
+    var maybe_host_plane: ?*const XPlane = null;
+    for (plane_slice) |*plane| {
+        if (std.mem.eql(u8, plane.name, kHostThreadsPlaneName)) {
+            maybe_host_plane = plane;
             break;
         }
     }
 
-    if (host_plane) |plane| {
-        try result.append(allocator, PlaneContext.init(plane, kHostThreadsDeviceId, true));
+    if (maybe_host_plane) |plane| {
+        try appendPlaneContext(allocator, &result, plane, kHostThreadsDeviceId, true);
     }
 
     if (try appendPlanesWithPrefix(allocator, &result, plane_slice, kGpuPlanePrefix)) {
@@ -289,19 +280,30 @@ fn collectSelectedPlanes(
 fn appendPlanesWithPrefix(
     allocator: std.mem.Allocator,
     result: *std.ArrayListUnmanaged(PlaneContext),
-    planes: []const [*c]const c.tensorflow_profiler_XPlane,
+    planes: []const XPlane,
     prefix: []const u8,
 ) !bool {
     var found = false;
-    for (planes) |plane_c| {
-        const plane: *const c.tensorflow_profiler_XPlane = plane_c orelse continue;
-        const name = stringView(c.tensorflow_profiler_XPlane_name(plane));
-        if (!std.mem.startsWith(u8, name, prefix)) continue;
+    for (planes) |*plane| {
+        if (!std.mem.startsWith(u8, plane.name, prefix)) continue;
         found = true;
-        const device_ordinal = wrapI64ToU32(c.tensorflow_profiler_XPlane_id(plane));
-        try result.append(allocator, PlaneContext.init(plane, kFirstDeviceId + device_ordinal, false));
+        const device_ordinal = wrapI64ToU32(plane.id);
+        try appendPlaneContext(allocator, result, plane, kFirstDeviceId + device_ordinal, false);
     }
     return found;
+}
+
+fn appendPlaneContext(
+    allocator: std.mem.Allocator,
+    result: *std.ArrayListUnmanaged(PlaneContext),
+    plane: *const XPlane,
+    device_id: u32,
+    is_host: bool,
+) !void {
+    var context = try PlaneContext.init(allocator, plane, device_id, is_host);
+    errdefer context.deinit(allocator);
+
+    try result.append(allocator, context);
 }
 
 fn streamPlaneMetadata(
@@ -311,7 +313,7 @@ fn streamPlaneMetadata(
 ) !void {
     // Metadata event shape matches the resource/process metadata emitted in:
     // ../../xla/xla/tsl/profiler/convert/xplane_to_trace_events.cc
-    const plane_name = stringView(c.tensorflow_profiler_XPlane_name(plane.plane));
+    const plane_name = plane.plane.name;
     if (plane_name.len != 0) {
         try array_writer.nextItem(writer);
         try writer.writeAll("{\"ph\":\"M\",\"pid\":");
@@ -329,10 +331,7 @@ fn streamPlaneMetadata(
     try writer.writeAll("}}");
 
     var ordinal: u32 = 0;
-    var line_count: usize = 0;
-    const lines = c.tensorflow_profiler_XPlane_lines(plane.plane, &line_count) orelse return;
-    for (lines[0..line_count]) |line_c| {
-        const line: *const c.tensorflow_profiler_XLine = line_c orelse continue;
+    for (plane.plane.lines.items) |*line| {
         const resource_id = try lineResourceId(line);
         const resource_name = lineDisplayName(line);
         const sort_index = if (plane.is_host) blk: {
@@ -381,17 +380,11 @@ fn streamPlaneEvents(
     var scratch: EventScratch = .{};
     defer scratch.deinit(allocator);
 
-    var line_count: usize = 0;
-    const lines = c.tensorflow_profiler_XPlane_lines(plane.plane, &line_count) orelse return;
-    for (lines[0..line_count]) |line_c| {
-        const line: *const c.tensorflow_profiler_XLine = line_c orelse continue;
+    for (plane.plane.lines.items) |*line| {
         if (std.mem.eql(u8, lineDisplayName(line), kXlaAsyncOpLineName)) continue;
 
         const resource_id = try lineResourceId(line);
-        var event_count: usize = 0;
-        const events = c.tensorflow_profiler_XLine_events(line, &event_count) orelse continue;
-        for (events[0..event_count]) |event_c| {
-            const event: *const c.tensorflow_profiler_XEvent = event_c orelse continue;
+        for (line.events.items) |*event| {
             try streamEvent(allocator, writer, array_writer, plane, line, event, resource_id, &scratch);
         }
     }
@@ -402,19 +395,19 @@ fn streamEvent(
     writer: *std.Io.Writer,
     array_writer: *JsonArrayWriter,
     plane: *PlaneContext,
-    line: *const c.tensorflow_profiler_XLine,
-    event: *const c.tensorflow_profiler_XEvent,
+    line: *const XLine,
+    event: *const XEvent,
     resource_id: u32,
     scratch: *EventScratch,
 ) !void {
-    const metadata_id = c.tensorflow_profiler_XEvent_metadata_id(event);
+    const metadata_id = event.metadata_id;
     if (try plane.isInternalEvent(allocator, metadata_id)) return;
 
     // Display name, long_name, stat merge order, and step_name override mirror:
     // ../../xla/xla/tsl/profiler/convert/xplane_to_trace_events.cc
-    const metadata = try plane.getEventMetadata(allocator, metadata_id);
-    const metadata_name = if (metadata) |value| stringView(c.tensorflow_profiler_XEventMetadata_name(value)) else "";
-    const metadata_display_name = if (metadata) |value| stringView(c.tensorflow_profiler_XEventMetadata_display_name(value)) else "";
+    const metadata = plane.getEventMetadata(metadata_id);
+    const metadata_name = if (metadata) |value| value.name else "";
+    const metadata_display_name = if (metadata) |value| value.display_name else "";
 
     var event_name: StringValue = .{
         .text = if (metadata_display_name.len != 0) metadata_display_name else metadata_name,
@@ -428,9 +421,9 @@ fn streamEvent(
     }
 
     if (metadata) |value| {
-        try appendStats(allocator, plane, args, &event_name, metadataStats(value));
+        try appendStats(allocator, plane, args, &event_name, value.stats.items);
     }
-    try appendStats(allocator, plane, args, &event_name, eventStats(event));
+    try appendStats(allocator, plane, args, &event_name, event.stats.items);
 
     std.mem.sort(Arg, args.items, {}, argLessThan);
 
@@ -466,26 +459,24 @@ fn appendStats(
     plane: *PlaneContext,
     args: *std.ArrayListUnmanaged(Arg),
     event_name: *StringValue,
-    stats: []const [*c]const c.tensorflow_profiler_XStat,
+    stats: []const XStat,
 ) !void {
     // Stat filtering and name lookup correspond to:
     // ../../xla/xla/tsl/profiler/utils/xplane_schema.cc
-    for (stats) |stat_c| {
-        const stat: *const c.tensorflow_profiler_XStat = stat_c orelse continue;
-        const value_case = c.tensorflow_profiler_XStat_value_case(stat);
-        if (value_case == c.tensorflow_profiler_XStat_value_NOT_SET) continue;
+    for (stats) |stat| {
+        const value = stat.value orelse continue;
 
-        const metadata_id = c.tensorflow_profiler_XStat_metadata_id(stat);
+        const metadata_id = stat.metadata_id;
         const behavior = try plane.statBehavior(allocator, metadata_id);
         if (behavior == .skip) continue;
 
-        const stat_value = try stringValueFromStat(allocator, plane, stat);
+        const stat_value = try stringValueFromStat(plane, value);
         if (behavior == .step_name) {
             event_name.* = stat_value;
         }
 
-        const stat_name = if (try plane.getStatMetadata(allocator, metadata_id)) |metadata|
-            stringView(c.tensorflow_profiler_XStatMetadata_name(metadata))
+        const stat_name = if (plane.getStatMetadata(metadata_id)) |metadata|
+            metadata.name
         else
             "";
         try putArg(args, allocator, stat_name, stat_value);
@@ -507,41 +498,23 @@ fn putArg(
     try args.append(allocator, .{ .name = name, .value = value });
 }
 
-fn metadataStats(metadata: *const c.tensorflow_profiler_XEventMetadata) []const [*c]const c.tensorflow_profiler_XStat {
-    var stat_count: usize = 0;
-    const stats = c.tensorflow_profiler_XEventMetadata_stats(metadata, &stat_count) orelse return &.{};
-    return stats[0..stat_count];
-}
-
-fn eventStats(event: *const c.tensorflow_profiler_XEvent) []const [*c]const c.tensorflow_profiler_XStat {
-    var stat_count: usize = 0;
-    const stats = c.tensorflow_profiler_XEvent_stats(event, &stat_count) orelse return &.{};
-    return stats[0..stat_count];
-}
-
-fn stringValueFromStat(
-    allocator: std.mem.Allocator,
-    plane: *PlaneContext,
-    stat: *const c.tensorflow_profiler_XStat,
-) !StringValue {
+fn stringValueFromStat(plane: *const PlaneContext, value: XStat.value_union) !StringValue {
     // Stringification intentionally matches XStatVisitor::ToString():
     // ../../xla/xla/tsl/profiler/utils/xplane_visitor.cc
-    return switch (c.tensorflow_profiler_XStat_value_case(stat)) {
-        c.tensorflow_profiler_XStat_value_int64_value => .{ .int64 = c.tensorflow_profiler_XStat_int64_value(stat) },
-        c.tensorflow_profiler_XStat_value_uint64_value => .{ .uint64 = c.tensorflow_profiler_XStat_uint64_value(stat) },
-        c.tensorflow_profiler_XStat_value_double_value => .{ .double = c.tensorflow_profiler_XStat_double_value(stat) },
-        c.tensorflow_profiler_XStat_value_str_value => .{ .text = stringView(c.tensorflow_profiler_XStat_str_value(stat)) },
-        c.tensorflow_profiler_XStat_value_bytes_value => .opaque_bytes,
-        c.tensorflow_profiler_XStat_value_ref_value => blk: {
-            const ref_metadata_id = std.math.cast(i64, c.tensorflow_profiler_XStat_ref_value(stat)) orelse return error.InvalidStatMetadataId;
-            const text = if (try plane.getStatMetadata(allocator, ref_metadata_id)) |metadata|
-                stringView(c.tensorflow_profiler_XStatMetadata_name(metadata))
-            else
-                "";
-            break :blk .{ .text = text };
-        },
-        else => unreachable,
+    return switch (value) {
+        .int64_value => |number| .{ .int64 = number },
+        .uint64_value => |number| .{ .uint64 = number },
+        .double_value => |number| .{ .double = number },
+        .str_value => |text| .{ .text = text },
+        .bytes_value => .opaque_bytes,
+        .ref_value => |ref_value| .{ .text = try refStatName(plane, ref_value) },
     };
+}
+
+fn refStatName(plane: *const PlaneContext, ref_value: u64) ![]const u8 {
+    const ref_metadata_id = std.math.cast(i64, ref_value) orelse return error.InvalidStatMetadataId;
+    const metadata = plane.getStatMetadata(ref_metadata_id) orelse return "";
+    return metadata.name;
 }
 
 fn writeJsonStringValue(writer: *std.Io.Writer, value: StringValue) !void {
@@ -604,26 +577,38 @@ fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
     try writer.writeByte('"');
 }
 
-fn lineResourceId(line: *const c.tensorflow_profiler_XLine) !u32 {
-    const display_id = c.tensorflow_profiler_XLine_display_id(line);
-    const effective_id = if (display_id != 0) display_id else c.tensorflow_profiler_XLine_id(line);
+fn lineResourceId(line: *const XLine) !u32 {
+    const display_id = line.display_id;
+    const effective_id = if (display_id != 0) display_id else line.id;
     return wrapI64ToU32(effective_id);
 }
 
-fn lineDisplayName(line: *const c.tensorflow_profiler_XLine) []const u8 {
-    const display_name = stringView(c.tensorflow_profiler_XLine_display_name(line));
-    if (display_name.len != 0) return display_name;
-    return stringView(c.tensorflow_profiler_XLine_name(line));
+fn lineDisplayName(line: *const XLine) []const u8 {
+    if (line.display_name.len != 0) return line.display_name;
+    return line.name;
 }
 
-fn eventTimestampPs(line: *const c.tensorflow_profiler_XLine, event: *const c.tensorflow_profiler_XEvent) u64 {
-    const line_timestamp_ns = reinterpretSignedAsUnsigned64(c.tensorflow_profiler_XLine_timestamp_ns(line));
-    const event_offset_ps = reinterpretSignedAsUnsigned64(c.tensorflow_profiler_XEvent_offset_ps(event));
+fn eventTimestampPs(line: *const XLine, event: *const XEvent) u64 {
+    const line_timestamp_ns = reinterpretSignedAsUnsigned64(line.timestamp_ns);
+    const event_offset_ps = reinterpretSignedAsUnsigned64(eventOffsetPs(event));
     return line_timestamp_ns *% kPicosecondsPerNanosecond +% event_offset_ps;
 }
 
-fn eventDurationPs(event: *const c.tensorflow_profiler_XEvent) u64 {
-    const duration_ps = reinterpretSignedAsUnsigned64(c.tensorflow_profiler_XEvent_duration_ps(event));
+// Like the generated C accessor, an unset offset (or num_occurrences) reads as 0.
+fn eventOffsetPs(event: *const XEvent) i64 {
+    const data = event.data orelse return 0;
+    switch (data) {
+        .offset_ps => |offset_ps| {
+            return offset_ps;
+        },
+        .num_occurrences => {
+            return 0;
+        },
+    }
+}
+
+fn eventDurationPs(event: *const XEvent) u64 {
+    const duration_ps = reinterpretSignedAsUnsigned64(event.duration_ps);
     return @max(duration_ps, 1);
 }
 
@@ -636,14 +621,9 @@ fn formatPicosToMicros(buffer: *[64]u8, picoseconds: u64) []const u8 {
 }
 
 fn formatDouble(buffer: *[64]u8, comptime fmt: [*:0]const u8, value: f64) []const u8 {
-    const written = c.snprintf(buffer.ptr, buffer.len, fmt, value);
+    const written = snprintf(buffer.ptr, buffer.len, fmt, value);
     if (written <= 0 or written >= buffer.len) unreachable;
     return buffer[0..@intCast(written)];
-}
-
-fn stringView(value: c.upb_StringView) []const u8 {
-    const text = upb.slice(value);
-    return text orelse "";
 }
 
 fn reinterpretSignedAsUnsigned64(value: i64) u64 {
