@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const c = @import("c");
 const profiler_proto = @import("xplane_proto").tensorflow_profiler;
 
 const XEvent = profiler_proto.XEvent;
@@ -9,8 +10,6 @@ const XPlane = profiler_proto.XPlane;
 const XSpace = profiler_proto.XSpace;
 const XStat = profiler_proto.XStat;
 const XStatMetadata = profiler_proto.XStatMetadata;
-
-extern "c" fn snprintf(buffer: [*]u8, size: usize, format: [*:0]const u8, ...) c_int;
 
 pub const Args = struct {
     positional: struct {
@@ -621,7 +620,7 @@ fn formatPicosToMicros(buffer: *[64]u8, picoseconds: u64) []const u8 {
 }
 
 fn formatDouble(buffer: *[64]u8, comptime fmt: [*:0]const u8, value: f64) []const u8 {
-    const written = snprintf(buffer.ptr, buffer.len, fmt, value);
+    const written = c.snprintf(buffer.ptr, buffer.len, fmt, value);
     if (written <= 0 or written >= buffer.len) unreachable;
     return buffer[0..@intCast(written)];
 }

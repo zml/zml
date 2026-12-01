@@ -1,3 +1,4 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library")
 load("//bazel:zig_proto_library.bzl", "zig_proto_library")
 
@@ -8,6 +9,12 @@ zig_proto_library(
     deps = ["@tsl//tsl/profiler/protobuf:xplane_proto"],
 )
 
+cc_library(
+    name = "c",
+    hdrs = ["c.h"],
+    tags = ["manual"],
+)
+
 zig_library(
     name = "xspace_to_perfetto_lib",
     import_name = "tools/xspace_to_perfetto",
@@ -16,6 +23,7 @@ zig_library(
     visibility = ["//visibility:public"],
     zigopts = ["-lc"],
     deps = [
+        ":c",
         ":xplane_proto",
     ],
 )
