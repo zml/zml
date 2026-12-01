@@ -1,0 +1,220 @@
+const std = @import("std");
+const log = std.log;
+
+const zml = @import("zml");
+
+const inference = @import("inference.zig");
+
+pub const Mlp = struct {
+    c_fc: zml.nn.Linear,
+    c_proj: zml.nn.Linear,
+
+    pub fn init(view: zml.io.TensorStore.View, config: Config) Mlp {
+        return .{
+            .c_fc = .init(
+                view.createReplicatedTensor("c_fc.weight", .{ .dout, .d }),
+                if (config.bias) view.createReplicatedTensor("c_fc.bias", .{.dout}) else null,
+                .d,
+            ),
+            .c_proj = .init(
+                view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
+                if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
+                .dout,
+            ),
+        };
+    }
+
+    pub fn forward(self: Mlp, input: zml.Tensor) zml.Tensor {
+        // x ──c_fc──> h ──gelu──> g ──c_proj──> y
+        const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
+        const fc = self.c_fc.forward(x, x.dtype());
+        const output = geluExact(fc);
+        //const output = fc.gelu();
+        // Omit dropout as it doesn't exist in ZML
+        return self.c_proj.forward(output, output.dtype());
+    }
+};
+
+const Attn = struct {
+    c_attn: zml.nn.Linear,
+    c_proj: zml.nn.Linear,
+    n_head: u64,
+    n_embd: u64,
+
+    pub fn init(view: zml.io.TensorStore.View, config: Config) Attn {
+        return .{
+            .c_attn = .init(
+                view.createReplicatedTensor("c_attn.weight", .{ .dout, .d }),
+                if (config.bias) view.createReplicatedTensor("c_attn.bias", .{.dout}) else null,
+                .d,
+            ),
+            .c_proj = .init(
+                view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
+                if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
+                .dout,
+            ),
+            .n_head = config.n_head,
+            .n_embd = config.n_embd,
+        };
+    }
+
+    pub fn forward(self: Attn, input: zml.Tensor) zml.Tensor {
+        // B, T, D
+        const x = input.withTags(.{ .b, .t, .d });
+
+        // Q, K, V
+        const qkv = self.c_attn.forward(x, zml.Tensor.dtype(x));
+        var q, var k, var v = qkv.chunkExact(.dout, 3);
+        q = q.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .q });
+        k = k.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .k });
+        v = v.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .k }); // Same axis as k
+
+        // Self-attention
+        var att = q.dot(k, .hd);
+        const hd: f32 = @floatFromInt(k.dim(.hd));
+        att = att.scale(1.0 / @sqrt(hd));
+        const mask = zml.nn.causalAttnMask(.{ .q = att.dim(.q), .k = att.dim(.k) }, att.dtype(), null);
+        att = att.add(mask.broad(att.shape()));
+        att = att.softmax(.k);
+        var y = att.dot(v, .k);
+        log.info("y shape: {} ", y.shape());
+        // y = y.merge(.{ .dout = .{ .h, .hd } });
+        y = y.mergeTranspose(.{ .h, .hd }, .dout); // DAMNIT
+
+        return self.c_proj.forward(y, y.dtype()).rename(.{ .q = .t });
+    }
+};
+
+const Block = struct {
+    ln_1: zml.nn.LayerNorm,
+    attn: Attn,
+    ln_2: zml.nn.LayerNorm,
+    mlp: Mlp,
+
+    pub fn init(view: zml.io.TensorStore.View, config: Config) Block {
+        return .{
+            .ln_1 = .{
+                .weight = view.withPrefix("ln_1").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_1").createReplicatedTensor("bias", .{.d}) else null,
+            },
+            .attn = Attn.init(view.withPrefix("attn"), config),
+            .ln_2 = .{
+                .weight = view.withPrefix("ln_2").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_2").createReplicatedTensor("bias", .{.d}) else null,
+            },
+            .mlp = Mlp.init(view.withPrefix("mlp"), config),
+        };
+    }
+
+    pub fn forward(self: Block, input: zml.Tensor) zml.Tensor {
+        const input_withtags = input.withTags(.{ .b, .t, .d });
+        var x = self.ln_1.forward(input_withtags);
+        x = input_withtags.add(self.attn.forward(x));
+        return x.add(self.mlp.forward((self.ln_2.forward((x)))));
+    }
+};
+
+const Transformer = struct {
+    wte: zml.nn.TokenEmbedding,
+    wpe: zml.nn.TokenEmbedding,
+    h: []Block,
+    ln_f: zml.nn.LayerNorm,
+
+    pub fn init(arena: std.mem.Allocator, view: zml.io.TensorStore.View, config: Config) !Transformer {
+        const h = try arena.alloc(Block, @intCast(config.n_layer));
+        for (h, 0..) |*block, i| {
+            block.* = Block.init(view.withPrefix("h").withLayer(i), config);
+        }
+        return .{
+            .wte = .{ .weight = view.withPrefix("wte").createReplicatedTensor("weight", .{ .voc, .d }) },
+            .wpe = .{ .weight = view.withPrefix("wpe").createReplicatedTensor("weight", .{ .voc, .d }) },
+            .h = h,
+            .ln_f = .{
+                .weight = view.withPrefix("ln_f").createReplicatedTensor("weight", .{.d}),
+                .bias = if (config.bias) view.withPrefix("ln_f").createReplicatedTensor("bias", .{.d}) else null,
+            },
+        };
+    }
+};
+
+pub const Gpt = struct {
+    config: Config,
+    transformer: Transformer,
+
+    pub fn init(arena: std.mem.Allocator, view: zml.io.TensorStore.View, config: Config) !Gpt {
+        const transformer: Transformer = try Transformer.init(arena, view.withPrefix("transformer"), config);
+
+        return .{
+            .config = config,
+            .transformer = transformer,
+        };
+    }
+
+    pub fn forward(self: Gpt, idx: zml.Tensor) zml.Tensor {
+        const idx_tagged = idx.withTags(.{ .b, .t });
+        const pos = zml.Tensor.arange(.{ .end = idx_tagged.dim(.t) }, .i64).withTags(.{.t});
+        const tok_emb = self.transformer.wte.forward(idx_tagged);
+        const pos_emb = self.transformer.wpe.forward(pos);
+        var x = tok_emb.add(pos_emb.broad(tok_emb.shape()));
+        for (self.transformer.h) |block| {
+            x = block.forward(x);
+        }
+
+        x = self.transformer.ln_f.forward(x);
+        const last = x.slice(.t, .{ .start = x.dim(.t) - 1 });
+        const logits = last.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+
+        return logits;
+    }
+
+    pub fn forwardAll(self: Gpt, idx: zml.Tensor, config: Config, active_length: zml.Tensor, rng: zml.Tensor.Rng) inference.Output {
+        const idx_tagged = idx.withTags(.{ .b, .t });
+        const pos = zml.Tensor.arange(.{ .end = idx_tagged.dim(.t) }, .i64).withTags(.{.t});
+        const tok_emb = self.transformer.wte.forward(idx_tagged);
+        const pos_emb = self.transformer.wpe.forward(pos);
+
+        var x = tok_emb.add(pos_emb.broad(tok_emb.shape()));
+        for (self.transformer.h) |block| {
+            x = block.forward(x);
+        }
+
+        x = self.transformer.ln_f.forward(x);
+
+        const last_index = active_length.convert(.i32).addConstant(-1);
+        x = x.slice(.t, .dyn(last_index, 1)); // {b, t, d} -> {b, 1, d}
+        const logits = x.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+        const next_tokens, const new_rng = zml.nn.sampleTokens(
+            logits,
+            .{ .topk = @intCast(config.vocab_size), .temperature = 0.8 },
+            rng,
+        );
+        return .{ .tokens = next_tokens.convert(.u32), .rng = new_rng };
+    }
+};
+
+pub const Config = struct {
+    block_size: u64,
+    vocab_size: u64,
+    n_layer: u64,
+    n_head: u64,
+    n_embd: u64,
+    bias: bool,
+};
+
+pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
+    const file = try dir.openFile(io, "config.json", .{});
+    defer file.close(io);
+
+    var buffer: [256]u8 = undefined;
+    var file_reader = file.reader(io, &buffer);
+    var reader: std.json.Reader = .init(allocator, &file_reader.interface);
+    defer reader.deinit();
+
+    return try std.json.parseFromTokenSource(T, allocator, &reader, .{ .ignore_unknown_fields = true });
+}
+
+/// Exact GELU function
+/// 0.5 · x · (1 + erf(x / √2))
+pub fn geluExact(x: zml.Tensor) zml.Tensor {
+    return x.scale(1.0 / std.math.sqrt2).erf().addConstant(1).mul(x).scale(0.5);
+}
