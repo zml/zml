@@ -61,17 +61,17 @@ bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_swift", version = "3.6.1", repo_name = None)
 bazel_dep(name = "rules_zig", version = "0.17.0")
 
-# Zig-owned links use the same static C++ runtime as their native dependencies.
+# Pinned to rules_zig main.
 archive_override(
     module_name = "rules_zig",
-    integrity = "sha256-KRKSg/sRmFxG4g+KFf/Z05dlr8uBZhqAxpmbo1E9bU8=",
+    integrity = "sha256-YrYWPqxghMgRqOk7XIwbtqa2T3xtVUOVWyCKLpEyP58=",
     patch_strip = 1,
     patches = [
         "//third_party/rules_zig:repair-eh-frame.patch",
         "//third_party/rules_zig:static-cpp-runtime.patch",
     ],
-    strip_prefix = "rules_zig-357c9910bbd6b688da999278eea49cce70d1b16c",
-    urls = ["https://github.com/hermeticbuild/rules_zig/archive/357c9910bbd6b688da999278eea49cce70d1b16c.tar.gz"],
+    strip_prefix = "rules_zig-bd810a6746104a815189f22b33c938002ed11317",
+    urls = ["https://github.com/hermeticbuild/rules_zig/archive/bd810a6746104a815189f22b33c938002ed11317.tar.gz"],
 )
 
 bazel_dep(name = "tar.bzl", version = "0.10.4")
