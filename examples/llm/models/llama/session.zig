@@ -15,6 +15,9 @@ pub const Session = struct {
     decode_chunk: ?inference.KernelRunner = null,
     kv_cache_buffers: zml.Bufferized(model.KvCache),
     token_index_buffers: []zml.Buffer,
+    decode_active_length_buffer: zml.Buffer,
+    decode_attention_metadata_buffers: zml.Bufferized(zml.attention.Metadata),
+    prefill_next_token_buffer: ?zml.Buffer = null,
     rng_buffers: zml.Bufferized(zml.Tensor.Rng),
     tokenizer: zml.tokenizer.Tokenizer,
     config: *const model.Config,
@@ -48,6 +51,12 @@ pub const Session = struct {
             initialized_token_index_buffers = i + 1;
         }
 
+        var decode_active_length_buffer: zml.Buffer = try .scalar(io, platform, 1, .u32);
+        errdefer decode_active_length_buffer.deinit();
+
+        var decode_attention_metadata_buffers = try compiled_model.params.attention_metadata.initBuffer(io, platform);
+        errdefer zml.attention.Metadata.deinitBuffer(&decode_attention_metadata_buffers);
+
         const conversation_id: u64 = @bitCast(std.Io.Clock.now(.real, io).toMicroseconds());
 
         const seed: u128 = @intCast(std.Io.Clock.now(.real, io).toNanoseconds());
@@ -73,6 +82,8 @@ pub const Session = struct {
             .decode_chunk = decode_chunk,
             .kv_cache_buffers = kv_cache_buffers,
             .token_index_buffers = token_index_buffers,
+            .decode_active_length_buffer = decode_active_length_buffer,
+            .decode_attention_metadata_buffers = decode_attention_metadata_buffers,
             .rng_buffers = rng_buffers,
             .tokenizer = tokenizer,
             .config = &compiled_model.loaded_model.parsed_config.value,
@@ -85,6 +96,9 @@ pub const Session = struct {
         self.prefill.deinit(self.allocator);
         self.decode.deinit(self.allocator);
         if (self.decode_chunk) |*chunk| chunk.deinit(self.allocator);
+        if (self.prefill_next_token_buffer) |*buf| buf.deinit();
+        self.decode_active_length_buffer.deinit();
+        zml.attention.Metadata.deinitBuffer(&self.decode_attention_metadata_buffers);
         model.KvCache.deinitBuffer(&self.kv_cache_buffers);
         for (self.token_index_buffers) |*token_index_buffer| {
             token_index_buffer.deinit();
@@ -162,6 +176,10 @@ pub const Session = struct {
         };
         defer zml.attention.Metadata.deinitBuffer(&attention_metadata_buffers);
 
+        if (self.prefill_next_token_buffer) |*buf| {
+            buf.deinit();
+            self.prefill_next_token_buffer = null;
+        }
         var next_token_buffer: zml.Buffer = undefined;
         inference.run(&self.prefill, .{
             .io = self.io,
@@ -174,8 +192,8 @@ pub const Session = struct {
             .attention_metadata_buffers = &attention_metadata_buffers,
         });
 
-        defer next_token_buffer.deinit();
         self.last_generated_token = try next_token_buffer.getValue(u32, self.io);
+        self.prefill_next_token_buffer = next_token_buffer;
     }
 
     pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer) !void {
@@ -200,12 +218,6 @@ pub const Session = struct {
         else
             null;
         defer if (chunk_token_buffer) |*buffer| buffer.deinit();
-        var active_length_buffer: zml.Buffer = try .scalar(self.io, self.platform, 1, .u32);
-        defer active_length_buffer.deinit();
-
-        const params = self.compiled_model.params;
-        var attention_metadata_buffers = try params.attention_metadata.initBuffer(self.io, self.platform);
-        defer zml.attention.Metadata.deinitBuffer(&attention_metadata_buffers);
 
         const async_decode_enabled = blk: {
             if (self.decode_chunk != null) break :blk false;
@@ -224,7 +236,12 @@ pub const Session = struct {
                 try all_tokens.append(self.allocator, last_token_id);
 
                 if (all_tokens.items.len < self.seqlen) {
-                    current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                    if (self.prefill_next_token_buffer) |buf| {
+                        current_token_buffer = buf;
+                        self.prefill_next_token_buffer = null;
+                    } else {
+                        current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                    }
                     current_token_initialized = true;
 
                     var async_tokens: [2]u32 = .{ 0, 0 };
@@ -244,10 +261,10 @@ pub const Session = struct {
                         .tokens_buf = &current_token_buffer,
                         .next_token_buf = &current_token_buffer,
                         .token_index_buf = &self.token_index_buffers[next_pos],
-                        .active_length_buf = &active_length_buffer,
+                        .active_length_buf = &self.decode_active_length_buffer,
                         .kv_cache_buffers = &self.kv_cache_buffers,
                         .rng_buffers = &self.rng_buffers,
-                        .attention_metadata_buffers = &attention_metadata_buffers,
+                        .attention_metadata_buffers = &self.decode_attention_metadata_buffers,
                     });
                     self.decode_graph_calls += 1;
                     self.decode_computed_steps += 1;
@@ -264,10 +281,10 @@ pub const Session = struct {
                                 .tokens_buf = &current_token_buffer,
                                 .next_token_buf = &current_token_buffer,
                                 .token_index_buf = &self.token_index_buffers[next_pos],
-                                .active_length_buf = &active_length_buffer,
+                                .active_length_buf = &self.decode_active_length_buffer,
                                 .kv_cache_buffers = &self.kv_cache_buffers,
                                 .rng_buffers = &self.rng_buffers,
-                                .attention_metadata_buffers = &attention_metadata_buffers,
+                                .attention_metadata_buffers = &self.decode_attention_metadata_buffers,
                             });
                             self.decode_graph_calls += 1;
                             self.decode_computed_steps += 1;
@@ -317,10 +334,10 @@ pub const Session = struct {
                     .tokens_buf = chunk_buffer,
                     .next_token_buf = chunk_buffer,
                     .token_index_buf = &self.token_index_buffers[all_tokens.items.len],
-                    .active_length_buf = &active_length_buffer,
+                    .active_length_buf = &self.decode_active_length_buffer,
                     .kv_cache_buffers = &self.kv_cache_buffers,
                     .rng_buffers = &self.rng_buffers,
-                    .attention_metadata_buffers = &attention_metadata_buffers,
+                    .attention_metadata_buffers = &self.decode_attention_metadata_buffers,
                 });
                 self.decode_graph_calls += 1;
                 self.decode_computed_steps += chunk_size;
@@ -330,7 +347,12 @@ pub const Session = struct {
             }
 
             if (!current_token_initialized) {
-                current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                if (self.prefill_next_token_buffer) |buf| {
+                    current_token_buffer = buf;
+                    self.prefill_next_token_buffer = null;
+                } else {
+                    current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                }
                 current_token_initialized = true;
             }
 
@@ -339,10 +361,10 @@ pub const Session = struct {
                 .tokens_buf = &current_token_buffer,
                 .next_token_buf = &current_token_buffer,
                 .token_index_buf = &self.token_index_buffers[all_tokens.items.len],
-                .active_length_buf = &active_length_buffer,
+                .active_length_buf = &self.decode_active_length_buffer,
                 .kv_cache_buffers = &self.kv_cache_buffers,
                 .rng_buffers = &self.rng_buffers,
-                .attention_metadata_buffers = &attention_metadata_buffers,
+                .attention_metadata_buffers = &self.decode_attention_metadata_buffers,
             });
             self.decode_graph_calls += 1;
             self.decode_computed_steps += 1;
