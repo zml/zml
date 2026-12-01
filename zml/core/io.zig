@@ -694,10 +694,9 @@ pub const MemoryWriter = union(enum) {
             .cuda, .rocm, .oneapi, .furiosa => .{
                 .direct = try .init(allocator, io, platform, pools, dma_allocators, dma_chunk_size, shape, buffer, memory),
             },
-            .tpu, .neuron, .cpu, .metal => if (memory == .host_pinned)
-                std.debug.panic("Host pinned memory is not supported on {}", .{platform.target})
-            else
-                .{ .buffered = try .init(allocator, io, platform, shape, buffer) },
+            .tpu, .neuron, .cpu, .metal => .{
+                .buffered = try BufferedMemoryWriter.initInMemory(allocator, io, platform, shape, buffer, memory),
+            },
         };
     }
 
@@ -728,16 +727,33 @@ pub const BufferedMemoryWriter = struct {
     platform: *const Platform,
     shape: Shape,
     buffer: *Buffer,
+    memory: Memory.Kind,
     interface: std.Io.Writer,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer) !BufferedMemoryWriter {
+        return initInMemory(allocator, io, platform, shape, buffer, .default);
+    }
+
+    fn initInMemory(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer, memory: Memory.Kind) !BufferedMemoryWriter {
+        for (platform.devices) |*device| {
+            const destination = device.memory(memory) orelse return error.MemoryNotFound;
+            // Some backends alias all memory kinds to their only memory space.
+            if (memory == .host_pinned and !std.mem.eql(u8, destination.kind(), "pinned_host")) {
+                return error.MemoryNotFound;
+            }
+        }
+
+        const staging = try allocator.alloc(u8, shape.byteSize());
+        // A caller can unwind a failed checkpoint read before flush creates the PJRT shards.
+        buffer.* = .{ ._platform = platform, ._shape = shape, ._shards = .empty };
         return .{
             .io = io,
             .platform = platform,
             .shape = shape,
             .buffer = buffer,
+            .memory = memory,
             .interface = .{
-                .buffer = try allocator.alloc(u8, shape.byteSize()),
+                .buffer = staging,
                 .vtable = &.{
                     .drain = std.Io.Writer.fixedDrain,
                     .flush = flush,
@@ -756,12 +772,12 @@ pub const BufferedMemoryWriter = struct {
     pub fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *BufferedMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
 
-        self.buffer.* = Buffer.from(
+        self.buffer.* = Buffer.fromBytesOpts(
             self.io,
             self.platform,
             self.shape,
-            @ptrCast(self.interface.buffer),
-            .{ .wait = true },
+            self.interface.buffer,
+            .{ .memory = self.memory, .wait = true },
         ) catch return std.Io.Writer.Error.WriteFailed;
     }
 };
@@ -1740,4 +1756,78 @@ test "MemoryWriter can produce a host pinned buffer" {
         .strategy = .parseBindings(.{ .model = .link_x }),
         .memory = .host_pinned,
     }, .{ .batch = .replicated, .model = .model });
+}
+
+test "buffered MemoryWriter rejects a host-pinned request backed by pageable memory" {
+    const testing = @import("testing.zig");
+    const platform = testing.env();
+    if (platform.target != .cpu) return error.SkipZigTest;
+
+    const shape: Shape = .init(.{ .rows = 2, .cols = 4 }, .f32);
+    var buffer: Buffer = undefined;
+    if (MemoryWriter.init(std.testing.allocator, std.testing.io, platform, &.{}, &.{}, 0, shape, &buffer, .host_pinned)) |writer| {
+        var unexpected = writer;
+        unexpected.deinit(std.testing.allocator);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.MemoryNotFound, err);
+}
+
+test "TPU MemoryWriter loads row-sharded data into pinned host memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const testing = @import("testing.zig");
+    const platform = testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+
+    std.testing.log_level = .info;
+    for ([_]Shape{
+        .init(.{ .rows = 256, .cols = 256 }, .f8e4m3fn),
+        .init(.{ .rows = 256, .cols = 8 }, .f8e8m0),
+    }) |table| {
+        const shape = table.withPartitioning(testing.tpMesh(), .{ .rows = .model });
+        const shard_shape = try Sharding.shardedShape(shape);
+        const source = try allocator.alloc(u8, shape.byteSize());
+        defer allocator.free(source);
+        const cols: usize = @intCast(shape.dim(.cols));
+        for (source, 0..) |*byte, i| byte.* = @truncate(i / cols + 13 * (i % cols));
+
+        var buffer: Buffer = undefined;
+        var writer = try MemoryWriter.init(allocator, io, platform, &.{}, &.{}, 0, shape, &buffer, .host_pinned);
+        defer writer.deinit(allocator);
+        defer buffer.deinit();
+        try std.testing.expectEqual(@as(u32, 0), buffer.numShards());
+        try writer.interface().writeAll(source);
+        try writer.interface().flush();
+
+        for (buffer._shards.constSlice()) |shard| {
+            try std.testing.expectEqualStrings("pinned_host", shard.memory(platform.pjrt_api).kind_(platform.pjrt_api));
+            try std.testing.expectEqualSlices(i64, shard_shape.dims(), shard.dimensions(platform.pjrt_api));
+        }
+        try std.testing.expectEqual(shape.dim(.rows), shard_shape.dim(.rows) * buffer.numShards());
+        const handles = buffer._shards;
+        const allocation_bytes = try handles.get(0).onDeviceSizeInBytes(platform.pjrt_api);
+        log.info("pinned_host {f}: {d} shards of {f}, {d} allocated bytes per shard", .{ shape, buffer.numShards(), shard_shape, allocation_bytes });
+        const host = try Buffer.HostAccessible.fromOwnedBuffer(allocator, io, &buffer);
+        defer host.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), buffer.numShards());
+        try std.testing.expectEqualSlices(*pjrt.Buffer, handles.constSlice(), host.buffer._shards.constSlice());
+
+        const view = host.view(u8);
+        const readback = try allocator.alloc(u8, source.len);
+        defer allocator.free(readback);
+        try std.testing.expectEqualSlices(u8, source, view.constSlice(readback));
+        const boundary = shard_shape.byteSize();
+        if (boundary < source.len) {
+            try std.testing.expectEqualSlices(u8, source[boundary - 4 ..][0..8], view.slice(boundary - 4, 8).constSlice(readback));
+        }
+
+        var device_buffer = try Buffer.fromBytes(io, platform, shape, source);
+        defer device_buffer.deinit();
+        const device_handles = device_buffer._shards;
+        if (Buffer.HostAccessible.fromOwnedBuffer(allocator, io, &device_buffer)) |unexpected| {
+            unexpected.deinit(allocator);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.NotHostPinned, err);
+        try std.testing.expectEqualSlices(*pjrt.Buffer, device_handles.constSlice(), device_buffer._shards.constSlice());
+    }
 }

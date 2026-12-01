@@ -75,7 +75,11 @@ pub const Backend = enum {
                     .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => error.UnsupportedQuantization,
                 };
             },
-            .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
+            .tpu => if (scheme) |q| switch (q) {
+                .mxfp4 => if (dtype == .f4e2m1 or nn.isPackedFp4(q, dtype)) .mosaic_tpu else error.UnsupportedQuantization,
+                .mxfp8, .fp8_per_channel, .fp8_block32, .fp8_block128 => if (dtype == .f8e4m3fn) .mosaic_tpu else error.UnsupportedQuantization,
+                else => error.UnsupportedQuantization,
+            } else .mosaic_tpu,
             .furiosa => b: {
                 const s = scheme orelse break :b .tcl;
                 break :b switch (s) {

@@ -23,12 +23,13 @@ pub fn gelu(x: Tensor) Tensor {
     return xf.mul(cdf).convert(x.dtype());
 }
 
-fn expandScales(scales: Tensor, shape: Shape) Tensor {
+fn expandScales(scales: Tensor, shape: Shape, scheme: nn.Quantization.Scheme) Tensor {
     if (scales.count() == 1) return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
     var result = scales.convert(.f32);
     for (0..shape.rank()) |axis| {
-        const factor = std.math.divCeil(i64, shape.dim(axis), result.dim(axis)) catch unreachable;
+        // The last 128x128 FP8 scale tile can cover fewer rows or columns.
+        const factor = if (scheme == .fp8_block128 and axis != 0) 128 else std.math.divCeil(i64, shape.dim(axis), result.dim(axis)) catch unreachable;
         const expanded = result.shape().insert(axis + 1, .{factor});
         result = result.broadcast(expanded, Shape.range(expanded.rank(), .i64).remove(axis + 1).dims())
             .reshape(result.shape().setDim(axis, result.dim(axis) * factor))
@@ -46,7 +47,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
         weight = weight.bitCast(.f4e2m1).merge(.{ .unpacked = .{ linear.tag, .bitcast } }).renameTag(.unpacked, linear.tag);
     }
     const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
-    var result = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
+    var result = weight.convert(.f32).mul(expandScales(scales, weight.shape(), q.scheme));
     if (q.global_scale) |scale| result = result.mul(scale.asMultiplier().broad(result.shape()));
     return result;
 }

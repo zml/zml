@@ -38,3 +38,17 @@ zig_test(
         "//zml/kernels/moe/stablehlo",
     ],
 )
+
+zig_test(
+    name = "quantized_tpu_test",
+    main = "tests.zig",
+    zigopts = [
+        "--test-filter",
+        "Mosaic TPU quantized expert projections",
+    ],
+    deps = [
+        "//zml",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/stablehlo",
+    ],
+)

@@ -10,6 +10,8 @@ const stdx = @import("stdx");
 const zml = @import("zml/core");
 const quantization = @import("zml/quantization");
 
+const tpu_scaled_dot = @import("tpu_scaled_dot.zig");
+
 const DataType = zml.DataType;
 const mlirx = zml.mlir;
 const ops = zml.ops;
@@ -183,6 +185,14 @@ pub fn scaledDot(
             continue;
         }
         res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
+    }
+
+    if (!opts.rhs_scale_swizzled and
+        lhs_contracting_axes.len == 1 and lhs_contracting_axes.get(0) == 1 and
+        rhs_contracting_axes.get(0) == 1 and lhs_batching_axes.len == 0 and
+        tpu_scaled_dot.supports(lhs, rhs, lhs_scale, rhs_scale, out_dtype))
+    {
+        return tpu_scaled_dot.call(lhs, rhs, lhs_scale, rhs_scale, res_shape);
     }
 
     const lhs_scale_operand = lhs_scale orelse blk: {
@@ -2405,4 +2415,8 @@ test "softplus" {
             .{},
         );
     }
+}
+
+test {
+    _ = @import("tpu_scaled_dot_test.zig");
 }

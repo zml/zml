@@ -2,6 +2,10 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "nn",
+    srcs = [
+        "tpu_scaled_dot.zig",
+        "tpu_scaled_dot_test.zig",
+    ],
     import_name = "zml/nn",
     main = "nn.zig",
     tags = ["manual"],
@@ -12,6 +16,7 @@ zig_library(
         "//stdx",
         "//zml/constants",
         "//zml/core",
+        "//zml/kernels/scaled_dot/mosaic_tpu",
         "//zml/meta",
         "//zml/quantization",
     ],

@@ -309,6 +309,41 @@ pub fn init(
     };
 }
 
+/// Adopt independently owned host-pinned shards created by Buffer.from or
+/// Buffer.uninitialized. Those constructors use the platform's default layout
+/// and store one handle per canonical device. On success this empties `buffer`;
+/// on failure the caller still owns all the shards.
+pub fn fromOwnedBuffer(allocator: std.mem.Allocator, io: std.Io, buffer: *Buffer) !HostAccessible {
+    const platform = buffer._platform;
+    const api = platform.pjrt_api;
+    const handles = buffer._shards.constSlice();
+    const devices = platform.physical_mesh.devices_in_canonical_order;
+    if (handles.len == 0 or handles.len != devices.len) return error.InvalidShards;
+
+    const metadata: PjrtBufferMetadata = .init(platform, buffer.shape());
+    const shard_shape = metadata.placement.localShape(metadata.shape);
+    var allocations: HostPinnedAllocations = .empty;
+    errdefer allocations.deinit(allocator);
+    try allocations.entries.ensureTotalCapacity(allocator, handles.len);
+    try buffer.await(io);
+
+    for (handles, 0..) |handle, i| {
+        if (!std.mem.eql(u8, handle.memory(api).kind_(api), "pinned_host")) return error.NotHostPinned;
+        if (!std.mem.eql(i64, handle.dimensions(api), shard_shape.dims())) return error.InvalidShards;
+        allocations.add(shard_shape, .{
+            .origin = .ofShard(&metadata.placement, i, metadata.shape),
+            .ptr = @ptrCast(try handle.opaqueDeviceMemoryDataPointer(api)),
+            .shard_index = i,
+            .handle = handle,
+        });
+    }
+
+    const mapping = try Mapping.create(allocator, metadata.shape, shard_shape, metadata.layout, allocations);
+    const owned = buffer.*;
+    buffer._shards = .empty;
+    return .{ .buffer = owned, .mapping = mapping };
+}
+
 /// Execution must be done with the buffer. Copies must not be used after.
 pub fn deinit(self: *const HostAccessible, allocator: std.mem.Allocator) void {
     // Host memory in tests has neither handles nor a platform.
