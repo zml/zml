@@ -134,6 +134,6 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
         .cute => cute.attention(q, k, v, token_index, opts.causal),
         // The NKI and Metal kernels are causal only.
         .nki => if (opts.causal) nki.attention(q, k, v, token_index, parameters.nki) else nn.sdpa(q, k, v, .{}),
-        .metal => if (opts.causal) metal.attention(q, k, v, token_index, metadata.metal) else nn.sdpa(q, k, v, .{}),
+        .metal => metal.attentionOpts(q, k, v, token_index, metadata.metal, .{ .causal = opts.causal }),
     };
 }

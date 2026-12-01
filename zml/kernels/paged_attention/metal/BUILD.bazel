@@ -4,6 +4,8 @@ zig_library(
     name = "metal",
     srcs = [
         "paged_attn.zig",
+        "paged_attn_nax.zig",
+        "paged_decode_gqa.zig",
         "sparse_attn.zig",
         "sparse_attn_test.zig",
     ],

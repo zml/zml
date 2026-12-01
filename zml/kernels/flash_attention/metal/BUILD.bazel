@@ -2,7 +2,10 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "metal",
-    srcs = ["flash_attn.zig"],
+    srcs = [
+        "flash_attn.zig",
+        "flash_attn_nax.zig",
+    ],
     import_name = "zml/kernels/flash_attention/metal",
     main = "metal.zig",
     tags = ["manual"],
