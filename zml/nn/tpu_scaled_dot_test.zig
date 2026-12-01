@@ -9,6 +9,7 @@ const Shape = zml.Shape;
 const Tensor = zml.Tensor;
 
 const Placement = enum { replicated, data, contraction, output };
+const Activations = enum { bf16, prequantized_fp8, dynamic_fp8, wide_fp8 };
 
 fn forward(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, prequantized: bool, use_linear: bool) Tensor {
     const lhs = x.convert(if (prequantized) .f8e4m3fn else .bf16);
@@ -25,13 +26,16 @@ fn forward(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, prequantized: bool, use
     return y.reshape(.{y.shape().count()});
 }
 
-fn activation(row: usize, k: usize, prequantized: bool) f32 {
+fn activation(row: usize, k: usize, activations: Activations) f32 {
     const i = (row * 3 + k) % 4;
     // The extra BF16 mantissa bits must survive a weight-only contraction.
-    return if (prequantized)
-        ([_]f32{ 1, -0.5, 1.5, -2 })[i]
-    else
-        ([_]f32{ 1.03125, -0.515625, 1.5625, -2.0625 })[i];
+    return switch (activations) {
+        .bf16 => ([_]f32{ 1.03125, -0.515625, 1.5625, -2.0625 })[i],
+        .prequantized_fp8 => ([_]f32{ 1, -0.5, 1.5, -2 })[i],
+        // A peak of 270 selects the given E8M0 scale and rounds to 256.
+        // All values stay normal when the wide path shares a power-of-two scale.
+        .dynamic_fp8, .wide_fp8 => ([_]f32{ 270, -113, 57, -7.125 })[i] * scale(row + 1, k / 32),
+    };
 }
 
 fn weight(row: usize, k: usize) f32 {
@@ -54,6 +58,13 @@ test "TPU dense scaled dot preserves BF16 and MXFP8 group scales" {
     const k = 64 * partitions;
     const groups = @divExact(k, 32);
 
+    // The precision variants share the test PJRT client and meshes.
+    var fp8_platform = platform.*;
+    fp8_platform.state.tpu.dense_precision = .fp8;
+    var wide_platform = fp8_platform;
+    wide_platform.state.tpu.dense_precision = .fp8_wide;
+    wide_platform.state.tpu.dense_n_tile = .n256;
+
     for ([_]Placement{ .replicated, .data, .contraction, .output }) |placement| {
         const n: usize = switch (placement) {
             .replicated => 37,
@@ -74,9 +85,16 @@ test "TPU dense scaled dot preserves BF16 and MXFP8 group scales" {
             if (placement == .output and (i == 1 or i == 3)) shape.* = shape.withPartitioning(mesh, .{ .n = .model });
             if (placement == .data and (i == 0 or i == 2)) shape.* = shape.withPartitioning(mesh, .{ .m = .model });
         }
-        for ([_]bool{ false, true }) |prequantized| {
-            const use_linear = placement == .data;
-            var exe = try platform.compileFn(allocator, io, forward, .{
+        for ([_]Activations{ .bf16, .prequantized_fp8, .dynamic_fp8, .wide_fp8 }) |activations| {
+            const prequantized = activations == .prequantized_fp8;
+            const dynamic = activations == .dynamic_fp8 or activations == .wide_fp8;
+            const use_linear = placement == .data or dynamic;
+            const compile_platform = switch (activations) {
+                .dynamic_fp8 => &fp8_platform,
+                .wide_fp8 => &wide_platform,
+                else => platform,
+            };
+            var exe = try compile_platform.compileFn(allocator, io, forward, .{
                 Tensor.fromShape(shapes[0]), Tensor.fromShape(shapes[1]), Tensor.fromShape(shapes[2]), Tensor.fromShape(shapes[3]), prequantized, use_linear,
             }, .{ .meshes = &.{ platform.replicated_mesh, mesh } });
             defer exe.deinit();
@@ -92,7 +110,7 @@ test "TPU dense scaled dot preserves BF16 and MXFP8 group scales" {
                     const row = i / width;
                     const col = i % width;
                     val.* = switch (operand) {
-                        0 => activation(row, col, prequantized),
+                        0 => activation(row, col, activations),
                         1 => weight(row, col),
                         2 => scale(row + 1, col),
                         3 => scale(row, col),
@@ -107,24 +125,54 @@ test "TPU dense scaled dot preserves BF16 and MXFP8 group scales" {
             defer output.deinit();
             const result = try output.toSliceAlloc(allocator, io);
             defer result.free(allocator);
+
+            var squared_error: f64 = 0;
+            var squared_reference: f64 = 0;
             for (0..m) |row| for (0..n) |col| {
                 var expected: f32 = 0;
-                for (0..k) |i| {
-                    const group = i / 32;
-                    const lhs_scale = if (prequantized) scale(row + 1, group) else 1;
-                    expected += activation(row, i, prequantized) * lhs_scale * weight(col, i) * scale(if (per_channel) col else col / 32, group);
+                var abs_partials: f32 = 0;
+                for (0..groups) |group| {
+                    var partial: f32 = 0;
+                    const ls = scale(row + 1, group);
+                    for (group * 32..(group + 1) * 32) |i| {
+                        const scaled = switch (activations) {
+                            .bf16 => activation(row, i, activations),
+                            .prequantized_fp8 => activation(row, i, activations) * ls,
+                            .dynamic_fp8, .wide_fp8 => ([_]f32{ 256, -112, 56, -7 })[(row * 3 + i) % 4] * ls,
+                        };
+                        partial += scaled * weight(col, i);
+                    }
+                    partial *= scale(if (per_channel) col else col / 32, group);
+                    abs_partials += @abs(partial);
+                    expected += partial;
                 }
                 const index = row * n + col;
                 // Read the returned dtype directly; a device BF16-to-F32 round trip
                 // may be removed when XLA enables excess precision.
-                const actual = if (use_linear) blk: {
-                    const bits: u32 = @bitCast(expected);
-                    expected = @bitCast((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
-                    break :blk result.items(zml.floats.BFloat16)[index].toF32();
-                } else result.items(f32)[index];
-                if (actual != expected) std.debug.print("placement={t} prequantized={} M={} N={} K={} row={} col={}\n", .{ placement, prequantized, m, n, k, row, col });
-                try std.testing.expectEqual(expected, actual);
+                const actual = if (use_linear) result.items(zml.floats.BFloat16)[index].toF32() else result.items(f32)[index];
+                errdefer std.debug.print("placement={t} activations={t} M={} N={} K={} row={} col={}\n", .{ placement, activations, m, n, k, row, col });
+                if (dynamic) {
+                    // The BF16 result can round by half a BF16 step. Bound
+                    // errors in cancelling partials separately from overall RMS.
+                    const partial_tolerance: f32 = if (activations == .wide_fp8) 0.01 else 0x1p-9;
+                    const tolerance = 0x1p-8 * @abs(expected) + partial_tolerance * abs_partials;
+                    try std.testing.expectApproxEqAbs(expected, actual, tolerance);
+                    const delta: f64 = @as(f64, actual) - expected;
+                    squared_error += delta * delta;
+                    squared_reference += @as(f64, expected) * expected;
+                } else {
+                    if (use_linear) {
+                        const bits: u32 = @bitCast(expected);
+                        expected = @bitCast((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+                    }
+                    try std.testing.expectEqual(expected, actual);
+                }
             };
+            if (dynamic) {
+                const relative_rms = @sqrt(squared_error / squared_reference);
+                errdefer std.debug.print("placement={t} activations={t} relative RMS={d}\n", .{ placement, activations, relative_rms });
+                try std.testing.expect(relative_rms <= 0.012);
+            }
         }
     }
 }

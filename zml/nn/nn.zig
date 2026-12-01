@@ -71,7 +71,10 @@ pub const Linear = struct {
         const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
         const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
         const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
-        const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{ .rhs_scale_swizzled = q.swizzled_scales });
+        const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{
+            .rhs_scale_swizzled = q.swizzled_scales,
+            .rhs_scheme = q.scheme,
+        });
         const y = applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
@@ -192,7 +195,9 @@ pub fn scaledDot(
         rhs_contracting_axes.get(0) == 1 and lhs_batching_axes.len == 0 and
         tpu_scaled_dot.supports(lhs, rhs, lhs_scale, rhs_scale, out_dtype))
     {
-        return tpu_scaled_dot.call(lhs, rhs, lhs_scale, rhs_scale, res_shape);
+        const tpu = zml.Compiler.current().platform.state.tpu;
+        const precision = if (opts.rhs_scheme == .fp8_block32 and lhs_scale == null) tpu.dense_precision else .bf16;
+        return tpu_scaled_dot.call(lhs, rhs, lhs_scale, rhs_scale, res_shape, precision, tpu.dense_n_tile);
     }
 
     const lhs_scale_operand = lhs_scale orelse blk: {
@@ -228,6 +233,8 @@ pub fn scaledDot(
 }
 
 pub const ScaledDotOpts = struct {
+    /// Checkpoint scheme used to select optional TPU7x activation quantization.
+    rhs_scheme: ?Quantization.Scheme = null,
     /// The rhs scale's `[n, k / block]` grid is stored in the 128x4 blocked layout of Blackwell's block-scaled mma,
     /// each device's slice on its own.
     // TODO: fine for now, but we should find a better way to express how a scale is laid out.

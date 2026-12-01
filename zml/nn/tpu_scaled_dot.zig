@@ -1,5 +1,6 @@
 const zml = @import("zml/core");
 const mosaic = @import("zml/kernels/scaled_dot/mosaic_tpu");
+const quantization = @import("zml/quantization");
 
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -29,9 +30,23 @@ const Call = struct {
     rhs_scale: Tensor,
     mesh: *const Mesh,
     k_axis: ?Shape.Tag,
+    precision: zml.platform.TpuDensePrecision,
+    n_tile: mosaic.NTile,
+
+    fn localDot(self: Call, dtype: zml.DataType) Tensor {
+        return switch (self.precision) {
+            .bf16 => mosaic.localTiled(self.lhs, self.rhs, self.lhs_scale, self.rhs_scale, dtype, self.n_tile),
+            .fp8 => blk: {
+                // The manual partitioning keeps every K shard on a 32-channel boundary.
+                const input = quantization.quantizeBlockFp8(self.lhs, 1, 32, .f8e4m3fn, .f8e8m0);
+                break :blk mosaic.localTiled(input.values, self.rhs, input.scales, self.rhs_scale, dtype, self.n_tile);
+            },
+            .fp8_wide => mosaic.localRebasedFp8(self.lhs, self.rhs, self.rhs_scale, dtype, self.n_tile),
+        };
+    }
 
     fn run(self: Call, shape: Shape) Tensor {
-        const partial = mosaic.local(self.lhs, self.rhs, self.lhs_scale, self.rhs_scale, .f32);
+        const partial = self.localDot(.f32);
         const sum = if (self.k_axis) |axis| zml.ops.allReduceOnAxis(partial, Tensor.add, self.mesh, axis) else partial;
         return sum.convert(shape.dtype()).withTags(shape.tags());
     }
@@ -59,10 +74,20 @@ fn partition(first: ?Shape.Tag, second: ?Shape.Tag) Logical {
     return .{ .mapping = .{ .src = src, .tgt = tgt } };
 }
 
-pub fn call(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, result: Shape) Tensor {
+pub fn call(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, result: Shape, precision: zml.platform.TpuDensePrecision, n_tile: mosaic.NTile) Tensor {
     const compiler = zml.Compiler.current();
+    var inputs: Call = .{
+        .lhs = lhs,
+        .rhs = rhs,
+        .lhs_scale = lhs_scale,
+        .rhs_scale = rhs_scale,
+        .mesh = compiler.platform.replicated_mesh,
+        .k_axis = null,
+        .precision = precision,
+        .n_tile = n_tile,
+    };
     if (compiler.manual_computation_depth > 0) {
-        return mosaic.local(lhs, rhs, lhs_scale, rhs_scale, result.dtype()).withTags(result.tags());
+        return inputs.localDot(result.dtype()).withTags(result.tags());
     }
 
     const mesh = if (!rhs.shape().isFullyReplicated() and rhs.shape()._sharding.mesh != null)
@@ -81,14 +106,9 @@ pub fn call(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, res
     const m_axis = if (lhs_m != k_axis and lhs_m != n_axis) lhs_m else null;
     const m_k = partition(m_axis, k_axis);
     const n_k = partition(n_axis, k_axis);
-    return zml.ops.manualComputation(Call.run, .{
-        .lhs = lhs,
-        .rhs = rhs,
-        .lhs_scale = lhs_scale,
-        .rhs_scale = rhs_scale,
-        .mesh = mesh,
-        .k_axis = k_axis,
-    }, result, mesh, .{
+    inputs.mesh = mesh;
+    inputs.k_axis = k_axis;
+    return zml.ops.manualComputation(Call.run, inputs, result, mesh, .{
         .in_specs = .{ .lhs = m_k, .rhs = n_k, .lhs_scale = if (lhs_scale != null) m_k else null, .rhs_scale = n_k },
         .out_specs = partition(m_axis, n_axis),
     });

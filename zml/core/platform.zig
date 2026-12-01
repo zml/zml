@@ -256,12 +256,15 @@ fn sortDevicesById(target: Target, devices: []Device) void {
     }
 }
 
+pub const TpuDensePrecision = enum { bf16, fp8, fp8_wide };
+pub const TpuDenseNTile = enum(i64) { n128 = 128, n256 = 256 };
+
 // State union tagged on target platform to handle related resources
 pub const State = union(Target) {
     cpu: void,
     cuda: CudaState,
     rocm: void,
-    tpu: void,
+    tpu: CreateOptions.Tpu,
     neuron: void,
     oneapi: void,
     metal: void,
@@ -283,7 +286,7 @@ pub const State = union(Target) {
             .cpu => .{ .cpu = {} },
             .cuda => .{ .cuda = .{} },
             .rocm => .{ .rocm = {} },
-            .tpu => .{ .tpu = {} },
+            .tpu => .{ .tpu = .{} },
             .neuron => .{ .neuron = {} },
             .oneapi => .{ .oneapi = {} },
             .metal => .{ .metal = {} },
@@ -349,7 +352,7 @@ pub const Platform = struct {
                 .target = target,
                 .pjrt_api = api,
                 .pjrt_client = pjrt_client,
-                .state = State.init(target),
+                .state = if (target == .tpu) .{ .tpu = options.tpu } else State.init(target),
                 .meshes = .empty,
                 .replicated_mesh = undefined,
                 // set below
@@ -740,12 +743,18 @@ pub const CreateOptions = struct {
     // https://github.com/openxla/xla/blob/3e87afa11a865cf91137522492918ad18bfe5b7c/xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h#L25-L60
     rocm: XlaGpu = .{ .allocator = .{ .vmm = .{ .memory_fraction = 0.90 } } },
     cuda: XlaGpu = .{ .allocator = .{ .vmm = .{ .memory_fraction = 0.90 } } },
-    tpu: struct {} = .{},
+    tpu: Tpu = .{},
     neuron: struct {} = .{},
     furiosa: Furiosa = .{},
     oneapi: XlaGpu = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = 0.90 } } },
     metal: XlaGpu = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = 0.90 } } },
     io_impl: Platform.IoImpl = .threaded,
+
+    pub const Tpu = struct {
+        /// MXU activation precision for eligible TPU7x block-32 dense linear layers.
+        dense_precision: TpuDensePrecision = .bf16,
+        dense_n_tile: TpuDenseNTile = .n128,
+    };
 
     pub const Furiosa = struct {
         pe_count: u8 = 8,
@@ -858,6 +867,7 @@ pub const CreateOptions = struct {
         values.shrinkRetainingCapacity(0);
         switch (target) {
             .cpu => self.cpu.writeNamedValues(&values),
+            .tpu => {}, // The TPU options configure ZML's kernels.
             .furiosa => self.furiosa.writeNamedValues(&values),
             .cuda => self.cuda.writeNamedValues(target, &values),
             .rocm => self.rocm.writeNamedValues(target, &values),

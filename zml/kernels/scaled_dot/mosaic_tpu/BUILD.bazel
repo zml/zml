@@ -8,6 +8,7 @@ zig_library(
     deps = [
         "//dsl/mosaic_tpu:builder",
         "//zml/core",
+        "//zml/quantization",
     ],
 )
 
