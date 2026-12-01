@@ -213,6 +213,11 @@ pub const Value = struct {
         return self.kern().bitCast(self, dtype);
     }
 
+    /// `tpu.bitcast` with an explicit vector result shape (for bitwidth-changing bitcasts).
+    pub fn bitCastShape(self: Value, result_shape: []const i64, dtype: DType) Value {
+        return self.kern().bitCastShape(self, result_shape, dtype);
+    }
+
     /// Absolute value (float→absf, int→absi).
     pub fn abs(self: Value) Value {
         return self.kern().abs(self);
@@ -1416,6 +1421,30 @@ pub const Builder = struct {
     /// `tpu.bitcast` — same-bitwidth element-type swap. Shape preserved.
     pub fn bitCast(self: *Builder, src: Value, dt: DType) Value {
         return self.emit(mosaic_tpu.bitcast(self.ctx, src.inner, self.swapElem(src, dt), self.loc()));
+    }
+
+    /// `tpu.bitcast` with an explicit vector result shape.
+    /// Matches OpenXLA `BitcastOp::verify()`: when element bitwidth changes, requires
+    /// `rank >= 2` and changes only the second-minor dimension (`dim(rank - 2)`),
+    /// preserving `src.dim(rank - 2) * in_bw == result_shape[rank - 2] * out_bw`.
+    pub fn bitCastShape(self: *Builder, src: Value, result_shape: []const i64, dt: DType) Value {
+        std.debug.assert(src.isVector() and src.rank() >= 1);
+        const src_bw = dtypeBitwidth(self.mlirElemToDType(src.elemType()));
+        const dst_bw = dtypeBitwidth(dt);
+        const r = src.rank();
+        if (src_bw == dst_bw) {
+            std.debug.assert(std.mem.eql(i64, src.shape().constSlice(), result_shape));
+        } else {
+            std.debug.assert(r >= 2 and result_shape.len == r);
+            for (0..r) |i| {
+                if (i == r - 2) {
+                    std.debug.assert(src.dim(i) * @as(i64, @intCast(src_bw)) == result_shape[i] * @as(i64, @intCast(dst_bw)));
+                } else {
+                    std.debug.assert(src.dim(i) == result_shape[i]);
+                }
+            }
+        }
+        return self.emit(mosaic_tpu.bitcast(self.ctx, src.inner, self.vectorTy(result_shape, dt), self.loc()));
     }
     pub fn extf(self: *Builder, src: Value, dt: DType) Value {
         return self.emit(mosaic_tpu.extf(self.ctx, src.inner, self.swapElem(src, dt), self.loc()));
@@ -2991,5 +3020,52 @@ test "SparseCore vector gather/scatter, compress/expand, scanCount, mask reducti
     try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_compress_store") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.vector_expand_load") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "find_first_set") != null);
+    try verifyMosaicSerde(ctx, b.module);
+}
+
+test "bitCastShape handles bitwidth-changing and same-bitwidth vector bitcasts and serializes" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "bitcast_shape_test");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .i32_in = .{ .ref = .{ .shape = &.{ 32, 128 }, .dtype = .i32, .memory_space = .vmem } },
+        .fp8_in = .{ .ref = .{ .shape = &.{ 128, 128 }, .dtype = .f8e4m3fn, .memory_space = .vmem } },
+        .f32_16 = .{ .ref = .{ .shape = &.{ 16, 128 }, .dtype = .f32, .memory_space = .vmem } },
+        .f32_8 = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem } },
+        .out_fp8 = .{ .ref = .{ .shape = &.{ 128, 128 }, .dtype = .f8e4m3fn, .memory_space = .vmem, .role = .output } },
+        .out_i32 = .{ .ref = .{ .shape = &.{ 32, 128 }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+        .out_bf16 = .{ .ref = .{ .shape = &.{ 32, 128 }, .dtype = .bf16, .memory_space = .vmem, .role = .output } },
+        .out_same = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+    });
+
+    const v_i32 = b.refLoad(args.i32_in);
+    const v_fp8_cast = b.bitCastShape(v_i32, &.{ 128, 128 }, .f8e4m3fn);
+    try std.testing.expectEqualSlices(i64, &.{ 128, 128 }, v_fp8_cast.shape().constSlice());
+    b.refStore(args.out_fp8, v_fp8_cast);
+
+    const v_fp8 = b.refLoad(args.fp8_in);
+    const v_i32_cast = v_fp8.bitCastShape(&.{ 32, 128 }, .i32);
+    try std.testing.expectEqualSlices(i64, &.{ 32, 128 }, v_i32_cast.shape().constSlice());
+    b.refStore(args.out_i32, v_i32_cast);
+
+    const v_f32_16 = b.refLoad(args.f32_16);
+    const v_bf16_cast = b.bitCastShape(v_f32_16, &.{ 32, 128 }, .bf16);
+    try std.testing.expectEqualSlices(i64, &.{ 32, 128 }, v_bf16_cast.shape().constSlice());
+    b.refStore(args.out_bf16, v_bf16_cast);
+
+    const v_f32_8 = b.refLoad(args.f32_8);
+    const v_same_cast = b.bitCastShape(v_f32_8, &.{ 8, 128 }, .i32);
+    try std.testing.expectEqualSlices(i64, &.{ 8, 128 }, v_same_cast.shape().constSlice());
+    b.refStore(args.out_same, v_same_cast);
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.bitcast") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "vector<32x128xi32> -> vector<128x128xf8E4M3FN>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "vector<128x128xf8E4M3FN> -> vector<32x128xi32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "vector<16x128xf32> -> vector<32x128xbf16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "vector<8x128xf32> -> vector<8x128xi32>") != null);
     try verifyMosaicSerde(ctx, b.module);
 }
