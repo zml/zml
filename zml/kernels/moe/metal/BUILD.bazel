@@ -2,7 +2,12 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "metal",
-    srcs = ["grouped_gemv.zig"],
+    srcs = [
+        "common.zig",
+        "gemv.zig",
+        "qmm.zig",
+        "routing.zig",
+    ],
     import_name = "zml/kernels/moe/metal",
     main = "metal.zig",
     visibility = ["//visibility:public"],
@@ -19,4 +24,15 @@ zig_library(
 zig_test(
     name = "test",
     deps = [":metal"],
+)
+
+zig_test(
+    name = "integration_test",
+    main = "metal_test.zig",
+    deps = [
+        ":metal",
+        "//zml",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/stablehlo",
+    ],
 )
