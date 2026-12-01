@@ -62,3 +62,17 @@ LogicalResult SimdgroupMatrixMultiplyAccumulateOp::verify() {
            << a << " * " << b << " + " << c << " -> " << d;
   return success();
 }
+
+LogicalResult NaxMatrix16x32x16MultiplyAccumulateOp::verify() {
+  if (getElementTypeOrSelf(getA().getType()) !=
+      getElementTypeOrSelf(getB().getType()))
+    return emitOpError("expects operands a and b to have the same element type");
+  return success();
+}
+
+LogicalResult NaxMatrix32x16x16MultiplyAccumulateOp::verify() {
+  if (getElementTypeOrSelf(getA().getType()) !=
+      getElementTypeOrSelf(getB().getType()))
+    return emitOpError("expects operands a and b to have the same element type");
+  return success();
+}

@@ -10,6 +10,8 @@ const mlir = @import("mlir");
 const vector = @import("mlir/dialects/vector");
 
 pub const types = @import("types.zig");
+pub const nax = @import("nax.zig");
+pub const steel = @import("steel.zig");
 
 pub const Scalar = types.Scalar;
 pub const Type = types.Type;
@@ -27,6 +29,8 @@ test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Builder);
     std.testing.refAllDecls(Value);
+    std.testing.refAllDecls(nax);
+    std.testing.refAllDecls(steel);
 }
 
 pub const AddressSpace = air.AddressSpace;
@@ -1020,8 +1024,13 @@ pub const Builder = struct {
         } else blk: {
             const v: i64 = switch (@typeInfo(@TypeOf(value))) {
                 .bool => @intFromBool(value),
-                .int, .comptime_int => if (@TypeOf(value) == u64) @bitCast(value) else value,
-                else => @intFromFloat(value),
+                .int, .comptime_int => if (@TypeOf(value) == u64 or @TypeOf(value) == usize) @bitCast(@as(u64, value)) else value,
+                .float, .comptime_float => blk2: {
+                    const f: f64 = @floatCast(value);
+                    if (!(f >= -9223372036854775808.0 and f < 9223372036854775808.0)) unreachable;
+                    break :blk2 @intFromFloat(f);
+                },
+                else => unreachable,
             };
             if (t.isVector()) break :blk arith.constant_dense_splat_i(ctx, v, ty, self.loc());
             break :blk arith.constant_int(ctx, v, ty, self.loc());
@@ -1585,6 +1594,180 @@ pub const Builder = struct {
         _ = .{ matrixScalar(a), matrixScalar(b) };
         const t = matrixScalar(c);
         return self.emit(air.simdgroup_matrix_8x8_multiply_accumulate(self.ctx, a.inner, b.inner, c.inner, self.matrixType(t), self.fastmath(), self.loc()), .{ .matrix = t });
+    }
+
+    fn atomicTarget(self: *Builder, ptr_: Value, index: anytype, comptime op_name: []const u8) struct { ptr: *const mlir.Value, pointee: Type } {
+        const ptr = ptr_.rvalue();
+        const p = ptr.pointer();
+        if (p.space != .device and p.space != .threadgroup)
+            std.debug.panic("dsl/metal: {s} on a {t} pointer (expected device or threadgroup)", .{ op_name, p.space });
+        if (!p.pointee.eql(.int) and !p.pointee.eql(.uint))
+            std.debug.panic("dsl/metal: {s} on a {s} pointer (expected int or uint)", .{ op_name, p.pointee.name() });
+        const at_ = self.offset(ptr, index, false);
+        return .{ .ptr = at_.inner, .pointee = p.pointee };
+    }
+
+    /// 32-bit relaxed atomic load of `ptr[index]` on a `.device` or `.threadgroup`
+    /// pointer to `.int` or `.uint`.
+    pub fn atomicLoad(self: *Builder, ptr: Value, index: anytype) Value {
+        const target = self.atomicTarget(ptr, index, "atomicLoad");
+        return self.emit(air.atomic_load(self.ctx, target.ptr, self.loc()), .{ .value = target.pointee });
+    }
+
+    /// 32-bit relaxed atomic store `ptr[index] = val` on a `.device` or
+    /// `.threadgroup` pointer to `.int` or `.uint`.
+    pub fn atomicStore(self: *Builder, ptr: Value, index: anytype, val: anytype) void {
+        const target = self.atomicTarget(ptr, index, "atomicStore");
+        const v = self.convert(self.lift(val), target.pointee);
+        _ = air.atomic_store(self.ctx, target.ptr, v.inner, self.loc()).appendTo(self.currentBlock());
+    }
+
+    /// 32-bit relaxed atomic fetch-add on `ptr[index]`; returns the previous value.
+    pub fn atomicFetchAdd(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
+        const target = self.atomicTarget(ptr, index, "atomicFetchAdd");
+        const v = self.convert(self.lift(val), target.pointee);
+        const op = if (target.pointee.scalar.isUnsigned())
+            air.atomic_add_u(self.ctx, target.ptr, v.inner, self.loc())
+        else
+            air.atomic_add_s(self.ctx, target.ptr, v.inner, self.loc());
+        return self.emit(op, .{ .value = target.pointee });
+    }
+
+    /// 32-bit relaxed atomic fetch-max on `ptr[index]`; returns the previous value.
+    pub fn atomicFetchMax(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
+        const target = self.atomicTarget(ptr, index, "atomicFetchMax");
+        const v = self.convert(self.lift(val), target.pointee);
+        const op = if (target.pointee.scalar.isUnsigned())
+            air.atomic_max_u(self.ctx, target.ptr, v.inner, self.loc())
+        else
+            air.atomic_max_s(self.ctx, target.ptr, v.inner, self.loc());
+        return self.emit(op, .{ .value = target.pointee });
+    }
+
+    /// 32-bit relaxed atomic fetch-min on `ptr[index]`; returns the previous value.
+    pub fn atomicFetchMin(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
+        const target = self.atomicTarget(ptr, index, "atomicFetchMin");
+        const v = self.convert(self.lift(val), target.pointee);
+        const op = if (target.pointee.scalar.isUnsigned())
+            air.atomic_min_u(self.ctx, target.ptr, v.inner, self.loc())
+        else
+            air.atomic_min_s(self.ctx, target.ptr, v.inner, self.loc());
+        return self.emit(op, .{ .value = target.pointee });
+    }
+
+    /// 32-bit relaxed atomic exchange on `ptr[index]`; returns the previous value.
+    pub fn atomicExchange(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
+        const target = self.atomicTarget(ptr, index, "atomicExchange");
+        const v = self.convert(self.lift(val), target.pointee);
+        return self.emit(air.atomic_xchg(self.ctx, target.ptr, v.inner, self.loc()), .{ .value = target.pointee });
+    }
+
+    pub const NaxMmaOpts = struct {
+        transpose_a: bool = false,
+        transpose_b: bool = false,
+    };
+
+    fn naxFragScalar(frag: [2]Value, comptime label: []const u8) struct { [2]Value, Scalar } {
+        const r0 = frag[0].rvalue();
+        const r1 = frag[1].rvalue();
+        const t0 = r0.type_();
+        const t1 = r1.type_();
+        if (!t0.eql(t1) or t0.len != 4 or !t0.scalar.isFloat())
+            std.debug.panic("dsl/metal: NAX fragment {s} expects two float/half/bfloat vec4 values, got {s} and {s}", .{ label, t0.name(), t1.name() });
+        return .{ .{ r0, r1 }, t0.scalar };
+    }
+
+    fn packNax8(self: *Builder, frag: [2]Value, scalar: Scalar) *const mlir.Value {
+        const v8_ty: *const mlir.Type = .vector(&.{8}, scalar.mlirType(self.ctx));
+        const op = llvm.shufflevector(self.ctx, frag[0].inner, frag[1].inner, v8_ty, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, self.loc());
+        _ = op.appendTo(self.currentBlock());
+        return op.result(0);
+    }
+
+    fn packNax16(self: *Builder, f0: [2]Value, f1: [2]Value, scalar: Scalar) *const mlir.Value {
+        const v8_0 = self.packNax8(f0, scalar);
+        const v8_1 = self.packNax8(f1, scalar);
+        const v16_ty: *const mlir.Type = .vector(&.{16}, scalar.mlirType(self.ctx));
+        const op = llvm.shufflevector(self.ctx, v8_0, v8_1, v16_ty, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, self.loc());
+        _ = op.appendTo(self.currentBlock());
+        return op.result(0);
+    }
+
+    fn unpackNax16(self: *Builder, v16: *const mlir.Value, scalar: Scalar) struct { [2]Value, [2]Value } {
+        const vec4: Type = .vec(scalar, 4);
+        const vec4_ty = vec4.mlirType(self.ctx);
+        const kind: Value.Kind = .{ .value = vec4 };
+        const c0_r0 = self.emit(llvm.shufflevector(self.ctx, v16, v16, vec4_ty, &.{ 0, 1, 2, 3 }, self.loc()), kind);
+        const c0_r1 = self.emit(llvm.shufflevector(self.ctx, v16, v16, vec4_ty, &.{ 4, 5, 6, 7 }, self.loc()), kind);
+        const c1_r0 = self.emit(llvm.shufflevector(self.ctx, v16, v16, vec4_ty, &.{ 8, 9, 10, 11 }, self.loc()), kind);
+        const c1_r1 = self.emit(llvm.shufflevector(self.ctx, v16, v16, vec4_ty, &.{ 12, 13, 14, 15 }, self.loc()), kind);
+        return .{ .{ c0_r0, c0_r1 }, .{ c1_r0, c1_r1 } };
+    }
+
+    /// Apple M5+ NAX `16x32x16` cooperative tensor multiply-accumulate:
+    /// `(c0, c1) += op(a) @ op(b0, b1)` where each fragment is two `vec4` rows.
+    pub fn naxMultiplyAccumulate16x32x16(
+        self: *Builder,
+        a: [2]Value,
+        b0: [2]Value,
+        b1: [2]Value,
+        c0: [2]Value,
+        c1: [2]Value,
+        opts: NaxMmaOpts,
+    ) struct { [2]Value, [2]Value } {
+        const a_vals, const a_scalar = naxFragScalar(a, "a");
+        const b0_vals, const b0_scalar = naxFragScalar(b0, "b0");
+        const b1_vals, const b1_scalar = naxFragScalar(b1, "b1");
+        const c0_vals, const c0_scalar = naxFragScalar(c0, "c0");
+        const c1_vals, const c1_scalar = naxFragScalar(c1, "c1");
+        if (a_scalar != b0_scalar or a_scalar != b1_scalar)
+            std.debug.panic("dsl/metal: NAX 16x32x16 expects matching A/B scalars, got {t}, {t}, {t}", .{ a_scalar, b0_scalar, b1_scalar });
+        if (c0_scalar != c1_scalar)
+            std.debug.panic("dsl/metal: NAX 16x32x16 expects matching C scalars, got {t}, {t}", .{ c0_scalar, c1_scalar });
+
+        const a8 = self.packNax8(a_vals, a_scalar);
+        const b16 = self.packNax16(b0_vals, b1_vals, b0_scalar);
+        const c16 = self.packNax16(c0_vals, c1_vals, c0_scalar);
+        const op = air.nax_matrix_16x32x16_multiply_accumulate(self.ctx, a8, b16, c16, .{
+            .transpose_a = opts.transpose_a,
+            .transpose_b = opts.transpose_b,
+            .fastmath = self.fastmath().fastmath,
+        }, self.loc());
+        _ = op.appendTo(self.currentBlock());
+        return self.unpackNax16(op.result(0), c0_scalar);
+    }
+
+    /// Apple M5+ NAX `32x16x16` cooperative tensor multiply-accumulate:
+    /// `(c0, c1) += op(a0, a1) @ op(b_)` where each fragment is two `vec4` rows.
+    pub fn naxMultiplyAccumulate32x16x16(
+        self: *Builder,
+        a0: [2]Value,
+        a1: [2]Value,
+        b_: [2]Value,
+        c0: [2]Value,
+        c1: [2]Value,
+        opts: NaxMmaOpts,
+    ) struct { [2]Value, [2]Value } {
+        const a0_vals, const a0_scalar = naxFragScalar(a0, "a0");
+        const a1_vals, const a1_scalar = naxFragScalar(a1, "a1");
+        const b_vals, const b_scalar = naxFragScalar(b_, "b");
+        const c0_vals, const c0_scalar = naxFragScalar(c0, "c0");
+        const c1_vals, const c1_scalar = naxFragScalar(c1, "c1");
+        if (a0_scalar != a1_scalar or a0_scalar != b_scalar)
+            std.debug.panic("dsl/metal: NAX 32x16x16 expects matching A/B scalars, got {t}, {t}, {t}", .{ a0_scalar, a1_scalar, b_scalar });
+        if (c0_scalar != c1_scalar)
+            std.debug.panic("dsl/metal: NAX 32x16x16 expects matching C scalars, got {t}, {t}", .{ c0_scalar, c1_scalar });
+
+        const a16 = self.packNax16(a0_vals, a1_vals, a0_scalar);
+        const b8 = self.packNax8(b_vals, b_scalar);
+        const c16 = self.packNax16(c0_vals, c1_vals, c0_scalar);
+        const op = air.nax_matrix_32x16x16_multiply_accumulate(self.ctx, a16, b8, c16, .{
+            .transpose_a = opts.transpose_a,
+            .transpose_b = opts.transpose_b,
+            .fastmath = self.fastmath().fastmath,
+        }, self.loc());
+        _ = op.appendTo(self.currentBlock());
+        return self.unpackNax16(op.result(0), c0_scalar);
     }
 
     /// The `llvm.loop` metadata of an MSL loop: C++ loops must make progress.
@@ -2317,4 +2500,164 @@ test "pragmas, conditions and casts" {
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
     try expectContains(ir, &.{ "llvm.memset.p0.i64", "full = true", "disable = false", "llvm.bitcast" });
+}
+
+test "32-bit integer atomics on device and threadgroup pointers" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = Builder.open(std.testing.allocator, ctx, "k", .{});
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .di = .{ .buffer = .{ .type = .int } },
+        .du = .{ .buffer = .{ .type = .uint } },
+        .ti = .{ .threadgroup = .int },
+        .tu = .{ .threadgroup = .uint },
+        .lane = .{ .thread_index_in_simdgroup = .ushort },
+    });
+
+    const li = b.atomicLoad(a.di, a.lane);
+    try std.testing.expect(li.type_().eql(.int));
+    const lu = b.atomicLoad(a.tu, 0);
+    try std.testing.expect(lu.type_().eql(.uint));
+    b.atomicStore(a.ti, a.lane, li);
+    b.atomicStore(a.du, 0, lu);
+
+    const s_add = b.atomicFetchAdd(a.di, a.lane, 1);
+    const u_add = b.atomicFetchAdd(a.du, a.lane, 1);
+    const s_max = b.atomicFetchMax(a.ti, 0, s_add);
+    const u_max = b.atomicFetchMax(a.tu, 0, u_add);
+    const s_min = b.atomicFetchMin(a.di, 1, s_max);
+    const u_min = b.atomicFetchMin(a.du, 1, u_max);
+    const s_xchg = b.atomicExchange(a.ti, 1, s_min);
+    const u_xchg = b.atomicExchange(a.tu, 1, u_min);
+
+    try std.testing.expect(s_add.type_().eql(.int));
+    try std.testing.expect(u_add.type_().eql(.uint));
+    try std.testing.expect(s_xchg.type_().eql(.int));
+    try std.testing.expect(u_xchg.type_().eql(.uint));
+    a.di.store(2, s_xchg);
+    a.du.store(2, u_xchg);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, &.{
+        "air.atomic.load",
+        "air.atomic.store",
+        "air.atomic.add.s",
+        "air.atomic.add.u",
+        "air.atomic.max.s",
+        "air.atomic.max.u",
+        "air.atomic.min.s",
+        "air.atomic.min.u",
+        "air.atomic.xchg",
+        "!llvm.ptr<1>",
+        "!llvm.ptr<3>",
+    });
+}
+
+test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = Builder.open(std.testing.allocator, ctx, "k", .{});
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .q = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
+        .k = .{ .threadgroup = .bfloat },
+        .out = .{ .buffer = .{ .type = .bfloat } },
+        .stride = .{ .constant = .int },
+        .max_rows = .{ .constant = .int },
+        .max_cols = .{ .constant = .int },
+        .lane = .{ .thread_index_in_simdgroup = .ushort },
+    });
+
+    const coord = nax.NaxCoord.compute(&b, a.lane);
+
+    // 16x32x16 MMA (TN = 2, even): C(1x2) += A(1x1) @ B(2x1)^T
+    const q_tile = nax.NaxTile(.bfloat, 1, 1).initUndefined(&b);
+    q_tile.load(&b, a.q, a.stride, coord, .{ .vec4 = true });
+    q_tile.loadRows(&b, a.q, a.stride, a.max_rows, coord);
+    q_tile.loadSafe(&b, a.q, a.stride, a.max_rows, a.max_cols, coord);
+
+    const k_tile = nax.NaxTile(.bfloat, 2, 1).initUndefined(&b);
+    k_tile.load(&b, a.k, 72, coord, .{ .vec4 = false });
+
+    const s_tile = nax.NaxTile(.float, 1, 2).initZero(&b);
+    s_tile.clear();
+    s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
+
+    // Online softmax primitives: scale, rowReduceMax, subMaxAndExp2, rowReduceSum, scaleRows, convertTo
+    s_tile.scale(&b, 0.125);
+    var row_max = [2]Value{ b.constant(.float, -1.0e38), b.constant(.float, -1.0e38) };
+    s_tile.rowReduceMax(&b, &row_max);
+    s_tile.subMaxAndExp2(&b, &row_max);
+    var row_sum = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
+    s_tile.rowReduceSum(&b, &row_sum);
+    s_tile.scaleRows(&b, &row_sum);
+    const p_tile = s_tile.convertTo(&b, .bfloat);
+
+    // 32x16x16 MMA (TN = 1, TM = 2 even): D(2x1) += A2(2x1) @ B2(1x1)
+    const d_tile = nax.NaxTile(.float, 2, 1).initZero(&b);
+    d_tile.matmulAccum(&b, k_tile, q_tile, .{ .transpose_a = false, .transpose_b = false });
+    // Store variants
+    p_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
+    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
+    s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
+    d_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
+    d_tile.storeSlice(&b, a.out, a.stride, 0, a.max_rows, 0, a.max_cols, coord);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, &.{
+        "air.nax_matrix_16x32x16_multiply_accumulate",
+        "false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>",
+        "air.nax_matrix_32x16x16_multiply_accumulate",
+        "false, false fastmath<fast> : vector<16xbf16>, vector<8xbf16>, vector<16xf32> -> vector<16xf32>",
+        "air.fast_exp2",
+        "air.simd_shuffle_xor",
+        "air.convert",
+        "vector<4xf32> to vector<4xbf16>",
+        "llvm.shufflevector",
+    });
+}
+
+test "Steel coord, tiles, loads, stores, row reductions, and MMA" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = Builder.open(std.testing.allocator, ctx, "k_steel", .{});
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .q = .{ .threadgroup = .bfloat },
+        .k = .{ .threadgroup = .bfloat },
+        .out = .{ .buffer = .{ .type = .bfloat } },
+        .stride = .{ .constant = .int },
+        .max_rows = .{ .constant = .int },
+        .max_cols = .{ .constant = .int },
+        .lane = .{ .thread_index_in_simdgroup = .ushort },
+    });
+
+    const coord = steel.SteelCoord.compute(&b, a.lane);
+    const rmax = steel.SteelCoord.rowReduceMax(&b, b.constant(.float, 1.0));
+    const rsum = steel.SteelCoord.rowReduceSum(&b, rmax);
+
+    const q_tile = steel.SteelTile(.bfloat, 2, 4).initUndefined(&b);
+    q_tile.load(&b, a.q, 40, .{});
+    const k_t_tile = steel.SteelTile(.bfloat, 4, 2).initUndefined(&b);
+    k_t_tile.load(&b, a.k, 40, .{ .transpose = true });
+
+    const c_tile = steel.SteelTile(.float, 2, 2).initZero(&b);
+    c_tile.clear();
+    c_tile.matmulAccum(&b, q_tile, k_t_tile, .{});
+    c_tile.scale(&b, rsum);
+    const p_tile = c_tile.convertTo(&b, .bfloat);
+    p_tile.store(&b, a.out, a.stride, .{});
+    c_tile.storeSlice(&b, a.out, a.stride, 0, a.max_rows, 0, a.max_cols, coord);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, &.{
+        "air.simdgroup_matrix_8x8_load",
+        "air.simdgroup_matrix_8x8_multiply_accumulate",
+        "air.simdgroup_matrix_8x8_store",
+        "air.simd_shuffle_xor",
+    });
 }

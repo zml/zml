@@ -39,6 +39,13 @@ minus the type suffix its operand and result types determine:
 - `simdgroup_matrix_8x8_load`, `_store` and `_multiply_accumulate`. A
   `simdgroup_matrix<T, 8, 8>` is a `vector<64xT>`, and `thread_elements()` its
   elements 0 and 1.
+- 32-bit relaxed integer atomics on device (`!llvm.ptr<1>`) and threadgroup
+  (`!llvm.ptr<3>`) pointers: `atomic.load`, `atomic.store`, `atomic.add.{s,u}`,
+  `atomic.max.{s,u}`, `atomic.min.{s,u}`, and `atomic.xchg`.
+- Apple M5+ NAX cooperative tensor multiply-accumulate:
+  `nax_matrix_16x32x16_multiply_accumulate` (`vector<8xT>, vector<16xT>, vector<16xCT>`)
+  and `nax_matrix_32x16x16_multiply_accumulate` (`vector<16xT>, vector<8xT>, vector<16xCT>`),
+  with `transpose_a`, `transpose_b`, and `fastmath` attributes.
 
 Float operations carry `fastmath` flags, which become the call's flags (Apple's
 compiler marks every float call `fast` under fast math). SIMD-group, barrier

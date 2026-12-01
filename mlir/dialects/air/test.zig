@@ -8,6 +8,15 @@ const mlir = @import("mlir");
 
 const operation_names: []const []const u8 = &.{
     "air.abs.s",
+    "air.atomic.add.s",
+    "air.atomic.add.u",
+    "air.atomic.load",
+    "air.atomic.max.s",
+    "air.atomic.max.u",
+    "air.atomic.min.s",
+    "air.atomic.min.u",
+    "air.atomic.store",
+    "air.atomic.xchg",
     "air.ceil",
     "air.clamp",
     "air.clamp.s",
@@ -50,6 +59,8 @@ const operation_names: []const []const u8 = &.{
     "air.max.u",
     "air.min.s",
     "air.min.u",
+    "air.nax_matrix_16x32x16_multiply_accumulate",
+    "air.nax_matrix_32x16x16_multiply_accumulate",
     "air.pow",
     "air.round",
     "air.rsqrt",
@@ -225,8 +236,25 @@ test "all AIR operations construct and verify" {
     const i32x2: *const mlir.Type = .vector(&.{2}, .int(ctx, .i32));
     const i64x2: *const mlir.Type = .vector(&.{2}, .int(ctx, .i64));
     const block = mlir.Block.init(
-        &.{ .float(ctx, .f32), .float(ctx, .f16), f32x4, .int(ctx, .i32), i32x2, .int(ctx, .i16), .int(ctx, .i1), llvm.pointerType(ctx, air.AddressSpace.threadgroup), i64x2, .vector(&.{64}, .float(ctx, .f16)), .vector(&.{64}, .float(ctx, .f32)), .vector(&.{4}, .float(ctx, .bf16)) },
-        &.{ loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc },
+        &.{
+            .float(ctx, .f32),
+            .float(ctx, .f16),
+            f32x4,
+            .int(ctx, .i32),
+            i32x2,
+            .int(ctx, .i16),
+            .int(ctx, .i1),
+            llvm.pointerType(ctx, air.AddressSpace.threadgroup),
+            i64x2,
+            .vector(&.{64}, .float(ctx, .f16)),
+            .vector(&.{64}, .float(ctx, .f32)),
+            .vector(&.{4}, .float(ctx, .bf16)),
+            llvm.pointerType(ctx, air.AddressSpace.device),
+            .vector(&.{8}, .float(ctx, .bf16)),
+            .vector(&.{16}, .float(ctx, .bf16)),
+            .vector(&.{16}, .float(ctx, .f32)),
+        },
+        &.{ loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc, loc },
     );
     defer block.deinit();
     const f = block.argument(0);
@@ -286,6 +314,20 @@ test "all AIR operations construct and verify" {
     const product = air.simdgroup_matrix_8x8_multiply_accumulate(ctx, matrix.result(0), block.argument(9), block.argument(10), .vector(&.{64}, .float(ctx, .f32)), fast, loc).appendTo(block);
     const stored = air.simdgroup_matrix_8x8_store(ctx, product.result(0), block.argument(7), shape, shape, shape, loc).appendTo(block);
     try ops.appendSlice(std.testing.allocator, &.{ matrix, product, stored });
+    const tg_ptr = block.argument(7);
+    const dev_ptr = block.argument(12);
+    for ([_]*const mlir.Value{ dev_ptr, tg_ptr }) |ptr| {
+        try ops.append(std.testing.allocator, air.atomic_load(ctx, ptr, loc).appendTo(block));
+        try ops.append(std.testing.allocator, air.atomic_store(ctx, ptr, i, loc).appendTo(block));
+        inline for (.{ air.atomic_add_s, air.atomic_add_u, air.atomic_max_s, air.atomic_max_u, air.atomic_min_s, air.atomic_min_u, air.atomic_xchg }) |op| {
+            try ops.append(std.testing.allocator, op(ctx, ptr, i, loc).appendTo(block));
+        }
+    }
+    const nax8 = block.argument(13);
+    const nax16 = block.argument(14);
+    const nax_acc = block.argument(15);
+    try ops.append(std.testing.allocator, air.nax_matrix_16x32x16_multiply_accumulate(ctx, nax8, nax16, nax_acc, .{ .transpose_a = false, .transpose_b = true, .fastmath = .fast }, loc).appendTo(block));
+    try ops.append(std.testing.allocator, air.nax_matrix_32x16x16_multiply_accumulate(ctx, nax16, nax8, nax_acc, .{ .transpose_a = true, .transpose_b = false, .fastmath = .fast }, loc).appendTo(block));
     for (ops.items) |op| try std.testing.expect(op.verify());
 }
 
@@ -293,7 +335,7 @@ test "AIR operations round trip through their custom assembly" {
     const ctx = try testContext();
     defer ctx.deinit();
     const source =
-        \\func.func @ops(%f: f32, %v: vector<4xbf16>, %i: i32, %s: i16, %b: i1, %p: !llvm.ptr<3>, %d: vector<2xi64>, %m: vector<64xf32>) {
+        \\func.func @ops(%f: f32, %v: vector<4xbf16>, %i: i32, %s: i16, %b: i1, %p: !llvm.ptr<3>, %g: !llvm.ptr<1>, %d: vector<2xi64>, %m: vector<64xf32>, %na: vector<8xbf16>, %nb: vector<16xbf16>, %nc: vector<16xf32>) {
         \\  %0 = air.fast_exp %f fastmath<fast> : f32
         \\  %1 = air.tanh %f : f32
         \\  %2 = air.fma %f, %f, %f fastmath<fast> : f32
@@ -309,6 +351,17 @@ test "AIR operations round trip through their custom assembly" {
         \\  %10 = air.simdgroup_matrix_8x8_load %p, %d, %d, %d fastmath<fast> : !llvm.ptr<3> -> vector<64xf32>
         \\  %11 = air.simdgroup_matrix_8x8_multiply_accumulate %10, %m, %m fastmath<fast> : vector<64xf32>, vector<64xf32>, vector<64xf32> -> vector<64xf32>
         \\  air.simdgroup_matrix_8x8_store %11, %p, %d, %d, %d : vector<64xf32>, !llvm.ptr<3>
+        \\  %12 = air.atomic.load %p : !llvm.ptr<3> -> i32
+        \\  air.atomic.store %g, %12 : !llvm.ptr<1>, i32
+        \\  %13 = air.atomic.add.s %g, %i : !llvm.ptr<1>, i32 -> i32
+        \\  %14 = air.atomic.add.u %p, %i : !llvm.ptr<3>, i32 -> i32
+        \\  %15 = air.atomic.max.s %g, %i : !llvm.ptr<1>, i32 -> i32
+        \\  %16 = air.atomic.max.u %p, %i : !llvm.ptr<3>, i32 -> i32
+        \\  %17 = air.atomic.min.s %g, %i : !llvm.ptr<1>, i32 -> i32
+        \\  %18 = air.atomic.min.u %p, %i : !llvm.ptr<3>, i32 -> i32
+        \\  %19 = air.atomic.xchg %g, %13 : !llvm.ptr<1>, i32 -> i32
+        \\  %20 = air.nax_matrix_16x32x16_multiply_accumulate %na, %nb, %nc, false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>
+        \\  %21 = air.nax_matrix_32x16x16_multiply_accumulate %nb, %na, %20, true, false : vector<16xbf16>, vector<8xbf16>, vector<16xf32> -> vector<16xf32>
         \\  return
         \\}
     ;
@@ -344,6 +397,13 @@ test "AIR verifier rejects types Apple's compiler has no intrinsic for" {
         "func.func @f(%p: !llvm.ptr<2>, %d: vector<2xi64>) { %0 = air.simdgroup_matrix_8x8_load %p, %d, %d, %d : !llvm.ptr<2> -> vector<64xf32>\n return }",
         "func.func @f(%a: vector<64xbf16>, %b: vector<64xf16>, %c: vector<64xf32>) { %0 = air.simdgroup_matrix_8x8_multiply_accumulate %a, %b, %c : vector<64xbf16>, vector<64xf16>, vector<64xf32> -> vector<64xf32>\n return }",
         "func.func @f(%a: vector<64xf16>, %c: vector<64xf32>) { %0 = air.simdgroup_matrix_8x8_multiply_accumulate %a, %a, %c : vector<64xf16>, vector<64xf16>, vector<64xf32> -> vector<64xf16>\n return }",
+        "func.func @f(%p: !llvm.ptr<0>) { %0 = air.atomic.load %p : !llvm.ptr<0> -> i32\n return }",
+        "func.func @f(%p: !llvm.ptr<2>, %v: i32) { air.atomic.store %p, %v : !llvm.ptr<2>, i32\n return }",
+        "func.func @f(%p: !llvm.ptr<1>, %v: i64) { %0 = air.atomic.add.s %p, %v : !llvm.ptr<1>, i64 -> i64\n return }",
+        "func.func @f(%a: vector<8xbf16>, %b: vector<16xf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<8xbf16>, vector<16xf16>, vector<16xf32> -> vector<16xf32>\n return }",
+        "func.func @f(%a: vector<16xf16>, %b: vector<8xf32>, %c: vector<16xf32>) { %0 = air.nax_matrix_32x16x16_multiply_accumulate %a, %b, %c, false, false : vector<16xf16>, vector<8xf32>, vector<16xf32> -> vector<16xf32>\n return }",
+        "func.func @f(%a: vector<8xbf16>, %b: vector<16xbf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf16>\n return }",
+        "func.func @f(%a: vector<4xbf16>, %b: vector<16xbf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<4xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>\n return }",
     };
     for (rejected) |source| try std.testing.expectError(error.InvalidMlir, mlir.Module.parse(ctx, source));
 }

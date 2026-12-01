@@ -1458,6 +1458,17 @@ pub fn tcl(inputs: anytype, outputs: anytype, opts: TclOps) [outputs.len]Tensor 
     return outputs_;
 }
 
+pub const MetalNaxVariant = struct {
+    name: ?[]const u8 = null,
+    ir: ?[]const u8 = null,
+    grid: ?[3]u32 = null,
+    threadgroup: ?[3]u32 = null,
+    threadgroup_memory: ?u64 = null,
+    arguments: ?[]const i32 = null,
+    constants: ?[]const []const u8 = null,
+    required_threads_per_threadgroup: ?bool = null,
+};
+
 pub const MetalOps = struct {
     /// The kernel symbol.
     name: []const u8,
@@ -1474,14 +1485,41 @@ pub const MetalOps = struct {
     arguments: []const i32,
     /// The bytes of the constant arguments.
     constants: []const []const u8 = &.{},
+    /// Pin `MTL4ComputePipelineDescriptor.requiredThreadsPerThreadgroup` to
+    /// `threadgroup` (required for Apple M5+ NAX cooperative tensor kernels).
+    required_threads_per_threadgroup: bool = false,
+    /// Optional Apple M5+ NAX overrides selected at XLA compile time when
+    /// `MetalComputeCapability::IsNaxEnabled` is true.
+    nax: ?MetalNaxVariant = null,
     output_operand_aliases: []const stablehlo.CustomCallOpts.OutputOperandAlias = &.{},
 };
 
+fn buildMetalDimsAttr(mlir_ctx: *mlir.Context, dims: [3]u32) *const mlir.Attribute {
+    const elems = [3]*const mlir.Attribute{
+        .int(mlir_ctx, .i32, dims[0]),
+        .int(mlir_ctx, .i32, dims[1]),
+        .int(mlir_ctx, .i32, dims[2]),
+    };
+    return .array(mlir_ctx, &elems);
+}
+
+fn buildMetalConstantsAttr(allocator: std.mem.Allocator, mlir_ctx: *mlir.Context, raw_constants: []const []const u8) *const mlir.Attribute {
+    const attrs = allocator.alloc(*const mlir.Attribute, raw_constants.len) catch @panic("OOM");
+    for (raw_constants, attrs) |bytes, *attr| {
+        attr.* = .denseArray(mlir_ctx, .i8, @as([]const i8, @ptrCast(bytes)));
+    }
+    return .array(mlir_ctx, attrs);
+}
+
 /// A `__gpu$xla.gpu.air` custom call: XLA lowers `ir` to AIR, compiles it to
-/// a metallib and launches `name`.
+/// a metallib and launches `name` (or the optional `nax` variant when Apple
+/// M5+ NAX is enabled).
 pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Tensor {
     const compiler = Compiler.current();
     const mlir_ctx = compiler.mlir_ctx;
+    var arena = std.heap.ArenaAllocator.init(compiler.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var values: [inputs.len]*const mlir.Value = undefined;
     inline for (0..inputs.len) |i| values[i] = inputs[i].value();
@@ -1489,30 +1527,45 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
     var res_types: [outputs.len]*const mlir.Type = undefined;
     inline for (outputs, 0..) |output, i| res_types[i] = mlirx.Type.rankedTensor(mlir_ctx, output);
 
-    const allocator = compiler.allocator;
-    const constant_attrs = allocator.alloc(*const mlir.Attribute, opts.constants.len) catch @panic("OOM");
-    defer allocator.free(constant_attrs);
-    for (opts.constants, constant_attrs) |bytes, *attribute| attribute.* = .denseArray(mlir_ctx, .i8, @as([]const i8, @ptrCast(bytes)));
-
-    const sizes = [2][3]u32{ opts.grid, opts.threadgroup };
-    var dims: [2][3]*const mlir.Attribute = undefined;
-    for (&dims, sizes) |*elems, dim| {
-        for (elems, dim) |*e, size| e.* = .int(mlir_ctx, .i32, size);
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 20) = .empty;
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "name", .string(mlir_ctx, opts.name)));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "ir", .string(mlir_ctx, opts.ir)));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "grid", buildMetalDimsAttr(mlir_ctx, opts.grid)));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "threadgroup", buildMetalDimsAttr(mlir_ctx, opts.threadgroup)));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "threadgroup_memory", .int(mlir_ctx, .i64, @as(i64, @intCast(opts.threadgroup_memory)))));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "arguments", .denseArray(mlir_ctx, .i32, opts.arguments)));
+    attrs.appendAssumeCapacity(.named(mlir_ctx, "constants", buildMetalConstantsAttr(alloc, mlir_ctx, opts.constants)));
+    if (opts.required_threads_per_threadgroup) {
+        attrs.appendAssumeCapacity(.named(mlir_ctx, "required_threads_per_threadgroup", .boolean(mlir_ctx, true)));
     }
-    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, &.{
-        .named(mlir_ctx, "name", .string(mlir_ctx, opts.name)),
-        .named(mlir_ctx, "ir", .string(mlir_ctx, opts.ir)),
-        .named(mlir_ctx, "grid", .array(mlir_ctx, &dims[0])),
-        .named(mlir_ctx, "threadgroup", .array(mlir_ctx, &dims[1])),
-        .named(mlir_ctx, "threadgroup_memory", .int(mlir_ctx, .i64, @as(i64, @intCast(opts.threadgroup_memory)))),
-        .named(mlir_ctx, "arguments", .denseArray(mlir_ctx, .i32, opts.arguments)),
-        .named(mlir_ctx, "constants", .array(mlir_ctx, constant_attrs)),
-    });
+    if (opts.nax) |nax| {
+        if (nax.name) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_name", .string(mlir_ctx, v)));
+        if (nax.ir) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_ir", .string(mlir_ctx, v)));
+        if (nax.grid) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_grid", buildMetalDimsAttr(mlir_ctx, v)));
+        if (nax.threadgroup) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_threadgroup", buildMetalDimsAttr(mlir_ctx, v)));
+        if (nax.threadgroup_memory) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_threadgroup_memory", .int(mlir_ctx, .i64, @as(i64, @intCast(v)))));
+        if (nax.arguments) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_arguments", .denseArray(mlir_ctx, .i32, v)));
+        if (nax.constants) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_constants", buildMetalConstantsAttr(alloc, mlir_ctx, v)));
+        if (nax.required_threads_per_threadgroup) |v| attrs.appendAssumeCapacity(.named(mlir_ctx, "nax_required_threads_per_threadgroup", .boolean(mlir_ctx, v)));
+    }
 
+    // The kernel sees raw pointers and assumes row-major: pin the layouts.
+    var operands_layouts: [inputs.len][]const usize = undefined;
+    inline for (inputs, 0..) |input, i| {
+        operands_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(input.rank())).constSlice()) catch @panic("OOM");
+    }
+    var results_layouts: [outputs.len][]const usize = undefined;
+    inline for (outputs, 0..) |output, i| {
+        results_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(output.rank())).constSlice()) catch @panic("OOM");
+    }
+
+    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, attrs.constSlice());
     const op = stablehlo.custom_call(mlir_ctx, &values, &res_types, .{
         .call_target_name = "__gpu$xla.gpu.air",
         .backend_config = .{ .typed_ffi = backend_config },
         .has_side_effect = false,
+        .operand_layouts = &operands_layouts,
+        .result_layouts = &results_layouts,
         .output_operand_aliases = opts.output_operand_aliases,
     }, compiler.location).appendTo(compiler.currentScope().block);
 

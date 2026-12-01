@@ -102,6 +102,8 @@ type. `0.5h` is `b.constant(.half, 0.5)`.
 | `simdgroup_load(m, p, ld, origin, transpose)`, `simdgroup_store(m, p, ld)` | `const m = b.simdgroupLoad(p, ld, .{ .origin = ..., .transpose = true })`, `b.simdgroupStore(m, p, ld, .{})` |
 | `simdgroup_multiply_accumulate(d, a, b, c)` | `const d = b.simdgroupMultiplyAccumulate(a, b, c)` |
 | `m.thread_elements()` read, assigned | `m.threadElements()`; `const m = b.matrix(.T, elements)` |
+| `atomic_load_explicit`, `atomic_store_explicit`, `atomic_fetch_{add,max,min}`, `atomic_exchange` (32-bit `int`/`uint`) | `b.atomicLoad(p, i)`, `b.atomicStore(p, i, v)`, `b.atomicFetchAdd(p, i, v)`, `b.atomicFetchMax(p, i, v)`, `b.atomicFetchMin(p, i, v)`, `b.atomicExchange(p, i, v)` |
+| Apple M5+ NAX cooperative tensor MMA (`16x32x16`, `32x16x16`) & tiles | `b.naxMultiplyAccumulate16x32x16(...)`, `b.naxMultiplyAccumulate32x16x16(...)`, `metal.nax.NaxCoord`, `metal.nax.NaxTile(scalar, TM, TN)` |
 
 ## Control flow
 
