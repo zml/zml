@@ -8,10 +8,13 @@ zig_library(
     visibility = ["//visibility:public"],
     deps = [
         "//mlir",
+        "//mlir/dialects/func",
+        "//mlir/dialects/shardy",
         "//mlir/dialects/stablehlo",
         "//stdx",
         "//zml/constants",
         "//zml/core",
+        "//zml/kernels/scaled_dot",
         "//zml/meta",
         "//zml/quantization",
     ],

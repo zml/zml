@@ -109,6 +109,9 @@ common:release  --strip=always
 common:release  --@rules_zig//zig/settings:mode=release_safe
 common:release  --@rules_zig//zig/settings:zigopt=-fllvm
 
+common:release_with_symbols --config=release
+common:release_with_symbols --strip=never
+
 # --config=native builds everything optimized for the local CPU
 common:native   --copt=-march=native
 common:native   --@rules_zig//zig/settings:zigopt=-mcpu=native
