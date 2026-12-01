@@ -80,6 +80,35 @@ pub fn from(dt: DataType) DType {
     };
 }
 
+/// Estimate compact VMEM storage for 8-, 16-, and 32-bit scalar buffers,
+/// including padding in the two tiled axes.
+pub fn vmemBufferBytes(capability: platform_.tpu.ComputeCapability, rows: u64, cols: u64, dtype: DataType) u64 {
+    const bits = dtype.bitSizeOf();
+    std.debug.assert(bits == 8 or bits == 16 or bits == 32);
+
+    var rowTile: u64 = @divExact(32, bits);
+
+    if (capability.generation() < 4) rowTile *= 2;
+
+    while (rowTile < @min(rows, capability.sublaneTiling(dtype))) rowTile *= 2;
+
+    const rowAlignment = std.mem.Alignment.fromByteUnits(@intCast(rowTile));
+    const laneAlignment = std.mem.Alignment.fromByteUnits(capability.numLanes());
+
+    const paddedRows: u64 = rowAlignment.forward(@intCast(rows));
+    const paddedCols: u64 = laneAlignment.forward(@intCast(cols));
+
+    return paddedRows * paddedCols * dtype.sizeOf();
+}
+
+test "compact VMEM padding follows TensorCore vector layout" {
+    try std.testing.expectEqual(24 * 128 * 4, vmemBufferBytes(.v7x, 17, 128, .f32));
+    try std.testing.expectEqual(32 * 128 * 4, vmemBufferBytes(.v8t, 17, 128, .f32));
+    try std.testing.expectEqual(32 * 128 * 2, vmemBufferBytes(.v7x, 17, 128, .bf16));
+    try std.testing.expectEqual(128 * 4, vmemBufferBytes(.v7x, 1, 1, .f32));
+    try std.testing.expectEqual(2 * 128 * 4, vmemBufferBytes(.v3, 1, 1, .f32));
+}
+
 fn Spec(comptime Config: type) type {
     return struct {
         name: [:0]const u8,
@@ -125,6 +154,17 @@ pub fn Kernel(
             try spec.run(&b, cfg);
 
             return b.finishOpts(&.{}, .{ .canonicalize = true });
+        }
+
+        /// XLA attributes that identify this kernel in TPU profiler traces.
+        pub fn profilingAttributes() [2]mlir.NamedAttribute {
+            const ctx = Compiler.current().mlir_ctx;
+            return .{
+                .named(ctx, "kernel_name", .string(ctx, name)),
+                .named(ctx, "mhlo.frontend_attributes", .dict(ctx, &.{
+                    .named(ctx, "kernel_metadata", .string(ctx, "{}")),
+                })),
+            };
         }
 
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
