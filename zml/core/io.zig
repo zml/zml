@@ -694,9 +694,13 @@ pub const MemoryWriter = union(enum) {
             .cuda, .rocm, .oneapi, .furiosa => .{
                 .direct = try .init(allocator, io, platform, pools, dma_allocators, dma_chunk_size, shape, buffer, memory),
             },
-            .tpu, .neuron, .cpu, .metal => .{
-                .buffered = try BufferedMemoryWriter.initInMemory(allocator, io, platform, shape, buffer, memory),
+            .tpu => .{
+                .buffered = try .init(allocator, io, platform, shape, buffer, memory),
             },
+            .neuron, .cpu, .metal => if (memory == .host_pinned)
+                std.debug.panic("Host pinned memory is not supported on {}", .{platform.target})
+            else
+                .{ .buffered = try .init(allocator, io, platform, shape, buffer, .default) },
         };
     }
 
@@ -730,16 +734,14 @@ pub const BufferedMemoryWriter = struct {
     memory: Memory.Kind,
     interface: std.Io.Writer,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer) !BufferedMemoryWriter {
-        return initInMemory(allocator, io, platform, shape, buffer, .default);
-    }
-
-    fn initInMemory(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer, memory: Memory.Kind) !BufferedMemoryWriter {
-        for (platform.devices) |*device| {
-            const destination = device.memory(memory) orelse return error.MemoryNotFound;
-            // Some backends alias all memory kinds to their only memory space.
-            if (memory == .host_pinned and !std.mem.eql(u8, destination.kind(), "pinned_host")) {
-                return error.MemoryNotFound;
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer, memory: Memory.Kind) !BufferedMemoryWriter {
+        if (memory != .default) {
+            for (platform.devices) |*device| {
+                const destination = device.memory(memory) orelse return error.MemoryNotFound;
+                // Some backends alias all memory kinds to their only memory space.
+                if (memory == .host_pinned and !std.mem.eql(u8, destination.kind(), "pinned_host")) {
+                    return error.MemoryNotFound;
+                }
             }
         }
 
@@ -1765,7 +1767,7 @@ test "buffered MemoryWriter rejects a host-pinned request backed by pageable mem
 
     const shape: Shape = .init(.{ .rows = 2, .cols = 4 }, .f32);
     var buffer: Buffer = undefined;
-    if (MemoryWriter.init(std.testing.allocator, std.testing.io, platform, &.{}, &.{}, 0, shape, &buffer, .host_pinned)) |writer| {
+    if (BufferedMemoryWriter.init(std.testing.allocator, std.testing.io, platform, shape, &buffer, .host_pinned)) |writer| {
         var unexpected = writer;
         unexpected.deinit(std.testing.allocator);
         return error.TestExpectedError;

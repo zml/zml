@@ -1,7 +1,7 @@
 const std = @import("std");
 
 const zml = @import("zml/core");
-const mosaic = @import("zml/kernels/scaled_dot/mosaic_tpu");
+const scaled_dot = @import("zml/kernels/scaled_dot");
 
 const nn = @import("nn.zig");
 
@@ -49,7 +49,7 @@ fn scale(row: usize, group: usize) f32 {
 
 test "TPU dense scaled dot preserves BF16 and MXFP8 group scales" {
     const platform = zml.testing.env();
-    if (!mosaic.isAvailable(platform)) return error.SkipZigTest;
+    if (!scaled_dot.isAvailable(platform)) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     const io = std.testing.io;

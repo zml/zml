@@ -8,9 +8,8 @@ const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
 
 const zml = @import("zml/core");
+const scaled_dot = @import("zml/kernels/scaled_dot");
 const quantization = @import("zml/quantization");
-
-const tpu_scaled_dot = @import("tpu_scaled_dot.zig");
 
 const DataType = zml.DataType;
 const mlirx = zml.mlir;
@@ -190,15 +189,7 @@ pub fn scaledDot(
         res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
     }
 
-    if (!opts.rhs_scale_swizzled and
-        lhs_contracting_axes.len == 1 and lhs_contracting_axes.get(0) == 1 and
-        rhs_contracting_axes.get(0) == 1 and lhs_batching_axes.len == 0 and
-        tpu_scaled_dot.supports(lhs, rhs, lhs_scale, rhs_scale, out_dtype))
-    {
-        const tpu = zml.Compiler.current().platform.state.tpu;
-        const precision = if (opts.rhs_scheme == .fp8_block32 and lhs_scale == null) tpu.dense_precision else .bf16;
-        return tpu_scaled_dot.call(lhs, rhs, lhs_scale, rhs_scale, res_shape, precision, tpu.dense_n_tile);
-    }
+    if (scaled_dot.tryCall(lhs, rhs, lhs_scale, rhs_scale, res_shape, dot_axes, opts)) |result| return result;
 
     const lhs_scale_operand = lhs_scale orelse blk: {
         break :blk Tensor.constantTensor(onesGrid(lhs.shape(), .bf16), DataType.bf16.one().asBytes());
@@ -232,14 +223,7 @@ pub fn scaledDot(
     })[0];
 }
 
-pub const ScaledDotOpts = struct {
-    /// Checkpoint scheme used to select optional TPU7x activation quantization.
-    rhs_scheme: ?Quantization.Scheme = null,
-    /// The rhs scale's `[n, k / block]` grid is stored in the 128x4 blocked layout of Blackwell's block-scaled mma,
-    /// each device's slice on its own.
-    // TODO: fine for now, but we should find a better way to express how a scale is laid out.
-    rhs_scale_swizzled: bool = false,
-};
+pub const ScaledDotOpts = scaled_dot.Opts;
 
 test "block128 scaled dot layouts" {
     const allocator = std.testing.allocator;
@@ -2425,5 +2409,5 @@ test "softplus" {
 }
 
 test {
-    _ = @import("tpu_scaled_dot_test.zig");
+    _ = @import("scaled_dot_test.zig");
 }

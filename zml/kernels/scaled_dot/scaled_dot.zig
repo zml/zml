@@ -7,10 +7,31 @@ const Shape = zml.Shape;
 const Mesh = zml.Mesh;
 const Logical = zml.Sharding.Partitioning.Logical;
 
+pub const isAvailable = mosaic.isAvailable;
+
+pub const Opts = struct {
+    /// Checkpoint scheme used to select optional TPU7x activation quantization.
+    rhs_scheme: ?quantization.Quantization.Scheme = null,
+    /// The rhs scale's `[n, k / block]` grid is stored in the 128x4 blocked layout of Blackwell's block-scaled mma,
+    /// each device's slice on its own.
+    // TODO: fine for now, but we should find a better way to express how a scale is laid out.
+    rhs_scale_swizzled: bool = false,
+};
+
+pub fn tryCall(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, result: Shape, axes: Tensor.DotAxes, opts: Opts) ?Tensor {
+    if (opts.rhs_scale_swizzled or axes.contracting.len != 1 or axes.batching.len != 0) return null;
+    const lhs_axis, const rhs_axis = axes.contracting.get(0);
+    if (lhs_axis != 1 or rhs_axis != 1 or !supports(lhs, rhs, lhs_scale, rhs_scale, result.dtype())) return null;
+
+    const tpu = zml.Compiler.current().platform.state.tpu;
+    const precision = if (opts.rhs_scheme == .fp8_block32 and lhs_scale == null) tpu.dense_precision else .bf16;
+    return call(lhs, rhs, lhs_scale, rhs_scale, result, precision, tpu.dense_n_tile);
+}
+
 /// The TPU kernel consumes [M,K] activations and [N,K] checkpoint-order weights.
-pub fn supports(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, out_dtype: zml.DataType) bool {
+fn supports(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, out_dtype: zml.DataType) bool {
     if (out_dtype != .f32 and out_dtype != .bf16) return false;
-    if (!mosaic.isAvailable(zml.Compiler.current().platform)) return false;
+    if (!isAvailable(zml.Compiler.current().platform)) return false;
     if (lhs.rank() != 2 or rhs.rank() != 2 or rhs_scale.rank() != 2) return false;
     const k = lhs.dim(1);
     if (k == 0 or lhs.dim(0) == 0 or rhs.dim(0) == 0 or rhs.dim(1) != k or @mod(k, 32) != 0) return false;
@@ -74,7 +95,7 @@ fn partition(first: ?Shape.Tag, second: ?Shape.Tag) Logical {
     return .{ .mapping = .{ .src = src, .tgt = tgt } };
 }
 
-pub fn call(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, result: Shape, precision: zml.platform.TpuDensePrecision, n_tile: mosaic.NTile) Tensor {
+fn call(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, result: Shape, precision: zml.platform.TpuDensePrecision, n_tile: mosaic.NTile) Tensor {
     const compiler = zml.Compiler.current();
     var inputs: Call = .{
         .lhs = lhs,
