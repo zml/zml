@@ -23,6 +23,7 @@ const CliArgs = struct {
     api: bool = false,
     api_port: u16 = 9090,
     remotes: ?[]const u8 = null,
+    no_local: bool = false,
     prometheus_listen: ?[]const u8 = null,
     tui_refresh_rate: u16 = 100,
     poll_interval: u16 = 500,
@@ -40,10 +41,11 @@ const CliArgs = struct {
         \\
     ;
 
-    //  [--api] [--port PORT] [--remotes HOST,...]
+    //  [--api] [--port PORT] [--remotes HOST,...] [--no-local]
     //  \\ --api               Expose device metrics as HTTP JSON endpoint
     //  \\ --api-port          API server port (default: 9090)
     //  \\ --remotes           Add devices from remote hosts (comma-separated URLs)
+    //  \\ --no-local          Disable local device detection
 };
 
 const platforms = switch (builtin.os.tag) {
@@ -80,14 +82,16 @@ pub fn main(init: std.process.Init) !void {
     var collector: smi.Collector = .init(arena, gpa, io, .{ .interval = interval });
     defer collector.deinit();
 
-    inline for (platforms) |Platform| {
-        if (Platform.detect(io)) {
-            const platform = try arena.create(Platform);
+    if (!args.no_local) {
+        inline for (platforms) |Platform| {
+            if (Platform.detect(io)) {
+                const platform = try arena.create(Platform);
 
-            if (Platform.init(arena, gpa, io)) |value| {
-                platform.* = value;
-                try collector.add(&platform.platform);
-            } else |err| log.warn("{s} skipped: {t}", .{ @typeName(Platform), err });
+                if (Platform.init(arena, gpa, io)) |value| {
+                    platform.* = value;
+                    try collector.add(&platform.platform);
+                } else |err| log.warn("{s} skipped: {t}", .{ @typeName(Platform), err });
+            }
         }
     }
 
