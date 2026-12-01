@@ -66,20 +66,18 @@ pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
 pub fn from(dt: DataType) DType {
     return switch (dt) {
         .bool => .i1,
-        .i2, .u2 => .i2,
-        .i4, .u4 => .i4,
         .i8, .u8 => .i8,
         .i16, .u16 => .i16,
         .i32, .u32 => .i32,
         .i64, .u64 => .i64,
-        .f4e2m1 => .f4e2m1,
-        .f8e4m3fn => .f8e4m3fn,
-        .f8e5m2 => .f8e5m2,
-        .f8e8m0 => .f8e8m0,
         .f16 => .f16,
         .bf16 => .bf16,
         .f32 => .f32,
         .f64 => .f64,
+        .f8e4m3fn => .f8e4m3fn,
+        .f8e5m2 => .f8e5m2,
+        .f4e2m1 => .f4e2m1,
+        .f8e8m0 => .f8e8m0,
         else => std.debug.panic("zml.kernel.mosaic_tpu.from: dtype {s} has no Mosaic-TPU equivalent", .{@tagName(dt)}),
     };
 }
@@ -136,8 +134,6 @@ pub fn Kernel(
             disable_bounds_checks: ?bool = null,
             disable_semaphore_checks: ?bool = null,
             has_communication: ?bool = null,
-            collective_id: ?i64 = null,
-            skip_device_barrier: ?bool = null,
             device_type: ?DeviceType = null,
             tiling: ?Tiling = null,
             input_memory_spaces: []const ?MemorySpace = &.{},
@@ -177,8 +173,6 @@ pub fn Kernel(
                 .disable_bounds_checks = opts.extras.disable_bounds_checks,
                 .disable_semaphore_checks = opts.extras.disable_semaphore_checks,
                 .has_communication = opts.extras.has_communication,
-                .collective_id = opts.extras.collective_id,
-                .skip_device_barrier = opts.extras.skip_device_barrier,
                 .device_type = opts.extras.device_type,
                 .tiling = opts.extras.tiling,
                 .input_memory_spaces = opts.extras.input_memory_spaces,
@@ -234,7 +228,6 @@ const SparseCoreConfig = struct {
 const CustomCallConfig = struct {
     body: []const u8,
     has_communication: ?bool = null,
-    collective_id: ?i64 = null,
     serialization_format: i64 = 1,
     needs_layout_passes: bool = true,
     shape_invariant_numerics: bool = false,
@@ -242,7 +235,6 @@ const CustomCallConfig = struct {
     output_memory_space_colors: ?[]const OutputMemorySpaceColor = null,
     disable_bounds_checks: ?bool = null,
     disable_semaphore_checks: ?bool = null,
-    skip_device_barrier: ?bool = null,
 };
 
 const ScopedMemoryConfig = struct {
@@ -266,8 +258,6 @@ const BackendConfigOpts = struct {
     disable_bounds_checks: ?bool = null,
     disable_semaphore_checks: ?bool = null,
     has_communication: ?bool = null,
-    collective_id: ?i64 = null,
-    skip_device_barrier: ?bool = null,
     device_type: ?DeviceType = null,
     tiling: ?Tiling = null,
     input_memory_spaces: []const ?MemorySpace = &.{},
@@ -346,12 +336,10 @@ fn buildBackendConfig(
         .custom_call_config = .{
             .body = b64,
             .has_communication = opts.has_communication,
-            .collective_id = opts.collective_id,
             .input_memory_space_colors = if (in_colors.items.len > 0) in_colors.items else null,
             .output_memory_space_colors = if (out_colors.items.len > 0) out_colors.items else null,
             .disable_bounds_checks = opts.disable_bounds_checks,
             .disable_semaphore_checks = opts.disable_semaphore_checks,
-            .skip_device_barrier = opts.skip_device_barrier,
         },
         .sparse_core_config = sparse_core_config,
         .device_type = device_type_str,
@@ -398,33 +386,6 @@ fn callTpuCustomCall(args: TpuCustomCallArgs) *mlir.Operation {
         },
         cur.location,
     ).appendTo(cur.currentScope().block);
-}
-
-test "mosaic_tpu backend_config serializes collective_id and skip_device_barrier" {
-    const allocator = std.testing.allocator;
-    const ctx = try newContext();
-    defer ctx.deinit();
-
-    var b = try mosaic_tpu_builder.Builder.open(allocator, ctx, "barrier_cfg");
-    defer b.deinit();
-    _ = try b.declareArgs(.{});
-    const ir = try b.finish(&.{});
-    defer allocator.free(ir);
-
-    const plain = try buildBackendConfig(allocator, ir, .{});
-    defer allocator.free(plain);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"collective_id\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"skip_device_barrier\"") == null);
-
-    const with_collective = try buildBackendConfig(allocator, ir, .{
-        .has_communication = true,
-        .collective_id = 7,
-        .skip_device_barrier = true,
-    });
-    defer allocator.free(with_collective);
-    try std.testing.expect(std.mem.indexOf(u8, with_collective, "\"has_communication\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, with_collective, "\"collective_id\":7") != null);
-    try std.testing.expect(std.mem.indexOf(u8, with_collective, "\"skip_device_barrier\":true") != null);
 }
 
 test "mosaic_tpu backend_config serializes SparseCore config and memory space colors" {

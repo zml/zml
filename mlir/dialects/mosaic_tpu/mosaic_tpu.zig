@@ -659,23 +659,6 @@ pub fn scan(
     });
 }
 
-/// `tpu.scan_count` — running duplicate occurrence count along the innermost dim.
-/// Returns `(out_mask: vector<...xi1>, counts: vector<...xi32>)`.
-pub fn scan_count(
-    ctx: *mlir.Context,
-    in_mask: *const mlir.Value,
-    values: *const mlir.Value,
-    out_mask_type: *const mlir.Type,
-    counts_type: *const mlir.Type,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.scan_count", .{
-        .operands = .{ .flat = &.{ in_mask, values } },
-        .results = .{ .flat = &.{ out_mask_type, counts_type } },
-        .location = location,
-    });
-}
-
 pub const SortOpts = struct {
     mask: ?*const mlir.Value = null,
 
@@ -891,130 +874,6 @@ pub fn strided_store(
     });
 }
 
-pub const VectorLoadIdxOpts = struct {
-    mask: ?*const mlir.Value = null,
-};
-
-/// `tpu.vector_load_idx` — SparseCore indirect gather load from a VMEM memref
-/// using one i32 index vector per memref dimension.
-pub fn vector_load_idx(
-    ctx: *mlir.Context,
-    base: *const mlir.Value,
-    indices: []const *const mlir.Value,
-    result_type: *const mlir.Type,
-    opts: VectorLoadIdxOpts,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    var operands_buf: stdx.BoundedArray(*const mlir.Value, 17) = .empty;
-    operands_buf.appendAssumeCapacity(base);
-    operands_buf.appendSliceAssumeCapacity(indices);
-    const mask_len: i32 = if (opts.mask) |m| blk: {
-        operands_buf.appendAssumeCapacity(m);
-        break :blk 1;
-    } else 0;
-
-    const seg_sizes = [3]i32{ 1, @intCast(indices.len), mask_len };
-    return mlir.Operation.make(ctx, "tpu.vector_load_idx", .{
-        .operands = .{ .flat = operands_buf.constSlice() },
-        .results = .{ .flat = &.{result_type} },
-        .attributes = &.{
-            .named(ctx, "operandSegmentSizes", .denseArray(ctx, .i32, &seg_sizes)),
-        },
-        .location = location,
-    });
-}
-
-pub const VectorStoreIdxOpts = struct {
-    mask: ?*const mlir.Value = null,
-    add: bool = false,
-};
-
-/// `tpu.vector_store_idx` — SparseCore indirect scatter store (or atomic add
-/// when `opts.add == true`) to a VMEM memref.
-pub fn vector_store_idx(
-    ctx: *mlir.Context,
-    value: *const mlir.Value,
-    base: *const mlir.Value,
-    indices: []const *const mlir.Value,
-    opts: VectorStoreIdxOpts,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    var operands_buf: stdx.BoundedArray(*const mlir.Value, 18) = .empty;
-    operands_buf.appendSliceAssumeCapacity(&.{ value, base });
-    operands_buf.appendSliceAssumeCapacity(indices);
-    const mask_len: i32 = if (opts.mask) |m| blk: {
-        operands_buf.appendAssumeCapacity(m);
-        break :blk 1;
-    } else 0;
-
-    const seg_sizes = [4]i32{ 1, 1, @intCast(indices.len), mask_len };
-    return mlir.Operation.make(ctx, "tpu.vector_store_idx", .{
-        .operands = .{ .flat = operands_buf.constSlice() },
-        .attributes = &.{
-            .named(ctx, "operandSegmentSizes", .denseArray(ctx, .i32, &seg_sizes)),
-            .named(ctx, "add", .boolean(ctx, opts.add)),
-        },
-        .location = location,
-    });
-}
-
-pub const VectorCompressStoreOpts = struct {
-    compress_dim: i32,
-    add: bool = false,
-};
-
-/// `tpu.vector_compress_store` — SparseCore masked compressed store skipping
-/// masked-out elements along `opts.compress_dim`.
-pub fn vector_compress_store(
-    ctx: *mlir.Context,
-    value: *const mlir.Value,
-    base: *const mlir.Value,
-    indices: []const *const mlir.Value,
-    mask: *const mlir.Value,
-    opts: VectorCompressStoreOpts,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    var operands_buf: stdx.BoundedArray(*const mlir.Value, 18) = .empty;
-    operands_buf.appendSliceAssumeCapacity(&.{ value, base });
-    operands_buf.appendSliceAssumeCapacity(indices);
-    operands_buf.appendAssumeCapacity(mask);
-
-    return mlir.Operation.make(ctx, "tpu.vector_compress_store", .{
-        .operands = .{ .flat = operands_buf.constSlice() },
-        .attributes = &.{
-            .named(ctx, "compress_dim", .int(ctx, .i32, opts.compress_dim)),
-            .named(ctx, "add", .boolean(ctx, opts.add)),
-        },
-        .location = location,
-    });
-}
-
-/// `tpu.vector_expand_load` — SparseCore masked expanded load reading enabled
-/// lanes sequentially along `expand_dim`.
-pub fn vector_expand_load(
-    ctx: *mlir.Context,
-    base: *const mlir.Value,
-    indices: []const *const mlir.Value,
-    mask: *const mlir.Value,
-    expand_dim: i32,
-    result_type: *const mlir.Type,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    var operands_buf: stdx.BoundedArray(*const mlir.Value, 17) = .empty;
-    operands_buf.appendAssumeCapacity(base);
-    operands_buf.appendSliceAssumeCapacity(indices);
-    operands_buf.appendAssumeCapacity(mask);
-
-    return mlir.Operation.make(ctx, "tpu.vector_expand_load", .{
-        .operands = .{ .flat = operands_buf.constSlice() },
-        .results = .{ .flat = &.{result_type} },
-        .attributes = &.{
-            .named(ctx, "expand_dim", .int(ctx, .i32, expand_dim)),
-        },
-        .location = location,
-    });
-}
-
 // =============================================================================
 // Compute — matmul, iota, reciprocal, casts
 // =============================================================================
@@ -1130,81 +989,6 @@ pub fn matmul_pop(
         .attributes = &.{
             .named(ctx, "acc", .int(ctx, .i32, acc)),
             .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
-        },
-        .location = location,
-    });
-}
-
-/// `tpu.matmul_lhs_fifo` — multiply `lhs` on `mxu_index` and push result into the MXU result FIFO.
-pub fn matmul_lhs_fifo(
-    ctx: *mlir.Context,
-    lhs: *const mlir.Value,
-    mxu_index: i32,
-    opts: MatmulAccLhsOpts,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
-    attrs.appendAssumeCapacity(.named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)));
-    if (opts.load_staged_rhs) |reg| {
-        attrs.appendAssumeCapacity(.named(ctx, "load_staged_rhs", .int(ctx, .i32, reg)));
-    }
-    return mlir.Operation.make(ctx, "tpu.matmul_lhs_fifo", .{
-        .operands = .{ .flat = &.{lhs} },
-        .attributes = attrs.constSlice(),
-        .location = location,
-    });
-}
-
-/// `tpu.matmul_pop_fifo` — pop a 2D result vector from the MXU result FIFO on `mxu_index`.
-pub fn matmul_pop_fifo(
-    ctx: *mlir.Context,
-    mxu_index: i32,
-    result_type: *const mlir.Type,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.matmul_pop_fifo", .{
-        .results = .{ .flat = &.{result_type} },
-        .attributes = &.{
-            .named(ctx, "mxu_index", .int(ctx, .i32, mxu_index)),
-        },
-        .location = location,
-    });
-}
-
-/// `tpu.pack_elementwise` — pack `sources` elementwise into a narrower `target_type`,
-/// returning a signless integer vector of the same element bitwidth as `sources`.
-pub fn pack_elementwise(
-    ctx: *mlir.Context,
-    sources: []const *const mlir.Value,
-    target_type: *const mlir.Type,
-    result_type: *const mlir.Type,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.pack_elementwise", .{
-        .operands = .{ .flat = sources },
-        .results = .{ .flat = &.{result_type} },
-        .attributes = &.{
-            .named(ctx, "target_type", .typeAttr(target_type)),
-        },
-        .location = location,
-    });
-}
-
-/// `tpu.unpack_elementwise` — unpack element `index` of packed `source_type` words from `source`.
-pub fn unpack_elementwise(
-    ctx: *mlir.Context,
-    source: *const mlir.Value,
-    source_type: *const mlir.Type,
-    index: i32,
-    result_type: *const mlir.Type,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.unpack_elementwise", .{
-        .operands = .{ .flat = &.{source} },
-        .results = .{ .flat = &.{result_type} },
-        .attributes = &.{
-            .named(ctx, "source_type", .typeAttr(source_type)),
-            .named(ctx, "index", .int(ctx, .i32, index)),
         },
         .location = location,
     });
@@ -1506,33 +1290,6 @@ pub fn erase_memref_layout(
     return mlir.Operation.make(ctx, "tpu.erase_memref_layout", .{
         .operands = .{ .flat = &.{mem_ref} },
         .results = .{ .flat = &.{result_type} },
-        .location = location,
-    });
-}
-
-pub const AnnotateOpts = struct {
-    no_store: bool = false,
-    no_bank_conflict: bool = false,
-    no_hazard: bool = false,
-    no_hazard_no_deps: bool = false,
-};
-
-/// `tpu.annotate` — attach access/hazard assumptions to a memref (mirrors `pltpu.annotate`).
-pub fn annotate(
-    ctx: *mlir.Context,
-    mem_ref: *const mlir.Value,
-    opts: AnnotateOpts,
-    location: *const mlir.Location,
-) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.annotate", .{
-        .operands = .{ .flat = &.{mem_ref} },
-        .results = .{ .flat = &.{mem_ref.type_()} },
-        .attributes = &.{
-            .named(ctx, "no_store", .boolean(ctx, opts.no_store)),
-            .named(ctx, "no_bank_conflict", .boolean(ctx, opts.no_bank_conflict)),
-            .named(ctx, "no_hazard", .boolean(ctx, opts.no_hazard)),
-            .named(ctx, "no_hazard_no_deps", .boolean(ctx, opts.no_hazard_no_deps)),
-        },
         .location = location,
     });
 }
@@ -1899,26 +1656,6 @@ pub fn dotDimensionNumbersAttr(
 pub fn device_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
     return mlir.Operation.make(ctx, "tpu.device_id", .{
         .results = .{ .flat = &.{.int(ctx, .i32)} },
-        .location = location,
-    });
-}
-
-/// `tpu.core_id` — logical ID of the current SparseCore core.
-pub fn core_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.core_id", .{
-        .results = .{ .flat = &.{.int(ctx, .i32)} },
-        // Verifier inspects parent function's `tpu.core_type` and `dimension_semantics`.
-        .verify = false,
-        .location = location,
-    });
-}
-
-/// `tpu.subcore_id` — logical ID of the current SparseCore subcore.
-pub fn subcore_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
-    return mlir.Operation.make(ctx, "tpu.subcore_id", .{
-        .results = .{ .flat = &.{.int(ctx, .i32)} },
-        // Verifier inspects parent function's `tpu.core_type` and `dimension_semantics`.
-        .verify = false,
         .location = location,
     });
 }

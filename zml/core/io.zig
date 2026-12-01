@@ -1779,7 +1779,6 @@ test "TPU MemoryWriter loads row-sharded data into pinned host memory" {
     const platform = testing.env();
     if (platform.target != .tpu) return error.SkipZigTest;
 
-    std.testing.log_level = .info;
     for ([_]Shape{
         .init(.{ .rows = 256, .cols = 256 }, .f8e4m3fn),
         .init(.{ .rows = 256, .cols = 8 }, .f8e8m0),
@@ -1805,8 +1804,6 @@ test "TPU MemoryWriter loads row-sharded data into pinned host memory" {
         }
         try std.testing.expectEqual(shape.dim(.rows), shard_shape.dim(.rows) * buffer.numShards());
         const handles = buffer._shards;
-        const allocation_bytes = try handles.get(0).onDeviceSizeInBytes(platform.pjrt_api);
-        log.info("pinned_host {f}: {d} shards of {f}, {d} allocated bytes per shard", .{ shape, buffer.numShards(), shard_shape, allocation_bytes });
         const host = try Buffer.HostAccessible.fromOwnedBuffer(allocator, io, &buffer);
         defer host.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 0), buffer.numShards());

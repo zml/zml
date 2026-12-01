@@ -13,10 +13,6 @@ pub const ForOpts = struct {
     /// unsigned comparison instead.
     unsigned_cmp: bool = false,
     num_stages: ?i32 = null,
-    /// SparseCore parallel-loop hints (`plsc.parallel_loop` in JAX):
-    /// emits `sc.parallel_access` and/or `sc.loop_unroll_factor = N : i64`.
-    sc_parallel_access: bool = false,
-    sc_loop_unroll_factor: ?i64 = null,
 };
 
 /// scf.for — operands are (lower, upper, step, init_args...) as a flat list.
@@ -41,18 +37,12 @@ pub fn for_(
     var result_types: stdx.BoundedArray(*const mlir.Type, 64) = .empty;
     for (init_args) |v| result_types.appendAssumeCapacity(v.type_());
 
-    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 4) = .empty;
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
     if (opts.unsigned_cmp) {
         attrs.appendAssumeCapacity(.named(ctx, "unsignedCmp", .unit(ctx)));
     }
     if (opts.num_stages) |n| {
         attrs.appendAssumeCapacity(.named(ctx, "tt.num_stages", .int(ctx, .i32, n)));
-    }
-    if (opts.sc_parallel_access) {
-        attrs.appendAssumeCapacity(.named(ctx, "sc.parallel_access", .unit(ctx)));
-    }
-    if (opts.sc_loop_unroll_factor) |unroll| {
-        attrs.appendAssumeCapacity(.named(ctx, "sc.loop_unroll_factor", .int(ctx, .i64, unroll)));
     }
 
     return mlir.Operation.make(ctx, "scf.for", .{

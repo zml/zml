@@ -580,7 +580,7 @@ const y2 = k.matmulOpts(lhs, rhs, acc, .{
 `matmulOpts` to set transposes, `tpu.contract_precision`, or a custom
 `#tpu.dot_dimension_numbers<…>` attribute.
 
-For explicit multi-MXU pipelining (matching JAX's `pltpu.ACC` / `matmul_push_rhs` / `matmul_acc_lhs` / `matmul_pop` / FIFO ops) and elementwise packing:
+Explicit multi-MXU pipelining uses these helpers.
 
 | Helper | MLIR op |
 |---|---|
@@ -588,8 +588,6 @@ For explicit multi-MXU pipelining (matching JAX's `pltpu.ACC` / `matmul_push_rhs
 | `b.matmulPushRhs(rhs, mxu_index, .{ .staging_register, .transpose })` | `tpu.matmul_push_rhs`. |
 | `b.matmulAccLhs(acc, lhs, .{ .load_staged_rhs })` | `tpu.matmul_acc_lhs`. |
 | `b.matmulPop(acc)` | `tpu.matmul_pop`. |
-| `b.matmulLhsFifo(lhs, mxu_index, .{ .load_staged_rhs })` / `b.matmulPopFifo(.{ m, n }, dtype, mxu_index)` | `tpu.matmul_lhs_fifo` / `tpu.matmul_pop_fifo`. |
-| `b.packElementwise(sources, packed_dtype)` / `b.unpackElementwise(src, index, packed_dtype, unpacked_dtype)` | `tpu.pack_elementwise` / `tpu.unpack_elementwise`. |
 
 ### Selects / where
 
@@ -622,9 +620,6 @@ existing one:
 | `b.reinterpretCast(mem_ref, result_shape, dtype)`               | `memref.reinterpret_cast`. |
 | `b.assumeLayout(src)`                                           | `tpu.assume_layout`.     |
 | `b.eraseMemRefLayout(mem_ref)`                                  | `memref.cast` to no-layout. |
-| `b.annotate(mem_ref, .{ .no_store, .no_bank_conflict, .no_hazard, .no_hazard_no_deps })` | `tpu.annotate` (mirrors `pltpu.annotate`). |
-| `b.loadGather(ref, indices, .{ .mask })` / `b.storeScatter(ref, indices, val, .{ .mask, .add })` / `b.addUpdateScatter(...)` | `tpu.vector_load_idx` / `tpu.vector_store_idx` (SparseCore indirect VMEM gather/scatter). |
-| `b.storeCompressed(ref, val, indices, mask, .{ .compress_dim, .add })` / `b.addUpdateCompressed(...)` / `b.loadExpanded(ref, indices, mask, .{ .expand_dim })` | `tpu.vector_compress_store` / `tpu.vector_expand_load` (SparseCore masked compress/expand). |
 
 ---
 
@@ -644,9 +639,8 @@ For multi-core / async DMA orchestration:
 | `b.waitDma2(sem, src, dst, .{ .device_id, .core_id, .strict_ordering })`     | `tpu.wait_dma2`.       |
 | `b.enqueueIndirectDma(src, dst, offsets, sem, .{ .offset_filter, .add })`    | `tpu.enqueue_indirect_dma` (SC vector subcore). |
 | `b.waitIndirectDma(sem, src, dst)`                                           | `tpu.wait_indirect_dma` (SC vector subcore). |
-| `b.deviceId()` / `b.coreId()` / `b.subcoreId()`                              | `tpu.device_id` / `tpu.core_id` / `tpu.subcore_id`. |
-| `b.dynamicGather(src, indices, dims)` / `b.dynamicRotate(val, amount, opts)` | `tpu.dynamic_gather` / `tpu.dynamic_rotate`. |
-| `b.scanCount(vals, mask)` / `b.allReducePopCount(mask, reduce)` / `b.allReduceFfs(mask, reduce)` | `tpu.scan_count` / `tpu.all_reduce` (SparseCore radix & mask ops). |
+| `b.deviceId()`                                                               | `tpu.device_id`.       |
+| `b.dynamicGather(src, indices, dims)`                                        | `tpu.dynamic_gather`. |
 | `b.delay(cycles)`                                                            | `tpu.delay`.           |
 | `b.traceStart(level, message)` / `b.traceStop()`                             | `tpu.trace_start` / `tpu.trace_stop` — Pallas's einsum boundaries. |
 | `b.dotDimensionNumbers(lhs_c, rhs_c, lhs_nc, rhs_nc, output_order, lhs_b, rhs_b)` | Build a `#tpu.dot_dimension_numbers<...>` attr for `matmulOpts`. |
