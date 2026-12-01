@@ -131,12 +131,15 @@ pub const Buffers = zml.Bufferized(Model);
 fn layoutWeight(store: zml.io.TensorStore.View, name: []const u8, weight: zml.Tensor) zml.Tensor {
     const flag = std.c.getenv("ZML_SYNAPSE_TRANSPOSE_WEIGHTS") orelse return weight;
     const mode = std.mem.span(flag);
-    if (!std.mem.eql(u8, mode, "1") and !std.mem.eql(u8, mode, "all") and !std.mem.eql(u8, mode, "down") and !std.mem.eql(u8, mode, "qkv") and !std.mem.eql(u8, mode, "mlp") and !std.mem.eql(u8, mode, "vocab")) return weight;
+    if (!std.mem.eql(u8, mode, "1") and !std.mem.eql(u8, mode, "all") and !std.mem.eql(u8, mode, "down") and !std.mem.eql(u8, mode, "mme") and !std.mem.eql(u8, mode, "qkv") and !std.mem.eql(u8, mode, "mlp") and !std.mem.eql(u8, mode, "vocab")) return weight;
     const mesh = store.store.mesh(.model);
-    if (mesh.physical.target != .synapse or mesh.numDevices() != 1 or weight.rank() != 2 or weight.dtype() != .bf16) return weight;
+    if (mesh.physical.target != .synapse or weight.rank() != 2 or weight.dtype() != .bf16) return weight;
+    if (mesh.numDevices() != 1 and !std.mem.eql(u8, mode, "mme") and !std.mem.eql(u8, mode, "down")) return weight;
     const qkv = std.mem.eql(u8, name, "q_proj.weight") or std.mem.eql(u8, name, "k_proj.weight") or std.mem.eql(u8, name, "v_proj.weight");
     const mlp = std.mem.eql(u8, name, "up_proj.weight") or std.mem.eql(u8, name, "gate_proj.weight") or std.mem.eql(u8, name, "down_proj.weight");
+    const mme = std.mem.eql(u8, name, "down_proj.weight") or std.mem.eql(u8, name, "o_proj.weight");
     if (std.mem.eql(u8, mode, "down") and !std.mem.eql(u8, name, "down_proj.weight")) return weight;
+    if (std.mem.eql(u8, mode, "mme") and !mme) return weight;
     if (std.mem.eql(u8, mode, "qkv") and !qkv) return weight;
     if (std.mem.eql(u8, mode, "mlp") and !mlp) return weight;
     if (std.mem.eql(u8, mode, "vocab") and !std.mem.eql(u8, name, "weight")) return weight;
@@ -184,17 +187,22 @@ fn loadWeightLayouts(
         if (source_shape.rank() != 2 or result_shape.rank() != 2 or
             source_shape.dtype() != .bf16 or result_shape.dtype() != .bf16 or
             source_shape.dim(0) != result_shape.dim(1) or source_shape.dim(1) != result_shape.dim(0)) return error.InvalidWeightLayout;
+        const sharded_source_shape = result_shape.transpose(.{ 1, 0 });
         const index = found: {
             for (cached.items, 0..) |*exe, i| {
                 const shape = exe.input_shapes[0];
-                if (source_shape.dtype() == shape.dtype() and std.mem.eql(i64, source_shape.dims(), shape.dims())) break :found i;
+                if (shape.eql(sharded_source_shape)) break :found i;
             }
             const Transpose = struct {
                 fn forward(inputs: [1]zml.Tensor) zml.Tensor {
-                    return inputs[0].transpose(.{ 1, 0 }).withTags(.{ .d, .dout });
+                    const t = inputs[0].transpose(.{ 1, 0 }).withTags(.{ .d, .dout });
+                    if (inputs[0]._shape._sharding.mesh != null) {
+                        return t.withPartitioning(.model, .{ .d = .model, .dout = .replicated });
+                    }
+                    return t;
                 }
             };
-            const inputs: [1]zml.Tensor = .{.fromShape(source_shape)};
+            const inputs: [1]zml.Tensor = .{.fromShape(sharded_source_shape)};
             try cached.ensureUnusedCapacity(allocator, 1);
             const exe = try platform.compileFn(allocator, io, Transpose.forward, .{inputs}, .{ .meshes = store.meshes });
             cached.appendAssumeCapacity(exe);
@@ -231,9 +239,18 @@ pub const Model = struct {
         else
             null;
 
+        const replicate_embed = blk: {
+            if (lm_head == null) break :blk false;
+            if (std.c.getenv("ZML_REPLICATE_EMBED")) |flag| {
+                const s = std.mem.span(flag);
+                break :blk s.len > 0 and s[0] != '0';
+            }
+            break :blk true;
+        };
+
         return .{
             .lm_head = lm_head,
-            .model = try .init(allocator, store.withPrefix("model"), config),
+            .model = try .init(allocator, store.withPrefix("model"), config, replicate_embed),
             .gen_opts = options.sampling_strategy orelse .{},
             .config = config,
         };
@@ -326,7 +343,7 @@ const Llama = struct {
     norm: RmsNorm,
     layers: []TransformerLayer,
 
-    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) !Llama {
+    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config, replicate_embed: bool) !Llama {
         const layers = try allocator.alloc(TransformerLayer, config.num_hidden_layers);
         errdefer allocator.free(layers);
 
@@ -335,12 +352,22 @@ const Llama = struct {
         }
 
         return .{
-            .embed_tokens = .{ .weight = store.createTensor(
-                "embed_tokens.weight",
-                .{ .voc, .d },
-                .model,
-                .{ .voc = .replicated, .d = .model },
-            ) },
+            .embed_tokens = .{
+                .weight = if (replicate_embed)
+                    store.createTensor(
+                        "embed_tokens.weight",
+                        .{ .voc, .d },
+                        .model,
+                        .{ .voc = .replicated, .d = .replicated },
+                    )
+                else
+                    store.createTensor(
+                        "embed_tokens.weight",
+                        .{ .voc, .d },
+                        .model,
+                        .{ .voc = .replicated, .d = .model },
+                    ),
+            },
             .norm = .{
                 .weight = store.withPrefix("norm").createTensor("weight", .{.d}, .model, .{ .d = .replicated }),
                 .eps = config.rms_norm_eps,

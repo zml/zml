@@ -207,6 +207,91 @@ pub const Session = struct {
         var attention_metadata_buffers = try params.attention_metadata.initBuffer(self.io, self.platform);
         defer zml.attention.Metadata.deinitBuffer(&attention_metadata_buffers);
 
+        const async_decode_enabled = blk: {
+            if (self.decode_chunk != null) break :blk false;
+            if (self.compiled_model.loaded_model.inner.gen_opts.topk > 1) break :blk false;
+            if (std.c.getenv("ZML_ASYNC_DECODE")) |flag| {
+                const s = std.mem.span(flag);
+                break :blk s.len > 0 and s[0] != '0';
+            }
+            break :blk true;
+        };
+
+        if (async_decode_enabled) {
+            if (!isEosToken(self.config, last_token_id)) {
+                try stdout.writeAll(try decoder.feedOne(last_token_id, decoder_out_buffer));
+                try stdout.flush();
+                try all_tokens.append(self.allocator, last_token_id);
+
+                if (all_tokens.items.len < self.seqlen) {
+                    current_token_buffer = try .fromBytes(self.io, self.platform, .init(.{ .s = 1 }, .u32), @ptrCast(&last_token_id));
+                    current_token_initialized = true;
+
+                    var async_tokens: [2]u32 = .{ 0, 0 };
+                    var in_flight: [2]?zml.Buffer.PendingRead = .{ null, null };
+                    defer {
+                        for (&in_flight) |*slot| {
+                            if (slot.*) |pending| {
+                                slot.* = null;
+                                pending.await(self.io) catch {};
+                            }
+                        }
+                    }
+
+                    var next_pos: usize = all_tokens.items.len;
+                    inference.run(&self.decode, .{
+                        .io = self.io,
+                        .tokens_buf = &current_token_buffer,
+                        .next_token_buf = &current_token_buffer,
+                        .token_index_buf = &self.token_index_buffers[next_pos],
+                        .active_length_buf = &active_length_buffer,
+                        .kv_cache_buffers = &self.kv_cache_buffers,
+                        .rng_buffers = &self.rng_buffers,
+                        .attention_metadata_buffers = &attention_metadata_buffers,
+                    });
+                    self.decode_graph_calls += 1;
+                    self.decode_computed_steps += 1;
+                    in_flight[0] = try current_token_buffer.startGetValue(u32, &async_tokens[0]);
+                    next_pos += 1;
+
+                    var cur_slot: usize = 0;
+                    while (in_flight[cur_slot]) |pending| {
+                        in_flight[cur_slot] = null;
+                        const other_slot: usize = 1 - cur_slot;
+                        if (next_pos < self.seqlen) {
+                            inference.run(&self.decode, .{
+                                .io = self.io,
+                                .tokens_buf = &current_token_buffer,
+                                .next_token_buf = &current_token_buffer,
+                                .token_index_buf = &self.token_index_buffers[next_pos],
+                                .active_length_buf = &active_length_buffer,
+                                .kv_cache_buffers = &self.kv_cache_buffers,
+                                .rng_buffers = &self.rng_buffers,
+                                .attention_metadata_buffers = &attention_metadata_buffers,
+                            });
+                            self.decode_graph_calls += 1;
+                            self.decode_computed_steps += 1;
+                            in_flight[other_slot] = try current_token_buffer.startGetValue(u32, &async_tokens[other_slot]);
+                            next_pos += 1;
+                        }
+
+                        try pending.await(self.io);
+                        last_token_id = async_tokens[cur_slot];
+                        if (isEosToken(self.config, last_token_id)) break;
+
+                        try stdout.writeAll(try decoder.feedOne(last_token_id, decoder_out_buffer));
+                        try stdout.flush();
+                        try all_tokens.append(self.allocator, last_token_id);
+                        if (all_tokens.items.len >= self.seqlen) break;
+                        cur_slot = other_slot;
+                    }
+                }
+            }
+            try stdout.writeAll(try decoder.finalize(decoder_out_buffer));
+            try stdout.flush();
+            return;
+        }
+
         generation: while (true) {
             if (pending_index < pending_count) {
                 last_token_id = pending_tokens[pending_index];

@@ -280,6 +280,31 @@ pub const Buffer = struct {
         };
     }
 
+    pub const PendingRead = struct {
+        platform: *const Platform,
+        event: ?*pjrt.Event,
+
+        pub fn await(self: PendingRead, io: std.Io) !void {
+            if (self.event) |event| {
+                defer event.deinit(self.platform.pjrt_api);
+                try event.await(self.platform.pjrt_api, io);
+            }
+        }
+    };
+
+    /// Starts an asynchronous D2H copy of a replicated scalar/small value into
+    /// `dst`. Caller must keep `dst` alive until `PendingRead.await` finishes.
+    pub fn startGetValue(self: Buffer, comptime T: type, dst: *T) !PendingRead {
+        stdx.debug.assert(self._shape.byteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._shape.byteSize(), @typeName(T), @sizeOf(T) });
+        const placement = placementOrPanic(self._platform, self._shape);
+        stdx.debug.assert(placement.localShape(self._shape).eql(self._shape), "startGetValue requires a replicated buffer, got {f}", .{self});
+        const maybe_event = try self._shards.get(0).toHostBuffer(self._platform.pjrt_api, std.mem.asBytes(dst));
+        return .{
+            .platform = self._platform,
+            .event = maybe_event,
+        };
+    }
+
     /// Fetches the content of the given buffer into a stack variable of the given type.
     pub fn getValue(self: Buffer, T: type, io: std.Io) !T {
         stdx.debug.assert(self._shape.byteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._shape.byteSize(), @typeName(T), @sizeOf(T) });
@@ -295,12 +320,14 @@ pub const Buffer = struct {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
         const placement = placementOrPanic(self._platform, self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
+        const local_shape = placement.localShape(self._shape);
+        const total_shards = self._platform.physical_mesh.devices_in_canonical_order.len;
+        const num_shards = if (local_shape.eql(self._shape) and total_shards > 0) 1 else total_shards;
+        const size_bytes = local_shape.byteSize();
+        for (0..num_shards) |shard_index| {
             const sub_slice = placement.shardSlice(shard_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
-            const size_bytes = placement.localShape(self._shape).byteSize();
             const destination = sub_slice.data()[0..size_bytes];
             const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, destination);
 
@@ -318,11 +345,14 @@ pub const Buffer = struct {
         errdefer slice.free(allocator);
 
         const placement = placementOrPanic(self._platform, self._shape);
+        const local_shape = placement.localShape(self._shape);
+        const total_shards = self._platform.physical_mesh.devices_in_canonical_order.len;
+        const num_shards = if (local_shape.eql(self._shape) and total_shards > 0) 1 else total_shards;
 
-        var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
+        var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        for (0..num_shards) |shard_index| {
             const sub_slice = placement.shardSlice(shard_index, slice);
             const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
             if (maybe_event) |event| {

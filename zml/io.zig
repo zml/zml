@@ -536,7 +536,8 @@ pub const Loader = struct {
         defer if (node) |*n| n.end();
 
         for (sources, 0..) |source, i| {
-            self.group.async(io, loadSingle, .{ self, io, source, source.shape, &buffers[i], &loaded[i], .{} });
+            const load_shape = if (i < exe.input_shapes.len) exe.input_shapes[i] else source.shape;
+            self.group.async(io, loadSingle, .{ self, io, source, load_shape, &buffers[i], &loaded[i], .{} });
         }
         self.group.await(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
