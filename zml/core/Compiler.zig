@@ -851,7 +851,7 @@ pub fn tensorShardingAttr(
     };
 }
 
-fn setXlaOverrideFlag(overrides_map: *std.ArrayList(xla.CompileOptionsProto.EnvOptionOverridesEntry), flag: []const u8, value: anytype, allocator: std.mem.Allocator) !void {
+fn setXlaOverrideFlag(allocator: std.mem.Allocator, overrides_map: *std.ArrayList(xla.CompileOptionsProto.EnvOptionOverridesEntry), flag: []const u8, value: anytype) !void {
     const override_value: xla.OptionOverrideProto.value_union = switch (@typeInfo(@TypeOf(value))) {
         .bool => .{ .bool_field = value },
         .comptime_int, .int => .{ .int_field = @intCast(value) },
@@ -932,77 +932,77 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
             .cuda => {
                 // NVIDIA recommends these settings
                 // https://github.com/NVIDIA/JAX-Toolbox?tab=readme-ov-file#environment-variables
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_scaled_dot_with_tile_ir", true, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_enable_subchannel_dequantisation_fusion", true, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_experimental_scaled_dot_with_tile_ir", true);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_experimental_enable_subchannel_dequantisation_fusion", true);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT");
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP");
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE");
                 // Add collectives to the default list
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION");
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
                 // if VMM reclaims their backing under memory pressure, causing silent corruption.
                 // Enable user buffers to assign color 1 and receive the reclaim exemption:
                 // https://github.com/openxla/xla/pull/46029
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_nccl_user_buffers", true);
                 // Enable for both Blackwell+ and Ampere+
-                // try setXlaOverrideFlag(overrides_map, "xla_gpu_cudnn_gemm_fusion_level", 2, arena_allocator);
+                // try sarena_allocator,etXlaOverrideFlag(overrides_map, "xla_gpu_cudnn_gemm_fusion_level", 2);
             },
             .rocm => {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT");
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP");
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE");
                 // Only capture all-reduce and all-gather collectives in HIP graphs; other collective types execute outside command buffers since they are unsupported in HIP graphs.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_collectives_command_buffer_filter", "ALLREDUCE,ALLGATHER", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_collectives_command_buffer_filter", "ALLREDUCE,ALLGATHER");
                 // Add collectives to the default list
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION");
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
                 // if VMM reclaims their backing under memory pressure, causing silent corruption.
                 // Enable user buffers to assign color 1 and receive the reclaim exemption:
                 // https://github.com/openxla/xla/pull/46029
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_nccl_user_buffers", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_nccl_user_buffers", true);
                 // Enables fusion to produce output for multiple separate output.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_unsupported_enable_triton_multi_output_fusion", true);
                 // Rearranges operations so that communication between GPUs happens in the background while the compute units are busy doing computation.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_latency_hiding_scheduler", true);
             },
             .metal => {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_ftz", true);
             },
             .oneapi => {
                 // More efficient for the allgather/broadcast implementation of the collective permute.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_collective_permute_connected_components", true, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", 0, arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION", arena_allocator);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_collective_permute_connected_components", true);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_autotune_level", 0);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION");
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT");
                 // FIXME: Probably a problem in the Intel plugin.
                 // Small SYCL graphs consume device memory outside the XLA buffer pool.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_graph_min_graph_size", 16, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_graph_min_graph_size", 16);
 
                 // Grouped GEMM still needs a oneDNN lowering.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false);
             },
             else => {},
         }
 
         if (opts.xla_dump_to) |xla_dump_to| {
-            try setXlaOverrideFlag(overrides_map, "xla_dump_to", xla_dump_to, arena_allocator);
-            try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_as_proto", true, arena_allocator);
+            try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_dump_to", xla_dump_to);
+            try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_dump_hlo_as_proto", true);
             if (opts.xla_dump_fusion_visualization) {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_fusion_visualization", true, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_dump_fusion_visualization", true);
             }
             if (opts.xla_dump_hlo_pass_re) |re| {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_hlo_pass_re", re, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_dump_hlo_pass_re", re);
             }
             if (opts.xla_dump_emitter_re) |re| {
-                try setXlaOverrideFlag(overrides_map, "xla_dump_emitter_re", re, arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_dump_emitter_re", re);
             }
         }
 
         switch (platform.target) {
             .rocm, .cuda, .oneapi => if (std.c.getenv("ZML_AUTOTUNE_CACHE_DIR")) |path| {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path), arena_allocator);
+                try setXlaOverrideFlag(arena_allocator, overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path));
             },
             else => {},
         }
