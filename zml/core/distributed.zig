@@ -91,7 +91,7 @@ pub const Runtime = struct {
         state.key_value_store = state.client.keyValueStore();
 
         if (owned_config.process_index == 0) {
-            const address = owned_config.bind_address orelse
+            const address: std.Io.net.IpAddress = owned_config.bind_address orelse
                 switch (owned_config.coordinator_address) {
                     .ip4 => |address| .{
                         .ip4 = .unspecified(address.port),
