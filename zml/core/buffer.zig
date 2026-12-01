@@ -148,6 +148,7 @@ pub const Buffer = struct {
         var pjrt_shards: Shards = .empty;
         var packed_shape = shape_.packedShape();
         if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
+        assertPlatformMesh(platform, packed_shape);
         const byte_strides = packed_shape.computeByteStrides();
         const placement = Sharding.Placement.initWithByteStrides(&packed_shape, byte_strides.constSlice()) catch |err| {
             @branchHint(.cold);
@@ -480,8 +481,16 @@ fn slicesEqual(left: Sharding.Placement.Slices, right: Sharding.Placement.Slices
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
     var sh = shape;
     if (sh._sharding.mesh == null) sh._sharding.mesh = platform.replicated_mesh;
+    assertPlatformMesh(platform, sh);
     return Sharding.Placement.init(&sh) catch |err| {
         @branchHint(.cold);
         std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ shape, err });
     };
+}
+
+/// `local_device_indices` index `platform.physical_mesh`; any other physical
+/// mesh would map shards to the wrong devices.
+fn assertPlatformMesh(platform: *const Platform, shape: Shape) void {
+    const mesh = shape._sharding.mesh.?;
+    stdx.debug.assert(mesh.physical == &platform.physical_mesh, "Buffer expects a mesh of this platform's physical mesh, got {f}", .{mesh.*});
 }
