@@ -1,0 +1,56 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library", "zig_test")
+
+zig_library(
+    name = "scaled_dot",
+    import_name = "zml/kernels/scaled_dot",
+    main = "scaled_dot.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//stdx",
+        "//zml/core",
+        "//zml/kernels/scaled_dot/mosaic_tpu",
+    ],
+)
+
+zig_test(
+    name = "test",
+    main = "tests.zig",
+    deps = [
+        ":scaled_dot",
+        "//mlir",
+        "//mlir/dialects/func",
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_test(
+    name = "stress_test",
+    main = "stress_tests.zig",
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//platforms:tpu.enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":scaled_dot",
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_binary(
+    name = "benchmark",
+    main = "benchmark.zig",
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//platforms:tpu.enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":scaled_dot",
+        "//stdx",
+        "//zml",
+    ],
+)

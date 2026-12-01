@@ -29,6 +29,7 @@ pub const io = core.io;
 pub const kernel = core.kernel;
 pub const moe = @import("zml/kernels/moe");
 pub const paged_attention = @import("zml/kernels/paged_attention");
+pub const scaled_dot = @import("zml/kernels/scaled_dot");
 pub const logo = @import("zml/logo");
 pub const mem = core.mem;
 pub const Bufferized = core.Bufferized;
