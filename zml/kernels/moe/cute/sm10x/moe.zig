@@ -1,4 +1,4 @@
-//! SM100 CuTe MoE, MXFP8 x MXFP4 (the Zig port of the CuTe DSL `NativeMoE`)
+//! SM100 CuTe MoE with BF16 experts, MXFP8 x MXFP4 (the Zig port of the CuTe DSL `NativeMoE`)
 //! and NVFP4 x NVFP4: routing, routed input quantization, persistent up GEMM
 //! with a fused SwiGLU + quantization epilogue, persistent down GEMM storing
 //! rows in route order, and the top-k reduction. MXFP4 applies routing weights
@@ -11,6 +11,7 @@ const stdx = @import("stdx");
 const triton_kernels = @import("zml/kernels/moe/triton").kernels;
 const zml = @import("zml/core");
 
+pub const bf16 = @import("bf16.zig");
 pub const mxfp4 = @import("mxfp4.zig");
 pub const mxfp4_persistent = @import("persistent_mxfp4.zig");
 pub const nvfp4 = @import("nvfp4.zig");
@@ -109,10 +110,13 @@ const Routing = struct {
 const atomic_route_threshold = 6 * 2048;
 
 fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zml.Tensor) Routing {
+    return routeCapacity(tokens, experts, topk, n, direct, ids, computeCapacity(tokens, topk, experts, n));
+}
+
+fn routeCapacity(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zml.Tensor, capacity: i64) Routing {
     const routes = tokens * topk;
     const flat_ids = ids.convert(.i32).reshape(.{routes});
     if (direct) return .{ .groups = routes, .route_map = null, .route_inverse = flat_ids, .schedule = flat_ids };
-    const capacity = computeCapacity(tokens, topk, experts, n);
 
     std.debug.assert(capacity > 0);
     // `route` rescans every route once per expert: cheapest for decode, but
@@ -433,9 +437,53 @@ fn forwardNvfp4RowScaled(tokens: i64, hidden: i64, intermediate: i64, experts: i
 }
 
 test {
+    _ = bf16;
     _ = mxfp4;
     _ = mxfp4_persistent;
     _ = nvfp4;
     _ = nvfp4_persistent;
     _ = reduce;
+}
+
+/// BF16 experts with interleaved gate/up rows and FP32 accumulation.
+pub fn forwardBf16(input: zml.Tensor, ids: zml.Tensor, weights: zml.Tensor, w1: zml.Tensor, w2: zml.Tensor, limit: ?f32, before_down: bool) zml.Tensor {
+    const tokens = input.dim(0);
+    const hidden = input.dim(1);
+    const intermediate = w2.dim(2);
+    const experts = w1.dim(0);
+    const topk = ids.dim(1);
+    const direct = isDirect(tokens);
+    const per_expert = @divTrunc(tokens * topk, experts);
+    const n: i64 = if (direct) 8 else if (per_expert >= 32) 64 else if (per_expert >= 16) 32 else 16;
+    // One route can open each expert's first group. Every additional group
+    // requires n more routes, including the preceding group's padding.
+    const routes = tokens * topk;
+    const capacity = @min(routes, experts + @divTrunc(@max(0, routes - experts), n));
+    const routing = routeCapacity(tokens, experts, topk, n, direct, ids, capacity);
+    const flat_weights = weights.convert(.f32).reshape(.{tokens * topk});
+    var cfg: bf16.Config = .{
+        .tokens = tokens,
+        .topk = topk,
+        .experts = experts,
+        .groups = routing.groups,
+        .m = 2 * intermediate,
+        .k = hidden,
+        .n = n,
+        .up = true,
+        .direct = direct,
+        .limit = limit,
+        .weighted = before_down,
+    };
+    const activated = bf16.gemm(cfg, input, w1, routing.schedule, routing.route_inverse, flat_weights);
+    cfg.up = false;
+    cfg.m = hidden;
+    cfg.k = intermediate;
+    cfg.weighted = !before_down;
+    const down = bf16.gemm(cfg, activated, w2, routing.schedule, routing.route_inverse, flat_weights);
+    return reduce.topk(down, routing.route_map orelse routing.schedule, .{
+        .tokens = tokens,
+        .hidden = hidden,
+        .topk = topk,
+        .columns_per_cta = reduce.columnsPerCta(tokens, hidden),
+    });
 }

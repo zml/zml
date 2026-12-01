@@ -88,6 +88,10 @@ pub fn elect_sync(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Oper
 
 /// nvvm.mbarrier.init — initialize the mbarrier at `ptr` (`!llvm.ptr<3>`) to expect
 /// `count` (i32) arrivals per phase.
+pub fn mbarrier_inval(ctx: *mlir.Context, ptr: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
+    return ops.mbarrier_inval(ctx, ptr, location);
+}
+
 pub fn mbarrier_init(ctx: *mlir.Context, ptr: *const mlir.Value, count: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
     return ops.mbarrier_init(ctx, ptr, count, .{ .layout = enumAttribute(ops.MBarrierLayoutAttr, ctx, .v0) }, location);
 }

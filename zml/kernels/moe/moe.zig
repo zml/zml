@@ -121,7 +121,7 @@ pub const Backend = enum {
                 .mxfp4 => .{ .gate_up = .row_interleaved_8, .packing = .mxfp4_interleaved8 },
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
-            } else error.UnsupportedQuantization,
+            } else .{ .gate_up = .row_interleaved_1, .packing = .plain },
             .flashinfer_cutlass => if (scheme) |s| switch (s) {
                 .nvfp4 => .{ .gate_up = .concatenated, .packing = .flashinfer_nvfp4 },
                 else => error.UnsupportedQuantization,

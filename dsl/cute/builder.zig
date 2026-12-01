@@ -3028,6 +3028,11 @@ pub const Builder = struct {
         self.emitVoid(nvvm.mbarrier_init(self.ctx, self.sharedPtr(mbar).inner, self.constant(.i32, arrivals).inner, self.loc()));
     }
 
+    /// Invalidate a completed barrier before reinitializing its shared storage.
+    pub fn mbarrierInvalidate(self: *Builder, mbar: Value) void {
+        self.emitVoid(nvvm.mbarrier_inval(self.ctx, self.sharedPtr(mbar).inner, self.loc()));
+    }
+
     /// Arrive and expect `bytes` of asynchronous transactions (SM90+), as a
     /// TMA producer does before issuing its copies.
     pub fn mbarrierArriveExpectTx(self: *Builder, mbar: Value, bytes: anytype) void {

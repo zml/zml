@@ -1,4 +1,4 @@
-//! Blackwell MXFP4 and NVFP4 MoE backend with persistent CuTe GEMMs.
+//! Blackwell BF16, MXFP4 and NVFP4 MoE backend with CuTe GEMMs.
 
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
@@ -59,6 +59,17 @@ pub fn fusedExperts(
     validateOptions(options);
     stdx.debug.assert(input.dtype() == .bf16, "cute backend only supports bf16 inputs, got {}", .{input.dtype()});
     stdx.debug.assert(gate_up.bias == null and down.bias == null, "cute backend expects gate_up bias and down bias to be null", .{});
+    if (gate_up.quantization == null and down.quantization == null) {
+        stdx.debug.assert(gate_up.weight.dtype() == .bf16 and down.weight.dtype() == .bf16, "cute BF16 backend expects BF16 weights", .{});
+        stdx.debug.assert(options.activation == .swiglu, "cute BF16 backend expects swiglu activation", .{});
+        stdx.debug.assert(!options.quantize_input, "cute BF16 backend keeps BF16 activations", .{});
+        const topk = routing.ids.dim(.topk);
+        const ids = routing.localIds().convert(.i32).reshape(.{ .token = .auto, .topk = topk });
+        const hidden = down.weight.dim(1);
+        stdx.debug.assert(@rem(hidden, 128) == 0 and @rem(down.weight.dim(2), 128) == 0, "cute BF16 expert dimensions must be multiples of 128", .{});
+        return kernels.forwardBf16(input.reshape(.{ ids.dim(0), hidden }), ids, routing.weights, gate_up.weight, down.weight, options.activation.swiglu.limit, options.routing_weight_placement == .before_down)
+            .reshape(input.shape().dims()).withTags(input.shape());
+    }
     const gq = gate_up.quantization orelse @panic("cute backend requires gate_up quantization to be set");
     const dq = down.quantization orelse @panic("cute backend requires down quantization to be set");
     stdx.debug.assert(gq.scheme == dq.scheme, "cute expects gate_up and down quantization scheme to match, got {} and {}", .{ gq.scheme, dq.scheme });

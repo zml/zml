@@ -1,4 +1,4 @@
-load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library", "zig_test")
 
 zig_library(
     name = "moe",
@@ -37,4 +37,26 @@ zig_test(
         "//zml/kernels/moe/api",
         "//zml/kernels/moe/stablehlo",
     ],
+)
+
+# Compile-time selection: the Bazel Zig runner has no runtime test filter.
+zig_test(
+    name = "bf16_test",
+    main = "tests.zig",
+    zigopts = [
+        "--test-filter",
+        "CuTe BF16",
+    ],
+    deps = [
+        "//zml",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/stablehlo",
+    ],
+)
+
+zig_binary(
+    name = "bf16_benchmark",
+    main = "bf16_benchmark.zig",
+    tags = ["manual"],
+    deps = ["//zml"],
 )

@@ -27,6 +27,7 @@ const Case = struct {
     experts: i64 = 8,
     unrouted: bool = false,
     expert_mesh: *const zml.Mesh,
+    oracle: enum { stablehlo, triton } = .stablehlo,
 
     fn inputShape(c: Case) Shape {
         const shape = Shape.init(.{ .t = c.tokens, .d = c.width }, c.activation_dtype);
@@ -251,7 +252,7 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
             .plain => {},
         }
         switch (backend) {
-            .cute => {
+            .cute => if (scheme != null) {
                 projection.weight = packFp4Bytes(projection.weight);
                 const q = &projection.quantization.?;
                 if (scheme == .nvfp4) {
@@ -326,8 +327,8 @@ fn forward(input: Tensor, c: Case) Outputs {
     }, options);
     // The StableHLO reference quantizes activations with static scales. Activations quantized
     // row by row are checked against the Triton backend, which quantizes them the same way.
-    if (c.backend == .cute and c.scheme == .nvfp4 and c.quantize_input) {
-        const triton = prepareForBackend(canonical, .triton, true);
+    if (c.oracle == .triton or (c.backend == .cute and c.scheme == .nvfp4 and c.quantize_input)) {
+        const triton = prepareForBackend(canonical, .triton, c.quantize_input);
         const expected = zml.moe.forwardMoe(input.replicate(), ids, weights, triton.gate_up, triton.down, .triton, c.expert_mesh, .{
             .in_specs = .{ .input = .replicated, .ids = .replicated, .weights = .replicated, .gate_up = expert_spec, .down = expert_spec },
             .out_specs = .replicated,
@@ -342,7 +343,7 @@ fn forward(input: Tensor, c: Case) Outputs {
         .input_quantization = switch (c.backend) {
             // Metal quantizes activations only when asked.
             .metal => if (c.quantize_input) .automatic else .none,
-            .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
+            .cute => if (c.scheme == .mxfp4) .mxfp8_bf16 else .automatic,
             .triton => if (c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda) .mxfp8 else .automatic,
             else => .automatic,
         },
@@ -910,4 +911,43 @@ test "Mosaic TPU compatibility matrix" {
         .activations = &gated_activations,
         .biases = &.{ false, true },
     }, .{});
+}
+
+test "CuTe BF16 compatibility matrix" {
+    const pipeline: Pipeline = .{ .platform = zml.testing.env() };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .activations = &.{ .{ .swiglu = .{} }, .{ .swiglu = .{ .limit = 0.25 } } },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 1 },
+            .{ .tokens = 1, .topk = 3, .unrouted = true },
+            .{ .tokens = 17, .topk = 2, .unrouted = true },
+            .{ .tokens = 34, .topk = 3 },
+            .{ .tokens = 257, .topk = 3, .unrouted = true },
+        },
+    }, .{ .producers = 2 });
+}
+
+// At this reduction width the FP32 StableHLO oracle disagrees with the
+// existing BF16 Triton backend too. Compare the two BF16 implementations
+// directly, retaining the same elementwise error budget as the small cases.
+test "CuTe BF16 Hy4 agrees with Triton" {
+    const platform = zml.testing.env();
+    if (!zml.moe.cute.isAvailable(platform)) return error.SkipZigTest;
+    for ([_]Placement{ .before_down, .after_down }) |placement| {
+        const c: Case = .{ .backend = .cute, .oracle = .triton, .tokens = 16, .topk = 16, .width = 1536, .intermediate = 1536, .experts = 512, .activation = .{ .swiglu = .{ .limit = 10 } }, .placement = placement, .expert_mesh = platform.replicated_mesh };
+        var exe = try c.compile(std.testing.allocator, std.testing.io, platform);
+        defer exe.deinit();
+        try c.check(std.testing.allocator, std.testing.io, platform, &exe);
+    }
+}
+
+test "CuTe BF16 expert parallelism" {
+    const platform = zml.testing.env();
+    if (!zml.moe.cute.isAvailable(platform) or platform.devices.len < 2) return error.SkipZigTest;
+    const mesh = try @constCast(platform).registerMesh("bf16_experts", .mesh(.{ .experts = .high_bandwidth }));
+    const c: Case = .{ .backend = .cute, .tokens = 17, .topk = 3, .unrouted = true, .expert_mesh = mesh };
+    var exe = try c.compile(std.testing.allocator, std.testing.io, platform);
+    defer exe.deinit();
+    try c.check(std.testing.allocator, std.testing.io, platform, &exe);
 }
