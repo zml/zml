@@ -1003,6 +1003,310 @@ pub const rocm = struct {
     }
 };
 
+pub const tpu = struct {
+    /// Hardware properties for each TPU generation and variant.
+    /// Capacities, compute resources, and peak rates are per TensorCore, including
+    /// in MegaCore mode. tensorCoresPerChip gives the physical count per chip.
+    ///
+    /// Capacities and peak rates are nominal hardware specifications. Query PJRT
+    /// for allocatable HBM after runtime reservations. Optional properties are
+    /// unknown when null; they do not indicate whether an operation is supported.
+    /// Reference:
+    /// https://github.com/jax-ml/jax/blob/09f032dfcbdbe59e36bd4bbc02040545cb9c7d1e/jax/_src/tpu_info.py
+    pub const ComputeCapability = enum {
+        v2,
+        v3,
+        v4i,
+        v4,
+        v5e,
+        v5p,
+        v6e,
+        v7,
+        v7x,
+        v8i,
+        v8t,
+
+        /// Parses a PJRT device kind, accepting both current and legacy names.
+        pub fn parse(kind: []const u8) ?ComputeCapability {
+            return std.StaticStringMap(ComputeCapability).initComptime(.{
+                .{ "TPU v2", .v2 },
+                .{ "TPU v3", .v3 },
+                .{ "TPU v4 lite", .v4i },
+                .{ "TPU v4", .v4 },
+                .{ "TPU v5 lite", .v5e },
+                .{ "TPU v5e", .v5e },
+                .{ "TPU v5", .v5p },
+                .{ "TPU v5p", .v5p },
+                .{ "TPU v6 lite", .v6e },
+                .{ "TPU v6e", .v6e },
+                .{ "TPU7", .v7 },
+                .{ "TPU7x", .v7x },
+                .{ "TPU8i", .v8i },
+                .{ "TPU8t", .v8t },
+            }).get(kind);
+        }
+
+        /// Hardware generation shared by variants such as v5e and v5p.
+        pub fn generation(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2 => 2,
+                .v3 => 3,
+                .v4i, .v4 => 4,
+                .v5e, .v5p => 5,
+                .v6e => 6,
+                .v7, .v7x => 7,
+                .v8i, .v8t => 8,
+            };
+        }
+
+        /// Physical TensorCore count, independent of how PJRT exposes the chip's devices.
+        pub fn tensorCoresPerChip(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2, .v3, .v4, .v5p, .v7, .v7x, .v8i => 2,
+                .v4i, .v5e, .v6e, .v8t => 1,
+            };
+        }
+
+        /// Number of 32-bit elements along each row of a vector register.
+        pub fn numLanes(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => 128,
+            };
+        }
+
+        /// Number of rows in a vector register; numLanes gives the row width.
+        pub fn numSublanes(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i => 8,
+                .v8t => 16,
+            };
+        }
+
+        /// Number of columns in each matrix multiply unit's systolic array.
+        pub fn mxuColumnSize(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p => 128,
+                .v6e, .v7, .v7x, .v8i, .v8t => 256,
+            };
+        }
+
+        /// Number of matrix multiply units per TensorCore.
+        pub fn numMxus(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2 => 1,
+                .v3, .v6e, .v7, .v7x, .v8i, .v8t => 2,
+                .v4i, .v4, .v5e, .v5p => 4,
+            };
+        }
+
+        /// Number of 32-bit accumulator buffers per MXU. Each buffer holds
+        /// numSublanes rows by mxuColumnSize columns.
+        pub fn numAccumulators(self: ComputeCapability) ?u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e => null,
+                .v7, .v7x => 128,
+                .v8i, .v8t => 256,
+            };
+        }
+
+        /// Vector memory capacity in bytes, local to each TensorCore.
+        /// Kernel buffers and register spills share this capacity; it cannot be
+        /// pooled across cores, including in MegaCore mode.
+        pub fn vmemCapacityBytes(self: ComputeCapability) u64 {
+            const mib: u64 = 1024 * 1024;
+            return switch (self) {
+                .v2, .v3, .v4i, .v4 => 16 * mib,
+                .v5p, .v7, .v7x => 64 * mib,
+                .v5e, .v6e, .v8t => 128 * mib,
+                .v8i => 192 * mib,
+            };
+        }
+
+        /// Scalar memory capacity in bytes, used for control flow and dynamic indices.
+        pub fn smemCapacityBytes(self: ComputeCapability) u64 {
+            return switch (self) {
+                .v2, .v3 => 16 * 1024,
+                .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => 1024 * 1024,
+            };
+        }
+
+        /// Nominal HBM bytes per TensorCore, before runtime reservations.
+        pub fn nominalHbmCapacityBytes(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 16_000_000_000,
+                .v3, .v4, .v6e => 34_400_000_000,
+                .v4i => 8_590_000_000,
+                .v5e => 17_200_000_000,
+                .v5p => 103_000_000_000,
+                .v7, .v7x => 206_000_000_000,
+                .v8i => 309_000_000_000,
+                .v8t => 231_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// CMEM capacity in bytes per TensorCore.
+        pub fn cmemCapacityBytes(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v4i, .v4 => 134_000_000,
+                .v2, .v3, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => return null,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Theoretical HBM bandwidth in bytes/second per TensorCore.
+        pub fn peakHbmBandwidthBytesPerSecond(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 716_000_000_000,
+                .v3 => 825_000_000_000,
+                .v4i => 614_000_000_000,
+                .v4 => 1_230_000_000_000,
+                .v5e => 820_000_000_000,
+                .v5p => 2_460_000_000_000,
+                .v6e => 1_640_000_000_000,
+                .v7, .v7x => 7_400_000_000_000,
+                .v8i => 8_600_000_000_000,
+                .v8t => 6_400_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak BF16 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakBf16OpsPerSecond(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 46_000_000_000_000,
+                .v3 => 140_000_000_000_000,
+                .v4i => 137_000_000_000_000,
+                .v4 => 275_000_000_000_000,
+                .v5e => 197_000_000_000_000,
+                .v5p => 459_000_000_000_000,
+                .v6e => 920_000_000_000_000,
+                .v7, .v7x => 2_310_000_000_000_000,
+                .v8i => 1_101_000_000_000_000,
+                .v8t => 996_100_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak FP8 operations/second per TensorCore; a multiply-add counts as two operations.
+        /// Use supportsMatmul to check native operand types independently of peak rates.
+        pub fn peakFp8OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p => return null,
+                .v6e => 920_000_000_000_000,
+                .v7, .v7x => 4_600_000_000_000_000,
+                .v8i => 8_808_000_000_000_000,
+                .v8t => 5_976_900_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak INT8 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakInt8OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v7, .v7x, .v8i => return null,
+                .v5e => 394_000_000_000_000,
+                .v5p => 918_000_000_000_000,
+                .v6e => 1_840_000_000_000_000,
+                .v8t => 996_100_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak INT4 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakInt4OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v7, .v7x, .v8i => return null,
+                .v5e => 788_000_000_000_000,
+                .v5p => 1_840_000_000_000_000,
+                .v6e => 3_680_000_000_000_000,
+                .v8t => 11_953_800_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Default number of rows in a vector-memory tile for the element type.
+        /// Narrow elements can pack multiple values into each 32-bit register slot.
+        /// XLA flags can override this layout heuristic; it is not an SMEM constraint.
+        pub fn sublaneTiling(self: ComputeCapability, dtype: zml.DataType) u16 {
+            const bits = dtype.bitSizeOf();
+            stdx.debug.assert(bits <= 32, "TPU sublane tiling requires at most 32-bit elements, got {}", .{dtype});
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e => switch (bits) {
+                    16, 32 => self.numSublanes(),
+                    else => self.numSublanes() * @divExact(32, bits),
+                },
+                .v7, .v7x, .v8i, .v8t => self.numSublanes() * @divExact(32, bits),
+            };
+        }
+
+        /// Whether the MXU accepts this pair of operand types without inserting casts.
+        pub fn supportsMatmul(self: ComputeCapability, lhs: zml.DataType, rhs: zml.DataType) bool {
+            return switch (self) {
+                .v2, .v3 => lhs == .f32 and rhs == .f32,
+                .v4i, .v4 => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .i8 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v5e, .v5p, .v6e => switch (lhs) {
+                    .f32, .bf16, .f8e5m2, .f8e4m3b11fnuz => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3b11fnuz => true,
+                        else => false,
+                    },
+                    .i8, .u8 => switch (rhs) {
+                        .i8, .u8 => true,
+                        else => false,
+                    },
+                    .i4, .u4 => switch (rhs) {
+                        .i4, .u4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v7, .v7x => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn => true,
+                        else => false,
+                    },
+                    .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f8e5m2, .f8e4m3fn => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v8i => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn, .i4, .u4 => true,
+                        else => false,
+                    },
+                    .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f8e5m2, .f8e4m3fn, .i4, .u4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v8t => switch (lhs) {
+                    .f32, .bf16, .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn, .i4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+            };
+        }
+    };
+
+    pub fn computeCapability(platform: *const zml.Platform) ComputeCapability {
+        stdx.debug.assert(platform.target == .tpu, "computeCapability expects .tpu platform, got {}", .{platform.target});
+        const device = platform.pjrt_client.devices(platform.pjrt_api)[0];
+
+        return ComputeCapability.parse(device.getDescription(platform.pjrt_api).kind(platform.pjrt_api)).?;
+    }
+};
+
 fn dataTypeFromFfiDataType(ffi_dt: pjrt.ffi.DataType) zml.DataType {
     return switch (ffi_dt) {
         .bool => .bool,
