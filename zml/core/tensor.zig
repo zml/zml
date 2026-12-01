@@ -1525,6 +1525,33 @@ pub const Tensor = struct {
         return lhs.dotGeneral(rhs, dot_axes.contracting.constSlice(), dot_axes.batching.constSlice());
     }
 
+    /// Matrix multiplication with tag-inferred axes and explicit output/accumulation dtype
+    /// (e.g., `.f32` for `.f8e4m3fn` x `.f8e4m3fn`).
+    pub fn dotWithDType(lhs: Tensor, rhs: Tensor, tags: anytype, out_dtype: DataType) Tensor {
+        const dot_axes = lhs.dotAxes(rhs, tags);
+        const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
+        var lhs_contracting: Axes = .empty;
+        var rhs_contracting: Axes = .empty;
+        for (dot_axes.contracting.constSlice()) |c_axes| {
+            lhs_contracting.appendAssumeCapacity(c_axes[0]);
+            rhs_contracting.appendAssumeCapacity(c_axes[1]);
+        }
+        var lhs_batching: Axes = .empty;
+        var rhs_batching: Axes = .empty;
+        for (dot_axes.batching.constSlice()) |b_axes| {
+            lhs_batching.appendAssumeCapacity(b_axes[0]);
+            rhs_batching.appendAssumeCapacity(b_axes[1]);
+        }
+        return lhs.dotGeneralWithDType(
+            rhs,
+            lhs_contracting.constSlice(),
+            rhs_contracting.constSlice(),
+            lhs_batching.constSlice(),
+            rhs_batching.constSlice(),
+            out_dtype,
+        );
+    }
+
     pub const DotAxes = struct {
         contracting: stdx.BoundedArray([2]i8, constants.MAX_RANK),
         batching: stdx.BoundedArray([2]i8, constants.MAX_RANK),
@@ -1632,50 +1659,90 @@ pub const Tensor = struct {
         stdx.debug.assert(lhs.dtype() == rhs.dtype(), "dotGeneral expects tensors to be of the same type, got {} and {}", .{ lhs.dtype(), rhs.dtype() });
 
         const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
-
-        var res_shape: Shape = .scalar(lhs.dtype());
-        // Validate batching axes
-        var lhs_batching_axes: Axes = .empty;
-        var rhs_batching_axes: Axes = .empty;
+        var lhs_contracting: Axes = .empty;
+        var rhs_contracting: Axes = .empty;
+        for (contracting_axes) |c_axes| {
+            lhs_contracting.appendAssumeCapacity(c_axes[0]);
+            rhs_contracting.appendAssumeCapacity(c_axes[1]);
+        }
+        var lhs_batching: Axes = .empty;
+        var rhs_batching: Axes = .empty;
         for (batching_axes) |b_axes| {
-            const l, const r = b_axes;
-            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneral expects batching dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            lhs_batching.appendAssumeCapacity(b_axes[0]);
+            rhs_batching.appendAssumeCapacity(b_axes[1]);
+        }
+
+        return lhs.dotGeneralWithDType(
+            rhs,
+            lhs_contracting.constSlice(),
+            rhs_contracting.constSlice(),
+            lhs_batching.constSlice(),
+            rhs_batching.constSlice(),
+            lhs.dtype(),
+        );
+    }
+
+    /// Generalized matrix multiplication with explicit output/accumulation element type.
+    /// Same contracting/batching/result-shape semantics as `dotGeneral`, allowing e.g.
+    /// `.f8e4m3fn` x `.f8e4m3fn` -> `.f32` via `stablehlo.dot_general`.
+    pub fn dotGeneralWithDType(
+        lhs: Tensor,
+        rhs: Tensor,
+        lhs_contracting_axes: []const i64,
+        rhs_contracting_axes: []const i64,
+        lhs_batching_axes: []const i64,
+        rhs_batching_axes: []const i64,
+        out_dtype: DataType,
+    ) Tensor {
+        stdx.debug.assert(lhs.dtype() != .bool and lhs.dtype().class() == rhs.dtype().class() and out_dtype.class() == lhs.dtype().class(), "dotGeneralWithDType expects compatible operand/output dtype classes, got {}, {} -> {}", .{ lhs.dtype(), rhs.dtype(), out_dtype });
+        stdx.debug.assert(lhs_batching_axes.len == rhs_batching_axes.len, "dotGeneralWithDType expects matching batching axis counts, got {} and {}", .{ lhs_batching_axes.len, rhs_batching_axes.len });
+        stdx.debug.assert(lhs_contracting_axes.len == rhs_contracting_axes.len, "dotGeneralWithDType expects matching contracting axis counts, got {} and {}", .{ lhs_contracting_axes.len, rhs_contracting_axes.len });
+
+        const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
+
+        var res_shape: Shape = .scalar(out_dtype);
+        var resolved_lhs_batching: Axes = .empty;
+        var resolved_rhs_batching: Axes = .empty;
+        for (lhs_batching_axes, rhs_batching_axes) |raw_l, raw_r| {
+            const l = lhs._shape.axis(raw_l);
+            const r = rhs._shape.axis(raw_r);
+            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneralWithDType expects batching dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), l) == null, "dotGeneralWithDType duplicate lhs batching axis {} in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), r) == null, "dotGeneralWithDType duplicate rhs batching axis {} in {f}", .{ r, rhs });
             var t = lhs._shape.tag(l);
             if (t == Shape.TagUnknown) t = rhs._shape.tag(r);
             res_shape = res_shape.appendDim(lhs._shape.dim(l), t);
-            lhs_batching_axes.appendAssumeCapacity(lhs._shape.axis(l));
-            rhs_batching_axes.appendAssumeCapacity(rhs._shape.axis(r));
+            resolved_lhs_batching.appendAssumeCapacity(l);
+            resolved_rhs_batching.appendAssumeCapacity(r);
         }
 
-        // Validate contracting axes
-        var lhs_contracting_axes: Axes = .empty;
-        var rhs_contracting_axes: Axes = .empty;
-        for (contracting_axes) |c_axes| {
-            const l, const r = c_axes;
-            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneral expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
-            lhs_contracting_axes.appendAssumeCapacity(lhs._shape.axis(l));
-            rhs_contracting_axes.appendAssumeCapacity(rhs._shape.axis(r));
+        var resolved_lhs_contracting: Axes = .empty;
+        var resolved_rhs_contracting: Axes = .empty;
+        for (lhs_contracting_axes, rhs_contracting_axes) |raw_l, raw_r| {
+            const l = lhs._shape.axis(raw_l);
+            const r = rhs._shape.axis(raw_r);
+            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneralWithDType expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_contracting.constSlice(), l) == null, "dotGeneralWithDType duplicate lhs contracting axis {} in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_contracting.constSlice(), r) == null, "dotGeneralWithDType duplicate rhs contracting axis {} in {f}", .{ r, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), l) == null, "dotGeneralWithDType axis {} cannot be both batching and contracting in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), r) == null, "dotGeneralWithDType axis {} cannot be both batching and contracting in {f}", .{ r, rhs });
+            resolved_lhs_contracting.appendAssumeCapacity(l);
+            resolved_rhs_contracting.appendAssumeCapacity(r);
         }
 
-        // Result shape is obtained by concatenating batching dimensions, (already done)
-        // then dimensions from lhs axes that aren't contracting nor batching,
-        // then dimensions from rhs axes that aren't contracting nor batching.
+        const res_rank = resolved_lhs_batching.len +
+            (lhs.rank() - resolved_lhs_batching.len - resolved_lhs_contracting.len) +
+            (rhs.rank() - resolved_rhs_batching.len - resolved_rhs_contracting.len);
+        stdx.debug.assert(res_rank <= constants.MAX_RANK, "dotGeneralWithDType result rank {} exceeds MAX_RANK {}", .{ res_rank, constants.MAX_RANK });
+
         for (0..lhs.rank()) |l| {
-            if (std.mem.indexOfScalar(i64, lhs_contracting_axes.constSlice(), @intCast(l))) |_| {
-                continue;
-            }
-            if (std.mem.indexOfScalar(i64, lhs_batching_axes.constSlice(), @intCast(l))) |_| {
-                continue;
-            }
+            if (std.mem.indexOfScalar(i64, resolved_lhs_contracting.constSlice(), @intCast(l))) |_| continue;
+            if (std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), @intCast(l))) |_| continue;
             res_shape = res_shape.appendDim(lhs._shape.dim(l), lhs._shape.tag(l));
         }
         for (0..rhs.rank()) |r| {
-            if (std.mem.indexOfScalar(i64, rhs_contracting_axes.constSlice(), @intCast(r))) |_| {
-                continue;
-            }
-            if (std.mem.indexOfScalar(i64, rhs_batching_axes.constSlice(), @intCast(r))) |_| {
-                continue;
-            }
+            if (std.mem.indexOfScalar(i64, resolved_rhs_contracting.constSlice(), @intCast(r))) |_| continue;
+            if (std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), @intCast(r))) |_| continue;
             res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
         }
 
@@ -1685,15 +1752,313 @@ pub const Tensor = struct {
             rhs.value(),
             mlirx.Type.rankedTensor(mlirCtx(), res_shape),
             .{
-                .lhs_batching_dimensions = lhs_batching_axes.constSlice(),
-                .rhs_batching_dimensions = rhs_batching_axes.constSlice(),
-                .lhs_contracting_dimensions = lhs_contracting_axes.constSlice(),
-                .rhs_contracting_dimensions = rhs_contracting_axes.constSlice(),
+                .lhs_batching_dimensions = resolved_lhs_batching.constSlice(),
+                .rhs_batching_dimensions = resolved_rhs_batching.constSlice(),
+                .lhs_contracting_dimensions = resolved_lhs_contracting.constSlice(),
+                .rhs_contracting_dimensions = resolved_rhs_contracting.constSlice(),
                 .dot_precision = .fast,
             },
             currentLoc(),
         ).appendTo(currentBlock());
         return _result(res_shape, op.result(0));
+    }
+
+    test dotGeneralWithDType {
+        const floats = @import("floats.zig");
+        const zml = @import("core.zig");
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        const platform = zml.testing.env();
+
+        // 1. Untagged 2D f8e4m3fn x f8e4m3fn -> f32 with negative contracting axis
+        {
+            const m = 4;
+            const k = 8;
+            const n = 8; // n >= m for canonical TPU host readback layout
+            const lhs_t: Tensor = .init(.{ m, k }, .f8e4m3fn);
+            const rhs_t: Tensor = .init(.{ n, k }, .f8e4m3fn);
+
+            const Local = struct {
+                fn forward(lhs: Tensor, rhs: Tensor) Tensor {
+                    return lhs.dotGeneralWithDType(rhs, &.{-1}, &.{1}, &.{}, &.{}, .f32);
+                }
+            };
+            var exe = try platform.compileFn(allocator, io, Local.forward, .{ lhs_t, rhs_t }, .{});
+            defer exe.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ m, n }, .f32), exe.output_shapes[0]);
+
+            var lhs_host: [m * k]floats.Float8E4M3FN = undefined;
+            var rhs_host: [n * k]floats.Float8E4M3FN = undefined;
+            for (&lhs_host, 0..) |*v, i| {
+                const raw: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.5;
+                v.* = .fromF32(std.math.clamp(raw, -448.0, 448.0));
+            }
+            for (&rhs_host, 0..) |*v, i| {
+                const raw: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+                v.* = .fromF32(std.math.clamp(raw, -448.0, 448.0));
+            }
+            var expected: [m * n]f32 = undefined;
+            for (0..m) |mi| {
+                for (0..n) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..k) |ki| {
+                        acc += @as(f64, lhs_host[mi * k + ki].toF32()) * @as(f64, rhs_host[ni * k + ki].toF32());
+                    }
+                    expected[mi * n + ni] = @floatCast(acc);
+                }
+            }
+
+            var lhs_buf = try zml.Buffer.fromBytes(io, platform, lhs_t.shape(), std.mem.sliceAsBytes(&lhs_host));
+            defer lhs_buf.deinit();
+            var rhs_buf = try zml.Buffer.fromBytes(io, platform, rhs_t.shape(), std.mem.sliceAsBytes(&rhs_host));
+            defer rhs_buf.deinit();
+
+            var out = try exe.eval(allocator, io, .{ lhs_buf, rhs_buf });
+            defer out.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ m, n }, .f32), std.mem.sliceAsBytes(&expected)), out, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+        }
+
+        // 2. BF16 x BF16 -> F32 and I8 x I8 -> I32 cross-dtype accumulation
+        {
+            const Local = struct {
+                fn bf16ToF32(a: Tensor, b: Tensor) Tensor {
+                    return a.dotGeneralWithDType(b, &.{1}, &.{1}, &.{}, &.{}, .f32);
+                }
+                fn i8ToI32(a: Tensor, b: Tensor) Tensor {
+                    return a.dotGeneralWithDType(b, &.{1}, &.{1}, &.{}, &.{}, .i32);
+                }
+            };
+            const m = 4;
+            const k = 4;
+            const n = 4;
+            const a_bf16: Tensor = .init(.{ m, k }, .bf16);
+            const b_bf16: Tensor = .init(.{ n, k }, .bf16);
+            var exe_bf = try platform.compileFn(allocator, io, Local.bf16ToF32, .{ a_bf16, b_bf16 }, .{});
+            defer exe_bf.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ m, n }, .f32), exe_bf.output_shapes[0]);
+
+            var a_bf_host: [m * k]floats.BFloat16 = undefined;
+            var b_bf_host: [n * k]floats.BFloat16 = undefined;
+            for (&a_bf_host, 0..) |*v, i| v.* = .fromF32(@floatFromInt(@as(i32, @intCast(i)) - 5));
+            for (&b_bf_host, 0..) |*v, i| v.* = .fromF32(@floatFromInt(@as(i32, @intCast(i % 5)) - 2));
+            var exp_bf: [m * n]f32 = undefined;
+            for (0..m) |mi| {
+                for (0..n) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..k) |ki| acc += @as(f64, a_bf_host[mi * k + ki].toF32()) * @as(f64, b_bf_host[ni * k + ki].toF32());
+                    exp_bf[mi * n + ni] = @floatCast(acc);
+                }
+            }
+            var a_bf_buf = try zml.Buffer.fromBytes(io, platform, a_bf16.shape(), std.mem.sliceAsBytes(&a_bf_host));
+            defer a_bf_buf.deinit();
+            var b_bf_buf = try zml.Buffer.fromBytes(io, platform, b_bf16.shape(), std.mem.sliceAsBytes(&b_bf_host));
+            defer b_bf_buf.deinit();
+            var out_bf = try exe_bf.eval(allocator, io, .{ a_bf_buf, b_bf_buf });
+            defer out_bf.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ m, n }, .f32), std.mem.sliceAsBytes(&exp_bf)), out_bf, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+
+            const a_i8: Tensor = .init(.{ m, k }, .i8);
+            const b_i8: Tensor = .init(.{ n, k }, .i8);
+            var exe_i8 = try platform.compileFn(allocator, io, Local.i8ToI32, .{ a_i8, b_i8 }, .{});
+            defer exe_i8.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ m, n }, .i32), exe_i8.output_shapes[0]);
+
+            var a_i8_host: [m * k]i8 = undefined;
+            var b_i8_host: [n * k]i8 = undefined;
+            for (&a_i8_host, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast(i * 7 % 100)) - 50);
+            for (&b_i8_host, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast(i * 11 % 100)) - 50);
+            var exp_i32: [m * n]i32 = undefined;
+            for (0..m) |mi| {
+                for (0..n) |ni| {
+                    var acc: i32 = 0;
+                    for (0..k) |ki| acc += @as(i32, a_i8_host[mi * k + ki]) * @as(i32, b_i8_host[ni * k + ki]);
+                    exp_i32[mi * n + ni] = acc;
+                }
+            }
+            var a_i8_buf = try zml.Buffer.fromBytes(io, platform, a_i8.shape(), std.mem.sliceAsBytes(&a_i8_host));
+            defer a_i8_buf.deinit();
+            var b_i8_buf = try zml.Buffer.fromBytes(io, platform, b_i8.shape(), std.mem.sliceAsBytes(&b_i8_host));
+            defer b_i8_buf.deinit();
+            var out_i32 = try exe_i8.eval(allocator, io, .{ a_i8_buf, b_i8_buf });
+            defer out_i32.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ m, n }, .i32), std.mem.sliceAsBytes(&exp_i32)), out_i32, .exact_match);
+        }
+    }
+
+    test dotWithDType {
+        const floats = @import("floats.zig");
+        const zml = @import("core.zig");
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        const platform = zml.testing.env();
+        const tp = zml.testing.tpMesh();
+
+        // 1. Batched 3D f8e4m3fn x f8e4m3fn -> f32 and bf16
+        {
+            const b = 2;
+            const m = 4;
+            const k = 8;
+            const n = 8;
+            const x_t: Tensor = .init(.{ .b = b, .m = m, .k = k }, .f8e4m3fn);
+            const w_t: Tensor = .init(.{ .b = b, .n = n, .k = k }, .f8e4m3fn);
+
+            const Local = struct {
+                fn forwardF32(x: Tensor, w: Tensor) Tensor {
+                    return x.dotWithDType(w, .k, .f32);
+                }
+                fn forwardBf16(x: Tensor, w: Tensor) Tensor {
+                    return x.dotWithDType(w, .k, .bf16);
+                }
+            };
+
+            var exe_f32 = try platform.compileFn(allocator, io, Local.forwardF32, .{ x_t, w_t }, .{});
+            defer exe_f32.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ .b = b, .m = m, .n = n }, .f32), exe_f32.output_shapes[0]);
+
+            var exe_bf16 = try platform.compileFn(allocator, io, Local.forwardBf16, .{ x_t, w_t }, .{});
+            defer exe_bf16.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ .b = b, .m = m, .n = n }, .bf16), exe_bf16.output_shapes[0]);
+
+            var x_host: [b * m * k]floats.Float8E4M3FN = undefined;
+            var w_host: [b * n * k]floats.Float8E4M3FN = undefined;
+            for (&x_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.5);
+            for (&w_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.25);
+
+            var expected_f32: [b * m * n]f32 = undefined;
+            var expected_bf16: [b * m * n]floats.BFloat16 = undefined;
+            for (0..b) |bi| {
+                for (0..m) |mi| {
+                    for (0..n) |ni| {
+                        var acc: f64 = 0.0;
+                        for (0..k) |ki| {
+                            const xv = x_host[(bi * m + mi) * k + ki].toF32();
+                            const wv = w_host[(bi * n + ni) * k + ki].toF32();
+                            acc += @as(f64, xv) * @as(f64, wv);
+                        }
+                        const f: f32 = @floatCast(acc);
+                        expected_f32[(bi * m + mi) * n + ni] = f;
+                        expected_bf16[(bi * m + mi) * n + ni] = .fromF32(f);
+                    }
+                }
+            }
+
+            var x_buf = try zml.Buffer.fromBytes(io, platform, x_t.shape(), std.mem.sliceAsBytes(&x_host));
+            defer x_buf.deinit();
+            var w_buf = try zml.Buffer.fromBytes(io, platform, w_t.shape(), std.mem.sliceAsBytes(&w_host));
+            defer w_buf.deinit();
+
+            var out_f32 = try exe_f32.eval(allocator, io, .{ x_buf, w_buf });
+            defer out_f32.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ b, m, n }, .f32), std.mem.sliceAsBytes(&expected_f32)), out_f32, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+
+            var out_bf16 = try exe_bf16.eval(allocator, io, .{ x_buf, w_buf });
+            defer out_bf16.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ b, m, n }, .bf16), std.mem.sliceAsBytes(&expected_bf16)), out_bf16, .{ .absolute_tolerance = 1e-2, .relative_tolerance = 1e-2 });
+        }
+
+        // 2. Multi-contracting + multi-batching axes
+        {
+            const b0 = 2;
+            const b1 = 2;
+            const m = 3;
+            const k0 = 4;
+            const k1 = 4;
+            const n = 4; // dim(-1) >= dim(-2) for canonical TPU host layout on x, w, and output
+            const x_shape = Shape.init(.{ .b0 = b0, .b1 = b1, .m = m, .k0 = k0, .k1 = k1 }, .f8e4m3fn);
+            const w_shape = Shape.init(.{ .b1 = b1, .k1 = k1, .b0 = b0, .n = n, .k0 = k0 }, .f8e4m3fn);
+            const x_flat_t: Tensor = .init(.{x_shape.count()}, .f8e4m3fn);
+            const w_flat_t: Tensor = .init(.{w_shape.count()}, .f8e4m3fn);
+
+            const Local = struct {
+                const Outputs = struct { shaped: Tensor, flat: Tensor };
+                fn forward(x_flat: Tensor, w_flat: Tensor) Outputs {
+                    const x = x_flat.reshape(.{ .b0 = b0, .b1 = b1, .m = m, .k0 = k0, .k1 = k1 });
+                    const w = w_flat.reshape(.{ .b1 = b1, .k1 = k1, .b0 = b0, .n = n, .k0 = k0 });
+                    const res = x.dotWithDType(w, .{ .k0, .k1 }, .f32);
+                    return .{ .shaped = res, .flat = res.flatten() };
+                }
+            };
+
+            var exe = try platform.compileFn(allocator, io, Local.forward, .{ x_flat_t, w_flat_t }, .{});
+            defer exe.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ .b0 = b0, .b1 = b1, .m = m, .n = n }, .f32), exe.output_shapes[0]);
+
+            var x_host: [b0 * b1 * m * k0 * k1]floats.Float8E4M3FN = undefined;
+            var w_host: [b1 * k1 * b0 * n * k0]floats.Float8E4M3FN = undefined;
+            for (&x_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.5);
+            for (&w_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5);
+
+            var expected: [b0 * b1 * m * n]f32 = undefined;
+            for (0..b0) |b0_i| {
+                for (0..b1) |b1_i| {
+                    for (0..m) |mi| {
+                        for (0..n) |ni| {
+                            var acc: f64 = 0.0;
+                            for (0..k0) |c0| {
+                                for (0..k1) |c1| {
+                                    const x_idx = (((b0_i * b1 + b1_i) * m + mi) * k0 + c0) * k1 + c1;
+                                    const w_idx = (((b1_i * k1 + c1) * b0 + b0_i) * n + ni) * k0 + c0;
+                                    acc += @as(f64, x_host[x_idx].toF32()) * @as(f64, w_host[w_idx].toF32());
+                                }
+                            }
+                            expected[((b0_i * b1 + b1_i) * m + mi) * n + ni] = @floatCast(acc);
+                        }
+                    }
+                }
+            }
+
+            var x_buf = try zml.Buffer.fromBytes(io, platform, x_flat_t.shape(), std.mem.sliceAsBytes(&x_host));
+            defer x_buf.deinit();
+            var w_buf = try zml.Buffer.fromBytes(io, platform, w_flat_t.shape(), std.mem.sliceAsBytes(&w_host));
+            defer w_buf.deinit();
+            var out: zml.Bufferized(Local.Outputs) = undefined;
+            var runner = try exe.runner(allocator);
+            defer runner.deinit(allocator);
+            runner.run(io, .{ x_buf, w_buf }, .{&out}, .{ .wait = true });
+            defer zml.Buffer.deinitAll(Local.Outputs, &out);
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{b0 * b1 * m * n}, .f32), std.mem.sliceAsBytes(&expected)), out.flat, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+        }
+
+        // 3. Shardy sharded execution across tpMesh() (n sharded and k sharded)
+        {
+            const m = 4;
+            const k = 16;
+            const n = 8;
+            const x_in: Tensor = .fromShape(Shape.init(.{ .m = m, .k = k }, .f8e4m3fn).withPartitioning(tp, .{ .k = .model }));
+            const w_in: Tensor = .fromShape(Shape.init(.{ .n = n, .k = k }, .f8e4m3fn).withPartitioning(tp, .{ .k = .model }));
+
+            const Local = struct {
+                fn forward(x: Tensor, w: Tensor) Tensor {
+                    return x.dotWithDType(w, .k, .f32);
+                }
+            };
+
+            var exe = try platform.compileFn(allocator, io, Local.forward, .{ x_in, w_in }, .{ .meshes = &.{tp} });
+            defer exe.deinit();
+            try zml.testing.expectEqualShapes(.init(.{ .m = m, .n = n }, .f32), exe.output_shapes[0]);
+
+            var x_host: [m * k]floats.Float8E4M3FN = undefined;
+            var w_host: [n * k]floats.Float8E4M3FN = undefined;
+            for (&x_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.5);
+            for (&w_host, 0..) |*v, i| v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25);
+
+            var expected: [m * n]f32 = undefined;
+            for (0..m) |mi| {
+                for (0..n) |ni| {
+                    var acc: f64 = 0.0;
+                    for (0..k) |ki| acc += @as(f64, x_host[mi * k + ki].toF32()) * @as(f64, w_host[ni * k + ki].toF32());
+                    expected[mi * n + ni] = @floatCast(acc);
+                }
+            }
+
+            var x_buf = try zml.Buffer.fromSlice(io, platform, .init(x_in.shape(), std.mem.sliceAsBytes(&x_host)));
+            defer x_buf.deinit();
+            var w_buf = try zml.Buffer.fromSlice(io, platform, .init(w_in.shape(), std.mem.sliceAsBytes(&w_host)));
+            defer w_buf.deinit();
+            var out = try exe.eval(allocator, io, .{ x_buf, w_buf });
+            defer out.deinit();
+            try zml.testing.expectClose(io, zml.Slice.init(.init(.{ m, n }, .f32), std.mem.sliceAsBytes(&expected)), out, .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 });
+        }
     }
 
     /// Returns a Tensor containing the sigmoid function applied to each element of the input Tensor.

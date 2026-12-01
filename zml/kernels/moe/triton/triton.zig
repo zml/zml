@@ -245,6 +245,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
             // Tiled FP8 uses ordinary dot products with FP32 scale arithmetic.
             .fp8_block32 => scale.convert(.f32),
             .fp8_block128 => scale,
+            .fp8_block256, .fp8_block512 => unreachable,
         };
     } else null;
 
@@ -512,6 +513,7 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prol
             return .{ .input = input, .input_scale = scale };
         },
         .nvfp4 => return nvfp4Operand(rows, linear, ids, opts.nvfp4_input_scale, .{}),
+        .fp8_block256, .fp8_block512 => unreachable,
     }
 }
 
@@ -587,7 +589,7 @@ fn quantizeFp8Input(x: Tensor, scheme: Quantization.Scheme, output_dtype: DataTy
         .fp8_per_channel, .fp8_per_tensor => .{ x.dim(1), .f32, 1e-10 },
         .fp8_block128 => .{ 128, .f32, 1e-10 },
         .fp8_block32 => .{ 32, .f32, 1e-4 },
-        .mxfp4, .nvfp4 => unreachable,
+        .mxfp4, .nvfp4, .fp8_block256, .fp8_block512 => unreachable,
     };
     stdx.debug.assert(x.rank() == 2, "expected a rank-2 activation matrix, got {f}", .{x.shape()});
     stdx.debug.assert(@mod(x.dim(1), group_size) == 0, "activation width must be divisible by group size {d}, got {d}", .{ group_size, x.dim(1) });
@@ -1098,7 +1100,7 @@ fn launchConfig(platform: *const zml.Platform, scheme: ?Quantization.Scheme, num
         .nvfp4 => if (isNvfp4Supported(platform)) {
             config = nvfp4LaunchConfig(num_tokens);
         },
-        .mxfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor => {},
+        .mxfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block256, .fp8_block512 => {},
     }
     return config;
 }

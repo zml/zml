@@ -58,6 +58,7 @@ pub const Backend = enum {
                     else
                         error.UnsupportedQuantization,
                     .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
+                    .fp8_block256, .fp8_block512 => error.UnsupportedQuantization,
                 };
             },
             .rocm => b: {
@@ -65,6 +66,7 @@ pub const Backend = enum {
                 break :b switch (s) {
                     .mxfp4, .mxfp8 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
                     .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
+                    .fp8_block256, .fp8_block512 => error.UnsupportedQuantization,
                     .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
                 };
             },
@@ -72,7 +74,7 @@ pub const Backend = enum {
                 const s = scheme orelse break :b .triton;
                 break :b switch (s) {
                     .mxfp4, .nvfp4, .mxfp8 => .triton,
-                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => error.UnsupportedQuantization,
+                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32, .fp8_block256, .fp8_block512 => error.UnsupportedQuantization,
                 };
             },
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
@@ -80,14 +82,14 @@ pub const Backend = enum {
                 const s = scheme orelse break :b .tcl;
                 break :b switch (s) {
                     .fp8_block128 => if (dtype == .f8e4m3fn) .tcl else error.UnsupportedQuantization,
-                    .mxfp4, .nvfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => error.UnsupportedQuantization,
+                    .mxfp4, .nvfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block32, .fp8_block256, .fp8_block512 => error.UnsupportedQuantization,
                 };
             },
             .metal => b: {
                 const s = scheme orelse break :b .metal;
                 break :b switch (s) {
                     .nvfp4, .mxfp8, .fp8_block128 => .metal,
-                    .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => error.UnsupportedQuantization,
+                    .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32, .fp8_block256, .fp8_block512 => error.UnsupportedQuantization,
                 };
             },
             else => error.UnimplementedMoEBackend,

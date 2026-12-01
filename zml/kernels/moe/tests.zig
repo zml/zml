@@ -126,6 +126,8 @@ fn linear(shape: Shape, scheme: ?zml.Quantization.Scheme, bias: bool, multiplier
         .fp8_per_tensor => .init(.{ shape.dim(0), 1, 1 }, .f32),
         .fp8_per_channel => .init(.{ shape.dim(0), shape.dim(1), 1 }, .f32),
         .fp8_block128 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 128), @divExact(shape.dim(2), 128) }, .f32),
+        .fp8_block256 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 256), @divExact(shape.dim(2), 256) }, .f32),
+        .fp8_block512 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 512), @divExact(shape.dim(2), 512) }, .f32),
         .fp8_block32 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 32), @divExact(shape.dim(2), 32) }, .f32),
     };
 
