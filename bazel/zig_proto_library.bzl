@@ -1,14 +1,9 @@
 """Generates one Zig module from the transitive closure of proto_library targets."""
 
+load("@com_google_protobuf//bazel/common:proto_common.bzl", "proto_common")
 load("@com_google_protobuf//bazel/common:proto_info.bzl", "ProtoInfo")
 load("@rules_zig//zig/private/common:escape_label.bzl", "escape_label")
 load("@rules_zig//zig/private/providers:zig_module_info.bzl", "ZigModuleInfo", "zig_module_info")
-
-def _import_path(proto_info, src):
-    root = proto_info.proto_source_root
-    if root == "" or root == ".":
-        return src.path
-    return src.path.removeprefix(root + "/")
 
 def _zig_proto_library_impl(ctx):
     # protoc-gen-zig writes one file per proto package, and the files import
@@ -31,7 +26,7 @@ def _zig_proto_library_impl(ctx):
     args.add(root.dirname, format = "--zig_out=%s")
     args.add_joined(descriptor_sets, join_with = ctx.configuration.host_path_separator, format_joined = "--descriptor_set_in=%s")
     for info in proto_infos:
-        args.add_all([_import_path(info, src) for src in info.direct_sources])
+        args.add_all(info.direct_sources, map_each = proto_common.get_import_path)
 
     ctx.actions.run(
         executable = ctx.executable._protoc,
