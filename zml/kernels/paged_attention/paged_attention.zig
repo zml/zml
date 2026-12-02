@@ -1,16 +1,15 @@
 const std = @import("std");
 
-const stdx = @import("stdx");
-
-const zml = @import("zml/core");
 pub const AttentionMask = @import("zml/kernels/paged_attention/options").AttentionMask;
 pub const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 pub const cute = @import("zml/kernels/paged_attention/cute");
 const metal = @import("zml/kernels/paged_attention/metal");
-const tpu = @import("zml/kernels/paged_attention/mosaic_tpu");
 const stablehlo = @import("zml/kernels/paged_attention/stablehlo");
+const stdx = @import("stdx");
 pub const tcl = @import("zml/kernels/paged_attention/tcl");
+const tpu = @import("zml/kernels/paged_attention/mosaic_tpu");
 const triton = @import("zml/kernels/paged_attention/triton");
+const zml = @import("zml/core");
 
 const PagedAttention = @This();
 

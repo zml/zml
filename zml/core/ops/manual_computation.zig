@@ -1,12 +1,12 @@
 const std = @import("std");
 
+const meta = @import("zml/meta");
 const mlir = @import("mlir");
 const shardy = @import("mlir/dialects/shardy");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
 
 const Compiler = @import("../Compiler.zig");
-const meta = @import("zml/meta");
 const mlirx = @import("../mlirx.zig");
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
@@ -473,7 +473,7 @@ test "manualComputation composes across logical and physical meshes" {
         const platform = try zml.Platform.init(allocator, io, .cpu, .{
             .cpu = .{ .device_count = 8 },
             .physical_mesh = if (topology == .torus) .{ .custom = Sharding.PhysicalMesh.torus3d } else .auto,
-        });
+        }, null);
         defer platform.deinit(allocator, io);
 
         // Fold three physical axes into one logical axis, or split one into three.
