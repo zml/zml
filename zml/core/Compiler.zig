@@ -116,7 +116,7 @@ pub const Error = std.mem.Allocator.Error ||
     mlir.Error ||
     upb.SerializeError ||
     pjrtx.Client.CompileError ||
-    error{ MissingDeviceInTile, OpenShardingAtBoundaries };
+    error{OpenShardingAtBoundaries};
 
 pub const Donation = union(enum) {
     implicit: u32,
