@@ -2447,6 +2447,17 @@ pub const Placement = struct {
         return pl.mesh_ptr;
     }
 
+    /// Canonical position of the device with id `device_id` in this placement's
+    /// mesh: the `device_index` that `slices`, `shardPtr` and `shardSlice` take.
+    /// Panics when the device isn't part of the mesh.
+    pub fn deviceIndex(pl: *const Placement, device_id: u32) usize {
+        const mesh_ = pl.mesh_ptr orelse return 0;
+        for (mesh_.devicesInCanonicalOrder(), 0..) |device, i| {
+            if (device.id == device_id) return i;
+        }
+        std.debug.panic("Device {d} is not part of mesh {s}", .{ device_id, mesh_.name });
+    }
+
     /// Reconstruct metadata only for consumers that need a full shard shape.
     pub fn localShape(pl: *const Placement, source: Shape) Shape {
         std.debug.assert(source.rank() == pl.local_dims.len);
@@ -2488,7 +2499,7 @@ pub const Placement = struct {
         return slice.constData().ptr;
     }
 
-    /// device_index is a canonical ordinal, never a PJRT device ID.
+    /// device_index is a canonical position (see `deviceIndex`), never a PJRT device ID.
     /// base_ptr must reference validated contiguous data for the global shape.
     pub fn shardPtr(pl: *const Placement, device_index: usize, base_ptr: [*]const u8) [*]const u8 {
         return base_ptr + pl.byteOffset(device_index);

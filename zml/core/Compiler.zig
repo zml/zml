@@ -525,7 +525,6 @@ pub fn compileInternal(
     // Mesh replication is encoded in shardings within one SPMD executable.
     const num_partitions = compiler.meshes[0].numDevices();
     const num_replicas = 1;
-    const num_devices = num_partitions * num_replicas;
 
     compiler.module.operation().setAttributeByName(
         "mhlo.num_partitions",
@@ -555,8 +554,6 @@ pub fn compileInternal(
         allocator,
         platform,
         loaded_executable,
-        num_devices,
-        num_partitions,
         // This will get copied into exe
         result.input_info.items(.shape),
         result.output_info.items(.shape),

@@ -7,6 +7,7 @@ const platforms = @import("platforms");
 const stdx = @import("stdx");
 
 const DataType = @import("dtype.zig").DataType;
+const Device = @import("platform.zig").Device;
 const mem = @import("mem.zig");
 const Memory = @import("platform.zig").Memory;
 const pjrtx = @import("pjrtx.zig");
@@ -25,6 +26,9 @@ test {
 }
 
 /// Buffer is a multi-dimension array, whose memory is allocated on an accelerator.
+///
+/// A Buffer only holds the shards of local devices: shard `i` lives on
+/// `platform.devices[i]`. In single-process jobs this is every device.
 ///
 /// * contains a handle that the ZML runtime can use to convert into a physical address, but there is no guarantee this address is visible from the CPU.
 /// * loading weights from disk directly to the `device zml.aio.loadBuffers`
@@ -115,6 +119,7 @@ pub const Buffer = struct {
         return self._shape;
     }
 
+    /// Number of shards held by this process.
     pub fn numShards(self: Buffer) u32 {
         return @intCast(self._shards.len);
     }
@@ -156,7 +161,6 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
         const byte_size: usize = if (packed_shape.rank() == 0)
             packed_shape.dtype().sizeOf()
         else
@@ -164,11 +168,11 @@ pub const Buffer = struct {
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
         const base_ptr = data_.ptr;
 
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.devices) |*device| {
+            const memory = shardMemory(device, opts.memory);
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
-                .data = placement.shardPtr(device_index, base_ptr),
+                .data = placement.shardPtr(placement.deviceIndex(device.id()), base_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
                 .layout = layout,
@@ -248,10 +252,8 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-
-        for (platform.physical_mesh.devices_in_canonical_order) |device| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.devices) |*device| {
+            const memory = shardMemory(device, opts.memory);
             const args: pjrt.Client.CreateUninitializedBufferArgs = .{
                 // Change for each device
                 .dst = .{ .memory = memory.pjrt_memory },
@@ -291,13 +293,16 @@ pub const Buffer = struct {
     }
 
     /// Copies the content of the Buffer to the provided slice.
+    /// In multi-process jobs, fails with `error.GlobalReadRequiresGather` unless
+    /// this process holds every distinct region of the buffer (e.g. it is replicated).
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
         const placement = placementOrPanic(self._platform, self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        try self.checkLocallyReadable(placement);
+        for (self._platform.devices, 0..) |device, shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
-            const sub_slice = placement.shardSlice(shard_index, slice);
+            const sub_slice = placement.shardSlice(placement.deviceIndex(device.id()), slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
             const size_bytes = placement.localShape(self._shape).byteSize();
@@ -318,12 +323,13 @@ pub const Buffer = struct {
         errdefer slice.free(allocator);
 
         const placement = placementOrPanic(self._platform, self._shape);
+        try self.checkLocallyReadable(placement);
 
         var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
         defer shard_slice.free(allocator);
 
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            const sub_slice = placement.shardSlice(shard_index, slice);
+        for (self._platform.devices, 0..) |device, shard_index| {
+            const sub_slice = placement.shardSlice(placement.deviceIndex(device.id()), slice);
             const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
@@ -338,16 +344,29 @@ pub const Buffer = struct {
         return slice;
     }
 
-    /// The memory used by this Buffer across all devices
-    /// ie: `num_devices * shard_byte_size`
+    /// The memory used by this Buffer across local devices,
+    /// ie: local devices × shard bytes.
     /// `shard_byte_size` can be up to `self.shape().byteSize()` when the buffer is fully replicated.
     pub fn byteSize(self: Buffer) usize {
         const placement = placementOrPanic(self._platform, self._shape);
         return placement.localShape(self._shape).byteSize() * self._shards.len;
     }
 
-    pub fn opaqueDevicePtr(self: Buffer, device_id: usize) *anyopaque {
-        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch unreachable;
+    /// `shard_index` is a local shard index (see `numShards`), not a device id.
+    pub fn opaqueDevicePtr(self: Buffer, shard_index: usize) *anyopaque {
+        return self._shards.get(shard_index).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch unreachable;
+    }
+
+    /// Checks that local shards cover every distinct region of the buffer.
+    fn checkLocallyReadable(self: Buffer, placement: Sharding.Placement) error{GlobalReadRequiresGather}!void {
+        const platform = self._platform;
+        if (!platform.isDistributed()) return;
+        for (0..placement.mesh().?.devicesInCanonicalOrder().len) |device_index| {
+            const region = placement.slices(device_index, self._shape);
+            for (platform.devices) |device| {
+                if (sameShardRegion(region, placement.slices(placement.deviceIndex(device.id()), self._shape))) break;
+            } else return error.GlobalReadRequiresGather;
+        }
     }
 
     /// Creates a view of the given buffer
@@ -445,6 +464,20 @@ pub const PjrtBufferMetadata = struct {
         };
     }
 };
+
+fn shardMemory(device: *const Device, kind: Memory.Kind) *const Memory {
+    return device.memory(kind) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), kind });
+}
+
+/// Whether two shards cover the same region of the tensor: the same start and
+/// size in every dimension.
+fn sameShardRegion(left: Sharding.Placement.Slices, right: Sharding.Placement.Slices) bool {
+    if (left.len != right.len) return false;
+    for (left.constSlice(), right.constSlice()) |a, b| {
+        if (a.start != b.start or a.size != b.size) return false;
+    }
+    return true;
+}
 
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
     var sh = shape;
