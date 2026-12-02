@@ -1252,7 +1252,7 @@
     "@@rules_zig+//zig/zls:extensions.bzl%zls": {
       "general": {
         "bzlTransitiveDigest": "8UokkNRK4sShFNMJ3aDabiCS4Q/ldgChV/NYNszfmCg=",
-        "usagesDigest": "MWB86GW41TXrflsHtkjWu5vpSEkRgxLus6Ui4EXvAnI=",
+        "usagesDigest": "AfL4/+xZAzjR3VSJsH+xwppKdcocmKGK8JmkH6bG214=",
         "recordedInputs": [
           "REPO_MAPPING:rules_zig+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_zig+,bazel_tools bazel_tools",
