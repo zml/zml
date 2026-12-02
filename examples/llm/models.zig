@@ -126,13 +126,14 @@ pub const CompiledModel = struct {
         platform: *const zml.Platform,
         model_buffers: *Buffers,
         tokenizer: zml.tokenizer.Tokenizer,
+        seed: u128,
     ) !Session {
         return switch (self.inner) {
             inline else => |*compiled, t| .{
                 .inner = @unionInit(
                     Session.Inner,
                     @tagName(t),
-                    try .init(allocator, io, platform, tokenizer, compiled, &@field(model_buffers, @tagName(t))),
+                    try .init(allocator, io, platform, tokenizer, compiled, &@field(model_buffers, @tagName(t)), seed),
                 ),
                 .seqlen = self.seqlen,
             },

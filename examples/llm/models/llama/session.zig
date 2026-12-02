@@ -28,6 +28,7 @@ pub const Session = struct {
         tokenizer: zml.tokenizer.Tokenizer,
         compiled_model: *inference.CompiledModel,
         model_buffers: *model.Buffers,
+        seed: u128,
     ) !Session {
         var kv_cache_buffers = try compiled_model.params.kv_cache.initBuffer(io, platform);
         errdefer model.KvCache.deinitBuffer(&kv_cache_buffers);
@@ -47,7 +48,6 @@ pub const Session = struct {
 
         const conversation_id: u64 = @bitCast(std.Io.Clock.now(.real, io).toMicroseconds());
 
-        const seed: u128 = @intCast(std.Io.Clock.now(.real, io).toNanoseconds());
         var rng_buffers = try zml.Tensor.Rng.init().initBuffer(io, platform, seed);
         errdefer zml.Tensor.Rng.deinitBuffer(&rng_buffers);
 
