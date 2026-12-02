@@ -363,7 +363,167 @@ pub const Platform = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, target: Target, options: CreateOptions) !*Platform {
-        return create(allocator, io, target, options, null, null);
+        return initDistributed(allocator, io, target, options, null);
+    }
+
+    /// Internal: `Distributed.init` passes its job, which must outlive the platform.
+    pub fn initDistributed(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        target: Target,
+        options: CreateOptions,
+        distributed: ?*Distributed,
+    ) !*Platform {
+        if (distributed != null and options.physical_mesh != .auto) return error.UnsupportedDistributedPhysicalMesh;
+
+        const api = try loadOrGetApi(allocator, io, target);
+
+        var named_values_buf: [16]pjrt.NamedValue = undefined;
+        const named_values = options.toNamedValues(target, distributed, &named_values_buf);
+        const pjrt_client = if (distributed) |d|
+            try pjrt.Client.initWithKeyValueStore(api, named_values, &d.key_value_store)
+        else
+            try pjrt.Client.init(api, named_values);
+        errdefer pjrt_client.deinit(api);
+
+        const pjrt_global_devices = pjrt_client.devices(api);
+        const pjrt_devices = pjrt_client.addressableDevices(api);
+        try validateDeviceCount(target, pjrt_global_devices.len);
+        if (pjrt_devices.len == 0) return error.MissingDevices;
+        if (distributed != null and pjrt_global_devices.len > MAX_NUM_DEVICES) {
+            log.err("Distributed platform {} got {} devices, but ZML supports at most {}", .{ target, pjrt_global_devices.len, MAX_NUM_DEVICES });
+            return error.TooManyDevices;
+        }
+        if (pjrt_devices.len > MAX_NUM_DEVICES) {
+            log.warn("platform {} got {} devices, but ZML only support up to {} devices. Some devices won't be used.", .{ target, pjrt_devices.len, MAX_NUM_DEVICES });
+        }
+
+        const pjrt_memories = pjrt_client.addressableMemories(api);
+
+        // Note: Platform is a self-owning struct. It contains the arena that created it in the first place
+        // But it does mean we have to be careful to pass the arena state that contains the node
+        const platform: *Platform = platform: {
+            var initial_arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer initial_arena.deinit();
+
+            var initial_allocator = initial_arena.allocator();
+            // Pre-heat the arena, to avoid fragmentation.
+            initial_allocator.free(try initial_allocator.alloc(u8, 8 * 1024));
+
+            const platform = try initial_allocator.create(Platform);
+            platform.* = .{
+                .arena = initial_arena,
+                .target = target,
+                .pjrt_api = api,
+                .pjrt_client = pjrt_client,
+                .process_index = if (distributed) |d| @intCast(d.processIndex()) else 0,
+                .process_count = if (distributed) |d| @intCast(d.processCount()) else 1,
+                .state = State.init(target),
+                .meshes = .empty,
+                .replicated_mesh = undefined,
+                // set below
+                .global_devices = undefined,
+                .devices = undefined,
+                .local_device_indices = undefined,
+                .memories = undefined,
+                .physical_mesh = undefined,
+                .io_impl = options.io_impl,
+            };
+            break :platform platform;
+        };
+
+        const arena = platform.arena.allocator();
+        errdefer platform.arena.deinit();
+        try platform.meshes.ensureTotalCapacity(arena, 8);
+
+        {
+            const global_devices = try arena.alloc(*const pjrt.DeviceDescription, pjrt_global_devices.len);
+            platform.global_devices = global_devices;
+            for (pjrt_global_devices, global_devices) |pjrt_device, *desc| {
+                desc.* = pjrt_device.getDescription(api);
+            }
+            std.mem.sort(*const pjrt.DeviceDescription, global_devices, api, struct {
+                fn lessThan(api_: *const pjrt.Api, lhs: *const pjrt.DeviceDescription, rhs: *const pjrt.DeviceDescription) bool {
+                    return lhs.id(api_) < rhs.id(api_);
+                }
+            }.lessThan);
+            for (global_devices[1..], global_devices[0 .. global_devices.len - 1]) |current, previous| {
+                if (current.id(api) == previous.id(api)) return error.InvalidDeviceTopology;
+            }
+
+            if (distributed) |d| {
+                for (pjrt_devices) |pjrt_device| {
+                    if (pjrt_device.getDescription(api).processIndex(api) != d.processIndex()) {
+                        return error.InvalidDeviceTopology;
+                    }
+                }
+            }
+
+            const devices = try arena.alloc(Device, pjrt_devices.len);
+            platform.devices = devices;
+            const memories = try arena.alloc(Memory, pjrt_memories.len);
+            platform.memories = memories;
+
+            // TODO: part of the complication here is that we layout the data in spaghetti mode,
+            // where devices and memories point to each other and also point to the platform.
+            for (pjrt_memories, memories) |pjrt_memory, *platform_memory| {
+                platform_memory.* = try .init(arena, pjrt_memory, platform);
+            }
+            for (pjrt_devices, devices) |pjrt_device, *platform_device| {
+                platform_device.* = try .init(arena, pjrt_device, platform);
+            }
+            sortDevicesById(target, devices);
+            for (memories) |*platform_memory| {
+                platform_memory.populateAddressableByDevices();
+            }
+
+            if (distributed) |d| {
+                var process_devices: stdx.BoundedArray(Sharding.ProcessDevice, MAX_NUM_DEVICES) = .empty;
+                for (global_devices) |desc| {
+                    process_devices.appendAssumeCapacity(.{ .id = @intCast(desc.id(api)), .process_index = desc.processIndex(api) });
+                }
+                platform.physical_mesh = try Sharding.PhysicalMesh.distributedGpu(arena, target, process_devices.constSlice(), d.processCount());
+
+                // All processes must agree on devices and mesh before compiling the same SPMD programs.
+                var digest: [8]u8 = undefined;
+                std.mem.writeInt(u64, &digest, topologyHash(platform), .big);
+                try d.consensus("platform-topology-v1", &digest);
+            } else {
+                platform.physical_mesh = try switch (options.physical_mesh) {
+                    .auto => zml.Sharding.PhysicalMesh.auto(arena, target, devices),
+                    .custom => |builder| builder(arena, target, devices),
+                };
+            }
+            var local_device_indices: std.ArrayList(u16) = try .initCapacity(arena, devices.len);
+            for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
+                if (platform.addressableDeviceById(device.id) != null) local_device_indices.appendAssumeCapacity(@intCast(device_index));
+            }
+            if (local_device_indices.items.len != devices.len) return error.InvalidDeviceTopology;
+            platform.local_device_indices = local_device_indices.items;
+
+            platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
+        }
+
+        switch (target) {
+            .cuda => {
+                cuda.initFlashinferCutlass(platform, io) catch |err| {
+                    log.warn("Failed to initialize Flashinfer CUTLASS MoE: {}", .{err});
+                };
+            },
+            else => {},
+        }
+
+        platform.registerFfi(
+            .{
+                .name = "zml$print",
+                .handler = printCallback,
+                .traits = .{ .command_buffer_compatible = false },
+            },
+        ) catch |err| {
+            log.warn("Failed to register FFI custom call \"zml$print\", error: {}", .{err});
+        };
+
+        return platform;
     }
 
     pub fn auto(allocator: std.mem.Allocator, io: std.Io, options: CreateOptions) !*Platform {
@@ -708,169 +868,6 @@ pub const Platform = struct {
         return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
     }
 };
-
-/// Shared by `Platform.init` and `Distributed.init`.
-/// `key_value_store` is set iff `distributed` is, and must outlive the platform.
-pub fn create(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    target: Target,
-    options: CreateOptions,
-    distributed: ?*Distributed,
-    key_value_store: ?*const pjrt.KeyValueStore,
-) !*Platform {
-    std.debug.assert((distributed == null) == (key_value_store == null));
-    if (distributed != null and options.physical_mesh != .auto) return error.UnsupportedDistributedPhysicalMesh;
-
-    const api = try loadOrGetApi(allocator, io, target);
-
-    var named_values_buf: [16]pjrt.NamedValue = undefined;
-    const named_values = options.toNamedValues(target, distributed, &named_values_buf);
-    const pjrt_client = if (key_value_store) |store|
-        try pjrt.Client.initWithKeyValueStore(api, named_values, store)
-    else
-        try pjrt.Client.init(api, named_values);
-    errdefer pjrt_client.deinit(api);
-
-    const pjrt_global_devices = pjrt_client.devices(api);
-    const pjrt_devices = pjrt_client.addressableDevices(api);
-    try validateDeviceCount(target, pjrt_global_devices.len);
-    if (pjrt_devices.len == 0) return error.MissingDevices;
-    if (distributed != null and pjrt_global_devices.len > Platform.MAX_NUM_DEVICES) {
-        log.err("Distributed platform {} got {} devices, but ZML supports at most {}", .{ target, pjrt_global_devices.len, Platform.MAX_NUM_DEVICES });
-        return error.TooManyDevices;
-    }
-    if (pjrt_devices.len > Platform.MAX_NUM_DEVICES) {
-        log.warn("platform {} got {} devices, but ZML only support up to {} devices. Some devices won't be used.", .{ target, pjrt_devices.len, Platform.MAX_NUM_DEVICES });
-    }
-
-    const pjrt_memories = pjrt_client.addressableMemories(api);
-
-    // Note: Platform is a self-owning struct. It contains the arena that created it in the first place
-    // But it does mean we have to be careful to pass the arena state that contains the node
-    const platform: *Platform = platform: {
-        var initial_arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer initial_arena.deinit();
-
-        var initial_allocator = initial_arena.allocator();
-        // Pre-heat the arena, to avoid fragmentation.
-        initial_allocator.free(try initial_allocator.alloc(u8, 8 * 1024));
-
-        const platform = try initial_allocator.create(Platform);
-        platform.* = .{
-            .arena = initial_arena,
-            .target = target,
-            .pjrt_api = api,
-            .pjrt_client = pjrt_client,
-            .process_index = if (distributed) |d| @intCast(d.processIndex()) else 0,
-            .process_count = if (distributed) |d| @intCast(d.processCount()) else 1,
-            .state = State.init(target),
-            .meshes = .empty,
-            .replicated_mesh = undefined,
-            // set below
-            .global_devices = undefined,
-            .devices = undefined,
-            .local_device_indices = undefined,
-            .memories = undefined,
-            .physical_mesh = undefined,
-            .io_impl = options.io_impl,
-        };
-        break :platform platform;
-    };
-
-    const arena = platform.arena.allocator();
-    errdefer platform.arena.deinit();
-    try platform.meshes.ensureTotalCapacity(arena, 8);
-
-    {
-        const global_devices = try arena.alloc(*const pjrt.DeviceDescription, pjrt_global_devices.len);
-        platform.global_devices = global_devices;
-        for (pjrt_global_devices, global_devices) |pjrt_device, *desc| {
-            desc.* = pjrt_device.getDescription(api);
-        }
-        std.mem.sort(*const pjrt.DeviceDescription, global_devices, api, struct {
-            fn lessThan(api_: *const pjrt.Api, lhs: *const pjrt.DeviceDescription, rhs: *const pjrt.DeviceDescription) bool {
-                return lhs.id(api_) < rhs.id(api_);
-            }
-        }.lessThan);
-        for (global_devices[1..], global_devices[0 .. global_devices.len - 1]) |current, previous| {
-            if (current.id(api) == previous.id(api)) return error.InvalidDeviceTopology;
-        }
-
-        if (distributed) |d| {
-            for (pjrt_devices) |pjrt_device| {
-                if (pjrt_device.getDescription(api).processIndex(api) != d.processIndex()) {
-                    return error.InvalidDeviceTopology;
-                }
-            }
-        }
-
-        const devices = try arena.alloc(Device, pjrt_devices.len);
-        platform.devices = devices;
-        const memories = try arena.alloc(Memory, pjrt_memories.len);
-        platform.memories = memories;
-
-        // TODO: part of the complication here is that we layout the data in spaghetti mode,
-        // where devices and memories point to each other and also point to the platform.
-        for (pjrt_memories, memories) |pjrt_memory, *platform_memory| {
-            platform_memory.* = try .init(arena, pjrt_memory, platform);
-        }
-        for (pjrt_devices, devices) |pjrt_device, *platform_device| {
-            platform_device.* = try .init(arena, pjrt_device, platform);
-        }
-        sortDevicesById(target, devices);
-        for (memories) |*platform_memory| {
-            platform_memory.populateAddressableByDevices();
-        }
-
-        if (distributed) |d| {
-            var process_devices: stdx.BoundedArray(Sharding.ProcessDevice, Platform.MAX_NUM_DEVICES) = .empty;
-            for (global_devices) |desc| {
-                process_devices.appendAssumeCapacity(.{ .id = @intCast(desc.id(api)), .process_index = desc.processIndex(api) });
-            }
-            platform.physical_mesh = try Sharding.PhysicalMesh.distributedGpu(arena, target, process_devices.constSlice(), d.processCount());
-
-            // All processes must agree on devices and mesh before compiling the same SPMD programs.
-            var digest: [8]u8 = undefined;
-            std.mem.writeInt(u64, &digest, topologyHash(platform), .big);
-            try d.consensus("platform-topology-v1", &digest);
-        } else {
-            platform.physical_mesh = try switch (options.physical_mesh) {
-                .auto => zml.Sharding.PhysicalMesh.auto(arena, target, devices),
-                .custom => |builder| builder(arena, target, devices),
-            };
-        }
-        var local_device_indices: std.ArrayList(u16) = try .initCapacity(arena, devices.len);
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            if (platform.addressableDeviceById(device.id) != null) local_device_indices.appendAssumeCapacity(@intCast(device_index));
-        }
-        if (local_device_indices.items.len != devices.len) return error.InvalidDeviceTopology;
-        platform.local_device_indices = local_device_indices.items;
-
-        platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
-    }
-
-    switch (target) {
-        .cuda => {
-            cuda.initFlashinferCutlass(platform, io) catch |err| {
-                log.warn("Failed to initialize Flashinfer CUTLASS MoE: {}", .{err});
-            };
-        },
-        else => {},
-    }
-
-    platform.registerFfi(
-        .{
-            .name = "zml$print",
-            .handler = printCallback,
-            .traits = .{ .command_buffer_compatible = false },
-        },
-    ) catch |err| {
-        log.warn("Failed to register FFI custom call \"zml$print\", error: {}", .{err});
-    };
-
-    return platform;
-}
 
 /// Frees `platform`. `distributed` must be the job that created it, if any:
 /// only `Distributed.deinit` passes it, to destroy the PJRT client in the

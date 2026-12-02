@@ -100,7 +100,7 @@ pub const Distributed = struct {
         errdefer if (self.server) |*server| server.deinit();
         if (self.server) |*server| try server.start();
 
-        self.platform = try platform_.create(allocator, io, target, options, self, &self.key_value_store);
+        self.platform = try Platform.initDistributed(allocator, io, target, options, self);
         return self;
     }
 
