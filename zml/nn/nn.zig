@@ -1133,6 +1133,346 @@ test "TPU scaledDot 4-device Shardy manualComputation TP and 2D DPxTP" {
     }
 }
 
+test "TPU scaledDot Tier 5 4-device Shardy W8A16 Linear, 2D DPxTP, scale-group guard, and depth>0" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu or platform.devices.len < 4) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. 4-device 1D TP K-sharded Linear.forward (bias + global_scale, .bf16 & .f32) across fp8_block32, mxfp8, fp8_block128
+    {
+        const logical = try zml.Sharding.LogicalMesh.init(.{.model}, &.{.high_bandwidth}, &.{4});
+        const mesh: zml.Sharding.Mesh = try .init("nn_w8a16_t5_tp4", &platform.physical_mesh, logical, .suggest(logical, &platform.physical_mesh));
+
+        const m: i64 = 8;
+        const n: i64 = 256;
+        const k: i64 = 512;
+
+        const x_sl = try fillRandomBf16TestSlice(allocator, .init(.{ .m = m, .k = k }, .bf16), 1601, 0.5);
+        defer x_sl.free(allocator);
+        const w_sl = try fillRandomF8TestSlice(allocator, .init(.{ .n = n, .k = k }, .f8e4m3fn), 1602, 1.5);
+        defer w_sl.free(allocator);
+        const s32_sl = try Slice.alloc(allocator, .init(.{ .n = @divExact(n, 32), .k = @divExact(k, 32) }, .f8e8m0));
+        defer s32_sl.free(allocator);
+        for (0..@intCast(s32_sl.shape.count())) |i| s32_sl.items(zml.floats.Float8E8M0)[i] = .{ .exponent = @intCast(125 + (i % 4)) };
+        const smx_sl = try Slice.alloc(allocator, .init(.{ .n = n, .k = @divExact(k, 32) }, .f8e8m0));
+        defer smx_sl.free(allocator);
+        for (0..@intCast(smx_sl.shape.count())) |i| smx_sl.items(zml.floats.Float8E8M0)[i] = .{ .exponent = @intCast(125 + (i % 4)) };
+        const s128_sl = try fillRandomF32ScaleSlice(allocator, .init(.{ .n = @divExact(n, 128), .k = @divExact(k, 128) }, .f32), 1603, 0.25, 1.5);
+        defer s128_sl.free(allocator);
+        const bias_sl = try fillRandomBf16TestSlice(allocator, .init(.{ .n = n }, .bf16), 1604, 0.5);
+        defer bias_sl.free(allocator);
+        const gs_sl = try Slice.alloc(allocator, .init(.{1}, .f32));
+        defer gs_sl.free(allocator);
+        gs_sl.items(f32)[0] = 0.5;
+
+        const Fn = struct {
+            const Outputs = struct {
+                b32_bf16: Tensor,
+                b32_f32: Tensor,
+                mx_bf16: Tensor,
+                mx_f32: Tensor,
+                b128_bf16: Tensor,
+                b128_f32: Tensor,
+            };
+            fn call(x: Tensor, w: Tensor, s32: Tensor, smx: Tensor, s128: Tensor, bias: Tensor, gs: Tensor) Outputs {
+                const l32: Linear = .{
+                    .weight = w,
+                    .bias = bias,
+                    .tag = Shape.toTag(.k),
+                    .quantization = .{ .scheme = .fp8_block32, .scales = s32, .global_scale = .{ .value = gs, .operation = .multiply } },
+                };
+                const lmx: Linear = .{
+                    .weight = w,
+                    .bias = bias,
+                    .tag = Shape.toTag(.k),
+                    .quantization = .{ .scheme = .mxfp8, .scales = smx, .global_scale = .{ .value = gs, .operation = .multiply } },
+                };
+                const l128: Linear = .{
+                    .weight = w,
+                    .bias = bias,
+                    .tag = Shape.toTag(.k),
+                    .quantization = .{ .scheme = .fp8_block128, .scales = s128, .global_scale = .{ .value = gs, .operation = .multiply } },
+                };
+                return .{
+                    .b32_bf16 = l32.forward(x, .bf16),
+                    .b32_f32 = l32.forward(x, .f32),
+                    .mx_bf16 = lmx.forward(x, .bf16),
+                    .mx_f32 = lmx.forward(x, .f32),
+                    .b128_bf16 = l128.forward(x, .bf16),
+                    .b128_f32 = l128.forward(x, .f32),
+                };
+            }
+        };
+
+        var ref_exe = try platform.compileFn(allocator, io, Fn.call, .{
+            Tensor.fromShape(x_sl.shape),
+            Tensor.fromShape(w_sl.shape),
+            Tensor.fromShape(s32_sl.shape),
+            Tensor.fromShape(smx_sl.shape),
+            Tensor.fromShape(s128_sl.shape),
+            Tensor.fromShape(bias_sl.shape),
+            Tensor.fromShape(gs_sl.shape),
+        }, .{});
+        defer ref_exe.deinit();
+
+        var sh_exe = try platform.compileFn(allocator, io, Fn.call, .{
+            Tensor.fromShape(x_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(w_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(s32_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(smx_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(s128_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(bias_sl.shape).withPartitioning(&mesh, .{}),
+            Tensor.fromShape(gs_sl.shape).withPartitioning(&mesh, .{}),
+        }, .{ .meshes = &.{ platform.replicated_mesh, &mesh } });
+        defer sh_exe.deinit();
+
+        var xb = try zml.Buffer.fromSlice(io, platform, x_sl);
+        defer xb.deinit();
+        var wb = try zml.Buffer.fromSlice(io, platform, w_sl);
+        defer wb.deinit();
+        var s32b = try zml.Buffer.fromSlice(io, platform, s32_sl);
+        defer s32b.deinit();
+        var smxb = try zml.Buffer.fromSlice(io, platform, smx_sl);
+        defer smxb.deinit();
+        var s128b = try zml.Buffer.fromSlice(io, platform, s128_sl);
+        defer s128b.deinit();
+        var bb = try zml.Buffer.fromSlice(io, platform, bias_sl);
+        defer bb.deinit();
+        var gsb = try zml.Buffer.fromSlice(io, platform, gs_sl);
+        defer gsb.deinit();
+
+        var ref_out: zml.Bufferized(Fn.Outputs) = undefined;
+        var ref_runner = try ref_exe.runner(allocator);
+        defer ref_runner.deinit(allocator);
+        ref_runner.run(io, .{ xb, wb, s32b, smxb, s128b, bb, gsb }, .{&ref_out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Fn.Outputs, &ref_out);
+
+        var x_sh = try zml.Buffer.from(io, platform, x_sl.shape.withPartitioning(&mesh, .{ .k = .model }), x_sl.constData(), .{});
+        defer x_sh.deinit();
+        var w_sh = try zml.Buffer.from(io, platform, w_sl.shape.withPartitioning(&mesh, .{ .k = .model }), w_sl.constData(), .{});
+        defer w_sh.deinit();
+        var s32_sh = try zml.Buffer.from(io, platform, s32_sl.shape.withPartitioning(&mesh, .{ .k = .model }), s32_sl.constData(), .{});
+        defer s32_sh.deinit();
+        var smx_sh = try zml.Buffer.from(io, platform, smx_sl.shape.withPartitioning(&mesh, .{ .k = .model }), smx_sl.constData(), .{});
+        defer smx_sh.deinit();
+        var s128_sh = try zml.Buffer.from(io, platform, s128_sl.shape.withPartitioning(&mesh, .{ .k = .model }), s128_sl.constData(), .{});
+        defer s128_sh.deinit();
+        var b_sh = try zml.Buffer.from(io, platform, bias_sl.shape.withPartitioning(&mesh, .{}), bias_sl.constData(), .{});
+        defer b_sh.deinit();
+        var gs_sh = try zml.Buffer.from(io, platform, gs_sl.shape.withPartitioning(&mesh, .{}), gs_sl.constData(), .{});
+        defer gs_sh.deinit();
+
+        var sh_out: zml.Bufferized(Fn.Outputs) = undefined;
+        var sh_runner = try sh_exe.runner(allocator);
+        defer sh_runner.deinit(allocator);
+        sh_runner.run(io, .{ x_sh, w_sh, s32_sh, smx_sh, s128_sh, b_sh, gs_sh }, .{&sh_out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Fn.Outputs, &sh_out);
+
+        inline for (.{ "b32_bf16", "b32_f32", "mx_bf16", "mx_f32", "b128_bf16", "b128_f32" }) |fname| {
+            var r_sl = try @field(ref_out, fname).toSliceAlloc(allocator, io);
+            defer r_sl.free(allocator);
+            try zml.testing.expectClose(io, r_sl, @field(sh_out, fname), .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03 });
+        }
+    }
+
+    // 2. 2x2 DPxTP: (N=.data, K=.model), pre-quantized (M=.data, K=.model), unaligned N=192 P_n=2 guard, and depth>0 passthrough
+    {
+        const logical = try zml.Sharding.LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 2, 2 });
+        const mesh: zml.Sharding.Mesh = try .init("nn_w8a16_t5_2x2", &platform.physical_mesh, logical, .suggest(logical, &platform.physical_mesh));
+
+        const x_sl = try fillRandomBf16TestSlice(allocator, .init(.{ .m = 16, .k = 256 }, .bf16), 1611, 0.5);
+        defer x_sl.free(allocator);
+        const w_sl = try fillRandomF8TestSlice(allocator, .init(.{ .n = 256, .k = 256 }, .f8e4m3fn), 1612, 1.5);
+        defer w_sl.free(allocator);
+        const s_sl = try Slice.alloc(allocator, .init(.{ .n = 8, .k = 8 }, .f8e8m0));
+        defer s_sl.free(allocator);
+        for (0..@intCast(s_sl.shape.count())) |i| s_sl.items(zml.floats.Float8E8M0)[i] = .{ .exponent = @intCast(125 + (i % 4)) };
+
+        const xpq_sl = try fillRandomF8TestSlice(allocator, .init(.{ .m = 16, .k = 256 }, .f8e4m3fn), 1613, 1.0);
+        defer xpq_sl.free(allocator);
+        const lspq_sl = try Slice.alloc(allocator, .init(.{ .m = 16, .k = 8 }, .f8e8m0));
+        defer lspq_sl.free(allocator);
+        for (0..@intCast(lspq_sl.shape.count())) |i| lspq_sl.items(zml.floats.Float8E8M0)[i] = .{ .exponent = @intCast(125 + (i % 3)) };
+
+        const xua_sl = try fillRandomBf16TestSlice(allocator, .init(.{ .m = 16, .k = 128 }, .bf16), 1614, 0.5);
+        defer xua_sl.free(allocator);
+        const wua_sl = try fillRandomF8TestSlice(allocator, .init(.{ .n = 192, .k = 128 }, .f8e4m3fn), 1615, 1.5);
+        defer wua_sl.free(allocator);
+        const sua_sl = try fillRandomF32ScaleSlice(allocator, .init(.{ .n = 2, .k = 1 }, .f32), 1616, 0.25, 1.5);
+        defer sua_sl.free(allocator);
+
+        const bias_sl = try fillRandomBf16TestSlice(allocator, .init(.{ .n = 256 }, .bf16), 1617, 0.5);
+        defer bias_sl.free(allocator);
+        const gs_sl = try Slice.alloc(allocator, .init(.{1}, .f32));
+        defer gs_sl.free(allocator);
+        gs_sl.items(f32)[0] = 0.5;
+
+        const RefFn = struct {
+            const Outputs = struct {
+                nk: Tensor,
+                pq_mk: Tensor,
+                unaligned_n: Tensor,
+                depth_lin: Tensor,
+            };
+            fn call(x: Tensor, w: Tensor, s: Tensor, xpq: Tensor, lspq: Tensor, xua: Tensor, wua: Tensor, sua: Tensor, bias: Tensor, gs: Tensor) Outputs {
+                const lin: Linear = .{
+                    .weight = w,
+                    .bias = bias,
+                    .tag = Shape.toTag(.k),
+                    .quantization = .{ .scheme = .fp8_block32, .scales = s, .global_scale = .{ .value = gs, .operation = .multiply } },
+                };
+                return .{
+                    .nk = scaledDot(x, w, null, s, .bf16, .k, .{}),
+                    .pq_mk = scaledDot(xpq, w, lspq, s, .f32, .k, .{}),
+                    .unaligned_n = scaledDot(xua, wua, null, sua, .bf16, .k, .{}),
+                    .depth_lin = lin.forward(x, .bf16),
+                };
+            }
+        };
+
+        const ShardedFn = struct {
+            const Outputs = RefFn.Outputs;
+            const ManualIn = struct { x: Tensor, w: Tensor, s: Tensor, bias: Tensor, gs: Tensor, mesh: *const zml.Sharding.Mesh };
+            fn manualBody(in: ManualIn, _: Shape) Tensor {
+                const lin: Linear = .{
+                    .weight = in.w,
+                    .tag = Shape.toTag(.k),
+                    .quantization = .{ .scheme = .fp8_block32, .scales = in.s },
+                };
+                const part = lin.forward(in.x, .f32);
+                const reduced = zml.ops.allReduceOnAxis(part, Tensor.add, in.mesh, .model);
+                return reduced
+                    .mul(in.gs.asScalar().broad(reduced.shape()))
+                    .add(in.bias.convert(.f32).broad(reduced.shape()))
+                    .convert(.bf16);
+            }
+            fn call(x: Tensor, x_nk: Tensor, w: Tensor, s: Tensor, wn: Tensor, sn: Tensor, xpq: Tensor, lspq: Tensor, xua: Tensor, wua: Tensor, sua: Tensor, bias: Tensor, gs: Tensor, m_ptr: *const zml.Sharding.Mesh) Outputs {
+                const depth_out = zml.ops.manualComputation(
+                    manualBody,
+                    .{ .x = x, .w = w, .s = s, .bias = bias, .gs = gs, .mesh = m_ptr },
+                    Shape.init(.{ .m = x.dim(.m), .n = w.dim(.n) }, .bf16),
+                    m_ptr,
+                    .{
+                        .in_specs = .{
+                            .x = .parse(.{ .m = .data, .k = .model }),
+                            .w = .parse(.{ .k = .model }),
+                            .s = .parse(.{ .k = .model }),
+                            .bias = .replicated,
+                            .gs = .replicated,
+                        },
+                        .out_specs = .parse(.{ .m = .data }),
+                    },
+                );
+                return .{
+                    .nk = scaledDot(x_nk, wn, null, sn, .bf16, .k, .{}),
+                    .pq_mk = scaledDot(xpq, w, lspq, s, .f32, .k, .{}),
+                    .unaligned_n = scaledDot(xua, wua, null, sua, .bf16, .k, .{}),
+                    .depth_lin = depth_out,
+                };
+            }
+        };
+
+        var ref_exe = try platform.compileFn(allocator, io, RefFn.call, .{
+            Tensor.fromShape(x_sl.shape),
+            Tensor.fromShape(w_sl.shape),
+            Tensor.fromShape(s_sl.shape),
+            Tensor.fromShape(xpq_sl.shape),
+            Tensor.fromShape(lspq_sl.shape),
+            Tensor.fromShape(xua_sl.shape),
+            Tensor.fromShape(wua_sl.shape),
+            Tensor.fromShape(sua_sl.shape),
+            Tensor.fromShape(bias_sl.shape),
+            Tensor.fromShape(gs_sl.shape),
+        }, .{});
+        defer ref_exe.deinit();
+
+        var sh_exe = try platform.compileFn(allocator, io, ShardedFn.call, .{
+            Tensor.fromShape(x_sl.shape).withPartitioning(&mesh, .{ .m = .data, .k = .model }),
+            Tensor.fromShape(x_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(w_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(s_sl.shape).withPartitioning(&mesh, .{ .k = .model }),
+            Tensor.fromShape(w_sl.shape).withPartitioning(&mesh, .{ .n = .data, .k = .model }),
+            Tensor.fromShape(s_sl.shape).withPartitioning(&mesh, .{ .n = .data, .k = .model }),
+            Tensor.fromShape(xpq_sl.shape).withPartitioning(&mesh, .{ .m = .data, .k = .model }),
+            Tensor.fromShape(lspq_sl.shape).withPartitioning(&mesh, .{ .m = .data, .k = .model }),
+            Tensor.fromShape(xua_sl.shape).withPartitioning(&mesh, .{ .m = .data }),
+            Tensor.fromShape(wua_sl.shape).withPartitioning(&mesh, .{ .n = .model }),
+            Tensor.fromShape(sua_sl.shape).withPartitioning(&mesh, .{ .n = .model }),
+            Tensor.fromShape(bias_sl.shape).withPartitioning(&mesh, .{}),
+            Tensor.fromShape(gs_sl.shape).withPartitioning(&mesh, .{}),
+            &mesh,
+        }, .{ .meshes = &.{ platform.replicated_mesh, &mesh } });
+        defer sh_exe.deinit();
+
+        var xb = try zml.Buffer.fromSlice(io, platform, x_sl);
+        defer xb.deinit();
+        var wb = try zml.Buffer.fromSlice(io, platform, w_sl);
+        defer wb.deinit();
+        var sb = try zml.Buffer.fromSlice(io, platform, s_sl);
+        defer sb.deinit();
+        var xpqb = try zml.Buffer.fromSlice(io, platform, xpq_sl);
+        defer xpqb.deinit();
+        var lspqb = try zml.Buffer.fromSlice(io, platform, lspq_sl);
+        defer lspqb.deinit();
+        var xuab = try zml.Buffer.fromSlice(io, platform, xua_sl);
+        defer xuab.deinit();
+        var wuab = try zml.Buffer.fromSlice(io, platform, wua_sl);
+        defer wuab.deinit();
+        var suab = try zml.Buffer.fromSlice(io, platform, sua_sl);
+        defer suab.deinit();
+        var bb = try zml.Buffer.fromSlice(io, platform, bias_sl);
+        defer bb.deinit();
+        var gsb = try zml.Buffer.fromSlice(io, platform, gs_sl);
+        defer gsb.deinit();
+
+        var ref_out: zml.Bufferized(RefFn.Outputs) = undefined;
+        var ref_runner = try ref_exe.runner(allocator);
+        defer ref_runner.deinit(allocator);
+        ref_runner.run(io, .{ xb, wb, sb, xpqb, lspqb, xuab, wuab, suab, bb, gsb }, .{&ref_out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(RefFn.Outputs, &ref_out);
+
+        var x_sh = try zml.Buffer.from(io, platform, x_sl.shape.withPartitioning(&mesh, .{ .m = .data, .k = .model }), x_sl.constData(), .{});
+        defer x_sh.deinit();
+        var x_nk_sh = try zml.Buffer.from(io, platform, x_sl.shape.withPartitioning(&mesh, .{ .k = .model }), x_sl.constData(), .{});
+        defer x_nk_sh.deinit();
+        var w_sh = try zml.Buffer.from(io, platform, w_sl.shape.withPartitioning(&mesh, .{ .k = .model }), w_sl.constData(), .{});
+        defer w_sh.deinit();
+        var s_sh = try zml.Buffer.from(io, platform, s_sl.shape.withPartitioning(&mesh, .{ .k = .model }), s_sl.constData(), .{});
+        defer s_sh.deinit();
+        var wn_sh = try zml.Buffer.from(io, platform, w_sl.shape.withPartitioning(&mesh, .{ .n = .data, .k = .model }), w_sl.constData(), .{});
+        defer wn_sh.deinit();
+        var sn_sh = try zml.Buffer.from(io, platform, s_sl.shape.withPartitioning(&mesh, .{ .n = .data, .k = .model }), s_sl.constData(), .{});
+        defer sn_sh.deinit();
+        var xpq_sh = try zml.Buffer.from(io, platform, xpq_sl.shape.withPartitioning(&mesh, .{ .m = .data, .k = .model }), xpq_sl.constData(), .{});
+        defer xpq_sh.deinit();
+        var lspq_sh = try zml.Buffer.from(io, platform, lspq_sl.shape.withPartitioning(&mesh, .{ .m = .data, .k = .model }), lspq_sl.constData(), .{});
+        defer lspq_sh.deinit();
+        var xua_sh = try zml.Buffer.from(io, platform, xua_sl.shape.withPartitioning(&mesh, .{ .m = .data }), xua_sl.constData(), .{});
+        defer xua_sh.deinit();
+        var wua_sh = try zml.Buffer.from(io, platform, wua_sl.shape.withPartitioning(&mesh, .{ .n = .model }), wua_sl.constData(), .{});
+        defer wua_sh.deinit();
+        var sua_sh = try zml.Buffer.from(io, platform, sua_sl.shape.withPartitioning(&mesh, .{ .n = .model }), sua_sl.constData(), .{});
+        defer sua_sh.deinit();
+        var b_sh = try zml.Buffer.from(io, platform, bias_sl.shape.withPartitioning(&mesh, .{}), bias_sl.constData(), .{});
+        defer b_sh.deinit();
+        var gs_sh = try zml.Buffer.from(io, platform, gs_sl.shape.withPartitioning(&mesh, .{}), gs_sl.constData(), .{});
+        defer gs_sh.deinit();
+
+        var sh_out: zml.Bufferized(ShardedFn.Outputs) = undefined;
+        var sh_runner = try sh_exe.runner(allocator);
+        defer sh_runner.deinit(allocator);
+        sh_runner.run(io, .{ x_sh, x_nk_sh, w_sh, s_sh, wn_sh, sn_sh, xpq_sh, lspq_sh, xua_sh, wua_sh, sua_sh, b_sh, gs_sh }, .{&sh_out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(ShardedFn.Outputs, &sh_out);
+
+        inline for (.{ "nk", "pq_mk", "unaligned_n", "depth_lin" }) |fname| {
+            var r_sl = try @field(ref_out, fname).toSliceAlloc(allocator, io);
+            defer r_sl.free(allocator);
+            try zml.testing.expectClose(io, r_sl, @field(sh_out, fname), .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03 });
+        }
+    }
+}
+
 fn emitTpuScaledDotMlir(
     allocator: std.mem.Allocator,
     io: std.Io,

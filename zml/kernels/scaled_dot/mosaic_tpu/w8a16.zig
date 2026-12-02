@@ -184,20 +184,6 @@ fn extractLaneAndBroadcastVal(b: *mtt.Builder, src_128: mtt.Value, lane_i32: mtt
     return b.broadcastTo(col_2d, &.{ rows, cols });
 }
 
-/// Extracts row `row_idx_i32` (`0..in_rows-1`) from `<in_rows x 256 x f32>` and broadcasts to `<out_rows x 256 x f32>`
-/// without `xir.broadcast_in_sublanes`.
-fn extractRowAndBroadcast(b: *mtt.Builder, src_256: mtt.Value, row_idx_i32: mtt.Value, in_rows: i64, out_rows: i64) mtt.Value {
-    const mask = b.cmpi(
-        .eq,
-        b.iota(&.{ in_rows, 256 }, .i32, &.{0}),
-        b.splat(row_idx_i32, &.{ in_rows, 256 }, .i32),
-    );
-    const masked = b.select(mask, src_256, b.zeros(&.{ in_rows, 256 }, .f32));
-    const row_1d = b.multiReduction(.add, masked, b.zeros(&.{256}, .f32), &.{0});
-    const row_2d = b.shapeCast(row_1d, &.{ 1, 256 });
-    return b.broadcastTo(row_2d, &.{ out_rows, 256 });
-}
-
 /// Expands `<rows x 128 x f32>` across 256 K-columns for `block_k == 32` or `block_k == 128`,
 /// starting at `col_off_in_128` (`0..120` for `bk=32`, `0..126` for `bk=128`).
 fn expandScaleCols128To256(
@@ -206,10 +192,13 @@ fn expandScaleCols128To256(
     rows: i64,
     col_off_in_128: mtt.Value,
     block_k: i64,
+    hoisted_grp_32: ?mtt.Value,
 ) mtt.Value {
     if (block_k == 32) {
-        const col_iota = b.iota(&.{ rows, 128 }, .i32, &.{1});
-        const grp = b.shrsi(col_iota, b.splat(@as(i32, 5), &.{ rows, 128 }, .i32));
+        const grp = hoisted_grp_32 orelse b.shrsi(
+            b.iota(&.{ rows, 128 }, .i32, &.{1}),
+            b.splat(@as(i32, 5), &.{ rows, 128 }, .i32),
+        );
         const idx_lo = b.addi(grp, b.splat(col_off_in_128, &.{ rows, 128 }, .i32));
         const idx_hi = b.addi(idx_lo, b.splat(@as(i32, 4), &.{ rows, 128 }, .i32));
         const half0 = b.dynamicGather(s_128, idx_lo, &.{1});
@@ -217,12 +206,56 @@ fn expandScaleCols128To256(
         return b.concatenate(&.{ half0, half1 }, 1);
     }
     std.debug.assert(block_k == 128);
-    const half0 = extractLaneAndBroadcastVal(b, s_128, col_off_in_128, rows, 128);
-    const half1 = extractLaneAndBroadcastVal(b, s_128, b.addi(col_off_in_128, b.constant(.i32, 1)), rows, 128);
+    const half0 = b.dynamicGather(s_128, b.splat(col_off_in_128, &.{ rows, 128 }, .i32), &.{1});
+    const half1 = b.dynamicGather(s_128, b.splat(b.addi(col_off_in_128, b.constant(.i32, 1)), &.{ rows, 128 }, .i32), &.{1});
     return b.concatenate(&.{ half0, half1 }, 1);
 }
 
-/// Loads & dequantizes one `[256, 256]` RHS tile from `rhs_ref` + compact `rhs_s_ref` into `<256 x 256 x bf16>`.
+fn canPredecodeRhsScale(cfg: Cfg) bool {
+    return cfg.block_n > 1 and cfg.rhs_scale_dtype != .f32 and (cfg.n_s_pad * cfg.k_s_pad * 4 <= 4 * 1024 * 1024);
+}
+
+fn decodeRhsScaleMemrefToF32(b: *mtt.Builder, cfg: Cfg, src_ref: mtt.Value, dst_f32_ref: mtt.Value) void {
+    const scale_bytes = dtypeBytes(cfg.rhs_scale_dtype);
+    const load_rows = sublaneTile(scale_bytes);
+    var r_s: i64 = 0;
+    while (r_s < cfg.n_s_pad) : (r_s += load_rows) {
+        var c_s: i64 = 0;
+        while (c_s < cfg.k_s_pad) : (c_s += 128) {
+            const raw = b.vectorLoadShape(src_ref, &.{ b.constIndex(r_s), b.constIndex(c_s) }, &.{ load_rows, 128 });
+            const f32_v = decodeScaleVecToF32(b, raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype);
+            b.vectorStoreAt(dst_f32_ref, f32_v, &.{ b.constIndex(r_s), b.constIndex(c_s) });
+        }
+    }
+}
+
+const DequantHoist = struct {
+    grp_32: ?mtt.Value = null,
+    row_idx_256: ?mtt.Value = null,
+    load_rows: i64,
+};
+
+fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
+    const scale_bytes = dtypeBytes(cfg.rhs_scale_dtype);
+    const load_rows: i64 = if (cfg.block_n == 1) 256 else sublaneTile(scale_bytes);
+    const effective_rows: i64 = if (cfg.block_n > 1) @min(load_rows, 8) else load_rows;
+    const grp_32: ?mtt.Value = if (cfg.block_k == 32)
+        b.shrsi(b.iota(&.{ effective_rows, 128 }, .i32, &.{1}), b.splat(@as(i32, 5), &.{ effective_rows, 128 }, .i32))
+    else
+        null;
+    const row_idx_256: ?mtt.Value = switch (cfg.block_n) {
+        1, 32 => null,
+        128 => b.shrsi(b.iota(&.{ 256, 256 }, .i32, &.{0}), b.splat(@as(i32, 7), &.{ 256, 256 }, .i32)),
+        else => unreachable,
+    };
+    return .{
+        .grp_32 = grp_32,
+        .row_idx_256 = row_idx_256,
+        .load_rows = load_rows,
+    };
+}
+
+/// Loads & dequantizes one `[256, 256]` RHS tile from `rhs_ref` + `rhs_s_ref` into `<256 x 256 x bf16>`.
 fn dequantRhsTileBf16(
     b: *mtt.Builder,
     cfg: Cfg,
@@ -233,39 +266,58 @@ fn dequantRhsTileBf16(
     k_off: i64, // compile-time offset inside `in_block_size`: `k_step * 256`
     k_tile_idx: mtt.Value, // runtime K-tile index in `0..nIn()-1` (or constant 0 if nIn==1)
     k_step: usize, // compile-time step in `0..stepsK()-1`
+    hoist: DequantHoist,
+    mxfp8_cached_s128: ?*?mtt.Value,
 ) mtt.Value {
+    _ = extractLaneAndBroadcastVal;
     const rhs_fp8 = b.vectorLoadShape(rhs_ref, &.{ b.constIndex(n_off_local), b.constIndex(k_off) }, &.{ 256, 256 });
     const k_s_per_step: i64 = @divExact(256, cfg.block_k); // 8 for bk=32, 2 for bk=128
-    const scale_bytes = dtypeBytes(cfg.rhs_scale_dtype);
-    const load_rows: i64 = if (cfg.block_n == 1) 256 else sublaneTile(scale_bytes);
+    const load_rows = hoist.load_rows;
     const c0_idx = b.constIndex(0);
 
-    var s_128_raw: mtt.Value = undefined;
+    var s_128_f32: mtt.Value = undefined;
     var col_off_in_128: mtt.Value = undefined;
-    var row_off_in_vec: mtt.Value = undefined;
+    var row_off_in_vec: ?mtt.Value = null;
 
     if (cfg.block_n == 1) {
         // `rhs_s_ref` is `[bn, k_s_pad]` (windowed by `bn` and `in_block_size`).
         const k_s_local: i64 = @as(i64, @intCast(k_step)) * k_s_per_step;
         const col_base: i64 = @divFloor(k_s_local, 128) * 128;
-        s_128_raw = b.vectorLoadShape(
-            rhs_s_ref,
-            &.{ b.constIndex(n_off_local), b.constIndex(col_base) },
-            &.{ 256, 128 },
-        );
+        if (mxfp8_cached_s128) |slot| {
+            if (@mod(k_step, 16) == 0 or slot.* == null) {
+                const s_128_raw = b.vectorLoadShape(
+                    rhs_s_ref,
+                    &.{ b.constIndex(n_off_local), b.constIndex(col_base) },
+                    &.{ 256, 128 },
+                );
+                slot.* = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype);
+            }
+            s_128_f32 = slot.*.?;
+        } else {
+            const s_128_raw = b.vectorLoadShape(
+                rhs_s_ref,
+                &.{ b.constIndex(n_off_local), b.constIndex(col_base) },
+                &.{ 256, 128 },
+            );
+            s_128_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype);
+        }
         col_off_in_128 = b.constant(.i32, @mod(k_s_local, 128));
-        row_off_in_vec = b.constant(.i32, 0);
     } else {
-        // Compact unexpanded `[n_s_pad, k_s_pad]` scale tensor in VMEM.
+        // Compact unexpanded `[n_s_pad, k_s_pad]` scale tensor in VMEM (already `.f32` when pre-decoded).
         const n_s_per_bn: i64 = @divExact(cfg.bn, cfg.block_n);
         const n_s_local: i64 = @divExact(n_off_local, cfg.block_n);
         const n_s_start = b.addi(
             b.muli(n_tile_idx, b.constant(.i32, n_s_per_bn)),
             b.constant(.i32, n_s_local),
         );
-        const load_rows_i32 = b.constant(.i32, load_rows);
-        const row_base = b.assumeMultiple(b.muli(b.divui(n_s_start, load_rows_i32), load_rows_i32), @intCast(load_rows));
-        row_off_in_vec = b.remui(n_s_start, load_rows_i32);
+        const row_base: mtt.Value = if (cfg.block_n == 32 and load_rows == 8) blk: {
+            // `bn % 256 == 0` => `n_s_per_bn % 8 == 0` and `n_s_local % 8 == 0`, so `n_s_start % 8 == 0`.
+            break :blk b.assumeMultiple(n_s_start, 8);
+        } else blk: {
+            const load_rows_i32 = b.constant(.i32, load_rows);
+            row_off_in_vec = b.remui(n_s_start, load_rows_i32);
+            break :blk b.assumeMultiple(b.muli(b.divui(n_s_start, load_rows_i32), load_rows_i32), @intCast(load_rows));
+        };
 
         const col_base: mtt.Value = if (cfg.nIn() == 1) blk: {
             const k_s_local: i64 = @as(i64, @intCast(k_step)) * k_s_per_step;
@@ -283,22 +335,47 @@ fn dequantRhsTileBf16(
         };
 
         const s_slice = b.memRefSlice(rhs_s_ref, &.{ row_base, col_base }, &.{ load_rows, 128 }, &.{});
-        s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
+        const s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
+        const s_raw_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype);
+        s_128_f32 = if (load_rows > 8) blk: {
+            // Narrow `<load_rows x 128 x f32>` (`16` or `32` rows) to a single `<8 x 128 x f32>` sublane chunk
+            // (1 VREG along dim 0) so Tier B (`block_n=32`) and `dynamicGather` (`block_n=128`) never see >1 VREG.
+            const num_chunks: usize = @divExact(@as(usize, @intCast(load_rows)), 8);
+            const chunk_idx = b.shrsi(row_off_in_vec.?, b.constant(.i32, 3));
+            var chosen = b.vectorExtractStridedSlice(s_raw_f32, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+            for (1..num_chunks) |c| {
+                const chunk_c = b.vectorExtractStridedSlice(s_raw_f32, &.{ @as(i64, @intCast(c)) * 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                const is_c = b.cmpi(.eq, chunk_idx, b.constant(.i32, @as(i32, @intCast(c))));
+                chosen = b.select(is_c, chunk_c, chosen);
+            }
+            row_off_in_vec = if (cfg.block_n == 32)
+                null
+            else
+                b.andi(row_off_in_vec.?, b.constant(.i32, 7));
+            break :blk chosen;
+        } else s_raw_f32;
     }
 
-    const s_128_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype);
-    const s_256_f32 = expandScaleCols128To256(b, s_128_f32, load_rows, col_off_in_128, cfg.block_k);
+    const effective_rows: i64 = if (cfg.block_n > 1) @min(load_rows, 8) else load_rows;
+    const s_256_f32 = expandScaleCols128To256(b, s_128_f32, effective_rows, col_off_in_128, cfg.block_k, hoist.grp_32);
 
     const scale_256: mtt.Value = if (cfg.block_n == 1)
         s_256_f32
-    else blk: {
-        const n_chunks: usize = @intCast(@divExact(256, cfg.block_n));
-        var chunks_buf: [8]mtt.Value = undefined; // max 256 / 32 = 8
-        for (0..n_chunks) |r| {
-            const r_idx = b.addi(row_off_in_vec, b.constant(.i32, r));
-            chunks_buf[r] = extractRowAndBroadcast(b, s_256_f32, r_idx, load_rows, cfg.block_n);
+    else if (row_off_in_vec == null and cfg.block_n == 32) blk: {
+        // Tier B: 8x vectorExtractStridedSlice<1x256> + broadcastTo<32x256> + concat (zero 256x256 index VREGs).
+        var chunks: [8]mtt.Value = undefined;
+        for (0..8) |r| {
+            const row_r = b.vectorExtractStridedSlice(s_256_f32, &.{ @intCast(r), 0 }, &.{ 1, 256 }, &.{ 1, 1 });
+            chunks[r] = b.broadcastTo(row_r, &.{ 32, 256 });
         }
-        break :blk b.concatenate(chunks_buf[0..n_chunks], 0);
+        break :blk b.concatenate(&chunks, 0);
+    } else blk: {
+        const base_idx = hoist.row_idx_256.?;
+        const row_idx = if (row_off_in_vec) |roff|
+            b.addi(base_idx, b.splat(roff, &.{ 256, 256 }, .i32))
+        else
+            base_idx;
+        break :blk b.dynamicGather(s_256_f32, row_idx, &.{0});
     };
 
     const rhs_f32 = b.arithExtf(rhs_fp8, .f32);
@@ -351,7 +428,7 @@ fn loadLhsTileBf16(
                 const col_off = b.constant(.i32, @mod(k_s_local, 128));
                 const s_128 = b.vectorLoadShape(ls_win, &.{ c0, b.constIndex(col_base) }, &.{ rows, 128 });
                 const s_128_f32 = decodeScaleVecToF32(b, s_128, &.{ rows, 128 }, cfg.lhs_scale_dtype);
-                break :blk expandScaleCols128To256(b, s_128_f32, rows, col_off, cfg.lhs_block_k);
+                break :blk expandScaleCols128To256(b, s_128_f32, rows, col_off, cfg.lhs_block_k, null);
             }
             const steps_per_ls_blk = @divExact(cfg.lhs_block_k, 256);
             const ls_idx = @divFloor(@as(i64, @intCast(k_step)), steps_per_ls_blk);
@@ -382,18 +459,21 @@ fn computeTileFullK(
 ) mtt.Value {
     const steps_k: usize = @intCast(cfg.stepsK());
     const compute_tile_n = cfg.computeTileN();
+    const hoist = initDequantHoist(b, cfg);
 
     if (cfg.impl == .tpu_matmul) {
         const dnums = b.dotDimensionNumbers(&.{1}, &.{1}, &.{0}, &.{0}, &.{ 0, 0, 1, 0 }, &.{}, &.{});
         var acc = b.zeros(&.{ rows, compute_tile_n }, .f32);
+        var mxfp8_cache0: ?mtt.Value = null;
+        var mxfp8_cache1: ?mtt.Value = null;
         for (0..steps_k) |k_step| {
             const k_off: i64 = @intCast(k_step * 256);
             const lhs_k = loadLhsTileBf16(b, cfg, lhs_ref, lhs_s_ref, k_tile_idx, k_step, k_off, rows);
             const rhs_k: mtt.Value = if (cfg.n_lane_mult == 1)
-                dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step)
+                dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null)
             else blk: {
-                const r0 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step);
-                const r1 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_off, k_tile_idx, k_step);
+                const r0 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
+                const r1 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
                 break :blk b.concatenate(&.{ r0, r1 }, 0);
             };
             acc = b.matmulOpts(lhs_k, rhs_k, acc, .{ .dimension_numbers = dnums });
@@ -408,11 +488,13 @@ fn computeTileFullK(
     {
         const acc0 = b.allocAcc(.{ rows, 256 }, .f32, 0);
         const acc1 = if (cfg.n_lane_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
+        var mxfp8_cache0: ?mtt.Value = null;
+        var mxfp8_cache1: ?mtt.Value = null;
 
-        const rhs0_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, 0, k_tile_idx, 0);
+        const rhs0_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, 0, k_tile_idx, 0, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
         b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = true });
         if (cfg.n_lane_mult == 2) {
-            const rhs1_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, 0, k_tile_idx, 0);
+            const rhs1_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, 0, k_tile_idx, 0, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
             b.matmulPushRhs(rhs1_first, 1, .{ .staging_register = 0, .transpose = true });
         }
 
@@ -424,10 +506,10 @@ fn computeTileFullK(
             if (k_step + 1 < steps_k) {
                 const k_next_off: i64 = @intCast((k_step + 1) * 256);
                 const reg_next: i32 = @intCast((k_step + 1) % 2);
-                const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_next_off, k_tile_idx, k_step + 1);
+                const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_next_off, k_tile_idx, k_step + 1, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
                 b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = true });
                 if (cfg.n_lane_mult == 2) {
-                    const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_next_off, k_tile_idx, k_step + 1);
+                    const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_next_off, k_tile_idx, k_step + 1, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
                     b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = true });
                 }
             }
@@ -457,6 +539,7 @@ fn computeTileFullK(
 const PipeCtx = struct {
     cfg: Cfg,
     acc_scratch: ?mtt.Value,
+    rhs_s_f32_scratch: ?mtt.Value = null,
 };
 
 fn winRef(b: *mtt.Builder, rw: pipeline.RefWindow, shape: []const i64) mtt.Value {
@@ -617,12 +700,28 @@ fn prefillPipelineBody(
     const is_last_k = if (cfg.saveAcc()) b.cmpi(.eq, g.k, b.constant(.i32, cfg.nIn() - 1)) else undefined;
     const c0 = b.constIndex(0);
 
+    var compute_cfg = cfg;
+    const eff_rhs_s_ref: mtt.Value = if (ctx.rhs_s_f32_scratch) |f32_scratch| blk: {
+        const c0_i32 = b.constant(.i32, 0);
+        var is_first_tile = b.andi(b.cmpi(.eq, g.m, c0_i32), b.cmpi(.eq, g.n, c0_i32));
+        if (cfg.nIn() > 1) {
+            is_first_tile = b.andi(is_first_tile, b.cmpi(.eq, g.k, c0_i32));
+        }
+        var if_pre = b.openIf(is_first_tile);
+        {
+            decodeRhsScaleMemrefToF32(b, cfg, rhs_s_ref, f32_scratch);
+            if_pre.close();
+        }
+        compute_cfg.rhs_scale_dtype = .f32;
+        break :blk f32_scratch;
+    } else rhs_s_ref;
+
     for (0..steps_n) |j| {
         const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
         const n_off_idx = b.constIndex(n_off);
 
         b.traceStart(10, "w8a16_prefill_dot");
-        const acc_j = computeTileFullK(b, cfg, lhs_ref, ls_win, rhs_ref, rhs_s_ref, g.n, g.k, n_off, cfg.bm);
+        const acc_j = computeTileFullK(b, compute_cfg, lhs_ref, ls_win, rhs_ref, eff_rhs_s_ref, g.n, g.k, n_off, cfg.bm);
         b.traceStop();
 
         if (cfg.saveAcc()) {
@@ -735,9 +834,13 @@ fn runPrefillImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.F
         }, &.{}, .{ .dimension_semantics = &.{} });
 
     const acc_scratch: ?mtt.Value = if (cfg.saveAcc()) b.memRefAlloca(&.{ cfg.bm, cfg.bn }, .f32, .vmem) else null;
+    const rhs_s_f32_scratch: ?mtt.Value = if (canPredecodeRhsScale(cfg))
+        b.memRefAlloca(&.{ cfg.n_s_pad, cfg.k_s_pad }, .f32, .vmem)
+    else
+        null;
 
     const ctx = a_arena.create(PipeCtx) catch @panic("w8a16 PipeCtx OOM");
-    ctx.* = .{ .cfg = cfg, .acc_scratch = acc_scratch };
+    ctx.* = .{ .cfg = cfg, .acc_scratch = acc_scratch, .rhs_s_f32_scratch = rhs_s_f32_scratch };
 
     var grid_buf: [4]mtt.Value = undefined;
     var grid_len: usize = 0;
@@ -1014,7 +1117,7 @@ fn prepareDecodeLhsBf16(
                             if (valid_rows < strip_h) {
                                 s_128_f32 = b.concatenate(&.{ s_128_f32, b.zeros(&.{ strip_h - valid_rows, 128 }, .f32) }, 0);
                             }
-                            break :s_blk expandScaleCols128To256(b, s_128_f32, strip_h, col_off, cfg.lhs_block_k);
+                            break :s_blk expandScaleCols128To256(b, s_128_f32, strip_h, col_off, cfg.lhs_block_k, null);
                         }
                         const steps_per_ls_blk = @divExact(cfg.lhs_block_k, 256);
                         const ls_idx = @divFloor(@as(i64, @intCast(k_step)), steps_per_ls_blk);
@@ -1100,6 +1203,10 @@ fn runDecodeImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.Fi
         b.memRefAlloca(&.{ cfg.depth, cfg.bn, cfg.k_s_pad }, cfg.rhs_scale_dtype, .vmem)
     else
         b.memRefAlloca(&.{ cfg.n_s_pad, cfg.k_s_pad }, cfg.rhs_scale_dtype, .vmem);
+    const rhs_s_f32_buf: ?mtt.Value = if (!per_row_rhs_scale and canPredecodeRhsScale(cfg))
+        b.memRefAlloca(&.{ cfg.n_s_pad, cfg.k_s_pad }, .f32, .vmem)
+    else
+        null;
     const out_buf = b.memRefAlloca(&.{ 2, cfg.m, cfg.bn }, cfg.out_dtype, .vmem);
 
     const lhs_sem = b.semAlloc(.dma);
@@ -1138,6 +1245,9 @@ fn runDecodeImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.Fi
     }
     if (!per_row_rhs_scale) {
         b.waitDma2(rhs_s_compact_sem, args.rhs_scale, rhs_s_buf, .{});
+        if (rhs_s_f32_buf) |f32_buf| {
+            decodeRhsScaleMemrefToF32(b, cfg, rhs_s_buf, f32_buf);
+        }
     }
     if (need_lhs_prepare) {
         prepareDecodeLhsBf16(b, cfg, lhs_raw_buf.?, lhs_s_buf, lhs_bf16_buf);
@@ -1147,6 +1257,9 @@ fn runDecodeImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.Fi
     var compute_cfg = cfg;
     compute_cfg.lhs_dtype = .bf16;
     compute_cfg.lhs_scale_mode = .online;
+    if (rhs_s_f32_buf != null) {
+        compute_cfg.rhs_scale_dtype = .f32;
+    }
     const c0_i32 = b.constant(.i32, 0);
 
     var n_loop = b.openFor(0, n_out, 1, .{});
@@ -1178,24 +1291,30 @@ fn runDecodeImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.Fi
         const rhs_s_tile_ref = if (per_row_rhs_scale)
             sliceRhsScaleVmemPerRow(b, cfg, rhs_s_buf, slot)
         else
-            rhs_s_buf;
-
-        const acc_n = b.arena.allocator().alloc(mtt.Value, steps_n) catch @panic("w8a16 decode acc_n OOM");
-        for (0..steps_n) |j| {
-            const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
-            b.traceStart(10, "w8a16_decode_dot");
-            acc_n[j] = computeTileFullK(b, compute_cfg, lhs_bf16_buf, null, rhs_full_ref, rhs_s_tile_ref, n_id, c0_i32, n_off, bm_vec);
-            b.traceStop();
-        }
-
-        const acc_full = if (steps_n == 1) acc_n[0] else b.concatenate(acc_n, 1);
-        const acc_out = if (bm_vec == cfg.m)
-            acc_full
-        else
-            b.vectorExtractStridedSlice(acc_full, &.{ 0, 0 }, &.{ cfg.m, cfg.bn }, &.{ 1, 1 });
+            (rhs_s_f32_buf orelse rhs_s_buf);
 
         const out_vmem_sl = sliceOutVmem(b, cfg, out_buf, out_slot);
-        b.refStore(out_vmem_sl, acc_out.to(cfg.out_dtype));
+        if (bm_vec == cfg.m) {
+            for (0..steps_n) |j| {
+                const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
+                b.traceStart(10, "w8a16_decode_dot");
+                const acc_j = computeTileFullK(b, compute_cfg, lhs_bf16_buf, null, rhs_full_ref, rhs_s_tile_ref, n_id, c0_i32, n_off, bm_vec);
+                b.traceStop();
+                b.vectorStoreAt(out_vmem_sl, acc_j.to(cfg.out_dtype), &.{ b.constIndex(0), b.constIndex(n_off) });
+            }
+        } else {
+            const acc_n = b.arena.allocator().alloc(mtt.Value, steps_n) catch @panic("w8a16 decode acc_n OOM");
+            for (0..steps_n) |j| {
+                const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
+                b.traceStart(10, "w8a16_decode_dot");
+                acc_n[j] = computeTileFullK(b, compute_cfg, lhs_bf16_buf, null, rhs_full_ref, rhs_s_tile_ref, n_id, c0_i32, n_off, bm_vec);
+                b.traceStop();
+            }
+
+            const acc_full = if (steps_n == 1) acc_n[0] else b.concatenate(acc_n, 1);
+            const acc_out = b.vectorExtractStridedSlice(acc_full, &.{ 0, 0 }, &.{ cfg.m, cfg.bn }, &.{ 1, 1 });
+            b.refStore(out_vmem_sl, acc_out.to(cfg.out_dtype));
+        }
         const out_hbm_sl = sliceOutHbm(b, cfg, args.out, n_id);
         const out_sem = semAt(b, args.out_sems, out_slot);
         b.enqueueDma(out_vmem_sl, out_hbm_sl, out_sem, .{});

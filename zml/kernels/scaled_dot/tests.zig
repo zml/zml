@@ -1871,50 +1871,101 @@ test "TPU w8a16ScaledDot decode/prefill, E8M0 0x00/0xFF->NaN, n_in>1, 3D, and pr
         try zml.testing.expectClose(io, exp, out_b, .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03, .minimum_close_fraction = 0.999 });
     }
 
-    // 2. Targeted E8M0 0x00 -> 2^-127, 0xFE -> 2^127, and 0xFF -> NaN on live TPU7x
-    {
-        const m: i64 = 2;
-        const n: i64 = 64;
-        const k: i64 = 64;
-        const lhs = try zml.Slice.alloc(a, Shape.init(.{ m, k }, .bf16));
-        defer lhs.free(a);
-        for (lhs.items(zml.floats.BFloat16)) |*v| v.* = .fromF32(1.0);
-        const rhs = try zml.Slice.alloc(a, Shape.init(.{ n, k }, .f8e4m3fn));
-        defer rhs.free(a);
-        for (rhs.items(zml.floats.Float8E4M3FN)) |*v| v.* = .fromF32(1.0);
-        const rs = try zml.Slice.alloc(a, Shape.init(.{ 2, 2 }, .f8e8m0));
-        defer rs.free(a);
-        // block(0,0)=0xFF (NaN), block(0,1)=127 (1.0), block(1,0)=0x00 (2^-127), block(1,1)=127 (1.0)
-        rs.items(zml.floats.Float8E8M0)[0] = .{ .exponent = 0xFF };
-        rs.items(zml.floats.Float8E8M0)[1] = .{ .exponent = 127 };
-        rs.items(zml.floats.Float8E8M0)[2] = .{ .exponent = 0x00 };
-        rs.items(zml.floats.Float8E8M0)[3] = .{ .exponent = 127 };
+    // 2. Targeted E8M0 0x00 -> 2^-127, 0xFE -> 2^127, and 0xFF -> NaN across bn=256/512/1024 (N=256/512/2048) & M=6/320
+    inline for (.{ @as(i64, 6), @as(i64, 320) }) |m_ext| {
+        const k_ext: i64 = 256;
+        const lhs_ext = try zml.Slice.alloc(a, Shape.init(.{ m_ext, k_ext }, .bf16));
+        defer lhs_ext.free(a);
+        for (0..@intCast(m_ext)) |mi| {
+            const row_base = mi * @as(usize, @intCast(k_ext));
+            for (0..@intCast(k_ext)) |ki| {
+                const val: f32 = if (ki >= 32 and ki < 64) std.math.ldexp(@as(f32, 1.0), -120) else 1.0;
+                lhs_ext.items(zml.floats.BFloat16)[row_base + ki] = .fromF32(val);
+            }
+        }
+        var lb_ext = try zml.Buffer.fromSlice(io, platform, lhs_ext);
+        defer lb_ext.deinit();
 
-        var lb = try zml.Buffer.fromSlice(io, platform, lhs);
-        defer lb.deinit();
-        var rb = try zml.Buffer.fromSlice(io, platform, rhs);
-        defer rb.deinit();
-        var rsb = try zml.Buffer.fromSlice(io, platform, rs);
-        defer rsb.deinit();
+        const n_list = [_]i64{ 256, 512, 2048 };
+        var r_slices: [n_list.len]zml.Slice = undefined;
+        var rs_slices: [n_list.len]zml.Slice = undefined;
+        var r_bufs: [n_list.len]zml.Buffer = undefined;
+        var rs_bufs: [n_list.len]zml.Buffer = undefined;
+        for (n_list, 0..) |n_ext, idx| {
+            r_slices[idx] = try zml.Slice.alloc(a, Shape.init(.{ n_ext, k_ext }, .f8e4m3fn));
+            for (r_slices[idx].items(zml.floats.Float8E4M3FN)) |*v| v.* = .fromF32(1.0);
+            const n_s_ext = @divExact(n_ext, 32);
+            const k_s_ext = @divExact(k_ext, 32);
+            rs_slices[idx] = try zml.Slice.alloc(a, Shape.init(.{ n_s_ext, k_s_ext }, .f8e8m0));
+            const rs_items = rs_slices[idx].items(zml.floats.Float8E8M0);
+            for (0..@intCast(n_s_ext)) |ns| {
+                const row_s = rs_items[ns * @as(usize, @intCast(k_s_ext)) ..][0..@intCast(k_s_ext)];
+                if (ns == 0) {
+                    // block (0, 0) = 0xFF (NaN) -> all N in [0..32) must produce NaN
+                    row_s[0] = .{ .exponent = 0xFF };
+                    for (row_s[1..]) |*s| s.* = .{ .exponent = 127 };
+                } else if (ns == 2) {
+                    // all blocks = 0x00 (2^-127 subnormal, flushed to 0.0 by TPU7x VPU FTZ) -> finite < 1e-34 (neither NaN nor 1.0)
+                    for (row_s) |*s| s.* = .{ .exponent = 0x00 };
+                } else {
+                    // ns == 1 and ns >= 3 (covers bn=256/512/1024 tiles & split_rhs_dma=2):
+                    // kb=0: 0x00 (2^-127), kb=1: 0xFE (2^127 * lhs=2^-120 -> 4096.0), kb=2..7: 127 (192.0) -> exact 4288.0
+                    row_s[0] = .{ .exponent = 0x00 };
+                    row_s[1] = .{ .exponent = 0xFE };
+                    for (row_s[2..]) |*s| s.* = .{ .exponent = 127 };
+                }
+            }
+            r_bufs[idx] = try zml.Buffer.fromSlice(io, platform, r_slices[idx]);
+            rs_bufs[idx] = try zml.Buffer.fromSlice(io, platform, rs_slices[idx]);
+        }
+        defer for (&r_slices, &rs_slices, &r_bufs, &rs_bufs) |*rsl, *rssl, *rb, *rsb| {
+            rb.deinit();
+            rsb.deinit();
+            rsl.free(a);
+            rssl.free(a);
+        };
 
-        const Local = struct {
-            fn call(x: Tensor, w: Tensor, s: Tensor) Tensor {
-                return scaled_dot.w8a16ScaledDot(x, w, null, s, .{ .block_n = 32, .block_k = 32, .out_dtype = .f32 });
+        const ExtFns = struct {
+            fn forward(x: Tensor, w0: Tensor, s0: Tensor, w1: Tensor, s1: Tensor, w2: Tensor, s2: Tensor) [3]Tensor {
+                const o: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 32, .block_k = 32, .out_dtype = .f32 };
+                return .{
+                    scaled_dot.w8a16ScaledDot(x, w0, null, s0, o),
+                    scaled_dot.w8a16ScaledDot(x, w1, null, s1, o),
+                    scaled_dot.w8a16ScaledDot(x, w2, null, s2, o),
+                };
             }
         };
-        const exe = try zml.module.compile(a, io, Local.call, .{ Tensor.fromShape(lhs.shape), Tensor.fromShape(rhs.shape), Tensor.fromShape(rs.shape) }, platform, .{});
+        const exe = try zml.module.compile(a, io, ExtFns.forward, .{
+            Tensor.fromShape(lhs_ext.shape),
+            Tensor.fromShape(r_slices[0].shape),
+            Tensor.fromShape(rs_slices[0].shape),
+            Tensor.fromShape(r_slices[1].shape),
+            Tensor.fromShape(rs_slices[1].shape),
+            Tensor.fromShape(r_slices[2].shape),
+            Tensor.fromShape(rs_slices[2].shape),
+        }, platform, .{});
         defer exe.deinit();
-        var out_b = try exe.eval(a, io, .{ lb, rb, rsb });
-        defer out_b.deinit();
-        const out_sl = try out_b.toSliceAlloc(a, io);
-        defer out_sl.free(a);
-        const items = out_sl.items(f32);
-        for (0..@intCast(m)) |mi| {
-            for (0..32) |ni| try std.testing.expect(std.math.isNan(items[mi * @as(usize, @intCast(n)) + ni]));
-            for (32..@intCast(n)) |ni| {
-                const v = items[mi * @as(usize, @intCast(n)) + ni];
-                try std.testing.expect(std.math.isFinite(v));
-                try std.testing.expectApproxEqAbs(@as(f32, 32.0), v, 1e-3);
+        var runner = try exe.runner(a);
+        defer runner.deinit(a);
+        var out_ext: [3]zml.Buffer = undefined;
+        runner.run(io, .{ lb_ext, r_bufs[0], rs_bufs[0], r_bufs[1], rs_bufs[1], r_bufs[2], rs_bufs[2] }, .{ &out_ext[0], &out_ext[1], &out_ext[2] }, .{ .wait = true });
+        defer for (&out_ext) |*ob| ob.deinit();
+
+        for (n_list, 0..) |n_ext, idx| {
+            const out_sl = try out_ext[idx].toSliceAlloc(a, io);
+            defer out_sl.free(a);
+            const items = out_sl.items(f32);
+            const nu: usize = @intCast(n_ext);
+            for (0..@intCast(m_ext)) |mi| {
+                const row = items[mi * nu ..][0..nu];
+                for (0..32) |ni| try std.testing.expect(std.math.isNan(row[ni]));
+                for (32..64) |ni| try std.testing.expectEqual(@as(f32, 4288.0), row[ni]);
+                for (64..96) |ni| {
+                    // TPU7x VPU flushes 2^-127 FP32 subnormal (0x00) to 0.0; verify finite and < 1e-34 (neither NaN nor 1.0).
+                    try std.testing.expect(std.math.isFinite(row[ni]));
+                    try std.testing.expect(@abs(row[ni]) < 1e-34);
+                }
+                for (96..nu) |ni| try std.testing.expectEqual(@as(f32, 4288.0), row[ni]);
             }
         }
     }
@@ -2008,5 +2059,686 @@ test "TPU w8a16ScaledDot decode/prefill, E8M0 0x00/0xFF->NaN, n_in>1, 3D, and pr
         try zml.testing.expectClose(io, exp_nin, out_b[0], .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03, .minimum_close_fraction = 0.999 });
         try zml.testing.expectClose(io, exp_pq, out_b[1], .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03, .minimum_close_fraction = 0.999 });
         try zml.testing.expectClose(io, exp_3d, out_b[2], .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03, .minimum_close_fraction = 0.999 });
+    }
+}
+
+fn hostW8A16ReferenceRowsF64(
+    allocator: std.mem.Allocator,
+    lhs: zml.Slice,
+    rhs: zml.Slice,
+    lhs_scale: ?zml.Slice,
+    rhs_scale: zml.Slice,
+    opts: scaled_dot.W8A16ScaledDotOpts,
+    row_indices: []const usize,
+) !zml.Slice {
+    const m = lhs.shape.dim(0);
+    const k = lhs.shape.dim(1);
+    const n = rhs.shape.dim(0);
+    const k_s_rhs = divCeil(k, opts.block_k);
+    const ls_bk: i64 = opts.lhs_block_k orelse k;
+    const ls_k_count: i64 = if (lhs_scale) |ls| ls.shape.dim(ls.shape.rank() - 1) else 1;
+
+    const lhs_rows_f64 = try allocator.alloc(f64, row_indices.len * @as(usize, @intCast(k)));
+    defer allocator.free(lhs_rows_f64);
+    for (row_indices, 0..) |mu, ri| {
+        const mi: i64 = @intCast(mu);
+        std.debug.assert(mi < m);
+        for (0..@intCast(k)) |ku| {
+            const ki: i64 = @intCast(ku);
+            const src_idx: usize = @intCast(mi * k + ki);
+            var lv = readElemAsF64(lhs, src_idx);
+            if (lhs_scale) |ls| {
+                const ls_dims = ls.shape.dims();
+                const ls_m = ls_dims[ls_dims.len - 2];
+                const lm: i64 = if (ls_m > 1) mi else 0;
+                const lk: i64 = if (ls_k_count > 1) @divFloor(ki, ls_bk) else 0;
+                lv *= readElemAsF64(ls, @intCast(lm * ls_k_count + lk));
+            }
+            lhs_rows_f64[ri * @as(usize, @intCast(k)) + ku] = @floatCast(@as(f32, @floatCast(zml.floats.BFloat16.fromF32(@floatCast(lv)).toF32())));
+        }
+    }
+
+    const rhs_f64 = try allocator.alloc(f64, @intCast(n * k));
+    defer allocator.free(rhs_f64);
+    for (0..@intCast(n)) |nu| {
+        const ni: i64 = @intCast(nu);
+        const ns_idx = @divFloor(ni, opts.block_n);
+        for (0..@intCast(k)) |ku| {
+            const ki: i64 = @intCast(ku);
+            const ks_idx = @divFloor(ki, opts.block_k);
+            const idx: usize = @intCast(ni * k + ki);
+            const rs_val = readElemAsF64(rhs_scale, @intCast(ns_idx * k_s_rhs + ks_idx));
+            const deq: f32 = @floatCast(readElemAsF64(rhs, idx) * rs_val);
+            rhs_f64[idx] = @floatCast(zml.floats.BFloat16.fromF32(deq).toF32());
+        }
+    }
+
+    const out = try zml.Slice.alloc(allocator, Shape.init(.{ @as(i64, @intCast(row_indices.len)), n }, opts.out_dtype));
+    errdefer out.free(allocator);
+    for (0..row_indices.len) |ri| {
+        const l_base = ri * @as(usize, @intCast(k));
+        for (0..@intCast(n)) |nu| {
+            const r_base = nu * @as(usize, @intCast(k));
+            var acc: f64 = 0.0;
+            for (0..@intCast(k)) |ku| {
+                acc += lhs_rows_f64[l_base + ku] * rhs_f64[r_base + ku];
+            }
+            writeF32ToSlice(&@constCast(&out).*, ri * @as(usize, @intCast(n)) + nu, @floatCast(acc));
+        }
+    }
+    return out;
+}
+
+fn expectW8A16Close(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lhs: zml.Slice,
+    rhs: zml.Slice,
+    lhs_scale: ?zml.Slice,
+    rhs_scale: zml.Slice,
+    opts: scaled_dot.W8A16ScaledDotOpts,
+    actual: zml.Buffer,
+) !void {
+    const exp_f32 = try hostW8A16ReferenceF64(allocator, lhs, rhs, lhs_scale, rhs_scale, opts);
+    defer exp_f32.free(allocator);
+    const exp = try zml.Slice.alloc(allocator, exp_f32.shape.withDtype(opts.out_dtype));
+    defer exp.free(allocator);
+    for (0..@intCast(exp_f32.shape.count())) |i| writeF32ToSlice(&@constCast(&exp).*, i, exp_f32.items(f32)[i]);
+    try zml.testing.expectClose(io, exp, actual, .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.03, .minimum_close_fraction = 0.999 });
+}
+
+fn expectW8A16RowsClose(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lhs: zml.Slice,
+    rhs: zml.Slice,
+    lhs_scale: ?zml.Slice,
+    rhs_scale: zml.Slice,
+    opts: scaled_dot.W8A16ScaledDotOpts,
+    actual: zml.Buffer,
+    row_indices: []const usize,
+) !void {
+    const exp_rows = try hostW8A16ReferenceRowsF64(allocator, lhs, rhs, lhs_scale, rhs_scale, opts, row_indices);
+    defer exp_rows.free(allocator);
+    const actual_sl = try actual.toSliceAlloc(allocator, io);
+    defer actual_sl.free(allocator);
+
+    const n: usize = @intCast(rhs.shape.dim(0));
+    const sampled_act = try zml.Slice.alloc(allocator, exp_rows.shape);
+    defer sampled_act.free(allocator);
+    for (row_indices, 0..) |mi, ri| {
+        for (0..n) |ni| {
+            const v = readElemAsF64(actual_sl, mi * n + ni);
+            writeF32ToSlice(&@constCast(&sampled_act).*, ri * n + ni, @floatCast(v));
+        }
+    }
+
+    var close_count: usize = 0;
+    const total = row_indices.len * n;
+    for (0..total) |i| {
+        const av = readElemAsF64(sampled_act, i);
+        const ev = readElemAsF64(exp_rows, i);
+        try std.testing.expect(std.math.isFinite(av) and std.math.isFinite(ev));
+        const scale = @max(@abs(av), @abs(ev));
+        if (@abs(av - ev) <= 0.5 + 0.03 * scale) close_count += 1;
+    }
+    const frac = @as(f64, @floatFromInt(close_count)) / @as(f64, @floatFromInt(total));
+    try std.testing.expect(frac >= 0.999);
+}
+
+test "TPU w8a16ScaledDot Tier 5: unaligned layouts, K=12288, and pre-quantized lhs modes" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Group A: Unaligned M/N/K, XLA {0,1}/{2,0,1} layouts, K%256!=0, K%32!=0, 3D batched
+    {
+        const UnalignedCase = struct {
+            b: i64 = 1,
+            m: i64,
+            n: i64,
+            k: i64,
+            bn: i64,
+            bk: i64,
+            rs_dt: DataType,
+            out_dt: DataType,
+            seed: u64,
+        };
+        const cases = [_]UnalignedCase{
+            .{ .m = 512, .n = 2112, .k = 128, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3001 },
+            .{ .m = 289, .n = 33, .k = 384, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3011 },
+            .{ .m = 1, .n = 2112, .k = 640, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3021 },
+            .{ .m = 6, .n = 2112, .k = 128, .bn = 1, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3031 },
+            .{ .m = 17, .n = 2112, .k = 384, .bn = 128, .bk = 128, .rs_dt = .f32, .out_dt = .bf16, .seed = 3041 },
+            .{ .m = 33, .n = 256, .k = 256, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .f32, .seed = 3051 },
+            .{ .b = 3, .m = 17, .n = 300, .k = 384, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3061 },
+            .{ .m = 6, .n = 33, .k = 100, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3071 },
+            .{ .m = 288, .n = 320, .k = 512, .bn = 32, .bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3081 },
+        };
+        const n_cases = cases.len;
+        var lhs_h: [n_cases]zml.Slice = undefined;
+        var rhs_h: [n_cases]zml.Slice = undefined;
+        var rs_h: [n_cases]zml.Slice = undefined;
+        var lhs_b: [n_cases]zml.Buffer = undefined;
+        var rhs_b: [n_cases]zml.Buffer = undefined;
+        var rs_b: [n_cases]zml.Buffer = undefined;
+        var in_shapes: [n_cases * 3]Tensor = undefined;
+        var in_bufs: [n_cases * 3]zml.Buffer = undefined;
+        inline for (cases, 0..) |tc, i| {
+            const l_shape = if (tc.b > 1) Shape.init(.{ tc.b, tc.m, tc.k }, .bf16) else Shape.init(.{ tc.m, tc.k }, .bf16);
+            const r_shape = if (tc.b > 1) Shape.init(.{ tc.b, tc.n, tc.k }, .f8e4m3fn) else Shape.init(.{ tc.n, tc.k }, .f8e4m3fn);
+            const ns = divCeil(tc.n, tc.bn);
+            const ks = divCeil(tc.k, tc.bk);
+            const rs_shape = if (tc.b > 1) Shape.init(.{ tc.b, ns, ks }, tc.rs_dt) else Shape.init(.{ ns, ks }, tc.rs_dt);
+            lhs_h[i] = try makeQuantizedSlice(a, l_shape, tc.seed, 1.0);
+            rhs_h[i] = try makeQuantizedSlice(a, r_shape, tc.seed + 1, 1.0);
+            rs_h[i] = try makePositiveScaleSlice(a, rs_shape, tc.seed + 2, 0.25, 2.0);
+            lhs_b[i] = try zml.Buffer.fromSlice(io, platform, lhs_h[i]);
+            rhs_b[i] = try zml.Buffer.fromSlice(io, platform, rhs_h[i]);
+            rs_b[i] = try zml.Buffer.fromSlice(io, platform, rs_h[i]);
+            in_shapes[i * 3 + 0] = Tensor.fromShape(l_shape);
+            in_shapes[i * 3 + 1] = Tensor.fromShape(r_shape);
+            in_shapes[i * 3 + 2] = Tensor.fromShape(rs_shape);
+            in_bufs[i * 3 + 0] = lhs_b[i];
+            in_bufs[i * 3 + 1] = rhs_b[i];
+            in_bufs[i * 3 + 2] = rs_b[i];
+        }
+        defer for (0..n_cases) |i| {
+            lhs_b[i].deinit();
+            rhs_b[i].deinit();
+            rs_b[i].deinit();
+            lhs_h[i].free(a);
+            rhs_h[i].free(a);
+            rs_h[i].free(a);
+        };
+
+        const GroupAFn = struct {
+            fn forward(ins: [n_cases * 3]Tensor) [n_cases]Tensor {
+                var outs: [n_cases]Tensor = undefined;
+                inline for (cases, 0..) |tc, i| {
+                    outs[i] = scaled_dot.w8a16ScaledDot(ins[i * 3 + 0], ins[i * 3 + 1], null, ins[i * 3 + 2], .{
+                        .block_n = tc.bn,
+                        .block_k = tc.bk,
+                        .out_dtype = tc.out_dt,
+                    });
+                }
+                return outs;
+            }
+        };
+        const exe = try zml.module.compile(a, io, GroupAFn.forward, .{in_shapes}, platform, .{});
+        defer exe.deinit();
+        var runner = try exe.runner(a);
+        defer runner.deinit(a);
+        var out_b: [n_cases]zml.Buffer = undefined;
+        runner.run(io, .{in_bufs}, .{&out_b}, .{ .wait = true });
+        defer for (&out_b) |*ob| ob.deinit();
+
+        inline for (cases, 0..) |tc, i| {
+            try expectW8A16Close(a, io, lhs_h[i], rhs_h[i], null, rs_h[i], .{ .block_n = tc.bn, .block_k = tc.bk, .out_dtype = tc.out_dt }, out_b[i]);
+        }
+    }
+
+    // Group B1: Pre-quantized .f8e4m3fn lhs (null, [1,1], [M,1]), f8e5m2 RHS, 3D batched, and .bf16/.f32/.f8e8m0 scale dtypes
+    {
+        const PQCase = struct {
+            b: i64 = 1,
+            m: i64,
+            n: i64 = 256,
+            k: i64 = 256,
+            bn: i64,
+            bk: i64,
+            l_dt: DataType,
+            r_dt: DataType = .f8e4m3fn,
+            ls_kind: enum { none, scalar, per_row, per_block },
+            ls_dt: DataType = .f32,
+            ls_bk: ?i64 = null,
+            rs_dt: DataType,
+            out_dt: DataType,
+            seed: u64,
+        };
+        const cases = [_]PQCase{
+            .{ .m = 17, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .none, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3101 },
+            .{ .m = 320, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .none, .rs_dt = .f8e8m0, .out_dt = .f32, .seed = 3111 },
+            .{ .m = 17, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .scalar, .ls_dt = .f8e8m0, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3121 },
+            .{ .m = 320, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .scalar, .ls_dt = .f32, .rs_dt = .f8e8m0, .out_dt = .f32, .seed = 3131 },
+            .{ .m = 17, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .per_row, .ls_dt = .bf16, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3141 },
+            .{ .m = 320, .bn = 32, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .per_row, .ls_dt = .f8e8m0, .rs_dt = .f8e8m0, .out_dt = .f32, .seed = 3151 },
+            .{ .m = 17, .bn = 32, .bk = 32, .l_dt = .bf16, .r_dt = .f8e5m2, .ls_kind = .none, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3161 },
+            .{ .b = 2, .m = 17, .bn = 32, .bk = 32, .l_dt = .bf16, .ls_kind = .none, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3171 },
+            .{ .b = 2, .m = 17, .bn = 1, .bk = 32, .l_dt = .f8e4m3fn, .ls_kind = .per_block, .ls_dt = .f8e8m0, .ls_bk = 32, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3181 },
+            .{ .m = 17, .bn = 32, .bk = 32, .l_dt = .bf16, .ls_kind = .none, .rs_dt = .bf16, .out_dt = .bf16, .seed = 3191 },
+            .{ .m = 320, .bn = 32, .bk = 32, .l_dt = .bf16, .ls_kind = .none, .rs_dt = .f32, .out_dt = .f32, .seed = 3201 },
+            .{ .m = 17, .bn = 128, .bk = 128, .l_dt = .bf16, .ls_kind = .none, .rs_dt = .f8e8m0, .out_dt = .bf16, .seed = 3211 },
+            .{ .m = 320, .bn = 128, .bk = 128, .l_dt = .bf16, .ls_kind = .none, .rs_dt = .bf16, .out_dt = .f32, .seed = 3221 },
+        };
+        const n_cases = cases.len;
+        var lhs_h: [n_cases]zml.Slice = undefined;
+        var rhs_h: [n_cases]zml.Slice = undefined;
+        var ls_h: [n_cases]?zml.Slice = @splat(null);
+        var rs_h: [n_cases]zml.Slice = undefined;
+        var lhs_b: [n_cases]zml.Buffer = undefined;
+        var rhs_b: [n_cases]zml.Buffer = undefined;
+        var ls_b: [n_cases]?zml.Buffer = @splat(null);
+        var rs_b: [n_cases]zml.Buffer = undefined;
+        inline for (cases, 0..) |tc, i| {
+            const l_shape = if (tc.b > 1) Shape.init(.{ tc.b, tc.m, tc.k }, tc.l_dt) else Shape.init(.{ tc.m, tc.k }, tc.l_dt);
+            const r_shape = if (tc.b > 1) Shape.init(.{ tc.b, tc.n, tc.k }, tc.r_dt) else Shape.init(.{ tc.n, tc.k }, tc.r_dt);
+            const ns = divCeil(tc.n, tc.bn);
+            const ks = divCeil(tc.k, tc.bk);
+            const rs_shape = if (tc.b > 1) Shape.init(.{ tc.b, ns, ks }, tc.rs_dt) else Shape.init(.{ ns, ks }, tc.rs_dt);
+            lhs_h[i] = try makeQuantizedSlice(a, l_shape, tc.seed, 1.0);
+            rhs_h[i] = try makeQuantizedSlice(a, r_shape, tc.seed + 1, 1.0);
+            rs_h[i] = try makePositiveScaleSlice(a, rs_shape, tc.seed + 2, 0.25, 2.0);
+            lhs_b[i] = try zml.Buffer.fromSlice(io, platform, lhs_h[i]);
+            rhs_b[i] = try zml.Buffer.fromSlice(io, platform, rhs_h[i]);
+            rs_b[i] = try zml.Buffer.fromSlice(io, platform, rs_h[i]);
+
+            const ls_shape_opt: ?Shape = switch (tc.ls_kind) {
+                .none => null,
+                .scalar => Shape.init(.{ 1, 1 }, tc.ls_dt),
+                .per_row => if (tc.b > 1) Shape.init(.{ tc.b, tc.m, 1 }, tc.ls_dt) else Shape.init(.{ tc.m, 1 }, tc.ls_dt),
+                .per_block => blk: {
+                    const lk = divCeil(tc.k, tc.ls_bk.?);
+                    break :blk if (tc.b > 1) Shape.init(.{ tc.b, tc.m, lk }, tc.ls_dt) else Shape.init(.{ tc.m, lk }, tc.ls_dt);
+                },
+            };
+            if (ls_shape_opt) |lss| {
+                ls_h[i] = try makePositiveScaleSlice(a, lss, tc.seed + 3, 0.25, 1.5);
+                ls_b[i] = try zml.Buffer.fromSlice(io, platform, ls_h[i].?);
+            }
+        }
+        defer for (0..n_cases) |i| {
+            lhs_b[i].deinit();
+            rhs_b[i].deinit();
+            rs_b[i].deinit();
+            if (ls_b[i]) |*b| b.deinit();
+            lhs_h[i].free(a);
+            rhs_h[i].free(a);
+            rs_h[i].free(a);
+            if (ls_h[i]) |s| s.free(a);
+        };
+
+        const InSlot = struct { x: Tensor, w: Tensor, ls: ?Tensor, rs: Tensor };
+        const BufSlot = struct { x: zml.Buffer, w: zml.Buffer, ls: ?zml.Buffer, rs: zml.Buffer };
+        var in_slots: [n_cases]InSlot = undefined;
+        var buf_slots: [n_cases]BufSlot = undefined;
+        for (0..n_cases) |i| {
+            in_slots[i] = .{
+                .x = Tensor.fromShape(lhs_h[i].shape),
+                .w = Tensor.fromShape(rhs_h[i].shape),
+                .ls = if (ls_h[i]) |s| Tensor.fromShape(s.shape) else null,
+                .rs = Tensor.fromShape(rs_h[i].shape),
+            };
+            buf_slots[i] = .{ .x = lhs_b[i], .w = rhs_b[i], .ls = ls_b[i], .rs = rs_b[i] };
+        }
+
+        const GroupB1Fn = struct {
+            fn forward(ins: [n_cases]InSlot) [n_cases]Tensor {
+                var outs: [n_cases]Tensor = undefined;
+                inline for (cases, 0..) |tc, i| {
+                    outs[i] = scaled_dot.w8a16ScaledDot(ins[i].x, ins[i].w, ins[i].ls, ins[i].rs, .{
+                        .block_n = tc.bn,
+                        .block_k = tc.bk,
+                        .out_dtype = tc.out_dt,
+                        .lhs_block_k = tc.ls_bk,
+                    });
+                }
+                return outs;
+            }
+        };
+        const exe = try zml.module.compile(a, io, GroupB1Fn.forward, .{in_slots}, platform, .{});
+        defer exe.deinit();
+        var runner = try exe.runner(a);
+        defer runner.deinit(a);
+        var out_b: [n_cases]zml.Buffer = undefined;
+        runner.run(io, .{buf_slots}, .{&out_b}, .{ .wait = true });
+        defer for (&out_b) |*ob| ob.deinit();
+
+        inline for (cases, 0..) |tc, i| {
+            try expectW8A16Close(a, io, lhs_h[i], rhs_h[i], ls_h[i], rs_h[i], .{
+                .block_n = tc.bn,
+                .block_k = tc.bk,
+                .out_dtype = tc.out_dt,
+                .lhs_block_k = tc.ls_bk,
+            }, out_b[i]);
+        }
+    }
+
+    // Group B2: Pre-quantized lhs_block_k = {32, 128, 256, 512} at K=640 across M=17 (.f8e8m0) and M=320 (.bf16)
+    {
+        const lbks = [_]i64{ 32, 128, 256, 512 };
+        const m_vals = [_]i64{ 17, 320 };
+        const n: i64 = 256;
+        const k: i64 = 640;
+
+        const rhs_h = try makeQuantizedSlice(a, Shape.init(.{ n, k }, .f8e4m3fn), 3301, 1.0);
+        defer rhs_h.free(a);
+        const rs_h = try makePositiveScaleSlice(a, Shape.init(.{ divCeil(n, 32), divCeil(k, 32) }, .f8e8m0), 3302, 0.25, 2.0);
+        defer rs_h.free(a);
+        var rhs_b = try zml.Buffer.fromSlice(io, platform, rhs_h);
+        defer rhs_b.deinit();
+        var rs_b = try zml.Buffer.fromSlice(io, platform, rs_h);
+        defer rs_b.deinit();
+
+        inline for (m_vals, 0..) |m, mi| {
+            const ls_dt: DataType = if (m == 17) .f8e8m0 else .bf16;
+            const out_dt: DataType = if (m == 17) .bf16 else .f32;
+            const lhs_h = try makeQuantizedSlice(a, Shape.init(.{ m, k }, .f8e4m3fn), 3310 + @as(u64, mi), 1.0);
+            defer lhs_h.free(a);
+            var lhs_b = try zml.Buffer.fromSlice(io, platform, lhs_h);
+            defer lhs_b.deinit();
+
+            var ls_h: [lbks.len]zml.Slice = undefined;
+            var ls_b: [lbks.len]zml.Buffer = undefined;
+            var ls_shapes: [lbks.len]Tensor = undefined;
+            inline for (lbks, 0..) |lbk, li| {
+                const lss = Shape.init(.{ m, divCeil(k, lbk) }, ls_dt);
+                ls_h[li] = try makePositiveScaleSlice(a, lss, 3320 + @as(u64, mi * 10 + li), 0.25, 1.5);
+                ls_b[li] = try zml.Buffer.fromSlice(io, platform, ls_h[li]);
+                ls_shapes[li] = Tensor.fromShape(lss);
+            }
+            defer for (0..lbks.len) |li| {
+                ls_b[li].deinit();
+                ls_h[li].free(a);
+            };
+
+            const LbkFn = struct {
+                fn forward(x: Tensor, w: Tensor, rs: Tensor, ls: [lbks.len]Tensor) [lbks.len]Tensor {
+                    var outs: [lbks.len]Tensor = undefined;
+                    inline for (lbks, 0..) |lbk, li| {
+                        outs[li] = scaled_dot.w8a16ScaledDot(x, w, ls[li], rs, .{
+                            .block_n = 32,
+                            .block_k = 32,
+                            .out_dtype = out_dt,
+                            .lhs_block_k = lbk,
+                        });
+                    }
+                    return outs;
+                }
+            };
+            const exe = try zml.module.compile(a, io, LbkFn.forward, .{
+                Tensor.fromShape(lhs_h.shape),
+                Tensor.fromShape(rhs_h.shape),
+                Tensor.fromShape(rs_h.shape),
+                ls_shapes,
+            }, platform, .{});
+            defer exe.deinit();
+            var runner = try exe.runner(a);
+            defer runner.deinit(a);
+            var out_b: [lbks.len]zml.Buffer = undefined;
+            runner.run(io, .{ lhs_b, rhs_b, rs_b, ls_b }, .{&out_b}, .{ .wait = true });
+            defer for (&out_b) |*ob| ob.deinit();
+
+            inline for (lbks, 0..) |lbk, li| {
+                try expectW8A16Close(a, io, lhs_h, rhs_h, ls_h[li], rs_h, .{
+                    .block_n = 32,
+                    .block_k = 32,
+                    .out_dtype = out_dt,
+                    .lhs_block_k = lbk,
+                }, out_b[li]);
+            }
+        }
+    }
+
+    // Group C: Prefill K = 12288 (n_in > 1, M = 512, N = 256) across fp8_block32 (.u8 online & pq32), mxfp8 (.f8e8m0), fp8_block128 (.f32)
+    {
+        const m: i64 = 512;
+        const n: i64 = 256;
+        const k: i64 = 12288;
+        const sample_rows = [_]usize{ 0, 1, 15, 16, 63, 64, 127, 128, 255, 256, 288, 320, 383, 384, 510, 511 };
+
+        const lhs_bf16 = try makeQuantizedSlice(a, Shape.init(.{ m, k }, .bf16), 3401, 0.5);
+        defer lhs_bf16.free(a);
+        const lhs_fp8 = try makeQuantizedSlice(a, Shape.init(.{ m, k }, .f8e4m3fn), 3402, 1.0);
+        defer lhs_fp8.free(a);
+        const ls_pq32 = try makePositiveScaleSlice(a, Shape.init(.{ m, divCeil(k, 32) }, .f8e8m0), 3403, 0.25, 1.5);
+        defer ls_pq32.free(a);
+        const rhs_h = try makeQuantizedSlice(a, Shape.init(.{ n, k }, .f8e4m3fn), 3404, 1.0);
+        defer rhs_h.free(a);
+
+        const rs_b32 = try makePositiveScaleSlice(a, Shape.init(.{ divCeil(n, 32), divCeil(k, 32) }, .u8), 3405, 0.25, 2.0);
+        defer rs_b32.free(a);
+        const rs_mx = try makePositiveScaleSlice(a, Shape.init(.{ n, divCeil(k, 32) }, .f8e8m0), 3406, 0.25, 2.0);
+        defer rs_mx.free(a);
+        const rs_b128 = try makePositiveScaleSlice(a, Shape.init(.{ divCeil(n, 128), divCeil(k, 128) }, .f32), 3407, 0.25, 1.5);
+        defer rs_b128.free(a);
+
+        var lb_bf16 = try zml.Buffer.fromSlice(io, platform, lhs_bf16);
+        defer lb_bf16.deinit();
+        var lb_fp8 = try zml.Buffer.fromSlice(io, platform, lhs_fp8);
+        defer lb_fp8.deinit();
+        var lsb_pq32 = try zml.Buffer.fromSlice(io, platform, ls_pq32);
+        defer lsb_pq32.deinit();
+        var rb = try zml.Buffer.fromSlice(io, platform, rhs_h);
+        defer rb.deinit();
+        var rsb_b32 = try zml.Buffer.fromSlice(io, platform, rs_b32);
+        defer rsb_b32.deinit();
+        var rsb_mx = try zml.Buffer.fromSlice(io, platform, rs_mx);
+        defer rsb_mx.deinit();
+        var rsb_b128 = try zml.Buffer.fromSlice(io, platform, rs_b128);
+        defer rsb_b128.deinit();
+
+        const opts_b32: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 32, .block_k = 32, .out_dtype = .bf16 };
+        const opts_b32_pq: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 32, .block_k = 32, .out_dtype = .bf16, .lhs_block_k = 32 };
+        const opts_mx: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 1, .block_k = 32, .out_dtype = .bf16 };
+        const opts_b128: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 128, .block_k = 128, .out_dtype = .f32 };
+
+        const K12kFn = struct {
+            fn forward(xb: Tensor, xq: Tensor, ls: Tensor, w: Tensor, s32: Tensor, smx: Tensor, s128: Tensor) [4]Tensor {
+                return .{
+                    scaled_dot.w8a16ScaledDot(xb, w, null, s32, opts_b32),
+                    scaled_dot.w8a16ScaledDot(xq, w, ls, s32, opts_b32_pq),
+                    scaled_dot.w8a16ScaledDot(xb, w, null, smx, opts_mx),
+                    scaled_dot.w8a16ScaledDot(xb, w, null, s128, opts_b128),
+                };
+            }
+        };
+        const exe = try zml.module.compile(a, io, K12kFn.forward, .{
+            Tensor.fromShape(lhs_bf16.shape),
+            Tensor.fromShape(lhs_fp8.shape),
+            Tensor.fromShape(ls_pq32.shape),
+            Tensor.fromShape(rhs_h.shape),
+            Tensor.fromShape(rs_b32.shape),
+            Tensor.fromShape(rs_mx.shape),
+            Tensor.fromShape(rs_b128.shape),
+        }, platform, .{});
+        defer exe.deinit();
+        var runner = try exe.runner(a);
+        defer runner.deinit(a);
+        var out_b: [4]zml.Buffer = undefined;
+        runner.run(io, .{ lb_bf16, lb_fp8, lsb_pq32, rb, rsb_b32, rsb_mx, rsb_b128 }, .{ &out_b[0], &out_b[1], &out_b[2], &out_b[3] }, .{ .wait = true });
+        defer for (&out_b) |*ob| ob.deinit();
+
+        try expectW8A16RowsClose(a, io, lhs_bf16, rhs_h, null, rs_b32, opts_b32, out_b[0], &sample_rows);
+        try expectW8A16RowsClose(a, io, lhs_fp8, rhs_h, ls_pq32, rs_b32, opts_b32_pq, out_b[1], &sample_rows);
+        try expectW8A16RowsClose(a, io, lhs_bf16, rhs_h, null, rs_mx, opts_mx, out_b[2], &sample_rows);
+        try expectW8A16RowsClose(a, io, lhs_bf16, rhs_h, null, rs_b128, opts_b128, out_b[3], &sample_rows);
+    }
+}
+
+fn expectW8A16SampledCellsClose(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lhs: zml.Slice,
+    rhs: zml.Slice,
+    rhs_scale: zml.Slice,
+    opts: scaled_dot.W8A16ScaledDotOpts,
+    actual: zml.Buffer,
+    row_indices: []const usize,
+    col_indices: []const usize,
+) !void {
+    const k = lhs.shape.dim(1);
+    const n = rhs.shape.dim(0);
+    const k_s_rhs = divCeil(k, opts.block_k);
+
+    const actual_sl = try actual.toSliceAlloc(allocator, io);
+    defer actual_sl.free(allocator);
+
+    const lhs_rows_f64 = try allocator.alloc(f64, row_indices.len * @as(usize, @intCast(k)));
+    defer allocator.free(lhs_rows_f64);
+    for (row_indices, 0..) |mu, ri| {
+        for (0..@intCast(k)) |ku| {
+            const lv = readElemAsF64(lhs, mu * @as(usize, @intCast(k)) + ku);
+            lhs_rows_f64[ri * @as(usize, @intCast(k)) + ku] = @floatCast(@as(f32, @floatCast(zml.floats.BFloat16.fromF32(@floatCast(lv)).toF32())));
+        }
+    }
+
+    const exp_sl = try zml.Slice.alloc(allocator, Shape.init(.{ @as(i64, @intCast(row_indices.len)), @as(i64, @intCast(col_indices.len)) }, opts.out_dtype));
+    defer exp_sl.free(allocator);
+    const act_sl = try zml.Slice.alloc(allocator, exp_sl.shape);
+    defer act_sl.free(allocator);
+
+    for (col_indices, 0..) |nu, ci| {
+        const ni: i64 = @intCast(nu);
+        const ns_idx = @divFloor(ni, opts.block_n);
+        const r_base = nu * @as(usize, @intCast(k));
+        for (row_indices, 0..) |mu, ri| {
+            const l_base = ri * @as(usize, @intCast(k));
+            var acc: f64 = 0.0;
+            for (0..@intCast(k)) |ku| {
+                const ki: i64 = @intCast(ku);
+                const ks_idx = @divFloor(ki, opts.block_k);
+                const rs_val = readElemAsF64(rhs_scale, @intCast(ns_idx * k_s_rhs + ks_idx));
+                const deq: f32 = @floatCast(readElemAsF64(rhs, r_base + ku) * rs_val);
+                const rhs_bf16: f64 = @floatCast(zml.floats.BFloat16.fromF32(deq).toF32());
+                acc += lhs_rows_f64[l_base + ku] * rhs_bf16;
+            }
+            const cell_idx = ri * col_indices.len + ci;
+            writeF32ToSlice(&@constCast(&exp_sl).*, cell_idx, @floatCast(acc));
+            const av = readElemAsF64(actual_sl, mu * @as(usize, @intCast(n)) + nu);
+            writeF32ToSlice(&@constCast(&act_sl).*, cell_idx, @floatCast(av));
+        }
+    }
+
+    var close_count: usize = 0;
+    const total = row_indices.len * col_indices.len;
+    for (0..total) |i| {
+        const av = readElemAsF64(act_sl, i);
+        const ev = readElemAsF64(exp_sl, i);
+        try std.testing.expect(std.math.isFinite(av) and std.math.isFinite(ev));
+        const scale = @max(@abs(av), @abs(ev));
+        if (@abs(av - ev) <= 0.5 + 0.03 * scale) close_count += 1;
+    }
+    const frac = @as(f64, @floatFromInt(close_count)) / @as(f64, @floatFromInt(total));
+    try std.testing.expect(frac >= 0.999);
+}
+
+test "TPU w8a16ScaledDot rhs_s_f32 > 4 MiB fallback (N=132096, K=4352) and batched fp8_block32" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Batched 3D (B=2, M=320, N=512, K=512, bm=128) fp8_block32 .f8e8m0 (covers canPredecodeRhsScale == true with batch > 1 & nBatch > 1)
+    {
+        const lhs_3d = try makeQuantizedSlice(a, Shape.init(.{ 2, 320, 512 }, .bf16), 3601, 1.0);
+        defer lhs_3d.free(a);
+        const rhs_3d = try makeQuantizedSlice(a, Shape.init(.{ 2, 512, 512 }, .f8e4m3fn), 3602, 1.0);
+        defer rhs_3d.free(a);
+        const rs_3d = try makePositiveScaleSlice(a, Shape.init(.{ 2, 16, 16 }, .f8e8m0), 3603, 0.25, 2.0);
+        defer rs_3d.free(a);
+        const opts_3d: scaled_dot.W8A16ScaledDotOpts = .{
+            .block_n = 32,
+            .block_k = 32,
+            .out_dtype = .bf16,
+            .tile_override = .{ .bm = 128, .bn = 512, .in_block_size = 512 },
+        };
+
+        var lb = try zml.Buffer.fromSlice(io, platform, lhs_3d);
+        defer lb.deinit();
+        var rb = try zml.Buffer.fromSlice(io, platform, rhs_3d);
+        defer rb.deinit();
+        var rsb = try zml.Buffer.fromSlice(io, platform, rs_3d);
+        defer rsb.deinit();
+
+        const Local = struct {
+            fn forward(x: Tensor, w: Tensor, s: Tensor) Tensor {
+                return scaled_dot.w8a16ScaledDot(x, w, null, s, opts_3d);
+            }
+        };
+        const exe = try zml.module.compile(a, io, Local.forward, .{ Tensor.fromShape(lhs_3d.shape), Tensor.fromShape(rhs_3d.shape), Tensor.fromShape(rs_3d.shape) }, platform, .{});
+        defer exe.deinit();
+        var out_b = try exe.eval(a, io, .{ lb, rb, rsb });
+        defer out_b.deinit();
+        try expectW8A16Close(a, io, lhs_3d, rhs_3d, null, rs_3d, opts_3d, out_b);
+    }
+
+    // 2. rhs_s_f32 > 4 MiB fallback (N=132096, K=4352, block_n=32, block_k=32):
+    //    n_s_pad = 4128, k_s_pad = 256 -> 4,227,072 bytes > 4 MiB (`load_rows = 32` .f8e8m0 & `load_rows = 16` .bf16).
+    {
+        const n: i64 = 132096;
+        const k: i64 = 4352;
+        const n_s: i64 = divCeil(n, 32); // 4128
+        const k_s: i64 = divCeil(k, 32); // 136
+
+        const lhs_dec = try makeQuantizedSlice(a, Shape.init(.{ 6, k }, .bf16), 3701, 0.5);
+        defer lhs_dec.free(a);
+        const lhs_pre = try makeQuantizedSlice(a, Shape.init(.{ 320, k }, .bf16), 3702, 0.5);
+        defer lhs_pre.free(a);
+
+        // Tile a [256, 4352] non-uniform FP8 pattern across N=132096 (516 * 256 = 132096) for fast host setup.
+        const rhs_pat = try makeQuantizedSlice(a, Shape.init(.{ 256, k }, .f8e4m3fn), 3703, 1.0);
+        defer rhs_pat.free(a);
+        const rhs_h = try zml.Slice.alloc(a, Shape.init(.{ n, k }, .f8e4m3fn));
+        defer rhs_h.free(a);
+        const pat_bytes = rhs_pat.constData();
+        const dst_bytes = rhs_h.items(u8);
+        const tile_count: usize = @intCast(@divExact(n, 256));
+        for (0..tile_count) |t| {
+            @memcpy(dst_bytes[t * pat_bytes.len .. (t + 1) * pat_bytes.len], pat_bytes);
+        }
+
+        const rs_e8m0 = try makePositiveScaleSlice(a, Shape.init(.{ n_s, k_s }, .f8e8m0), 3704, 0.25, 2.0);
+        defer rs_e8m0.free(a);
+        const rs_bf16 = try makePositiveScaleSlice(a, Shape.init(.{ n_s, k_s }, .bf16), 3705, 0.25, 2.0);
+        defer rs_bf16.free(a);
+
+        var lb_dec = try zml.Buffer.fromSlice(io, platform, lhs_dec);
+        defer lb_dec.deinit();
+        var lb_pre = try zml.Buffer.fromSlice(io, platform, lhs_pre);
+        defer lb_pre.deinit();
+        var rb = try zml.Buffer.fromSlice(io, platform, rhs_h);
+        defer rb.deinit();
+        var rsb_e8m0 = try zml.Buffer.fromSlice(io, platform, rs_e8m0);
+        defer rsb_e8m0.deinit();
+        var rsb_bf16 = try zml.Buffer.fromSlice(io, platform, rs_bf16);
+        defer rsb_bf16.deinit();
+
+        const opts_t2: scaled_dot.W8A16ScaledDotOpts = .{ .block_n = 32, .block_k = 32, .out_dtype = .bf16 };
+        const T2Fn = struct {
+            fn forward(xd: Tensor, xp: Tensor, w: Tensor, se: Tensor, sb: Tensor) [3]Tensor {
+                return .{
+                    scaled_dot.w8a16ScaledDot(xd, w, null, se, opts_t2),
+                    scaled_dot.w8a16ScaledDot(xp, w, null, se, opts_t2),
+                    scaled_dot.w8a16ScaledDot(xd, w, null, sb, opts_t2),
+                };
+            }
+        };
+        const exe = try zml.module.compile(a, io, T2Fn.forward, .{
+            Tensor.fromShape(lhs_dec.shape),
+            Tensor.fromShape(lhs_pre.shape),
+            Tensor.fromShape(rhs_h.shape),
+            Tensor.fromShape(rs_e8m0.shape),
+            Tensor.fromShape(rs_bf16.shape),
+        }, platform, .{});
+        defer exe.deinit();
+        var runner = try exe.runner(a);
+        defer runner.deinit(a);
+        var out_b: [3]zml.Buffer = undefined;
+        runner.run(io, .{ lb_dec, lb_pre, rb, rsb_e8m0, rsb_bf16 }, .{ &out_b[0], &out_b[1], &out_b[2] }, .{ .wait = true });
+        defer for (&out_b) |*ob| ob.deinit();
+
+        // Sample columns covering all chunk_idx in {0,1,2,3} (n_s % 32 in {0,8,16,24}), multiple n_tiles, and tail N-1.
+        const sample_cols = [_]usize{
+            0,      19,     256,    275,    512,    531,   768,   787,
+            1024,   2048,   4096,   16384,  32768,  65536, 98304, 131072,
+            131328, 131584, 131840, 132064, 132095,
+        };
+        const dec_rows = [_]usize{ 0, 1, 2, 3, 4, 5 };
+        const pre_rows = [_]usize{ 0, 1, 15, 64, 128, 255, 256, 319 };
+        try expectW8A16SampledCellsClose(a, io, lhs_dec, rhs_h, rs_e8m0, opts_t2, out_b[0], &dec_rows, &sample_cols);
+        try expectW8A16SampledCellsClose(a, io, lhs_pre, rhs_h, rs_e8m0, opts_t2, out_b[1], &pre_rows, &sample_cols);
+        try expectW8A16SampledCellsClose(a, io, lhs_dec, rhs_h, rs_bf16, opts_t2, out_b[2], &dec_rows, &sample_cols);
     }
 }

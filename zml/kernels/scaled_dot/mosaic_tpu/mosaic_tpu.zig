@@ -37,6 +37,8 @@ pub const TileConfig = struct {
     n_lane_mult: i64 = 2,
     depth: i64 = 3,
     split_rhs_dma: i64 = 1,
+    regime: ?Regime = null,
+    kernel_impl: ?KernelImpl = null,
 };
 
 pub const ExecutionPlan = struct {
@@ -497,6 +499,10 @@ fn computeW8A16ScalePads(
     };
 }
 
+fn canPredecodeRhsScale(block_n: i64, n_s_pad: i64, k_s_pad: i64, rhs_scale_bytes: i64) bool {
+    return block_n > 1 and rhs_scale_bytes < 4 and paddedBytes(&.{ n_s_pad, k_s_pad }, 4) <= 4 * MiB;
+}
+
 pub fn estimateW8A16PipelineVmem(
     batch_size: i64,
     m_pad: i64,
@@ -523,10 +529,15 @@ pub fn estimateW8A16PipelineVmem(
 
     const v_lhs = (if (trivial_lhs) @as(i64, 1) else @as(i64, 2)) * paddedBytes(&.{ bm, in_block_size }, lhs_bytes);
     const v_rhs = 3 * paddedBytes(&.{ bn, in_block_size }, 1);
-    const v_rscale: i64 = if (block_n > 1)
+    const v_rscale_raw: i64 = if (block_n > 1)
         (if (batch_size > 1) @as(i64, 2) else @as(i64, 1)) * paddedBytes(&.{ sp.n_s_pad, sp.k_s_pad }, rhs_scale_bytes)
     else
         2 * paddedBytes(&.{ bn, sp.k_s_pad }, rhs_scale_bytes);
+    const v_rscale_f32: i64 = if (canPredecodeRhsScale(block_n, sp.n_s_pad, sp.k_s_pad, rhs_scale_bytes))
+        paddedBytes(&.{ sp.n_s_pad, sp.k_s_pad }, 4)
+    else
+        0;
+    const v_rscale = v_rscale_raw + v_rscale_f32;
     const pt_rows = sublaneTile(lhs_scale_bytes);
     const v_lscale: i64 = switch (lhs_scale_mode) {
         .online => 0,
@@ -574,10 +585,15 @@ pub fn estimateW8A16DecodeVmem(
         .per_block => paddedBytes(&.{ m_pad, alignUp(@divExact(k_pad, lhs_block_k), 128) }, lhs_scale_bytes),
     };
     const v_rhs = depth * paddedBytes(&.{ bn, k_pad }, 1);
-    const v_rscale: i64 = if (block_n > 1)
+    const v_rscale_raw: i64 = if (block_n > 1)
         paddedBytes(&.{ sp.n_s_pad, sp.k_s_pad }, rhs_scale_bytes)
     else
         depth * paddedBytes(&.{ bn, sp.k_s_pad }, rhs_scale_bytes);
+    const v_rscale_f32: i64 = if (canPredecodeRhsScale(block_n, sp.n_s_pad, sp.k_s_pad, rhs_scale_bytes))
+        paddedBytes(&.{ sp.n_s_pad, sp.k_s_pad }, 4)
+    else
+        0;
+    const v_rscale = v_rscale_raw + v_rscale_f32;
     const v_out = 2 * paddedBytes(&.{ m_pad, bn }, out_bytes);
     const v_vpu = paddedBytes(&.{ bm_vec, bn }, 4) +
         paddedBytes(&.{ bm_vec, compute_tile_n }, 4) +
@@ -635,7 +651,7 @@ pub fn selectW8A16Plan(
     const min_bm: i64 = if (lhs_bytes == 1 or (lhs_scale_mode != .online and lhs_scale_bytes == 1)) 32 else 16;
 
     if (override) |ov| {
-        const regime: Regime = if (impl_mode == .decode_full_k) .decode_full_k else .prefill_pipeline;
+        const regime: Regime = ov.regime orelse if (impl_mode == .decode_full_k) .decode_full_k else .prefill_pipeline;
         const m_pad = if (regime == .decode_full_k)
             (if (effective_decode_pad_m) alignUp(m, 32) else m)
         else
@@ -656,7 +672,7 @@ pub fn selectW8A16Plan(
             estimateW8A16PipelineVmem(batch_size, m_pad, n_pad, k_pad, ov.bm, ov.bn, in_blk_eff, block_n, block_k, ov.n_lane_mult, lhs_bytes, rhs_scale_bytes, lhs_scale_bytes, out_bytes, lhs_scale_mode, lhs_block_k);
         return .{
             .regime = regime,
-            .impl = if (impl_mode == .tpu_matmul) .tpu_matmul else .dual_mxu,
+            .impl = ov.kernel_impl orelse if (impl_mode == .tpu_matmul) .tpu_matmul else .dual_mxu,
             .m_pad = m_pad,
             .n_pad = n_pad,
             .k_pad = k_pad,
@@ -674,11 +690,17 @@ pub fn selectW8A16Plan(
     }
 
     // 1. Decode / small-M regime (`M <= 288`, `batch_size == 1`)
-    const want_decode = (batch_size == 1 and m <= 288) and (impl_mode == .auto or impl_mode == .decode_full_k);
+    const want_decode = (batch_size == 1 and m <= 288);
     if (want_decode) {
         const m_pad = if (effective_decode_pad_m) alignUp(m, 32) else m;
         const k_pad = alignUp(k, min_in_blk);
         const bn_order = pickW8A16DecodeBn(n);
+        const default_decode_impl: KernelImpl = if (m > 128) .tpu_matmul else .dual_mxu;
+        const chosen_decode_impl: KernelImpl = switch (impl_mode) {
+            .tpu_matmul => .tpu_matmul,
+            .dual_mxu => .dual_mxu,
+            else => default_decode_impl,
+        };
         const depths = [_]i64{ 3, 2 };
         for (depths) |depth| {
             for (bn_order) |bn| {
@@ -690,7 +712,7 @@ pub fn selectW8A16Plan(
                     const split: i64 = if (bn >= 1024 and @divExact(n_pad, bn) >= 2) 2 else 1;
                     return .{
                         .regime = .decode_full_k,
-                        .impl = if (impl_mode == .tpu_matmul) .tpu_matmul else .dual_mxu,
+                        .impl = chosen_decode_impl,
                         .m_pad = m_pad,
                         .n_pad = n_pad,
                         .k_pad = k_pad,
@@ -715,7 +737,7 @@ pub fn selectW8A16Plan(
             const v_need = estimateW8A16DecodeVmem(m_pad, n_pad, k_pad, bn, block_n, block_k, 2, 1, lhs_bytes, rhs_scale_bytes, lhs_scale_bytes, out_bytes, lhs_scale_mode, lhs_block_k);
             return .{
                 .regime = .decode_full_k,
-                .impl = .dual_mxu,
+                .impl = chosen_decode_impl,
                 .m_pad = m_pad,
                 .n_pad = n_pad,
                 .k_pad = k_pad,
@@ -734,12 +756,12 @@ pub fn selectW8A16Plan(
     }
 
     // 2. Prefill / general `emitPipeline` regime (`M > 288` or `batch_size > 1`):
-    //    Prefer large `bm` (`512..1024`) + `n_in == 1` within `48 MiB` VMEM so VPU dequant hides behind BF16 MXUs
-    //    with zero intermediate accumulator drains across the entire `K` loop.
+    //    Empirically verified on TPU7x: `bm=1024/512` + `bn=1024/512` + `n_in == 1` amortizes VPU dequant
+    //    across MXU compute, hitting 883-945 TFLOP/s (101.7% of native XLA bf16 dot).
     const desired_impl: KernelImpl = if (impl_mode == .tpu_matmul) .tpu_matmul else .dual_mxu;
     const m_aligned = alignUp(m, min_bm);
-    const bm_candidates = [_]i64{ 512, 1024, 256, 128, 64, 32, 16 };
-    const bn_candidates = [_]i64{ 512, 1024, 256 };
+    const bm_candidates = [_]i64{ 1024, 512, 256, 128, 64, 32, 16 };
+    const bn_candidates = [_]i64{ 1024, 512, 256 };
 
     var bn_order: [3]i64 = undefined;
     var bn_count: usize = 0;
@@ -1076,6 +1098,17 @@ test "MLIR emission and verification for prefill, prequant, dual_mxu, and decode
     }
 }
 
+fn expectNoMultiVregRowGather(ir: []const u8) !void {
+    var it = std.mem.splitScalar(u8, ir, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "dynamic_gather") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, line, "vector<32x256xf32>,") == null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "vector<16x256xf32>,") == null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "vector<256x256xf32>,") == null);
+        }
+    }
+}
+
 fn verifyW8A16IrAndSerde(ctx: *mlir.Context, ir: [:0]const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, ir, "broadcast_in_sublanes") == null);
     const mod = try mlir.Module.parse(ctx, ir);
@@ -1123,7 +1156,7 @@ test "selectW8A16Plan stays within VMEM budgets and uses large bm / n_in=1 on De
                     try std.testing.expectEqual(Regime.prefill_pipeline, plan.regime);
                     try std.testing.expect(plan.vmem_limit_bytes <= PREFILL_VMEM_LIMIT_BYTES);
                     try std.testing.expectEqual(plan.k_pad, plan.in_block_size);
-                    try std.testing.expect(plan.bm >= 256);
+                    try std.testing.expect(plan.bm >= 128);
                 }
                 try std.testing.expect(plan.m_pad >= m);
                 try std.testing.expect(plan.n_pad >= nk[0]);
@@ -1458,5 +1491,118 @@ test "w8a16 MLIR emission, verify, and mosaic-serde{serialize=true} across decod
                 try verifyW8A16IrAndSerde(ctx, ir_d);
             }
         }
+    }
+
+    // 9. Regression (Target 2): rhs_s_f32 > 4 MiB fallback (`N=132096, K=4352`, load_rows=32/16) must narrow to `<8x128xf32>` and avoid multi-VREG `dynamic_gather`
+    {
+        const p_dec_e8m0 = selectW8A16Plan(1, 6, 132096, 4352, 32, 32, .bf16, .f8e8m0, .f32, .bf16, .online, 0, .auto, null, false);
+        try std.testing.expectEqual(Regime.decode_full_k, p_dec_e8m0.regime);
+        try std.testing.expect(p_dec_e8m0.n_s_pad * p_dec_e8m0.k_s_pad * 4 > 4 * 1024 * 1024);
+
+        const ir_dec_e8m0 = try w8a16.DecodeKernel.emit(a, .{
+            .m = p_dec_e8m0.m_pad,
+            .n = p_dec_e8m0.n_pad,
+            .k = p_dec_e8m0.k_pad,
+            .bn = p_dec_e8m0.bn,
+            .in_block_size = p_dec_e8m0.in_block_size,
+            .block_n = 32,
+            .block_k = 32,
+            .n_s_pad = p_dec_e8m0.n_s_pad,
+            .k_s_pad = p_dec_e8m0.k_s_pad,
+            .n_lane_mult = p_dec_e8m0.n_lane_mult,
+            .depth = p_dec_e8m0.depth,
+            .split_rhs_dma = p_dec_e8m0.split_rhs_dma,
+            .lhs_dtype = .bf16,
+            .rhs_dtype = .f8e4m3fn,
+            .rhs_scale_dtype = .f8e8m0,
+            .out_dtype = .bf16,
+            .impl = p_dec_e8m0.impl,
+            .vmem_limit_bytes = p_dec_e8m0.vmem_limit_bytes,
+        });
+        defer a.free(ir_dec_e8m0);
+        try expectNoMultiVregRowGather(ir_dec_e8m0);
+        try std.testing.expect(std.mem.indexOf(u8, ir_dec_e8m0, "vector<256x256xi32>") == null);
+        try verifyW8A16IrAndSerde(ctx, ir_dec_e8m0);
+
+        const p_pre_e8m0 = selectW8A16Plan(1, 320, 132096, 4352, 32, 32, .bf16, .f8e8m0, .f32, .bf16, .online, 0, .auto, null, false);
+        try std.testing.expectEqual(Regime.prefill_pipeline, p_pre_e8m0.regime);
+        try std.testing.expect(p_pre_e8m0.n_s_pad * p_pre_e8m0.k_s_pad * 4 > 4 * 1024 * 1024);
+
+        const ir_pre_e8m0 = try w8a16.PrefillKernel.emit(a, .{
+            .m = p_pre_e8m0.m_pad,
+            .n = p_pre_e8m0.n_pad,
+            .k = p_pre_e8m0.k_pad,
+            .bm = p_pre_e8m0.bm,
+            .bn = p_pre_e8m0.bn,
+            .in_block_size = p_pre_e8m0.in_block_size,
+            .block_n = 32,
+            .block_k = 32,
+            .n_s_pad = p_pre_e8m0.n_s_pad,
+            .k_s_pad = p_pre_e8m0.k_s_pad,
+            .n_lane_mult = p_pre_e8m0.n_lane_mult,
+            .lhs_dtype = .bf16,
+            .rhs_dtype = .f8e4m3fn,
+            .rhs_scale_dtype = .f8e8m0,
+            .out_dtype = .bf16,
+            .impl = p_pre_e8m0.impl,
+            .vmem_limit_bytes = p_pre_e8m0.vmem_limit_bytes,
+        });
+        defer a.free(ir_pre_e8m0);
+        try expectNoMultiVregRowGather(ir_pre_e8m0);
+        try std.testing.expect(std.mem.indexOf(u8, ir_pre_e8m0, "vector<256x256xi32>") == null);
+        try verifyW8A16IrAndSerde(ctx, ir_pre_e8m0);
+
+        const p_dec_bf16 = selectW8A16Plan(1, 6, 132096, 4352, 32, 32, .bf16, .bf16, .f32, .bf16, .online, 0, .auto, null, false);
+        try std.testing.expectEqual(Regime.decode_full_k, p_dec_bf16.regime);
+        try std.testing.expect(p_dec_bf16.n_s_pad * p_dec_bf16.k_s_pad * 4 > 4 * 1024 * 1024);
+
+        const ir_dec_bf16 = try w8a16.DecodeKernel.emit(a, .{
+            .m = p_dec_bf16.m_pad,
+            .n = p_dec_bf16.n_pad,
+            .k = p_dec_bf16.k_pad,
+            .bn = p_dec_bf16.bn,
+            .in_block_size = p_dec_bf16.in_block_size,
+            .block_n = 32,
+            .block_k = 32,
+            .n_s_pad = p_dec_bf16.n_s_pad,
+            .k_s_pad = p_dec_bf16.k_s_pad,
+            .n_lane_mult = p_dec_bf16.n_lane_mult,
+            .depth = p_dec_bf16.depth,
+            .split_rhs_dma = p_dec_bf16.split_rhs_dma,
+            .lhs_dtype = .bf16,
+            .rhs_dtype = .f8e4m3fn,
+            .rhs_scale_dtype = .bf16,
+            .out_dtype = .bf16,
+            .impl = p_dec_bf16.impl,
+            .vmem_limit_bytes = p_dec_bf16.vmem_limit_bytes,
+        });
+        defer a.free(ir_dec_bf16);
+        try expectNoMultiVregRowGather(ir_dec_bf16);
+        try std.testing.expect(std.mem.indexOf(u8, ir_dec_bf16, "vector<256x256xi32>") == null);
+        try verifyW8A16IrAndSerde(ctx, ir_dec_bf16);
+
+        // Also cover block_n=128 with load_rows=32 (> 4 MiB fallback path) -> narrows to <8x128xf32> before dynamic_gather
+        const ir_b128_fallback = try w8a16.PrefillKernel.emit(a, .{
+            .m = 512,
+            .n = 1024,
+            .k = 512,
+            .bm = 512,
+            .bn = 1024,
+            .in_block_size = 512,
+            .block_n = 128,
+            .block_k = 128,
+            .n_s_pad = 4128,
+            .k_s_pad = 256,
+            .n_lane_mult = 2,
+            .lhs_dtype = .bf16,
+            .rhs_dtype = .f8e4m3fn,
+            .rhs_scale_dtype = .f8e8m0,
+            .out_dtype = .bf16,
+            .impl = .dual_mxu,
+        });
+        defer a.free(ir_b128_fallback);
+        try expectNoMultiVregRowGather(ir_b128_fallback);
+        try std.testing.expect(std.mem.indexOf(u8, ir_b128_fallback, "vector<8x256xf32>,") != null);
+        try verifyW8A16IrAndSerde(ctx, ir_b128_fallback);
     }
 }

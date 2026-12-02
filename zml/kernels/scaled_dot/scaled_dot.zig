@@ -874,14 +874,22 @@ pub fn w8a16ScaledDot(
                 break :blk mosaic_tpu.w8a16.DecodeKernel.call(
                     .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared },
                     .{ .out = out_shape },
-                    .{ .cfg = d_cfg, .extras = .{ .vmem_limit_bytes = plan.vmem_limit_bytes } },
+                    .{ .cfg = d_cfg, .extras = .{
+                        .vmem_limit_bytes = plan.vmem_limit_bytes,
+                        .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{.hbm},
+                    } },
                 ).out;
             }
             const ls_prepared = prepareW8A16DecodeLhsScale(lhs_scale_norm.?, lhs_scale_mode, plan.m_pad, m_eff, plan.k_pad, lhs_block_k);
             break :blk mosaic_tpu.w8a16.DecodePreQuantKernel.call(
                 .{ .lhs = lhs_padded, .rhs = rhs_padded, .lhs_scale = ls_prepared, .rhs_scale = rhs_scale_prepared },
                 .{ .out = out_shape },
-                .{ .cfg = d_cfg, .extras = .{ .vmem_limit_bytes = plan.vmem_limit_bytes } },
+                .{ .cfg = d_cfg, .extras = .{
+                    .vmem_limit_bytes = plan.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
             ).out;
         },
         .prefill_pipeline => blk: {
@@ -912,14 +920,22 @@ pub fn w8a16ScaledDot(
                 break :blk mosaic_tpu.w8a16.PrefillKernel.call(
                     .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared },
                     .{ .out = out_shape },
-                    .{ .cfg = p_cfg, .extras = .{ .vmem_limit_bytes = plan.vmem_limit_bytes } },
+                    .{ .cfg = p_cfg, .extras = .{
+                        .vmem_limit_bytes = plan.vmem_limit_bytes,
+                        .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{.hbm},
+                    } },
                 ).out;
             }
             const ls_prepared = prepareW8A16PipelineLhsScale(lhs_scale_norm.?, lhs_scale_mode, batched_weights, batch_size, plan.m_pad, m_eff, p_cfg.nIn(), p_cfg.in_block_size, plan.k_pad, lhs_block_k);
             break :blk mosaic_tpu.w8a16.PrefillPreQuantKernel.call(
                 .{ .lhs = lhs_padded, .rhs = rhs_padded, .lhs_scale = ls_prepared, .rhs_scale = rhs_scale_prepared },
                 .{ .out = out_shape },
-                .{ .cfg = p_cfg, .extras = .{ .vmem_limit_bytes = plan.vmem_limit_bytes } },
+                .{ .cfg = p_cfg, .extras = .{
+                    .vmem_limit_bytes = plan.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
             ).out;
         },
     };
