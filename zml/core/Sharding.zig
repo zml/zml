@@ -566,8 +566,15 @@ pub const Device = struct {
     }
 };
 
+/// Global device ownership used to build a multi-process physical mesh.
+pub const ProcessDevice = struct {
+    id: u32,
+    process_index: usize,
+};
+
 /// Physical axis tags represent hardware interconnect tiers.
 pub const PhysicalAxisTag = enum {
+    network, // Inter-host network, slowest tier
     link, // Intra-device / island-local 1D interconnect
     link_x, // Torus/Mesh Dim X (TPU, Trainium)
     link_y, // Torus/Mesh Dim Y (TPU, Trainium)
@@ -628,9 +635,13 @@ pub const PhysicalNode = union(enum) {
     }
 
     pub fn device(device_: PlatformDevice) PhysicalNode {
+        return deviceId(device_.id());
+    }
+
+    pub fn deviceId(id: u32) PhysicalNode {
         return .{
             .leaf = .{
-                .id = @intCast(device_.id()),
+                .id = id,
                 .coords = Device.undefined_coords,
             },
         };
@@ -1049,9 +1060,9 @@ pub const PhysicalMesh = struct {
     /// This is used by Strategy.suggest to match intent to bandwidth.
     pub fn shardableAxes(self: PhysicalMesh) []const PhysicalAxisTag {
         return switch (self.target) {
-            .tpu => &.{ .link, .link_x, .link_y, .link_z },
+            .tpu => if (self.hasAxis(.network)) &.{ .link, .link_x, .link_y, .link_z, .network } else &.{ .link, .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
-            .cuda, .rocm => &.{.link},
+            .cuda, .rocm => if (self.hasAxis(.network)) &.{ .link, .network } else &.{.link},
             .cpu, .metal, .furiosa => &.{.bus},
             .oneapi => &.{ .link, .bus },
         };
@@ -1283,6 +1294,52 @@ pub const PhysicalMesh = struct {
         return mesh;
     }
 
+    /// Builds a two-tier mesh for multi-process CUDA and ROCm jobs: a `.network` axis
+    /// over processes, each holding a `.link` axis over its local devices.
+    /// Every process must own the same number of devices.
+    /// `devices` must have unique ids and be sorted by id, as `Platform.init` provides.
+    pub fn distributedGpu(
+        allocator: std.mem.Allocator,
+        target: Target,
+        devices: []const ProcessDevice,
+        process_count: usize,
+    ) !PhysicalMesh {
+        switch (target) {
+            .cuda, .rocm => {},
+            else => return error.UnsupportedPlatform,
+        }
+
+        if (process_count == 0 or devices.len % process_count != 0) return error.InvalidDeviceTopology;
+
+        const hosts = try allocator.alloc(PhysicalNode, process_count);
+        var hosts_built: usize = 0;
+        errdefer {
+            for (hosts[0..hosts_built]) |host| freeNode(allocator, host);
+            allocator.free(hosts);
+        }
+
+        const devices_per_process = devices.len / process_count;
+        for (hosts, 0..) |*host, process_index| {
+            const local_devices = try allocator.alloc(PhysicalNode, devices_per_process);
+            errdefer allocator.free(local_devices);
+
+            // Also rejects uneven splits and out-of-range process indices: some process comes up short.
+            var count: usize = 0;
+            for (devices) |device| {
+                if (device.process_index != process_index) continue;
+                if (count == devices_per_process) return error.InvalidDeviceTopology;
+                local_devices[count] = .deviceId(device.id);
+                count += 1;
+            }
+
+            if (count != devices_per_process) return error.InvalidDeviceTopology;
+            host.* = .axis(.link, .point_to_point, local_devices);
+            hosts_built += 1;
+        }
+
+        return fromOwnedTree(allocator, target, .axis(.network, .tree, hosts));
+    }
+
     pub fn cpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
         const nodes = try allocator.alloc(PhysicalNode, platform_devices.len);
 
@@ -1335,15 +1392,26 @@ pub const PhysicalMesh = struct {
         // PJRT separates chip coords (x, y, z) from core_on_chip. The fourth
         // axis connects cores as PJRT devices on the same chip, as in JAX:
         // https://github.com/jax-ml/jax/blob/main/jax/_src/mesh_utils.py#L635-L711
-        // With one PJRT device per chip the final axis is trimmed below.
-        const axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
-        const axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
+        // With one PJRT device per chip that axis is dropped below.
+        var axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+        var axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
 
         const layout = try CoordsTopology.layout(placements, axis_tags.len);
-        var rank = layout.rank;
         var axis_sizes = layout.axis_sizes;
 
-        while (rank > 1 and axis_sizes[rank - 1] == 1) : (rank -= 1) {}
+        // Size-1 axes carry no topology. Dropping them keeps a slice (at most x, y, z
+        // and cores, never all four > 1 today) within `MAX_MESH_RANK` once `.network`
+        // joins several slices. `layout` shifted coords to zero, so dropped axes are 0.
+        var rank: usize = 0;
+        for (0..layout.rank) |ax| {
+            if (axis_sizes[ax] == 1) continue;
+            for (placements) |*placement| placement.coords[rank] = placement.coords[ax];
+            axis_sizes[rank] = axis_sizes[ax];
+            axis_tags[rank] = axis_tags[ax];
+            axis_geometries[rank] = axis_geometries[ax];
+            rank += 1;
+        }
+        rank = @max(rank, 1); // A single device keeps one size-1 axis.
         const indexed = try CoordsTopology.sorted(allocator, placements, rank, axis_sizes[0..rank]);
         defer allocator.free(indexed);
 
