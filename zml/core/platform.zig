@@ -697,12 +697,17 @@ pub const Platform = struct {
         return .{ .data = self };
     }
 
+    /// A `Distributed` platform is freed by `Distributed.deinit`, in the
+    /// job-wide shutdown order; never call this on it directly.
     pub fn deinit(self: *Platform, allocator: std.mem.Allocator, io: std.Io) void {
         _ = io;
         _ = allocator;
-        // A `Distributed` platform is destroyed by `Distributed.deinit`.
-        std.debug.assert(!self.isDistributed());
-        destroy(self, null);
+        if (comptime Target.cuda.isEnabled()) {
+            self.state.deinit();
+        }
+        self.physical_mesh.deinit(self.arena.allocator());
+        self.pjrt_client.deinit(self.pjrt_api);
+        self.arena.deinit();
     }
 
     pub fn compile(
@@ -868,25 +873,6 @@ pub const Platform = struct {
         return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
     }
 };
-
-/// Frees `platform`. `distributed` must be the job that created it, if any:
-/// only `Distributed.deinit` passes it, to destroy the PJRT client in the
-/// job-wide shutdown order.
-pub fn destroy(platform: *Platform, distributed: ?*Distributed) void {
-    std.debug.assert(distributed != null or !platform.isDistributed());
-    if (comptime Target.cuda.isEnabled()) {
-        platform.state.deinit();
-    }
-    platform.physical_mesh.deinit(platform.arena.allocator());
-    if (distributed) |d| {
-        d.destroyPjrtClient(platform.pjrt_api, platform.pjrt_client) catch |err| {
-            log.err("Distributed platform shutdown failed on process {}: {}", .{ d.processIndex(), err });
-        };
-    } else {
-        platform.pjrt_client.deinit(platform.pjrt_api);
-    }
-    platform.arena.deinit();
-}
 
 pub const CreateOptions = struct {
     pub const CreatePhysicalMeshFn = *const fn (

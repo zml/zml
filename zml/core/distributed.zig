@@ -22,6 +22,8 @@ const log = std.log.scoped(.@"zml/distributed");
 /// must keep serving the other processes, and its own PJRT clients, meanwhile.
 pub const Distributed = struct {
     allocator: std.mem.Allocator,
+    /// Caller's `Io`, the one the platform was created with.
+    io: std.Io,
     config: Config,
     threaded: std.Io.Threaded,
     client: kv_store.Client,
@@ -74,6 +76,7 @@ pub const Distributed = struct {
         };
         self.* = .{
             .allocator = allocator,
+            .io = io,
             .config = config,
             // Unlimited async: each server connection gets its own thread
             // instead of running inline on the accept thread.
@@ -104,11 +107,12 @@ pub const Distributed = struct {
         return self;
     }
 
-    /// Destroys the platform, then stops the key-value client and the server.
-    /// Process 0's server outlives its platform, so followers can finish
-    /// their ordered shutdown against it.
+    /// Destroys the platform in the job-wide shutdown order, then stops the
+    /// key-value client and the server.
     pub fn deinit(self: *Distributed) void {
-        platform_.destroy(self.platform, self);
+        self.deinitPlatform() catch |err| {
+            log.err("Distributed platform shutdown failed on process {}: {}", .{ self.config.process_index, err });
+        };
         if (self.server) |*server| server.deinit();
         self.threaded.deinit();
         self.allocator.destroy(self);
@@ -145,26 +149,25 @@ pub const Distributed = struct {
         return self.rendezvousUntil(name, value, self.deadline(self.config.operation_timeout));
     }
 
-    /// Destroys follower PJRT clients before process 0 destroys its client.
-    ///
-    /// The key-value client remains alive after follower destruction, so
-    /// followers can acknowledge completion while process 0 still services
-    /// PJRT coordination requests.
-    pub fn destroyPjrtClient(self: *Distributed, api: *const pjrt.Api, pjrt_client: *pjrt.Client) Error!void {
+    /// Frees follower platforms before process 0 frees its own: process 0's
+    /// PJRT client serves the others' coordination until they are gone.
+    /// The key-value client outlives the platform, so followers can still
+    /// acknowledge. The platform is freed exactly once, even on error.
+    fn deinitPlatform(self: *Distributed) Error!void {
         const deadline_ = self.deadline(self.config.shutdown_timeout);
         self.rendezvousUntil("shutdown-ready", null, deadline_) catch |err| {
-            pjrt_client.deinit(api);
+            self.platform.deinit(self.allocator, self.io);
             return err;
         };
 
         const prefix = "shutdown/client-destroyed";
         if (self.config.process_index != 0) {
-            pjrt_client.deinit(api);
+            self.platform.deinit(self.allocator, self.io);
             const key = try processKey(self.allocator, prefix, self.config.process_index);
             defer self.allocator.free(key);
             return self.client.putUntil(key, "", deadline_);
         }
-        defer pjrt_client.deinit(api);
+        defer self.platform.deinit(self.allocator, self.io);
         for (1..self.config.process_count) |process_index| {
             const key = try processKey(self.allocator, prefix, process_index);
             defer self.allocator.free(key);
