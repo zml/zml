@@ -30,6 +30,7 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
 }
 
 pub fn validateOptions(opts: Options) void {
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "cute backend does not support normalize.per_route_after_down", .{});
     switch (opts.activation) {
         .swiglu => |swiglu| {
             stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});

@@ -7,6 +7,7 @@ const Tensor = @import("zml/core").Tensor;
 
 const log = std.log.scoped(.@"zml/moe");
 
+/// Tensors with an `.expert` axis hold one row per global expert and are sharded like the projections; other tensors are replicated.
 pub const Options = struct {
     activation: Activation,
     /// Quantize activations for Triton FP8 GEMMs, using a scalar checkpoint input
@@ -15,9 +16,57 @@ pub const Options = struct {
     quantize_input: bool,
     /// Where routing weights are applied; FlashInfer, Mosaic and TCL require after_down.
     routing_weight_placement: RoutingWeightPlacement,
+    /// Norms computed inside the MoE; none by default.
+    normalize: Normalize = .{},
     /// How quantized NVFP4 activations pick the E4M3 scale of each block.
     nvfp4_input_scale: Nvfp4QuantizationStrategy = .largest_maps_to_six,
 };
+
+/// Where the MoE normalizes. Sites are independent; null skips a site.
+pub const Normalize = struct {
+    /// Normalizes over `.d` the down projection of each route (one top-k slot of one token),
+    /// before its routing weight. Requires `routing_weight_placement == .after_down`:
+    /// a norm cancels a weight applied before it.
+    per_route_after_down: ?Norm = null,
+};
+
+pub const Norm = union(enum) {
+    rms: Rms,
+
+    /// y = x * rsqrt(mean(x², .d) + eps) * scale
+    /// `x` is rounded to the dtype of the MoE input, the norm is computed in FP32,
+    /// and `y` is rounded to the dtype of the MoE input.
+    pub const Rms = struct {
+        eps: f32,
+        /// Null: no scale. {.d}: one scale for all experts, replicated.
+        /// {.expert, .d}: one scale per expert, sharded like the projections.
+        scale: ?Tensor = null,
+    };
+};
+
+/// Ends a MoE with `normalize.per_route_after_down`: normalizes the down projection
+/// `x` {.t, .topk, .d} of every route with `norm`, weights it, drops routes without a
+/// local expert, whose rows may hold any value, and sums over `.topk`.
+/// `x` is in the dtype of the MoE input, and so is the result {.t, .d}.
+pub fn sumNormalizedRoutes(x: Tensor, routing: LocalRouting, norm: Norm) Tensor {
+    const local_ids = routing.localIds();
+    const xf = x.convert(.f32);
+    const normalized = switch (norm) {
+        .rms => |rms| b: {
+            var y = xf.mul(xf.mul(xf).mean(.d).addConstant(rms.eps).rsqrt().broad(xf.shape()));
+            if (rms.scale) |scale| y = y.mul(if (scale.shape().hasTag(.expert) != null)
+                // Dropped routes read expert zero.
+                scale.convert(.f32).gather(.{ .expert = local_ids.maximum(.scalar(0, .i32)) }, .{})
+            else
+                scale.convert(.f32).broad(y.shape()));
+            break :b y.convert(x.dtype());
+        },
+    };
+    // Select dropped routes out: scaling them by zero would keep NaNs.
+    return normalized.convert(.f32).mul(routing.weights.convert(.f32).broad(xf.shape()))
+        .mask(local_ids.cmp(.GE, .scalar(0, .i32)), 0)
+        .sum(.topk).squeeze(.topk).convert(x.dtype());
+}
 
 pub const ActivationKind = enum {
     /// Gelu activation function

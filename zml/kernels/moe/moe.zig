@@ -198,6 +198,19 @@ pub fn forwardMoe(
     opts: Options,
 ) zml.Tensor {
     validateRoutingInputs(input, topk_ids, topk_weights);
+    if (opts.normalize.per_route_after_down) |norm| {
+        stdx.debug.assert(opts.routing_weight_placement == .after_down, "MoE normalize.per_route_after_down requires routing_weight_placement = .after_down: a norm cancels a routing weight applied before it", .{});
+        switch (norm) {
+            .rms => |rms| if (rms.scale) |scale| {
+                // The down projection outputs the width of the input.
+                const expected: zml.Shape = if (scale.shape().hasTag(.expert) != null)
+                    .init(.{ .expert = down.weight.dim(.expert), .d = input.dim(.d) }, scale.dtype())
+                else
+                    .init(.{ .d = input.dim(.d) }, scale.dtype());
+                stdx.debug.assert(scale.shape().eqlWithTags(expected), "MoE RMS norm scale must be {f}, got {f}", .{ expected, scale.shape() });
+            },
+        }
+    }
 
     const shapes = .{
         .input = input.shape().withPartitioning(mesh, partitioning.in_specs.input),
@@ -291,6 +304,13 @@ pub fn forwardMoe(
             .axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
         }, linear, specs) catch @panic("OOM");
     }
+    // Option tensors with an `.expert` axis are sharded like the projections; others are replicated.
+    var opts_specs: zml.ops.PartitionSpecs(Options) = undefined;
+    meta.mapAlloc(struct {
+        fn spec(per_expert: Logical, tensor: zml.Tensor) Logical {
+            return if (tensor.shape().hasTag(.expert) != null) per_expert else .replicated;
+        }
+    }.spec, zml.Compiler.current().arena.allocator(), projection_specs[1].weight, opts, &opts_specs) catch @panic("OOM");
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
         .in_specs = .{
             .input = partitioning.in_specs.input,
@@ -298,6 +318,7 @@ pub fn forwardMoe(
             .weights = partitioning.in_specs.weights,
             .gate_up = projection_specs[0],
             .down = projection_specs[1],
+            .opts = opts_specs,
         },
         .out_specs = partitioning.out_specs,
     });
