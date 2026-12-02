@@ -1,0 +1,78 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("//bazel:zig_proto_module.bzl", "zig_proto_module")
+
+zig_proto_module(
+    name = "hlo_proto",
+    dep = "@xla//xla/service:hlo_proto",
+)
+
+zig_test(
+    name = "hlo_proto_test",
+    main = "hlo_proto_test.zig",
+    deps = [":hlo_proto"],
+)
+
+zig_proto_module(
+    name = "compile_options_proto",
+    dep = "@xla//xla/pjrt/proto:compile_options_proto",
+)
+
+zig_test(
+    name = "compile_options_proto_test",
+    main = "compile_options_proto_test.zig",
+    deps = [
+        ":compile_options_proto",
+        ":hlo_proto",
+    ],
+)
+
+zig_library(
+    name = "analyze",
+    main = "analyze.zig",
+)
+
+zig_proto_module(
+    name = "xplane_proto",
+    dep = "@tsl//tsl/profiler/protobuf:xplane_proto",
+)
+
+zig_test(
+    name = "xplane_proto_all_messages_test",
+    main = "xplane_proto_all_messages_test.zig",
+    deps = [
+        ":xplane_proto",
+        ":analyze",
+    ],
+)
+
+zig_proto_module(
+    name = "profiler_options_proto",
+    dep = "@tsl//tsl/profiler/protobuf:profiler_options_proto",
+)
+
+zig_test(
+    name = "profiler_options_proto_all_messages_test",
+    main = "profiler_options_proto_all_messages_test.zig",
+    deps = [
+        ":profiler_options_proto",
+        ":analyze",
+    ],
+)
+
+zig_test(
+    name = "hlo_proto_all_messages_test",
+    main = "hlo_proto_all_messages_test.zig",
+    deps = [
+        ":hlo_proto",
+        ":analyze",
+    ],
+)
+
+zig_test(
+    name = "compile_options_proto_all_messages_test",
+    main = "compile_options_proto_all_messages_test.zig",
+    deps = [
+        ":compile_options_proto",
+        ":analyze",
+    ],
+)
