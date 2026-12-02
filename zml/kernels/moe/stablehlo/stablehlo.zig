@@ -116,18 +116,34 @@ pub const Options = struct {
 
 /// Negative expert IDs denote nonlocal routes and contribute zero, including bias.
 pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up: nn.Linear, down: nn.Linear, opts: Options) Tensor {
+    const tokens = input.dim(.t);
+    const k = topk_ids.dim(.topk);
+    const weights = topk_weights.reshape(.{ .route = tokens * k }).convert(.f32);
+    var output = projectRoutes(input, topk_ids, gate_up, down, opts, switch (opts.routing_weight_placement) {
+        .before_down => weights,
+        .after_down => null,
+    });
+    if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
+    // Nonlocal routes read expert zero: discard their full contribution,
+    // including any projection bias.
+    const local_routes = topk_ids.cmp(.GE, Tensor.scalar(0, .i32));
+    output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
+    return output.convert(input.dtype()).convert(.f32)
+        .reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
+        .sum(.topk).squeeze(.topk).convert(input.dtype());
+}
+
+/// The down projection of every route in FP32, with shape {.route, .out} and routes
+/// ordered by token then top-k slot. `activation_weights` {.route} scale the activations
+/// when given. Routes with a negative expert ID read expert zero for safe gathers.
+fn projectRoutes(input: Tensor, topk_ids: Tensor, gate_up: nn.Linear, down: nn.Linear, opts: Options, activation_weights: ?Tensor) Tensor {
     stdx.debug.assert(topk_ids.dim(.topk) > 0, "reference top-k must be positive", .{});
     stdx.debug.assert(topk_ids.dtype() == .i32, "reference expects i32 expert ids", .{});
     stdx.debug.assert(gate_up.weight.rank() == 3 and down.weight.rank() == 3, "reference expects rank-three expert weights", .{});
     stdx.debug.assert(gate_up.weight.dim(.expert) == down.weight.dim(.expert), "reference expert counts must match", .{});
     const tokens = input.dim(.t);
     const k = topk_ids.dim(.topk);
-    // Nonlocal routes use expert zero for safe gathers; discard their full
-    // contribution after the down projection, including any projection bias.
-    const local_routes = topk_ids.cmp(.GE, Tensor.scalar(0, .i32));
-    const safe_ids = topk_ids.maximum(Tensor.scalar(0, .i32));
-    const ids = safe_ids.reshape(.{ .route = tokens * k });
-    const weights = topk_weights.reshape(.{ .route = tokens * k }).convert(.f32);
+    const ids = topk_ids.maximum(Tensor.scalar(0, .i32)).reshape(.{ .route = tokens * k });
     const hidden = input.reshape(.{ .token = tokens, .in = input.dim(.d) })
         .insertAxes(.in, .{.topk}).broad(Shape.init(.{ .token = tokens, .topk = k, .in = input.dim(.d) }, input.dtype()))
         .merge(.{ .route = .{ .token, .topk } });
@@ -135,13 +151,8 @@ pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up:
     // arithmetic; otherwise the reference can disagree with explicit BF16 GEMMs.
     const projected = project(hidden, gate_up, ids, opts, input.dtype()).convert(input.dtype()).optimizationBarrier().convert(.f32);
     var activated = opts.activation.applyActivation(projected, .concatenated);
-    if (opts.routing_weight_placement == .before_down) activated = activated.mul(weights.broad(activated.shape()));
-    var output = project(activated.rename(.{ .out = .in }), down, ids, opts, input.dtype());
-    if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
-    output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
-    return output.convert(input.dtype()).convert(.f32)
-        .reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
-        .sum(.topk).squeeze(.topk).convert(input.dtype());
+    if (activation_weights) |weights| activated = activated.mul(weights.broad(activated.shape()));
+    return project(activated.rename(.{ .out = .in }), down, ids, opts, input.dtype());
 }
 
 pub fn fusedExperts(input: Tensor, routing: LocalRouting, gate_up: nn.Linear, down: nn.Linear, opts: GlobalOptions) Tensor {
@@ -152,6 +163,22 @@ pub fn fusedExperts(input: Tensor, routing: LocalRouting, gate_up: nn.Linear, do
         .quantize_input = opts.quantize_input,
         .routing_weight_placement = opts.routing_weight_placement,
     });
+}
+
+/// The down projection of every route, before its routing weight: {.t, .topk, .d} in the
+/// dtype of `input`. Routes without a local expert hold the output of expert zero.
+pub fn routeOutputs(input: Tensor, routing: LocalRouting, gate_up: nn.Linear, down: nn.Linear, opts: GlobalOptions) Tensor {
+    stdx.debug.assert(routing.ids.dim(.topk) > 0 and routing.ids.dim(.topk) <= routing.global_num_experts, "MoE top-k must fit the global expert count", .{});
+    stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "stablehlo backend scales NVFP4 activation blocks by amax/6", .{});
+    const reference_opts: Options = .{
+        .activation = opts.activation,
+        .quantize_input = opts.quantize_input,
+        .routing_weight_placement = opts.routing_weight_placement,
+    };
+    return projectRoutes(input, routing.localIds(), gate_up, down, reference_opts, null)
+        .convert(input.dtype())
+        .splitAxis(.route, .{ .t = input.dim(.t), .topk = routing.ids.dim(.topk) })
+        .rename(.{ .out = .d });
 }
 
 test "MoE compliance: FP4 midpoint rounding" {

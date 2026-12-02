@@ -66,17 +66,50 @@ pub fn fusedExperts(
         else => {},
     };
 
-    const layout: ProjectionLayout = if (gate_up.quantizationScheme() == .mxfp4) .row_interleaved_1 else .concatenated;
-    return fusedExpertsBase(input, routing, gate_up, down, layout, options);
+    return fusedExpertsBase(input, routing, gate_up, down, baseLayout(gate_up), options);
+}
+
+/// The down projection of every route, before its routing weight: {.t, .topk, .d} in BF16.
+/// Routes with ID -1 are never written; routes of nonlocal experts are zero.
+pub fn routeOutputs(
+    input: zml.Tensor,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    options: Options,
+) zml.Tensor {
+    // The specialized MXFP4 kernels keep rows in schedule order for their fused reduction.
+    return projectRoutes(input, routing, gate_up, down, baseLayout(gate_up), options, .unweighted).rename(.{ .token = .t, .out = .d });
+}
+
+fn baseLayout(gate_up: nn.Linear) ProjectionLayout {
+    return if (gate_up.quantizationScheme() == .mxfp4) .row_interleaved_1 else .concatenated;
 }
 
 pub fn fusedExpertsBase(
+    hidden_states: Tensor,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    layout: ProjectionLayout,
+    opts: Options,
+) Tensor {
+    const rows = projectRoutes(hidden_states, routing, gate_up, down, layout, opts, .weighted);
+    // Routes without an expert are never written.
+    const output = rows.convert(.f32).mask(routing.ids.withTags(.{ .token, .topk }).cmp(.GE, .scalar(0, .i32)), 0).sum(.topk).squeeze(.topk).convert(.bf16);
+    return output.rename(.{ .token = .t, .out = .d });
+}
+
+/// The down projection of every route {.token, .topk, .out} in BF16, either scaled by its
+/// routing weight where `opts.routing_weight_placement` says, or left unweighted.
+fn projectRoutes(
     hidden_states: Tensor,
     routing_: LocalRouting,
     gate_up_: nn.Linear,
     down_: nn.Linear,
     layout: ProjectionLayout,
     opts: Options,
+    weighting: enum { weighted, unweighted },
 ) Tensor {
     const expert_map_ = routing_.expertMap();
     const num_tokens = hidden_states.dim(.t);
@@ -151,19 +184,19 @@ pub fn fusedExpertsBase(
     const down_operand = prepareOperand(gate_up_out, down_, local_ids, opts, .{
         .activation = opts.activation,
         .layout = layout,
-        .weights = switch (opts.routing_weight_placement) {
-            .before_down => routing_weights.reshape(.{ .token = routing.num_assignments }).convert(.f32),
-            .after_down => null,
-        },
+        .weights = if (weighting == .weighted and opts.routing_weight_placement == .before_down)
+            routing_weights.reshape(.{ .token = routing.num_assignments }).convert(.f32)
+        else
+            null,
     });
 
-    const down_out = gemm(.{
+    return gemm(.{
         .input = down_operand.input,
         .weight = down,
         .bias = down_.bias,
         .input_scale = down_operand.input_scale,
         .weight_scale = down_.quantizationScales(),
-        .routing_weights = product(down_operand.output_scale, if (opts.routing_weight_placement == .after_down) routing_weights else null),
+        .routing_weights = product(down_operand.output_scale, if (weighting == .weighted and opts.routing_weight_placement == .after_down) routing_weights else null),
         .routing = routing,
         .expert_ids = expert_ids,
         .launch_config = down_launch_config,
@@ -171,11 +204,6 @@ pub fn fusedExpertsBase(
         .top_k = 1,
         .output_shape = Shape.init(.{ .token = num_tokens, .topk = ids.dim(.topk), .out = down.dim(.out) }, .bf16),
     });
-
-    // Routes without an expert are never written.
-    const output = down_out.convert(.f32).mask(ids.cmp(.GE, .scalar(0, .i32)), 0).sum(.topk).squeeze(.topk).convert(.bf16);
-
-    return output.reshape(.{ .t = num_tokens, .d = down.dim(.out) });
 }
 
 pub const GemmOptions = struct {

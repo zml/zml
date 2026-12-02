@@ -197,6 +197,94 @@ pub fn forwardMoe(
     partitioning: Partitioning,
     opts: Options,
 ) zml.Tensor {
+    return forward(input, topk_ids, topk_weights, gate_up, down, backend, mesh, partitioning, opts, {});
+}
+
+/// `forwardMoe` for models that transform the output of each expert before mixing them,
+/// such as a norm with per-expert parameters. A route is one top-k slot of one token.
+///
+/// `transform` is a layer: a struct of tensors and constants with
+///
+/// ```zig
+/// pub fn forward(self: @This(), x: zml.Tensor) zml.Tensor
+/// ```
+///
+/// * `x` {.t, .topk, .d} is the down projection of every route, in the dtype of `input`
+///   and before its routing weight.
+/// * Inside `forward`, the tensors of `transform` with an `.expert` axis hold the entry
+///   of each route's expert: `.expert` is replaced by `.t, .topk`. Declare per-expert
+///   parameters with that axis; they are sharded with the projections. Other tensors
+///   are replicated and passed as given.
+/// * The result keeps the axes of `x`, in any dtype. It is scaled by the routing weights
+///   and summed over `.topk` in FP32, converted to the dtype of `input`, then summed
+///   across expert shards.
+///
+/// `forward` must compute each route from that route alone. Routes whose ID is -1 or
+/// whose expert is on another shard are discarded afterwards: they hold arbitrary
+/// values and read the entries of an arbitrary expert.
+///
+/// Requires `opts.routing_weight_placement == .after_down`, as the weights scale the
+/// output of `transform`, and a backend that keeps the output of each route:
+/// `.stablehlo`, or `.triton`, which then runs its general GEMMs on BF16 activations.
+/// Its specialized MXFP4 kernels mix the routes themselves.
+pub fn forwardMoePerRoute(
+    input: zml.Tensor,
+    topk_ids: zml.Tensor,
+    topk_weights: zml.Tensor,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    backend: Backend,
+    mesh: *const zml.Mesh,
+    partitioning: Partitioning,
+    opts: Options,
+    transform: anytype,
+) zml.Tensor {
+    stdx.debug.assert(opts.routing_weight_placement == .after_down, "MoE routing weights scale the output of the route transform: pass routing_weight_placement = .after_down, got {}", .{opts.routing_weight_placement});
+    return forward(input, topk_ids, topk_weights, gate_up, down, backend, mesh, partitioning, opts, transform);
+}
+
+/// How the tensors of a value are sharded along the experts mesh axis.
+const ExpertSharding = struct {
+    experts: i64,
+    /// Null replicates every tensor.
+    axis: ?zml.Shape.Tag,
+    /// Packed projection scales may be untagged, with experts as their leading dimension.
+    untagged: enum { leading_experts, replicated },
+};
+
+fn expertSpecs(value: anytype, sharding: ExpertSharding) zml.ops.PartitionSpecs(@TypeOf(value)) {
+    const Logical = zml.Sharding.Partitioning.Logical;
+    var specs: zml.ops.PartitionSpecs(@TypeOf(value)) = undefined;
+    meta.mapAlloc(struct {
+        fn spec(ctx: ExpertSharding, tensor: zml.Tensor) Logical {
+            const axis = ctx.axis orelse return .replicated;
+            if (tensor.count() == 1) return .replicated;
+            const tagged = tensor.shape().hasTag(.expert) != null;
+            if (!tagged and ctx.untagged == .replicated) return .replicated;
+            const dim = tensor.shape().hasTag(.expert) orelse 0;
+            stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
+            return .{ .mapping = .{
+                .src = .init(&.{if (tagged) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
+                .tgt = .init(&.{axis}),
+            } };
+        }
+    }.spec, zml.Compiler.current().arena.allocator(), sharding, value, &specs) catch @panic("OOM");
+    return specs;
+}
+
+/// `transform` is void for the backend to mix the routes itself.
+fn forward(
+    input: zml.Tensor,
+    topk_ids: zml.Tensor,
+    topk_weights: zml.Tensor,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    backend: Backend,
+    mesh: *const zml.Mesh,
+    partitioning: Partitioning,
+    opts: Options,
+    transform: anytype,
+) zml.Tensor {
     validateRoutingInputs(input, topk_ids, topk_weights);
 
     const shapes = .{
@@ -226,12 +314,14 @@ pub fn forwardMoe(
     const parallel = if (expert_axis) |axis| mesh.grid.axis_sizes[axis] > 1 else false;
     if (backend == .metal) stdx.debug.assert(!parallel, "This MoE backend does not support expert parallelism", .{});
 
+    const Transform = @TypeOf(transform);
     const Call = struct {
         input: zml.Tensor,
         ids: zml.Tensor,
         weights: zml.Tensor,
         gate_up: nn.Linear,
         down: nn.Linear,
+        transform: Transform,
         backend: Backend,
         opts: Options,
         mesh: *const zml.Mesh,
@@ -246,7 +336,7 @@ pub fn forwardMoe(
                 .local_num_experts = @intCast(args.gate_up.weight.dim(.expert)),
                 .expert_start = if (args.expert_axis) |axis| zml.ops.axisIndex(args.mesh, args.mesh.logical.axes.get(axis)).convert(.i32).scale(args.gate_up.weight.dim(.expert)) else null,
             };
-            const output = switch (args.backend) {
+            const output = if (Transform == void) switch (args.backend) {
                 .stablehlo => stablehlo.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .cute => cute.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .flashinfer_cutlass => flashinfer_cutlass.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
@@ -255,6 +345,26 @@ pub fn forwardMoe(
                 .mosaic_tpu => mosaic_tpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
+            } else b: {
+                const x = switch (args.backend) {
+                    .stablehlo => stablehlo.routeOutputs(args.input, routing, args.gate_up, args.down, args.opts),
+                    .triton => triton.routeOutputs(args.input, routing, args.gate_up, args.down, args.opts),
+                    .cute, .flashinfer_cutlass, .fly, .mosaic_tpu, .metal, .tcl => stdx.debug.panic("The {s} MoE backend mixes the routes in its kernels: it can't transform their outputs", .{@tagName(args.backend)}),
+                };
+                const local_ids = routing.localIds();
+                // Routes without a local expert read expert 0; they are discarded below.
+                var of_routes: Transform = undefined;
+                meta.mapAlloc(struct {
+                    fn ofRoutes(route_experts: zml.Tensor, tensor: zml.Tensor) zml.Tensor {
+                        return if (tensor.shape().hasTag(.expert) != null) tensor.gather(.{ .expert = route_experts }, .{}) else tensor;
+                    }
+                }.ofRoutes, zml.Compiler.current().arena.allocator(), local_ids.maximum(.scalar(0, .i32)), args.transform, &of_routes) catch @panic("OOM");
+                const y = of_routes.forward(x);
+                stdx.debug.assert(y.shape().withDtype(x.dtype()).eqlWithTags(x.shape()), "MoE route transform must keep the axes of its input {f}, got {f}", .{ x.shape(), y.shape() });
+                // Discarded routes hold arbitrary values: select them out, scaling by zero wouldn't.
+                break :b y.convert(.f32).mul(args.weights.convert(.f32).broad(y.shape().withDtype(.f32)))
+                    .mask(local_ids.cmp(.GE, .scalar(0, .i32)), 0)
+                    .sum(.topk).squeeze(.topk).convert(args.input.dtype());
             };
             return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
@@ -265,40 +375,34 @@ pub fn forwardMoe(
         .weights = topk_weights,
         .gate_up = gate_up,
         .down = down,
+        .transform = transform,
         .backend = backend,
         .opts = opts,
         .mesh = mesh,
         .expert_axis = if (parallel) expert_axis else null,
         .global_experts = @intCast(gate_up.weight.dim(.expert)),
     };
-    const Logical = zml.Sharding.Partitioning.Logical;
-    var projection_specs: [2]zml.ops.PartitionSpecs(nn.Linear) = undefined;
-    for ([_]nn.Linear{ gate_up, down }, &projection_specs) |linear, *specs| {
-        meta.mapAlloc(struct {
-            fn spec(ctx: struct { experts: i64, axis: ?zml.Shape.Tag }, tensor: zml.Tensor) Logical {
-                const axis = ctx.axis orelse return .replicated;
-                if (tensor.count() == 1) return .replicated;
-                // Packed scales may be untagged; experts are their leading dimension.
-                const dim = tensor.shape().hasTag(.expert) orelse 0;
-                stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
-                return .{ .mapping = .{
-                    .src = .init(&.{if (tensor.shape().hasTag(.expert) != null) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
-                    .tgt = .init(&.{axis}),
-                } };
-            }
-        }.spec, zml.Compiler.current().arena.allocator(), .{
-            .experts = linear.weight.dim(.expert),
-            .axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
-        }, linear, specs) catch @panic("OOM");
-    }
+    const experts_mesh_axis: ?zml.Shape.Tag = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null;
+    const gate_up_specs = expertSpecs(gate_up, .{ .experts = gate_up.weight.dim(.expert), .axis = experts_mesh_axis, .untagged = .leading_experts });
+    const down_specs = expertSpecs(down, .{ .experts = down.weight.dim(.expert), .axis = experts_mesh_axis, .untagged = .leading_experts });
+    const InSpecs = zml.ops.PartitionSpecs(Call);
+    // `PartitionSpecs` has no field for a transform without tensors.
+    const in_specs: InSpecs = if (comptime @hasField(InSpecs, "transform")) .{
+        .input = partitioning.in_specs.input,
+        .ids = partitioning.in_specs.ids,
+        .weights = partitioning.in_specs.weights,
+        .gate_up = gate_up_specs,
+        .down = down_specs,
+        .transform = expertSpecs(transform, .{ .experts = gate_up.weight.dim(.expert), .axis = experts_mesh_axis, .untagged = .replicated }),
+    } else .{
+        .input = partitioning.in_specs.input,
+        .ids = partitioning.in_specs.ids,
+        .weights = partitioning.in_specs.weights,
+        .gate_up = gate_up_specs,
+        .down = down_specs,
+    };
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
-        .in_specs = .{
-            .input = partitioning.in_specs.input,
-            .ids = partitioning.in_specs.ids,
-            .weights = partitioning.in_specs.weights,
-            .gate_up = projection_specs[0],
-            .down = projection_specs[1],
-        },
+        .in_specs = in_specs,
         .out_specs = partitioning.out_specs,
     });
 }

@@ -26,6 +26,8 @@ const Case = struct {
     intermediate: i64 = 128,
     experts: i64 = 8,
     unrouted: bool = false,
+    /// Transform the output of every route with `RouteAffine` before mixing them.
+    per_route: bool = false,
     expert_mesh: *const zml.Mesh,
 
     fn inputShape(c: Case) Shape {
@@ -289,6 +291,20 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
 
 const Outputs = struct { actual: Tensor, expected: Tensor };
 
+/// Scales the output of every route per expert, then shifts it. Unlike a norm it isn't
+/// homogeneous: a routing weight applied before it, or missing after it, shows.
+const RouteAffine = struct {
+    /// {.expert, .d}, and the scale of each route's expert {.t, .topk, .d} inside `forward`.
+    scale: Tensor,
+    /// {.d}
+    shift: Tensor,
+
+    pub fn forward(self: RouteAffine, x: Tensor) Tensor {
+        const shape = x.shape().withDtype(.f32);
+        return x.convert(.f32).mul(self.scale.broad(shape)).add(self.shift.broad(shape));
+    }
+};
+
 /// Forward a fixture through the MoE implementation under test, and also through the StableHLO
 /// reference implementation. Return both outputs for comparison.
 fn forward(input: Tensor, c: Case) Outputs {
@@ -310,8 +326,14 @@ fn forward(input: Tensor, c: Case) Outputs {
     };
 
     const data_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .parse(.{ .t = .data }) else .replicated;
-    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null) .parse(.{ .expert = .experts }) else .replicated;
-    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, .{
+    // The test platform only registers a mesh with a `model` axis: experts shard along it.
+    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null)
+        .parse(.{ .expert = .experts })
+    else if (c.expert_mesh.resolveLogicalAxis("model") != null)
+        .parse(.{ .expert = .model })
+    else
+        .replicated;
+    const partitioning: zml.moe.Partitioning = .{
         .in_specs = .{
             .input = data_spec,
             .ids = data_spec,
@@ -320,7 +342,35 @@ fn forward(input: Tensor, c: Case) Outputs {
             .down = expert_spec,
         },
         .out_specs = data_spec,
-    }, options);
+    };
+    if (c.per_route) {
+        const transform: RouteAffine = .{
+            // Scales stay below one, so the comparison keeps the error budget of the projections.
+            .scale = generateDeterministicTensor(.init(.{ .expert = c.experts, .d = c.width }, .f32), 5, 32).addConstant(0.75),
+            .shift = generateDeterministicTensor(.init(.{ .d = c.width }, .f32), 3, 16).addConstant(1),
+        };
+        const actual = zml.moe.forwardMoePerRoute(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options, transform);
+        // The oracle projects every route as a token of its own, then mixes
+        // them without `forwardMoePerRoute`.
+        const single_route = Shape.init(.{ .t = c.tokens * c.topk, .topk = 1 }, .i32);
+        const route_inputs = input.replicate().insertAxes(.d, .{.topk})
+            .broad(Shape.init(.{ .t = c.tokens, .topk = c.topk, .d = c.width }, input.dtype()))
+            .merge(.{ .route = .{ .t, .topk } }).rename(.{ .route = .t });
+        const rows = reference.reference(route_inputs, ids.reshape(single_route), Tensor.scalar(1, .f32).broad(single_route.withDtype(.f32)), canonical.gate_up, canonical.down, .{
+            .activation = c.activation,
+            .quantize_input = c.quantize_input,
+        }).rename(.{ .t = .route }).splitAxis(.route, .{ .t = c.tokens, .topk = c.topk });
+        const of_routes: RouteAffine = .{
+            .scale = transform.scale.gather(.{ .expert = ids.maximum(Tensor.scalar(0, .i32)) }, .{}),
+            .shift = transform.shift,
+        };
+        const expected = of_routes.forward(rows).convert(.f32)
+            .mul(weights.broad(rows.shape().withDtype(.f32)))
+            .mask(ids.cmp(.GE, Tensor.scalar(0, .i32)), 0)
+            .sum(.topk).squeeze(.topk).convert(input.dtype());
+        return .{ .actual = actual, .expected = expected };
+    }
+    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options);
     // The StableHLO reference quantizes activations with static scales. Activations quantized
     // row by row are checked against the Triton backend, which quantizes them the same way.
     if (c.backend == .cute and c.scheme == .nvfp4 and c.quantize_input) {
@@ -644,6 +694,39 @@ test "Triton compatibility matrix" {
         .placements = &.{ .before_down, .after_down },
         .biases = &.{ false, true },
     }, .{});
+}
+
+const per_route_shapes = fixture_shapes ++ [_]FixtureShape{.{ .tokens = 17, .topk = 2, .unrouted = true }};
+
+test "per-route transform" {
+    const platform = zml.testing.env();
+
+    for ([_]zml.moe.Backend{ .stablehlo, .triton }) |backend| {
+        if (!backend.isAvailable(platform)) continue;
+        // On several devices, the test mesh shards the experts with their scales.
+        for ([_]*const zml.Mesh{ platform.replicated_mesh, zml.testing.tpMesh() }) |expert_mesh| {
+            for ([_]?zml.Quantization.Scheme{ null, .mxfp4 }) |scheme| {
+                for ([_]Activation{ .relu2, .{ .swiglu = .{ .limit = 0.25 } } }) |activation| {
+                    for (per_route_shapes) |shape| {
+                        const case: Case = .{
+                            .backend = backend,
+                            .activation = activation,
+                            .scheme = scheme,
+                            .tokens = shape.tokens,
+                            .topk = shape.topk,
+                            .unrouted = shape.unrouted,
+                            .per_route = true,
+                            .expert_mesh = expert_mesh,
+                        };
+                        errdefer std.debug.print("MoE per-route case: {any}\n", .{case});
+                        var exe = try case.compile(std.testing.allocator, std.testing.io, platform);
+                        defer exe.deinit();
+                        try case.check(std.testing.allocator, std.testing.io, platform, &exe);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Keep triton mxfp4 separate because it only supports a subset for now
