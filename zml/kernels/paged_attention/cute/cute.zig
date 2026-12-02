@@ -4,12 +4,14 @@ const zml = @import("zml/core");
 pub const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const kernel = @import("attention.zig");
 const sparse = @import("sparse_attention.zig");
+const sm90 = @import("sm90/sm90.zig");
 const sm10x = @import("sm10x/sm10x.zig");
 const sm120 = @import("sm120/sm120.zig");
 
 test {
     _ = kernel;
     _ = sparse;
+    _ = sm90;
     _ = sm10x;
     _ = sm120;
 }
@@ -71,6 +73,8 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: z
     return switch (opts.mask) {
         .indices => pagedSparseAttention(parameters, q, k, v, opts),
         else => {
+            if (sm90.isAvailable(zml.Compiler.current().platform))
+                return sm90.pagedAttention(parameters, q, k, v, opts);
             if (sm10x.isAvailable(zml.Compiler.current().platform))
                 return sm10x.pagedAttention(parameters, q, k, v, opts);
             if (sm120.isAvailable(zml.Compiler.current().platform))
