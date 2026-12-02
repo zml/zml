@@ -4,16 +4,14 @@ const std = @import("std");
 const constants = @import("zml/constants");
 const meta = @import("zml/meta");
 const mlir = @import("mlir");
+const quantization = @import("zml/quantization");
+pub const Quantization = quantization.Quantization;
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
-const quantization = @import("zml/quantization");
-
 const DataType = zml.DataType;
 const mlirx = zml.mlir;
 const ops = zml.ops;
-pub const Quantization = quantization.Quantization;
 const Shape = zml.Shape;
 const Slice = zml.Slice;
 const Tensor = zml.Tensor;
@@ -489,6 +487,7 @@ pub const RopeOpts = struct {
         proportional: Scaling.Proportional,
 
         pub const Default = struct {
+            partial_rotary_factor: f32 = 1.0,
             rope_theta: f32 = 10000,
         };
 
