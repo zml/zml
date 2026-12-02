@@ -142,6 +142,7 @@ pub fn Kernel(
             tiling: ?Tiling = null,
             input_memory_spaces: []const ?MemorySpace = &.{},
             output_memory_spaces: []const ?MemorySpace = &.{},
+            allow_input_fusion: []const bool = &.{},
             additional_attributes: []const mlir.NamedAttribute = &.{},
             output_operand_aliases: ?ops.CustomCallOutputOperandAliases(Inputs, Outputs) = null,
             dynamic_grid_bounds: []const Tensor = &.{},
@@ -183,6 +184,7 @@ pub fn Kernel(
                 .tiling = opts.extras.tiling,
                 .input_memory_spaces = opts.extras.input_memory_spaces,
                 .output_memory_spaces = opts.extras.output_memory_spaces,
+                .allow_input_fusion = opts.extras.allow_input_fusion,
                 .operand_offset = @intCast(opts.extras.dynamic_grid_bounds.len),
             }) catch |err|
                 std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: backend_config build failed: {}", .{ name, err });
@@ -240,6 +242,7 @@ const CustomCallConfig = struct {
     shape_invariant_numerics: bool = false,
     input_memory_space_colors: ?[]const InputMemorySpaceColor = null,
     output_memory_space_colors: ?[]const OutputMemorySpaceColor = null,
+    allow_input_fusion: ?[]const bool = null,
     disable_bounds_checks: ?bool = null,
     disable_semaphore_checks: ?bool = null,
     skip_device_barrier: ?bool = null,
@@ -272,6 +275,7 @@ const BackendConfigOpts = struct {
     tiling: ?Tiling = null,
     input_memory_spaces: []const ?MemorySpace = &.{},
     output_memory_spaces: []const ?MemorySpace = &.{},
+    allow_input_fusion: []const bool = &.{},
     operand_offset: i64 = 0,
 };
 
@@ -349,6 +353,7 @@ fn buildBackendConfig(
             .collective_id = opts.collective_id,
             .input_memory_space_colors = if (in_colors.items.len > 0) in_colors.items else null,
             .output_memory_space_colors = if (out_colors.items.len > 0) out_colors.items else null,
+            .allow_input_fusion = if (opts.allow_input_fusion.len > 0) opts.allow_input_fusion else null,
             .disable_bounds_checks = opts.disable_bounds_checks,
             .disable_semaphore_checks = opts.disable_semaphore_checks,
             .skip_device_barrier = opts.skip_device_barrier,
@@ -461,4 +466,26 @@ test "mosaic_tpu backend_config serializes SparseCore config and memory space co
     defer allocator.free(single_out_json);
     try std.testing.expect(std.mem.indexOf(u8, single_out_json, "\"sparse_core_config\":{\"tiling\":\"TILING_COMPACT\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, single_out_json, "\"output_memory_space_colors\":[{\"color\":0}]") != null);
+}
+
+test "mosaic_tpu backend_config serializes allow_input_fusion" {
+    const allocator = std.testing.allocator;
+    const ctx = try newContext();
+    defer ctx.deinit();
+
+    var b = try mosaic_tpu_builder.Builder.open(allocator, ctx, "fusion_cfg");
+    defer b.deinit();
+    _ = try b.declareArgs(.{});
+    const ir = try b.finish(&.{});
+    defer allocator.free(ir);
+
+    const plain = try buildBackendConfig(allocator, ir, .{});
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"allow_input_fusion\"") == null);
+
+    const with_fusion = try buildBackendConfig(allocator, ir, .{
+        .allow_input_fusion = &.{ false, true, false },
+    });
+    defer allocator.free(with_fusion);
+    try std.testing.expect(std.mem.indexOf(u8, with_fusion, "\"allow_input_fusion\":[false,true,false]") != null);
 }
