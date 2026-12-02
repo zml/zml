@@ -23,7 +23,7 @@ pub fn env() *const Platform {
             .{
                 .cuda = .{ .allocator = .{ .vmm = .{ .memory_fraction = memory_fraction } } },
                 .rocm = .{ .allocator = .{ .vmm = .{ .memory_fraction = memory_fraction } } },
-                .metal = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = memory_fraction } } },
+                .metal = .{ .allocator = .{ .bfc = .{ .preallocate = false, .memory_fraction = memory_fraction } } },
                 .oneapi = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = memory_fraction } } },
             },
         ) catch @panic("Pjrt not available");

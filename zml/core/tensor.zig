@@ -3905,7 +3905,7 @@ pub const Tensor = struct {
                     .f32, .f16, .bf16 => true,
                     else => false,
                 };
-                if (supported_dtype and k <= 64 and k <= n and self.shape().count() > 0) {
+                if (supported_dtype and k <= 256 and k <= n and self.shape().count() > 0) {
                     const last_axis: u4 = self.rank() - 1;
                     const topk_input = if (a == last_axis) self else self.swapAxes(a, last_axis);
                     const call_input = if (opts.descending) topk_input else topk_input.negate();
