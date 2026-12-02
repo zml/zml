@@ -15,6 +15,23 @@ upb_c_proto_library(
 )
 
 cc_library(
+    name = "coordination",
+    srcs = ["distributed/coordination.cc"],
+    hdrs = ["distributed/coordination.h"],
+    tags = ["manual"],
+    deps = [
+        "//ffi:cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
+        "@xla//xla/pjrt/distributed",
+        "@xla//xla/pjrt/distributed:client",
+        "@xla//xla/pjrt/distributed:service",
+    ],
+)
+
+cc_library(
     name = "posix",
     hdrs = ["posix.h"],
     tags = ["manual"],
@@ -27,6 +44,8 @@ zig_library(
         "Sharding.zig",
         "buffer.zig",
         "buffer/HostAccessible.zig",
+        "distributed.zig",
+        "distributed/coordination.zig",
         "dtype.zig",
         "exe.zig",
         "flashinfer_cutlass/contract.zig",
@@ -55,6 +74,7 @@ zig_library(
         "-freference-trace=20",
     ],
     deps = [
+        ":coordination",
         ":posix",
         ":xla_compile_options_upb",
         ":xla_data_upb",
