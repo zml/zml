@@ -46,12 +46,13 @@ fn canonicalizeDown(w2: Tensor, hidden_size: i64, gate_up_out: i64) !Tensor {
     return error.InvalidShape;
 }
 
-fn histogramCounts(ids: Tensor, num_bins: i64) Tensor {
+fn histogramCounts(ids: Tensor, valid: Tensor, num_bins: i64) Tensor {
     const zeros = Tensor.zeroes(.init(.{ .expert = num_bins }, .i32));
-    const ones = Tensor.constant(.{ .i32 = 1 }).broad(ids.shape().withDtype(.i32));
+    const safe_ids = ids.mask(valid, 0);
+    const updates = valid.convert(.i32);
     return zeros.scatterSlices(
-        .{ .expert = ids },
-        ones,
+        .{ .expert = safe_ids },
+        updates,
         .{
             .update_fn = Tensor.ScatterOpts.increment,
             .indices_are_unique = false,
@@ -59,7 +60,7 @@ fn histogramCounts(ids: Tensor, num_bins: i64) Tensor {
     );
 }
 
-fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: Tensor, tile_m: i64) struct {
+fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, valid_sorted: Tensor, group_sizes: Tensor, tile_m: i64) struct {
     rows: Tensor,
     group_sizes: Tensor,
     positions: Tensor,
@@ -82,9 +83,13 @@ fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: 
     }, .expert);
 
     const logical_positions = Tensor.arange(.{ .end = rows.dim(.token) }, .i32).withTags(.{.token});
-    const group_start_per_token = group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_group_start_per_token = padded_group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_positions = logical_positions.sub(group_start_per_token).add(padded_group_start_per_token).withTags(.{.token});
+    const safe_ids = expert_ids_sorted.mask(valid_sorted, 0);
+    const group_start_per_token = group_starts.gather(.{ .expert = safe_ids }, .{});
+    const padded_group_start_per_token = padded_group_starts.gather(.{ .expert = safe_ids }, .{});
+    const padded_positions = logical_positions.sub(group_start_per_token)
+        .add(padded_group_start_per_token)
+        .mask(valid_sorted, -1)
+        .withTags(.{.token});
 
     const padded = Tensor.zeroes(rows.shape().setDim(.token, max_padded_rows))
         .scatterSlices(
@@ -332,9 +337,11 @@ pub fn fusedExperts(
     const flat_ids = ids.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
     const flat_weights = weights.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
     const local_route_mask = flat_ids.cmp(.GE, .scalar(0, .i32)).logical(.AND, flat_ids.cmp(.LT, .scalar(routing.local_num_experts, .i32)));
-    const flat_ids_local = flat_ids.mask(local_route_mask, 0);
+    // Sort remote/invalid routes after all local experts (sentinel = local_num_experts) so they
+    // never count into group_sizes[0] and never execute fake expert 0 in gmm_ep.
+    const flat_ids_sort = flat_ids.mask(local_route_mask, @as(i32, @intCast(routing.local_num_experts)));
 
-    const sorted_route = flat_ids_local.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
+    const sorted_route = flat_ids_sort.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
     const hidden_sorted = if (routing.expert_start != null)
         permuteSmallBatch(hidden, sorted_route, ids.dim(.topk))
     else blk: {
@@ -342,23 +349,25 @@ pub fn fusedExperts(
         const hidden_repeated = hidden.repeat1d(.token, @intCast(ids.dim(.topk))).rename(.{ .token = .route });
         break :blk hidden_repeated.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
     };
-    const expert_ids_sorted = flat_ids_local.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
+    const expert_ids_sorted = flat_ids_sort.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
     const local_route_mask_sorted = local_route_mask.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
     const router_weights_sorted = flat_weights.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
 
-    const group_sizes = histogramCounts(flat_ids_local, gate_up.weight.dim(.expert));
+    const group_sizes = histogramCounts(flat_ids_sort, local_route_mask, gate_up.weight.dim(.expert));
     const activation_dtype: zml.DataType = if (opts.quantize_input) .f8e4m3fn else hidden.dtype();
     const tile_m: i64 = if (gate_up.nativeMx4(activation_dtype) and down.nativeMx4(activation_dtype))
         nativeMx4RowTile(tokens * ids.dim(.topk), routing.global_num_experts, opts.quantize_input)
     else if (opts.quantize_input) 32 else if (gate_up.scales == null) 128 else if (tokens < 128) 8 else 32;
-    const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, group_sizes, tile_m);
+    const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
+    const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
 
     var gate_up_out = groupedProjection(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
-        .gather(.{ .token = aligned_hidden.positions.rename(.{ .token = .route }) }, .{})
+        .gather(.{ .token = gather_pos_1 }, .{})
         .rename(.{ .route = .token });
+    gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
 
     if (gate_up_.bias) |bias| {
-        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
+        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
         gate_up_out = gate_up_out.add(bias_per_token.convert(gate_up_out.dtype()));
     }
 
@@ -368,13 +377,14 @@ pub fn fusedExperts(
     if (down.scales != null) activated = activated.convert(hidden.dtype());
     if (opts.quantize_input) activated = activated.optimizationBarrier();
 
-    const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, group_sizes, tile_m);
+    const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
+    const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
     var down_out = groupedProjection(aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
-        .gather(.{ .token = aligned_activated.positions.rename(.{ .token = .route }) }, .{})
+        .gather(.{ .token = gather_pos_2 }, .{})
         .rename(.{ .route = .token });
 
     if (down_.bias) |bias| {
-        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
+        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
         down_out = down_out.add(bias_per_token.convert(down_out.dtype()));
     }
 

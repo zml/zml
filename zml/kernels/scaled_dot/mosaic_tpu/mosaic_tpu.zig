@@ -608,16 +608,24 @@ fn pickW8A16DecodeBn(n: i64) [3]i64 {
     const small_first = [_]i64{ 256, 512, 1024 };
     var out: [3]i64 = .{ 256, 512, 1024 };
     var count: usize = 0;
+    // Prefer exact divisors first to eliminate multi-MB runtime HBM weight `pad` copies
+    // (e.g. DeepSeek-V4.1 `wq_a_wkv` N=1792 = 7*256 avoids padding to 2048).
+    for (candidates) |bn| {
+        if (@mod(n, bn) == 0) {
+            out[count] = bn;
+            count += 1;
+        }
+    }
     for (candidates) |bn| {
         const n_pad = alignUp(n, bn);
-        if ((n_pad - n) * 4 <= n) {
+        if (@mod(n, bn) != 0 and (n_pad - n) * 4 <= n) {
             out[count] = bn;
             count += 1;
         }
     }
     for (small_first) |bn| {
         const n_pad = alignUp(n, bn);
-        if ((n_pad - n) * 4 > n) {
+        if (@mod(n, bn) != 0 and (n_pad - n) * 4 > n) {
             out[count] = bn;
             count += 1;
         }
@@ -766,15 +774,21 @@ pub fn selectW8A16Plan(
     var bn_order: [3]i64 = undefined;
     var bn_count: usize = 0;
     for (bn_candidates) |bn| {
-        const n_pad = alignUp(n, bn);
-        if ((n_pad - n) * 100 <= n * 15) {
+        if (@mod(n, bn) == 0) {
             bn_order[bn_count] = bn;
             bn_count += 1;
         }
     }
     for (bn_candidates) |bn| {
         const n_pad = alignUp(n, bn);
-        if ((n_pad - n) * 100 > n * 15) {
+        if (@mod(n, bn) != 0 and (n_pad - n) * 100 <= n * 15) {
+            bn_order[bn_count] = bn;
+            bn_count += 1;
+        }
+    }
+    for (bn_candidates) |bn| {
+        const n_pad = alignUp(n, bn);
+        if (@mod(n, bn) != 0 and (n_pad - n) * 100 > n * 15) {
             bn_order[bn_count] = bn;
             bn_count += 1;
         }
