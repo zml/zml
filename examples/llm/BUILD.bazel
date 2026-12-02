@@ -14,6 +14,14 @@ zig_binary(
 )
 
 zig_binary(
+    name = "llm_distributed",
+    srcs = glob(["**/*.zig"]),
+    main = "distributed.zig",
+    visibility = ["//visibility:public"],
+    deps = ["//zml", "@linenoise"],
+)
+
+zig_binary(
     name = "lfm2_tests",
     srcs = glob(["**/*.zig"]),
     main = "models/lfm2_tests.zig",
@@ -31,7 +39,10 @@ zig_binary(
 
 build_test(
     name = "test",
-    targets = [":llm"],
+    targets = [
+        ":llm",
+        ":llm_distributed",
+    ],
 )
 
 mtree_spec(

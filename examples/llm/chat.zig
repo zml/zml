@@ -36,6 +36,7 @@ pub const Chat = struct {
         tokenizer: zml.tokenizer.Tokenizer,
         compiled_model: *models.CompiledModel,
         model_buffers: *models.Buffers,
+        seed: u128,
     ) !Chat {
         var tokens: std.ArrayList(u32) = try .initCapacity(allocator, compiled_model.seqlen);
         errdefer tokens.deinit(allocator);
@@ -46,6 +47,7 @@ pub const Chat = struct {
             platform,
             model_buffers,
             tokenizer,
+            seed,
         );
 
         return .{
