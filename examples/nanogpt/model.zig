@@ -35,7 +35,7 @@ pub const Mlp = struct {
     }
 };
 
-const Attn = struct {
+pub const Attn = struct {
     c_attn: zml.nn.Linear,
     c_proj: zml.nn.Linear,
     n_head: u64,
@@ -77,9 +77,7 @@ const Attn = struct {
         att = att.add(mask.broad(att.shape()));
         att = att.softmax(.k);
         var y = att.dot(v, .k);
-        log.info("y shape: {} ", y.shape());
-        // y = y.merge(.{ .dout = .{ .h, .hd } });
-        y = y.mergeTranspose(.{ .h, .hd }, .dout); // DAMNIT
+        y = y.transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } });
 
         return self.c_proj.forward(y, y.dtype()).rename(.{ .q = .t });
     }
