@@ -116,7 +116,7 @@ pub const Distributed = struct {
         self.allocator.destroy(self);
     }
 
-    /// Returns this process's platform for `target`, creating it on first use.
+    /// Creates this process's platform for `target`, at most once per target.
     /// Every process must request the same targets in the same order.
     /// The platform is owned by `self` and destroyed by `deinit`.
     pub fn platform(self: *Distributed, target: Target, options: platform_.CreateOptions) !*Platform {
@@ -125,7 +125,7 @@ pub const Distributed = struct {
             // TODO: allow .cpu as a process-local platform.
             else => return error.UnsupportedDistributedTarget,
         }
-        if (self.platforms.get(target)) |existing| return existing;
+        if (self.platforms.get(target) != null) return error.PlatformAlreadyCreated;
 
         const view = self.key_value_views.getPtr(target);
         view.* = .{ .prefix = @tagName(target), .inner = &self.key_value_store };
