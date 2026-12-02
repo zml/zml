@@ -141,7 +141,7 @@ zig.index(file = "//bazel:zig_index.json")
 zig.toolchain(
     # Ensure Zig actions are run locally only
     extra_exec_compatible_with = ["//platforms:local_execution"],
-    zig_version = "0.17.0",
+    zig_version = "0.17.1",
 )
 zig.mirrors(urls = [
     "https://pkg.machengine.org/zig",
@@ -183,7 +183,7 @@ register_execution_platforms("//platforms:local_execution_platform")
 # Use the ZLS prebuilt with the absolute-path fix for Zig 0.17.
 zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls")
 zls.toolchain(
-    zig_version = "0.17.0",
+    zig_version = "0.17.1",
     zls_version = "0.17.0+hermetic.1",
 )
 use_repo(zls, "zls_toolchains")
