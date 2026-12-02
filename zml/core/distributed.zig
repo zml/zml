@@ -1,7 +1,6 @@
 const std = @import("std");
 
 const pjrt = @import("pjrt");
-const stdx = @import("stdx");
 
 const kv_store = @import("distributed/kv_store.zig");
 const platform_ = @import("platform.zig");
@@ -10,11 +9,11 @@ const Target = platform_.Target;
 
 const log = std.log.scoped(.@"zml/distributed");
 
-/// Multi-process job: owns the key-value control plane and every platform
-/// created through it.
+/// Multi-process job: owns the key-value control plane and this process's
+/// platform.
 ///
 /// Process 0 owns the server; every process owns an immutable client.
-/// `Distributed` is heap-allocated so platforms can borrow it and PJRT
+/// `Distributed` is heap-allocated so its platform can borrow it and PJRT
 /// key-value callbacks can point into it.
 ///
 /// The client and the server run on their own threads, not on the caller's
@@ -23,20 +22,14 @@ const log = std.log.scoped(.@"zml/distributed");
 /// must keep serving the other processes, and its own PJRT clients, meanwhile.
 pub const Distributed = struct {
     allocator: std.mem.Allocator,
-    /// Caller's `Io`, used to create platforms.
-    io: std.Io,
     config: Config,
     threaded: std.Io.Threaded,
     client: kv_store.Client,
     key_value_store: pjrt.KeyValueStore,
     server: ?kv_store.Server,
     rendezvous_generation: std.atomic.Value(u64) = .init(0),
-    platforms: std.enums.EnumArray(Target, ?*Platform) = .initFill(null),
-    /// Targets in creation order; platforms are destroyed in reverse.
-    creation_order: stdx.BoundedArray(Target, std.enums.values(Target).len) = .empty,
-    /// One view per target, so PJRT clients sharing the store never collide.
-    /// Each must outlive its PJRT client.
-    key_value_views: std.enums.EnumArray(Target, KeyValueView) = .initUndefined(),
+    /// Owned: destroyed by `deinit` before the key-value store.
+    platform: *Platform,
 
     pub const Error = kv_store.Error || error{InconsistentValue};
 
@@ -58,13 +51,20 @@ pub const Distributed = struct {
         max_connections: usize = 64,
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) Error!*Distributed {
+    /// Joins the job, then creates this process's `target` platform on it.
+    /// CUDA and ROCm only: XLA's GPU PJRT client runs collectives across
+    /// processes through NCCL/RCCL.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, target: Target, config: Config, options: platform_.CreateOptions) !*Distributed {
+        switch (target) {
+            .cuda, .rocm => {},
+            else => return error.UnsupportedDistributedTarget,
+        }
         try validateConfig(config);
 
         const self = allocator.create(Distributed) catch return error.OutOfMemory;
         errdefer allocator.destroy(self);
 
-        const options: kv_store.Options = .{
+        const kv_options: kv_store.Options = .{
             .startup_timeout = config.startup_timeout,
             .operation_timeout = config.operation_timeout,
             .retry_delay = config.retry_delay,
@@ -74,7 +74,6 @@ pub const Distributed = struct {
         };
         self.* = .{
             .allocator = allocator,
-            .io = io,
             .config = config,
             // Unlimited async: each server connection gets its own thread
             // instead of running inline on the accept thread.
@@ -82,10 +81,11 @@ pub const Distributed = struct {
             .client = undefined,
             .key_value_store = undefined,
             .server = null,
+            .platform = undefined,
         };
         errdefer self.threaded.deinit();
         const kv_io = self.threaded.io();
-        self.client = .init(kv_io, config.coordinator_address, options);
+        self.client = .init(kv_io, config.coordinator_address, kv_options);
         self.key_value_store = self.client.keyValueStore();
 
         if (config.process_index == 0) {
@@ -95,45 +95,23 @@ pub const Distributed = struct {
                     .ip6 => |address| .{ .ip6 = .unspecified(address.port) },
                 };
 
-            self.server = try .init(allocator, kv_io, address, options);
-            errdefer if (self.server) |*server| server.deinit();
-            try self.server.?.start();
+            self.server = try .init(allocator, kv_io, address, kv_options);
         }
+        errdefer if (self.server) |*server| server.deinit();
+        if (self.server) |*server| try server.start();
+
+        self.platform = try platform_.create(allocator, io, target, options, self, &self.key_value_store);
         return self;
     }
 
-    /// Destroys every platform in reverse creation order, then stops the
-    /// key-value client and the server. Process 0's server outlives all of its
-    /// platforms, so followers can finish their ordered shutdown against it.
+    /// Destroys the platform, then stops the key-value client and the server.
+    /// Process 0's server outlives its platform, so followers can finish
+    /// their ordered shutdown against it.
     pub fn deinit(self: *Distributed) void {
-        while (self.creation_order.pop()) |target| {
-            const platform_ptr = self.platforms.get(target).?;
-            self.platforms.set(target, null);
-            platform_.destroy(platform_ptr);
-        }
+        platform_.destroy(self.platform);
         if (self.server) |*server| server.deinit();
         self.threaded.deinit();
         self.allocator.destroy(self);
-    }
-
-    /// Creates this process's platform for `target`, at most once per target.
-    /// Every process must request the same targets in the same order.
-    /// The platform is owned by `self` and destroyed by `deinit`.
-    pub fn platform(self: *Distributed, target: Target, options: platform_.CreateOptions) !*Platform {
-        switch (target) {
-            .cuda, .rocm => {},
-            // TODO: allow .cpu as a process-local platform.
-            else => return error.UnsupportedDistributedTarget,
-        }
-        if (self.platforms.get(target) != null) return error.PlatformAlreadyCreated;
-
-        const view = self.key_value_views.getPtr(target);
-        view.* = .{ .prefix = @tagName(target), .inner = &self.key_value_store };
-        view.store = view.keyValueStore();
-        const created = try platform_.create(self.allocator, self.io, target, options, self, &view.store);
-        self.platforms.set(target, created);
-        self.creation_order.appendAssumeCapacity(target);
-        return created;
     }
 
     pub fn processIndex(self: *const Distributed) usize {
@@ -146,7 +124,7 @@ pub const Distributed = struct {
 
     /// Publishes `value` under `key` for every process, replacing any earlier
     /// value. Keys share the store with the job's own `rendezvous/` and
-    /// `shutdown/` keys, and with PJRT clients' `<target>/` keys.
+    /// `shutdown/` keys, and with the PJRT client's keys.
     pub fn put(self: *Distributed, key: []const u8, value: []const u8) Error!void {
         return self.client.put(key, value);
     }
@@ -172,18 +150,14 @@ pub const Distributed = struct {
     /// The key-value client remains alive after follower destruction, so
     /// followers can acknowledge completion while process 0 still services
     /// PJRT coordination requests.
-    pub fn destroyPjrtClient(self: *Distributed, target: Target, api: *const pjrt.Api, pjrt_client: *pjrt.Client) Error!void {
+    pub fn destroyPjrtClient(self: *Distributed, api: *const pjrt.Api, pjrt_client: *pjrt.Client) Error!void {
         const deadline_ = self.deadline(self.config.shutdown_timeout);
         self.rendezvousUntil("shutdown-ready", null, deadline_) catch |err| {
             pjrt_client.deinit(api);
             return err;
         };
 
-        const prefix = std.fmt.allocPrint(self.allocator, "shutdown/{s}/client-destroyed", .{@tagName(target)}) catch {
-            pjrt_client.deinit(api);
-            return error.OutOfMemory;
-        };
-        defer self.allocator.free(prefix);
+        const prefix = "shutdown/client-destroyed";
         if (self.config.process_index != 0) {
             pjrt_client.deinit(api);
             const key = try processKey(self.allocator, prefix, self.config.process_index);
@@ -229,42 +203,6 @@ pub const Distributed = struct {
     }
 };
 
-/// Forwards to `inner` with every key prefixed by `<prefix>/`.
-const KeyValueView = struct {
-    prefix: []const u8,
-    inner: *const pjrt.KeyValueStore,
-    store: pjrt.KeyValueStore = undefined,
-
-    fn keyValueStore(self: *KeyValueView) pjrt.KeyValueStore {
-        return .{ .user_arg = self, .get = get, .try_get = tryGet, .put = put };
-    }
-
-    fn fullKey(self: *const KeyValueView, allocator: std.mem.Allocator, key: []const u8) pjrt.KeyValueStoreError![]u8 {
-        return std.mem.concat(allocator, u8, &.{ self.prefix, "/", key }) catch error.OutOfMemory;
-    }
-
-    fn get(user_arg: *anyopaque, allocator: std.mem.Allocator, key: []const u8, timeout_ms: c_int) pjrt.KeyValueStoreError![]u8 {
-        const self: *const KeyValueView = @ptrCast(@alignCast(user_arg));
-        const full_key = try self.fullKey(allocator, key);
-        defer allocator.free(full_key);
-        return self.inner.get(self.inner.user_arg, allocator, full_key, timeout_ms);
-    }
-
-    fn tryGet(user_arg: *anyopaque, allocator: std.mem.Allocator, key: []const u8) pjrt.KeyValueStoreError!?[]u8 {
-        const self: *const KeyValueView = @ptrCast(@alignCast(user_arg));
-        const full_key = try self.fullKey(allocator, key);
-        defer allocator.free(full_key);
-        return self.inner.try_get(self.inner.user_arg, allocator, full_key);
-    }
-
-    fn put(user_arg: *anyopaque, key: []const u8, value: []const u8) pjrt.KeyValueStoreError!void {
-        const self: *const KeyValueView = @ptrCast(@alignCast(user_arg));
-        const full_key = try self.fullKey(std.heap.c_allocator, key);
-        defer std.heap.c_allocator.free(full_key);
-        return self.inner.put(self.inner.user_arg, full_key, value);
-    }
-};
-
 fn validateConfig(config: Distributed.Config) Distributed.Error!void {
     if (config.process_count == 0 or
         config.process_index >= config.process_count or
@@ -291,43 +229,6 @@ fn validateConfig(config: Distributed.Config) Distributed.Error!void {
 
 fn processKey(allocator: std.mem.Allocator, prefix: []const u8, process_index: usize) Distributed.Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/{d}", .{ prefix, process_index }) catch error.OutOfMemory;
-}
-
-test "KeyValueView prefixes keys" {
-    const Fake = struct {
-        last_key: [64]u8 = undefined,
-        last_len: usize = 0,
-
-        fn record(user_arg: *anyopaque, key: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(user_arg));
-            @memcpy(self.last_key[0..key.len], key);
-            self.last_len = key.len;
-        }
-        fn get(user_arg: *anyopaque, allocator: std.mem.Allocator, key: []const u8, _: c_int) pjrt.KeyValueStoreError![]u8 {
-            record(user_arg, key);
-            return allocator.dupe(u8, "v") catch error.OutOfMemory;
-        }
-        fn tryGet(user_arg: *anyopaque, _: std.mem.Allocator, key: []const u8) pjrt.KeyValueStoreError!?[]u8 {
-            record(user_arg, key);
-            return null;
-        }
-        fn put(user_arg: *anyopaque, key: []const u8, _: []const u8) pjrt.KeyValueStoreError!void {
-            record(user_arg, key);
-        }
-    };
-    var fake: Fake = .{};
-    const inner: pjrt.KeyValueStore = .{ .user_arg = &fake, .get = Fake.get, .try_get = Fake.tryGet, .put = Fake.put };
-    var view: KeyValueView = .{ .prefix = "cuda", .inner = &inner };
-    view.store = view.keyValueStore();
-    const store = &view.store;
-
-    try store.put(store.user_arg, "k", "");
-    try std.testing.expectEqualStrings("cuda/k", fake.last_key[0..fake.last_len]);
-    try std.testing.expectEqual(null, try store.try_get(store.user_arg, std.testing.allocator, "t"));
-    try std.testing.expectEqualStrings("cuda/t", fake.last_key[0..fake.last_len]);
-    const value = try store.get(store.user_arg, std.testing.allocator, "g", 0);
-    defer std.testing.allocator.free(value);
-    try std.testing.expectEqualStrings("cuda/g", fake.last_key[0..fake.last_len]);
 }
 
 test Distributed {

@@ -538,7 +538,7 @@ pub const Platform = struct {
     pub fn deinit(self: *Platform, allocator: std.mem.Allocator, io: std.Io) void {
         _ = io;
         _ = allocator;
-        // Platforms from `Distributed.platform` are destroyed by `Distributed.deinit`.
+        // A `Distributed` platform is destroyed by `Distributed.deinit`.
         std.debug.assert(self.distributed == null);
         destroy(self);
     }
@@ -707,7 +707,7 @@ pub const Platform = struct {
     }
 };
 
-/// Shared by `Platform.init` and `Distributed.platform`.
+/// Shared by `Platform.init` and `Distributed.init`.
 /// `key_value_store` is set iff `distributed` is, and must outlive the platform.
 pub fn create(
     allocator: std.mem.Allocator,
@@ -877,7 +877,7 @@ pub fn destroy(platform: *Platform) void {
     }
     platform.physical_mesh.deinit(platform.arena.allocator());
     if (platform.distributed) |d| {
-        d.destroyPjrtClient(platform.target, platform.pjrt_api, platform.pjrt_client) catch |err| {
+        d.destroyPjrtClient(platform.pjrt_api, platform.pjrt_client) catch |err| {
             log.err("Distributed platform shutdown failed on process {}: {}", .{ d.processIndex(), err });
         };
     } else {

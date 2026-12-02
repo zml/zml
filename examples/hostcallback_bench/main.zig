@@ -136,15 +136,15 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = stdx.flags.parse(init.minimal.args, CliArgs);
 
-    const distributed: ?*zml.Distributed = if (args.process_count > 1) try .init(allocator, io, .{
+    const distributed: ?*zml.Distributed = if (args.process_count > 1) try .init(allocator, io, args.target, .{
         .coordinator_address = try .parseLiteral(args.coordinator),
         .process_index = args.process_index,
         .process_count = args.process_count,
-    }) else null;
-    // Also destroys the platforms it created.
+    }, .{}) else null;
+    // Also destroys its platform.
     defer if (distributed) |d| d.deinit();
     const platform: *zml.Platform = if (distributed) |d|
-        try d.platform(args.target, .{})
+        d.platform
     else
         try .init(allocator, io, args.target, .{});
     defer if (distributed == null) platform.deinit(allocator, io);

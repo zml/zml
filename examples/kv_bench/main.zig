@@ -46,12 +46,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const remote = poll or client;
-    const distributed: *zml.Distributed = try .init(allocator, io, .{
+    // `Distributed` always brings up this process's GPU platform with the job.
+    const distributed: *zml.Distributed = try .init(allocator, io, .cuda, .{
         .coordinator_address = address,
         .process_index = if (remote) 1 else 0,
         .process_count = if (remote or serve) 2 else 1,
         .retry_delay = .fromMicroseconds(if (std.c.getenv("POLL_US")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 500 else 500),
-    });
+    }, .{});
     defer distributed.deinit();
 
     if (serve) {
