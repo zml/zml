@@ -112,10 +112,7 @@ pub fn fusedExpertsBase(
     const gate_up_k = gate_up.dim(.in) * @as(i64, if (nn.isPackedFp4(gate_up_scheme, gate_up.dtype())) 2 else 1);
     const down_k = down.dim(.mid) * @as(i64, if (nn.isPackedFp4(down_scheme, down.dtype())) 2 else 1);
     stdx.debug.assert(hidden.dim(.in) == gate_up_k, "triton backend expected hidden width to match gate/up input width, got {} and {}", .{ hidden.dim(.in), gate_up_k });
-    const activation_reduction: i64 = switch (opts.activation) {
-        .gelu, .relu, .silu => 1,
-        .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => 2,
-    };
+    const activation_reduction = opts.activation.widthDivisor();
     stdx.debug.assert(@rem(gate_up.dim(.out), activation_reduction) == 0, "triton backend expected gate/up output width to be divisible by {}, got {}", .{ activation_reduction, gate_up.dim(.out) });
     stdx.debug.assert(down_k == @divFloor(gate_up.dim(.out), activation_reduction), "triton backend expected down input width to match activated width, got {} and {}", .{ down_k, @divFloor(gate_up.dim(.out), activation_reduction) });
     stdx.debug.assert(ids.dim(.token) == hidden.dim(.token) and routing_weights.dim(.token) == hidden.dim(.token), "triton backend expected routing ids and weights to match hidden token count, got {}, {} and {}", .{ ids.dim(.token), routing_weights.dim(.token), hidden.dim(.token) });
@@ -496,6 +493,18 @@ const Operand = struct {
     output_scale: ?Tensor = null,
 };
 
+fn staticFp8InputScale(linear: nn.Linear, opts: Options) ?Tensor {
+    if (!opts.quantize_input or linear.quantizationScheme() != .fp8_per_tensor)
+        return null;
+
+    const input_scale = linear.quantization.?.input_scale orelse return null;
+    const scale = input_scale.asMultiplier();
+
+    stdx.debug.assert(scale.rank() == 0, "Triton per-tensor FP8 input scale must be scalar", .{});
+
+    return scale;
+}
+
 /// The operand of `linear` for the rows of `x` after `prologue`, whose routes select the
 /// local experts `ids`.
 fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prologue: RowPrologue) Operand {
@@ -508,6 +517,14 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prol
         .mxfp4 => return .{ .input = rows.convert(.bf16) },
         .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => |fp8| {
             if (!opts.quantize_input) return .{ .input = rows.convert(.bf16) };
+
+            if (staticFp8InputScale(linear, opts)) |scale| {
+                const dtype = linear.weight.dtype();
+                const limit: f32 = if (dtype == .f8e4m3fnuz) 224 else 448;
+                const input = rows.convert(.f32).div(scale).clamp(.scalar(-limit, .f32), .scalar(limit, .f32)).convert(dtype);
+                return .{ .input = input, .input_scale = scale };
+            }
+
             const input, const scale = quantizeFp8Input(rows, fp8, linear.weight.dtype());
             return .{ .input = input, .input_scale = scale };
         },

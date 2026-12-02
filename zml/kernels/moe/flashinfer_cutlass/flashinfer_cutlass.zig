@@ -64,6 +64,7 @@ fn cutlassActivation(activation: Activation) i32 {
     return switch (activation) {
         .gelu => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_GELU,
         .relu => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_RELU,
+        .relu2 => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_RELU2,
         .silu => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_SILU,
         .swiglu => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_SWIGLU,
         .swiglu_step => fi_cutlass_moe.c.ZML_FI_CUTLASS_MOE_ACTIVATION_SWIGLU_STEP,
@@ -123,10 +124,7 @@ pub fn fc1BlockScaleShape(
     intermediate_size: i64,
     activation: Activation,
 ) zml.Shape {
-    const rows = switch (activation) {
-        .silu, .gelu, .relu => intermediate_size,
-        .swiglu, .geglu, .geglu_tanh, .swiglu_step, .capped_swiglu => 2 * intermediate_size,
-    };
+    const rows = intermediate_size * activation.widthDivisor();
     return .init(
         .{ num_experts, roundUp(rows, 128), roundUp(@divExact(hidden_size, 16), 4) },
         .f8e4m3fn,
@@ -188,10 +186,7 @@ fn validateInputs(
     const hidden_size = hidden_states.dim(.d);
     const num_experts = fc1_weights.dim(0);
     const fc1_rows = fc1_weights.dim(1);
-    const intermediate_size = switch (options.activation) {
-        .silu, .gelu, .relu => fc1_rows,
-        .swiglu, .geglu, .geglu_tanh, .swiglu_step, .capped_swiglu => @divExact(fc1_rows, 2),
-    };
+    const intermediate_size = @divExact(fc1_rows, options.activation.widthDivisor());
     const top_k = topk_ids.dim(.topk);
 
     if (tokens <= 0 or hidden_size <= 0 or
