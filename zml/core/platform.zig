@@ -697,8 +697,7 @@ pub const Platform = struct {
         return .{ .data = self };
     }
 
-    /// A `Distributed` platform is freed by `Distributed.deinit`, in the
-    /// job-wide shutdown order; never call this on it directly.
+    /// If the platform is owned by a `Distributed`, `Distributed.deinit` handles this.
     pub fn deinit(self: *Platform, allocator: std.mem.Allocator, io: std.Io) void {
         _ = io;
         _ = allocator;
