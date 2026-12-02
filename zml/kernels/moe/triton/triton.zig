@@ -59,7 +59,8 @@ pub fn fusedExperts(
     // HACK(Corentin): only rely on the scheme of gate_up for now.
 
     if (gate_up.quantization) |q| switch (q.scheme) {
-        .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
+        // The specialized kernels fuse SwiGLU; other activations are graph ops between the general GEMMs.
+        .mxfp4 => if (zml.Compiler.current().platform.target == .cuda and options.activation == .swiglu) {
             return fusedExpertsMxfp4(input, routing, gate_up, down, options);
         },
         else => {},
