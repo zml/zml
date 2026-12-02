@@ -352,7 +352,9 @@ pub fn fusedExperts(
     const flat_ids_sort = flat_ids.mask(local_route_mask, @as(i32, @intCast(routing.local_num_experts)));
 
     const sorted_route = flat_ids_sort.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
-    const hidden_sorted = if (routing.expert_start != null)
+    const hidden_sorted = if (tokens == 1)
+        hidden.broad(hidden.shape().setDim(.token, ids.dim(.topk)))
+    else if (routing.expert_start != null)
         permuteSmallBatch(hidden, sorted_route, ids.dim(.topk))
     else blk: {
         // If not sharded, we can save the sort + gather by just repeating the hidden states for each expert and gathering with the sorted route
@@ -372,27 +374,56 @@ pub fn fusedExperts(
     const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
     const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
 
-    var gate_up_out = groupedProjection(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
-        .gather(.{ .token = gather_pos_1 }, .{})
-        .rename(.{ .route = .token });
-    gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
+    const act_preserves_zero = switch (opts.activation) {
+        .swiglu => |s| (s.bias orelse 0) == 0,
+        else => true,
+    };
+    // Keep activations in the already-aligned layout between gate_up and down when no
+    // per-expert gate_up bias is present, eliminating a gather and a full second scatter.
+    const fuse_aligned_intermediate = gate_up_.bias == null and
+        (opts.routing_weight_placement == .before_down or act_preserves_zero);
 
-    if (gate_up_.bias) |bias| {
-        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
-        gate_up_out = gate_up_out.add(bias_per_token.convert(gate_up_out.dtype()));
-    }
+    var down_out = if (fuse_aligned_intermediate) blk: {
+        const gate_up_aligned = groupedProjection(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input);
+        const projected = if (gate_up.scales != null) gate_up_aligned.convert(hidden.dtype()).optimizationBarrier() else gate_up_aligned;
+        var activated = opts.activation.applyActivation(projected, .concatenated);
+        if (opts.routing_weight_placement == .before_down) {
+            const aligned_weights = Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
+                .scatterSlices(
+                .{ .token = aligned_hidden.positions },
+                router_weights_sorted.mask(local_route_mask_sorted, 0),
+                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+            );
+            activated = activated.mul(aligned_weights.convert(activated.dtype()).broad(activated.shape()));
+        }
+        if (down.scales != null) activated = activated.convert(hidden.dtype());
+        if (opts.quantize_input) activated = activated.optimizationBarrier();
+        break :blk groupedProjection(activated, down, aligned_hidden.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
+            .gather(.{ .token = gather_pos_1 }, .{})
+            .rename(.{ .route = .token });
+    } else blk: {
+        var gate_up_out = groupedProjection(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
+            .gather(.{ .token = gather_pos_1 }, .{})
+            .rename(.{ .route = .token });
+        gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
 
-    const projected = if (gate_up.scales != null) gate_up_out.convert(hidden.dtype()).optimizationBarrier() else gate_up_out;
-    var activated = opts.activation.applyActivation(projected, .concatenated);
-    if (opts.routing_weight_placement == .before_down) activated = activated.mul(router_weights_sorted.convert(activated.dtype()).broad(activated.shape()));
-    if (down.scales != null) activated = activated.convert(hidden.dtype());
-    if (opts.quantize_input) activated = activated.optimizationBarrier();
+        if (gate_up_.bias) |bias| {
+            const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
+            gate_up_out = gate_up_out.add(bias_per_token.convert(gate_up_out.dtype()));
+        }
 
-    const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
-    const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
-    var down_out = groupedProjection(aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
-        .gather(.{ .token = gather_pos_2 }, .{})
-        .rename(.{ .route = .token });
+        const projected = if (gate_up.scales != null) gate_up_out.convert(hidden.dtype()).optimizationBarrier() else gate_up_out;
+        var activated = opts.activation.applyActivation(projected, .concatenated);
+        if (opts.routing_weight_placement == .before_down) activated = activated.mul(router_weights_sorted.convert(activated.dtype()).broad(activated.shape()));
+        if (down.scales != null) activated = activated.convert(hidden.dtype());
+        if (opts.quantize_input) activated = activated.optimizationBarrier();
+
+        const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
+        const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
+        break :blk groupedProjection(aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, tile_m, opts.quantize_input)
+            .gather(.{ .token = gather_pos_2 }, .{})
+            .rename(.{ .route = .token });
+    };
 
     if (down_.bias) |bias| {
         const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
@@ -403,9 +434,13 @@ pub fn fusedExperts(
     // Mask after the bias and routing weight so an invalid route always contributes zero.
     const weighted = down_out.mask(local_route_mask_sorted.broad(down_out.shape().withDtype(.bool)), 0).convert(hidden.dtype());
 
-    const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
-    const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
-    const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = hidden.dim(.token), .out = down.weight.dim(.out) });
-    const combined = if (down.scales != null) restored.convert(.f32).sum(.topk).squeeze(.topk).convert(hidden.dtype()) else restored.sum(.topk).squeeze(.topk);
+    const combined = if (tokens == 1)
+        if (down.scales != null) weighted.convert(.f32).sum(.token).squeeze(.token).convert(hidden.dtype()) else weighted.sum(.token).squeeze(.token)
+    else blk: {
+        const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
+        const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
+        const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = hidden.dim(.token), .out = down.weight.dim(.out) });
+        break :blk if (down.scales != null) restored.convert(.f32).sum(.topk).squeeze(.topk).convert(hidden.dtype()) else restored.sum(.topk).squeeze(.topk);
+    };
     return combined.reshape(.{ .t = tokens, .d = down.weight.dim(.out) });
 }

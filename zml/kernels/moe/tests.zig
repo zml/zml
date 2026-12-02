@@ -1060,15 +1060,17 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
     // Exercise the dual-MXU (tile_n=512) and single-MXU (tile_n=256) W4A16 MXFP4 paths
     // ([E, K/2, N] i8 weights + [E, K/32, N] i8 scales) and FP8-activation transposed weights
     // bit-exact against the non-transposed Mosaic TPU path.
-    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool }{
-        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false },
-        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = false },
-        .{ .tokens = 5, .width = 256, .intermediate = 128, .quantize_input = false },
-        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = true },
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool, bias: bool }{
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = true },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
+        .{ .tokens = 5, .width = 256, .intermediate = 128, .quantize_input = false, .bias = false },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = true, .bias = false },
     }) |variant| {
         var transposed = case;
         transposed.tokens = variant.tokens;
         transposed.quantize_input = variant.quantize_input;
+        transposed.bias = variant.bias;
         transposed.transposed_weights = true;
         transposed.transposed_scales = true;
         transposed.width = variant.width;
