@@ -44,12 +44,10 @@ const log = std.log.scoped(.@"zml/Compiler");
 /// `[4, 6]` at each partition. The local tensor dimensions stay unchanged.
 ///
 /// * `inputs` is a `Tensor`, a nonempty tuple of tensors, or an `[N]Tensor`.
-/// Each input must have matching shapes and dtypes across processes.
-/// * `func_` describes how to combine two scalar contributions:
-///   - For one input, it must be `fn (left: Tensor, right: Tensor) Tensor`, such
-///     as `Tensor.add`. This also applies to a one-element tuple or array.
-///   - For multiple inputs, it takes one `ReduceArgs` per input and returns a
-///     tuple or array with one scalar tensor per input, in the same order.
+/// Each input must have matching shapes and dtypes across processes. Multiple
+/// inputs must share one dtype: they are reduced by a single collective.
+/// * `func_` is `fn (left: Tensor, right: Tensor) Tensor` combining two scalar
+///   contributions, such as `Tensor.add`. It applies to every input.
 ///
 /// Returns the same container type as `inputs`, preserving tensor attributes.
 /// With one process, returns `inputs` unchanged.
@@ -168,22 +166,18 @@ fn allReduceGroups(inputs: anytype, comptime func_: anytype, groups: []const i64
 
     if (group_size <= 1) return inputs;
 
+    // StableHLO applies one scalar reducer to every operand, so all operands share a dtype.
+    const dtype = input_tensors[0].dtype();
+    for (input_tensors[1..]) |t| {
+        stdx.debug.assert(t.dtype() == dtype, "zml.ops.allReduce expects inputs of one dtype, got {} and {}", .{ dtype, t.dtype() });
+    }
+
     const reducer_block = b: {
-        const ArgsTypes: [input_tensors.len]type = @splat(ReduceArgs);
-        var args: @Tuple(&ArgsTypes) = undefined;
-        var block_types: [2 * input_tensors.len]*const mlir.Type = undefined;
-
-        inline for (0..input_tensors.len) |i| {
-            const scalar_shape = Shape.init(.{}, input_tensors[i].dtype());
-            args[i].left = .fromShape(scalar_shape);
-            args[i].right = .fromShape(scalar_shape);
-            block_types[i] = mlirx.Type.rankedTensor(mlir_ctx, scalar_shape);
-            block_types[i + input_tensors.len] = mlirx.Type.rankedTensor(mlir_ctx, scalar_shape);
-        }
-
-        const block_locs: [2 * input_tensors.len]*const mlir.Location = @splat(ctx.unknown_location);
-
-        const block = mlir.Block.init(&block_types, &block_locs);
+        const scalar_shape = Shape.init(.{}, dtype);
+        const left: Tensor = .fromShape(scalar_shape);
+        const right: Tensor = .fromShape(scalar_shape);
+        const scalar_type = mlirx.Type.rankedTensor(mlir_ctx, scalar_shape);
+        const block = mlir.Block.init(&.{ scalar_type, scalar_type }, &.{ ctx.unknown_location, ctx.unknown_location });
         errdefer block.deinit();
 
         const reducer_scope = ctx.pushBlock(block);
@@ -192,26 +186,11 @@ fn allReduceGroups(inputs: anytype, comptime func_: anytype, groups: []const i64
         ctx.pushLocation(@src(), stdx.meta.fnName(func_));
         defer ctx.popLocation();
 
-        inline for (0..input_tensors.len) |i| {
-            reducer_scope.registerTensorAsBlockArgument(args[i].left.id, i);
-            reducer_scope.registerTensorAsBlockArgument(args[i].right.id, i + input_tensors.len);
-        }
+        reducer_scope.registerTensorAsBlockArgument(left.id, 0);
+        reducer_scope.registerTensorAsBlockArgument(right.id, 1);
 
-        var reduced_values: [input_tensors.len]*const mlir.Value = undefined;
-        if (input_tensors.len == 1) {
-            const reduced = @call(.auto, func_, .{ args[0].left, args[0].right });
-            reduced_values[0] = reduced.value();
-        } else {
-            var reduced = @call(.auto, func_, args);
-            var reduced_tensors: [input_tensors.len]Tensor = undefined;
-            meta.collectBuf(stdx.meta.identity, {}, &reduced, &reduced_tensors);
-
-            for (reduced_values, reduced_tensors) |*vi, ti| {
-                vi.* = ti.value();
-            }
-        }
-
-        _ = stablehlo.returns(mlir_ctx, &reduced_values, ctx.location).appendTo(block);
+        const reduced: Tensor = @call(.auto, func_, .{ left, right });
+        _ = stablehlo.returns(mlir_ctx, &.{reduced.value()}, ctx.location).appendTo(block);
         break :b block;
     };
 
