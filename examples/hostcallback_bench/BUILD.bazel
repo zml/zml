@@ -1,0 +1,9 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary")
+
+# TEMP: ZML port of ~/gb10-idle-latency/ncclgraph/jax_repro.py (NCCL host callbacks in CUDA graphs).
+zig_binary(
+    name = "hostcallback_bench",
+    main = "main.zig",
+    visibility = ["//visibility:public"],
+    deps = ["//zml"],
+)

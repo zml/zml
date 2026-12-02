@@ -36,10 +36,12 @@ zls_completion(
     visibility = ["//visibility:public"],
     deps = [
         "//bin/zml-smi",
+        "//examples/hostcallback_bench",
+        "//examples/io:playground",
+        "//examples/kv_bench",
         "//examples/llm",
         "//examples/mnist",
         "//examples/sharding",
-        "//examples/io:playground",
         "//stdx",
         "//zml",
         "//zml/tokenizer/iree",

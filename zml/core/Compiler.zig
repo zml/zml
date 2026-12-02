@@ -965,7 +965,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 // Add collectives to the default list
                 // TEMP: Override the flags easily
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", if (std.c.getenv("ZML_CMDBUF_COLLECTIVES")) |s|
-                    s
+                    std.mem.span(s)
                 else
                     "COLLECTIVES_KERNEL,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
