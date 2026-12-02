@@ -108,3 +108,67 @@ pub fn layerNormBackward(ln: zml.nn.LayerNorm, x: zml.Tensor, dy: zml.Tensor) Ba
 
     return .{ .dx = dx, .grad = .{ .weight = dw, .eps = ln.eps } };
 }
+
+pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backward(model.Attn) {
+    // forward :
+    // qkv  = c_attn(x)                         {b, t, dout=3x384}
+    // q,k,v = chunk(qkv, .dout, 3)             {b, t, dout=384}
+    // q    = split(q, .dout -> h, hd), t -> q  {b, q, h, hd}
+    // k    = split(k, .dout -> h, hd), t -> k  {b, k, h, hd}
+    // v    = split(v, .dout -> h, hd), t -> k  {b, k, h, hd}
+    // s    = q.dot(k, .hd)                     {b, h, q, k}
+    // s2   = s * 1/sqrt(hd)
+    // s3   = s2 + mask
+    // p    = softmax(s3, .k)                   {b, h, q, k}
+    // y    = p.dot(v, .k)                      {b, h, q, hd}
+    // y2   = mergeTranspose(y, h, hd -> dout)  {b, q, dout=384}
+    // out  = c_proj(y2)                        {b, q, d}
+
+    const x_ = x.withTags(.{ .b, .t, .d });
+    const qkv = attn.c_attn.forward(x_, x_.dtype());
+    var q, var k, var v = qkv.chunkExact(.dout, 3);
+    q = q.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .q });
+    k = k.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
+    v = v.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
+
+    const hd: f32 = @floatFromInt(k.dim(.hd));
+    const s = q.dot(k, .hd).scale(1.0 / @sqrt(hd));
+    const mask = zml.nn.causalAttnMask(.{ .q = s.dim(.q), .k = s.dim(.k) }, s.dtype(), null);
+    const p = s.add(mask.broad(s.shape())).softmax(.k); // {b, h, q, k}
+    const y2 = p.dot(v, .k).transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }); // {b, q, dout}
+
+    // backward
+
+    const proj = linearBackward(attn.c_proj, y2, gradOut); //  {b, t, dout=384}
+
+    const dy = proj.dx
+        .rename(.{ .t = .q })
+        .splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }); // {b, q, h, hd}
+    const dp = dy.dot(v, .hd); // {b, h, q, k}
+    const dv = dy.dot(p, .q); // {b, h, hd, k}
+    const dpp = dp.mul(p); // {b, h, q, k}
+    const ds3 = dpp.sub(p.mul(dpp.sum(.k).broad(p.shape()))); // {b, h, q, k}
+
+    // scale : s2 = s * 1/sqrt(hd)
+    // const hd: f32 = @floatFromInt(k.dim(.hd));
+    const ds = ds3.scale(1.0 / @sqrt(hd)); // {b, h, q, k}
+
+    // s = q.dot(k, .hd)
+    const dq = ds.dot(k, .k); // {b, h, q, hd}
+    const dk = ds.dot(q, .q); // {b, h, k, hd}
+
+    const dq_ = dq.transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .q = .t });
+    const dk_ = dk.transpose(.{ .b, .k, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .k = .t });
+    const dv_ = dv.transpose(.{ .b, .k, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .k = .t });
+
+    const dqkv = zml.Tensor.concatenate(&.{ dq_, dk_, dv_ }, .dout); // {b, t, 1152}
+
+    const fc = linearBackward(attn.c_attn, x, dqkv);
+
+    return .{ .dx = fc.dx, .grad = .{
+        .c_attn = fc.grad,
+        .c_proj = proj.grad,
+        .n_head = attn.n_head,
+        .n_embd = attn.n_embd,
+    } };
+}
