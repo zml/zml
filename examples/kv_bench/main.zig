@@ -1,4 +1,4 @@
-//! TEMP benchmark: latency of `zml.distributed.Runtime.put` against the runtime's own server,
+//! TEMP benchmark: latency of `zml.Distributed.put` against its own server,
 //! the way llmd's master publishes each step (28-byte value, keys `llmd/step/{i % 64}`).
 //!
 //!   bazel run //examples/kv_bench -- --iters=1000 --interval-us=50000 --address=10.0.0.1:18476
@@ -46,13 +46,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const remote = poll or client;
-    var runtime = try zml.distributed.Runtime.init(allocator, .{
+    const distributed: *zml.Distributed = try .init(allocator, io, .{
         .coordinator_address = address,
         .process_index = if (remote) 1 else 0,
         .process_count = if (remote or serve) 2 else 1,
         .retry_delay = .fromMicroseconds(if (std.c.getenv("POLL_US")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 500 else 500),
     });
-    defer runtime.deinit();
+    defer distributed.deinit();
 
     if (serve) {
         log.info("serving on {f}", .{address});
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (poll) {
         while (true) {
-            const value = runtime.get(allocator, "kv_bench/never", .fromSeconds(3600)) catch |err| switch (err) {
+            const value = distributed.get(allocator, "kv_bench/never", .fromSeconds(3600)) catch |err| switch (err) {
                 error.DeadlineExceeded => continue,
                 else => return err,
             };
@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     for (samples, 0..) |*sample, i| {
         const key = try std.fmt.bufPrint(&key_buffer, "llmd/step/{d}", .{i % 64});
         const start: std.Io.Timestamp = .now(io, .awake);
-        try runtime.put(key, &value);
+        try distributed.put(key, &value);
         sample.* = @intCast(start.untilNow(io, .awake).nanoseconds);
         if (interval_us > 0) try io.sleep(.fromMicroseconds(interval_us), .awake);
     }
@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     for (samples, 0..) |*sample, i| {
         const key = try std.fmt.bufPrint(&key_buffer, "llmd/step/{d}", .{i % 64});
         const start: std.Io.Timestamp = .now(io, .awake);
-        const got = try runtime.get(allocator, key, .fromSeconds(10));
+        const got = try distributed.get(allocator, key, .fromSeconds(10));
         sample.* = @intCast(start.untilNow(io, .awake).nanoseconds);
         allocator.free(got);
         if (interval_us > 0) try io.sleep(.fromMicroseconds(interval_us), .awake);

@@ -136,15 +136,18 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = stdx.flags.parse(init.minimal.args, CliArgs);
 
-    const distributed = args.process_count > 1;
-    var platform: *zml.Platform = try .init(allocator, io, args.target, .{
-        .distributed = if (distributed) .{
-            .coordinator_address = try .parseLiteral(args.coordinator),
-            .process_index = args.process_index,
-            .process_count = args.process_count,
-        } else null,
-    });
-    defer platform.deinit(allocator, io);
+    const distributed: ?*zml.Distributed = if (args.process_count > 1) try .init(allocator, io, .{
+        .coordinator_address = try .parseLiteral(args.coordinator),
+        .process_index = args.process_index,
+        .process_count = args.process_count,
+    }) else null;
+    // Also destroys the platforms it created.
+    defer if (distributed) |d| d.deinit();
+    const platform: *zml.Platform = if (distributed) |d|
+        try d.platform(args.target, .{})
+    else
+        try .init(allocator, io, args.target, .{});
+    defer if (distributed == null) platform.deinit(allocator, io);
     log.info("\n{f}", .{platform.fmtVerbose()});
 
     // `.host` lands on the `.network` axis: one row of the plan per process.
