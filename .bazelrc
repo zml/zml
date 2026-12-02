@@ -103,6 +103,32 @@ common:alldebug --compilation_mode=dbg
 common:alldebug --@rules_zig//zig/settings:mode=debug
 common:alldebug --strategy=local
 
+# Linux x86-64 development with a persistent Zig compiler and the C++ linker.
+common:incremental --platforms=//platforms:linux_amd64
+common:incremental --compilation_mode=dbg
+common:incremental --@rules_zig//zig/settings:mode=debug
+common:incremental --@rules_zig//zig/settings:incremental=true
+# Repair Zig's padding CIEs before the C++ linker reads the object (ziglang/zig#37493).
+common:incremental --define=zig_repair_eh_frame=true
+build:incremental --strategy=ZigIncrementalCompile=worker
+# Keep one worker per key so repeated edits reuse the same in-memory Zig compiler state.
+build:incremental --worker_max_instances=ZigIncrementalCompile=1
+
+# Experimental Linux x86-64 ELF2 link. For a warm linker, pass --config=incremental before --config=zig_direct.
+# With --config=incremental, restart Bazel after changing native link inputs.
+common:zig_direct --platforms=//platforms:linux_amd64
+# Optimize C++ so large MLIR dialect objects avoid extended section indexes that Zig 0.17 ELF2 cannot read.
+common:zig_direct --compilation_mode=opt
+common:zig_direct --@rules_zig//zig/settings:mode=debug
+common:zig_direct --@rules_zig//zig/settings:use_cc_common_link=false
+common:zig_direct --@rules_zig//zig/settings:zigopt=-fno-llvm
+common:zig_direct --@rules_zig//zig/settings:zigopt=-fno-lld
+common:zig_direct --@rules_zig//zig/settings:zigopt=-fnew-linker
+common:zig_direct --define=zig_elf2_compat=true
+common:zig_direct --//bazel:zig_direct=true
+# Eight filesystem checker threads cut the median scan from 398 to 234 ms over 20 warm edits per setting on Linux.
+build:zig_direct --experimental_fsvc_threads=8
+
 common:release  --compilation_mode=opt
 common:release  --copt=-Ofast
 common:release  --strip=always

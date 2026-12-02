@@ -1049,7 +1049,7 @@ pub const PhysicalMesh = struct {
     /// This is used by Strategy.suggest to match intent to bandwidth.
     pub fn shardableAxes(self: PhysicalMesh) []const PhysicalAxisTag {
         return switch (self.target) {
-            .tpu => &.{ .link_x, .link_y, .link_z },
+            .tpu => &.{ .link, .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
             .cuda, .rocm => &.{.link},
             .cpu, .metal, .furiosa => &.{.bus},
@@ -1123,13 +1123,15 @@ pub const PhysicalMesh = struct {
 
         pub fn collect(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) ![]Device {
             const placements = try allocator.alloc(Device, platform_devices.len);
+            errdefer allocator.free(placements);
+
             for (platform_devices, 0..) |device, i| {
                 placements[i] = try parseDevice(device);
             }
             return placements;
         }
 
-        pub fn layout(placements: []const Device, max_rank: usize) !CoordLayout {
+        pub fn layout(placements: []Device, max_rank: usize) !CoordLayout {
             if (placements.len == 0) return error.InvalidPhysicalMesh;
 
             const rank = placements[0].coords.len;
@@ -1141,12 +1143,17 @@ pub const PhysicalMesh = struct {
             }
 
             var axis_sizes: [MAX_MESH_RANK]usize = @splat(1);
+            // Visible device coordinates may start above zero. For example, shift
+            // (1, 0, 0) and (1, 1, 0) to (0, 0, 0) and (0, 1, 0): a 1x2x1 mesh.
             for (0..rank) |ax_i| {
+                var min_coord: u8 = std.math.maxInt(u8);
                 var max_coord: usize = 0;
                 for (placements) |coord_placement| {
+                    min_coord = @min(min_coord, coord_placement.coords[ax_i]);
                     max_coord = @max(max_coord, coord_placement.coords[ax_i]);
                 }
-                axis_sizes[ax_i] = max_coord + 1;
+                for (placements) |*placement| placement.coords[ax_i] -= min_coord;
+                axis_sizes[ax_i] = max_coord - min_coord + 1;
             }
 
             return .{
@@ -1169,6 +1176,8 @@ pub const PhysicalMesh = struct {
 
         pub fn sorted(allocator: std.mem.Allocator, placements: []const Device, rank: usize, axis_sizes: []const usize) ![]IndexedCoord {
             const indexed = try allocator.alloc(IndexedCoord, placements.len);
+            errdefer allocator.free(indexed);
+
             for (placements, indexed) |coord_placement, *out| {
                 out.* = .{
                     .placement = coord_placement,
@@ -1209,6 +1218,7 @@ pub const PhysicalMesh = struct {
             indexed: []const IndexedCoord,
             axis_sizes: []const usize,
             axis_tags: []const PhysicalAxisTag,
+            axis_geometries: []const AxisGeometry,
             axis_strides: []const usize,
             depth: usize,
             base_offset: usize,
@@ -1231,6 +1241,7 @@ pub const PhysicalMesh = struct {
                     indexed,
                     axis_sizes,
                     axis_tags,
+                    axis_geometries,
                     axis_strides,
                     depth + 1,
                     base_offset + i * axis_strides[depth],
@@ -1241,7 +1252,7 @@ pub const PhysicalMesh = struct {
             return .{
                 .branch = .{
                     .tag = axis_tags[depth],
-                    .geometry = .{ .mesh = .torus },
+                    .geometry = axis_geometries[depth],
                     .children = children,
                 },
             };
@@ -1315,7 +1326,20 @@ pub const PhysicalMesh = struct {
         const placements = try CoordsTopology.collect(allocator, platform_devices);
         defer allocator.free(placements);
 
-        const layout = try CoordsTopology.layout(placements, 4);
+        for (platform_devices, placements) |device, *placement| {
+            const core = device.pjrt_desc.attribute(device.platform.pjrt_api, "core_on_chip") orelse continue;
+            if (core != .int64) return error.InvalidDeviceCoords;
+            placement.coords[3] = std.math.cast(u8, core.int64) orelse return error.InvalidDeviceCoords;
+        }
+
+        // PJRT separates chip coords (x, y, z) from core_on_chip. The fourth
+        // axis connects cores as PJRT devices on the same chip, as in JAX:
+        // https://github.com/jax-ml/jax/blob/main/jax/_src/mesh_utils.py#L635-L711
+        // With one PJRT device per chip the final axis is trimmed below.
+        const axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+        const axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
+
+        const layout = try CoordsTopology.layout(placements, axis_tags.len);
         var rank = layout.rank;
         var axis_sizes = layout.axis_sizes;
 
@@ -1332,10 +1356,9 @@ pub const PhysicalMesh = struct {
             if (entry.linear != i) return error.InvalidDeviceTopology;
         }
 
-        const axis_tags: [3]PhysicalAxisTag = .{ .link_x, .link_y, .link_z };
         const axis_strides = try CoordsTopology.axisStrides(axis_sizes[0..rank]);
 
-        return CoordsTopology.buildMeshNode(allocator, indexed, axis_sizes[0..rank], axis_tags[0..rank], axis_strides[0..rank], 0, 0);
+        return CoordsTopology.buildMeshNode(allocator, indexed, axis_sizes[0..rank], axis_tags[0..rank], axis_geometries[0..rank], axis_strides[0..rank], 0, 0);
     }
 
     pub fn neuron(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !PhysicalMesh {
