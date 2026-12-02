@@ -56,6 +56,12 @@ pub const Quantization = struct {
         fp8_block128,
         /// E4M3FN or E4M3FNUZ weights with E8M0, BF16 or F32 scales per 32x32 tile.
         fp8_block32,
+        /// f8e4m3fn values, one bf16 or f32 scale per 256 contracted values
+        /// (`[N, ceil(K/256)]` per-output-channel or `[ceil(N/256), ceil(K/256)]` 2D tile).
+        fp8_block256,
+        /// f8e4m3fn values, one bf16 or f32 scale per 512 contracted values
+        /// (`[N, ceil(K/512)]` per-output-channel or `[ceil(N/512), ceil(K/512)]` 2D tile).
+        fp8_block512,
         /// f8e4m3fn values, one scale for the whole tensor. Spelled `[1, 1]` rather than as a
         /// scalar: XLA's composite rewriter requires the scale to have the operand's rank.
         fp8_per_tensor,
@@ -81,13 +87,25 @@ pub const Quantization = struct {
                     scale.count() > 1 and scale.rank() == 2 and
                     scale.dim(0) == n and scale.dim(1) == 1,
                 .fp8_block32 => (weight.dtype() == .f8e4m3fn or weight.dtype() == .f8e4m3fnuz) and
-                    (scale.dtype() == .f8e8m0 or ((scale.dtype() == .bf16 or scale.dtype() == .f32) and scale.count() > 1)) and
-                    scale.rank() == 2 and scale.dim(0) * 32 == n and scale.dim(1) * 32 == k,
+                    (scale.dtype() == .f8e8m0 or scale.dtype() == .u8 or ((scale.dtype() == .bf16 or scale.dtype() == .f32) and scale.count() > 1)) and
+                    scale.rank() == 2 and
+                    scale.dim(0) == (std.math.divCeil(i64, n, 32) catch unreachable) and
+                    scale.dim(1) == (std.math.divCeil(i64, k, 32) catch unreachable),
                 .fp8_block128 => (weight.dtype() == .f8e4m3fn or weight.dtype() == .f8e4m3fnuz or weight.dtype() == .f8e8m0) and
                     (scale.dtype() == .bf16 or scale.dtype() == .f32) and
                     scale.count() > 1 and scale.rank() == 2 and
                     scale.dim(0) == (std.math.divCeil(i64, n, 128) catch unreachable) and
                     scale.dim(1) == (std.math.divCeil(i64, k, 128) catch unreachable),
+                .fp8_block256 => weight.dtype() == .f8e4m3fn and
+                    (scale.dtype() == .bf16 or scale.dtype() == .f32) and
+                    scale.count() > 1 and scale.rank() == 2 and
+                    (scale.dim(0) == n or scale.dim(0) == (std.math.divCeil(i64, n, 256) catch unreachable)) and
+                    scale.dim(1) == (std.math.divCeil(i64, k, 256) catch unreachable),
+                .fp8_block512 => weight.dtype() == .f8e4m3fn and
+                    (scale.dtype() == .bf16 or scale.dtype() == .f32) and
+                    scale.count() > 1 and scale.rank() == 2 and
+                    (scale.dim(0) == n or scale.dim(0) == (std.math.divCeil(i64, n, 512) catch unreachable)) and
+                    scale.dim(1) == (std.math.divCeil(i64, k, 512) catch unreachable),
             };
         }
 
@@ -101,6 +119,17 @@ pub const Quantization = struct {
 
         pub fn isMx(self: Scheme) bool {
             return self == .mxfp8 or self == .mxfp4;
+        }
+
+        pub fn blockSize(self: Scheme) ?i64 {
+            return switch (self) {
+                .nvfp4 => nvfp4_block_size,
+                .mxfp8, .mxfp4, .fp8_block32 => 32,
+                .fp8_block128 => 128,
+                .fp8_block256 => 256,
+                .fp8_block512 => 512,
+                .fp8_per_channel, .fp8_per_tensor => null,
+            };
         }
     };
 };
@@ -124,6 +153,14 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
 
     return switch (quantization.scheme) {
         .nvfp4 => if (supportsNvfp4InputQuantization(platform)) quantizeNvfp4(input.convert(.bf16), global_scale, axis, .largest_maps_to_six) else null,
+        .fp8_per_channel, .fp8_per_tensor => if (platform.target == .tpu)
+            quantizePerTokenFp8(input, axis, .f8e4m3fn, .f32)
+        else
+            null,
+        // On `.tpu`, `Linear.forward` passes BF16 `input` (`lhs_scale = null`) directly to Tier 2's
+        // fused online-quant Mosaic kernel, avoiding an extra HBM round-trip and supporting `K % bk != 0`.
+        // Pre-quantized callers can invoke `quantizeBlockFp8(x, axis, 256|512, .f8e4m3fn, .f32)` explicitly.
+        .fp8_block256, .fp8_block512 => null,
         .fp8_block32, .fp8_block128 => blk: {
             const dtype: DataType = switch (platform.target) {
                 .cuda => .f8e4m3fn,
@@ -143,7 +180,7 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
                 else => unreachable,
             };
         },
-        .mxfp8, .mxfp4, .fp8_per_channel, .fp8_per_tensor => null,
+        .mxfp8, .mxfp4 => null,
     };
 }
 
@@ -217,6 +254,7 @@ pub fn nvfp4RowScale(rows: Tensor, axis: anytype) Tensor {
 
 /// Quantize activation blocks, preserving the input's axes.
 /// E8M0 scales round upward to a power of two to avoid overflowing FP8 values.
+/// F32 scales guard against zero, subnormal, and non-finite blocks without emitting NaNs.
 pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataType, scale_dtype: DataType) QuantizedInput {
     stdx.debug.assert(block_size > 0, "block FP8 size must be positive, got {}", .{block_size});
     stdx.debug.assert(@mod(x.dim(axis), block_size) == 0, "block FP8 activation width must be divisible by {}, got {f}", .{ block_size, x.shape() });
@@ -227,19 +265,33 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
         else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
     };
     const grouped = x.convert(.f32).splitAxis(axis, .{ .fp8_ks = -1, .fp8_block = block_size });
-    const scales = switch (scale_dtype) {
-        // Put scale arithmetic before the reduction so it can fuse into the producer.
-        .f32 => grouped.abs()
-            .maximum(.scalar(1e-10, .f32))
-            .scale(1.0 / fp8_max)
-            .max(.fp8_block),
+    const scales: Tensor, const scaled: Tensor = switch (scale_dtype) {
+        .f32 => blk: {
+            const raw_scale = grouped.abs().max(.fp8_block).scale(1.0 / fp8_max);
+            const usable = raw_scale.isFinite().logical(.AND, raw_scale.cmp(.GT, .scalar(0.0, .f32)));
+            const safe_scales = usable.select(
+                raw_scale.maximum(.scalar(1e-30, .f32)),
+                Tensor.scalar(1.0, .f32).broad(raw_scale.shape()),
+            );
+            const scale_inv = usable.select(
+                Tensor.scalar(1.0, .f32).broad(raw_scale.shape()).div(safe_scales),
+                Tensor.scalar(0.0, .f32).broad(raw_scale.shape()),
+            );
+            const element_ok = usable.broad(grouped.shape()).logical(.AND, grouped.isFinite());
+            const scaled_vals = element_ok.select(
+                grouped.mul(scale_inv.broad(grouped.shape())),
+                Tensor.scalar(0.0, .f32).broad(grouped.shape()),
+            );
+            break :blk .{ safe_scales, scaled_vals };
+        },
         .f8e8m0 => blk: {
             const raw_scale = grouped.abs().maximum(.scalar(1e-4, .f32)).scale(1.0 / fp8_max).max(.fp8_block);
-            break :blk ceilPowerOfTwo(raw_scale);
+            const pow2_scales = ceilPowerOfTwo(raw_scale);
+            break :blk .{ pow2_scales, grouped.div(pow2_scales.broad(grouped.shape())) };
         },
         else => stdx.debug.panic("expected F32 or E8M0 scale dtype, got {s}", .{@tagName(scale_dtype)}),
     };
-    const values = grouped.div(scales.broad(grouped.shape()))
+    const values = scaled
         .clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32))
         .convert(dtype)
         .reshape(x.shape().withDtype(dtype));
@@ -248,6 +300,45 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
         .scales = scales.reshape(x.shape().setDim(axis, @divExact(x.dim(axis), block_size)).withDtype(.f32)).convert(scale_dtype),
         .global_scale = null,
     };
+}
+
+/// Dynamic per-token FP8 quantization along `axis` for arbitrary `K > 0`.
+pub fn quantizePerTokenFp8(x: Tensor, axis: anytype, dtype: DataType, scale_dtype: DataType) QuantizedInput {
+    stdx.debug.assert(x.dim(axis) > 0, "per-token FP8 quantization expects positive axis size, got {f}", .{x.shape()});
+    return quantizeBlockFp8(x, axis, x.dim(axis), dtype, scale_dtype);
+}
+
+/// Decodes `.f8e8m0` or raw `.u8` E8M0 exponent bytes into `.f32` via IEEE-754 bit assembly.
+/// Avoids `ldexp` overflow at `u8 >= 254` on TPU (`0 -> 2^-127`, `1..254 -> 2^(exp-127)`, `255 -> NaN`).
+pub fn decodeE8m0ToF32(scale: Tensor) Tensor {
+    stdx.debug.assert(scale.dtype() == .f8e8m0 or scale.dtype() == .u8, "decodeE8m0ToF32 expects .f8e8m0 or .u8, got {}", .{scale.dtype()});
+    const exp_u32 = scale.bitCast(.u8).convert(.u32);
+    const normal_bits = exp_u32.shiftLeft(.scalar(23, .u32));
+    const with_zero = exp_u32.cmp(.EQ, .scalar(0, .u32)).select(.scalar(1 << 22, .u32), normal_bits);
+    const bits = exp_u32.cmp(.EQ, .scalar(255, .u32)).select(.scalar(0x7fc0_0000, .u32), with_zero);
+    return bits.bitCast(.f32);
+}
+
+/// Converts weight block scales from `[..., N_or_ceil_N, K/bk]` to Mosaic TPU's `[..., K/bk, 1, N]` layout.
+/// When `block_n > 1`, tiles along the N axis are repeat-interleaved by `block_n` and sliced to `n`
+/// (handling partial tail tiles cleanly, e.g., `N=576, block_n=128 -> s_n=5`).
+pub fn toMosaicBlockScales(scale: Tensor, n: i64, block_n: i64) Tensor {
+    stdx.debug.assert(scale.rank() >= 2, "toMosaicBlockScales expects rank >= 2, got {f}", .{scale.shape()});
+    stdx.debug.assert(n > 0 and block_n > 0, "toMosaicBlockScales expects positive n and block_n, got n={}, block_n={}", .{ n, block_n });
+
+    const n_axis: i8 = @intCast(scale.rank() - 2);
+    const k_axis: i8 = @intCast(scale.rank() - 1);
+    const expected_sn = std.math.divCeil(i64, n, block_n) catch unreachable;
+    stdx.debug.assert(scale.dim(n_axis) == expected_sn, "toMosaicBlockScales expected scale dim({}) == {} for n={}, block_n={}, got {f}", .{ n_axis, expected_sn, n, block_n, scale.shape() });
+
+    var s = scale.convert(.f32).swapAxes(n_axis, k_axis);
+    if (block_n > 1) {
+        s = s.stutter1d(k_axis, @intCast(block_n));
+        if (s.dim(k_axis) != n) {
+            s = s.slice(k_axis, .{ .start = 0, .end = n });
+        }
+    }
+    return s.insertAxes(-1, .{.tile_m});
 }
 
 /// How NVFP4 quantization picks the E4M3 scale of each 16-value block.
@@ -386,10 +477,12 @@ test "Quantization.Scheme.classify" {
     ));
 
     inline for (.{ .f8e4m3fn, .f8e4m3fnuz }) |dtype| {
-        try expect(@as(?Quantization.Scheme, .fp8_block32), Quantization.Scheme.classify(
-            .init(.{ .dout = 1280, .d = 5120 }, dtype),
-            .init(.{ .dout = 40, .sc = 160 }, .f8e8m0),
-        ));
+        inline for (.{ .f8e8m0, .u8 }) |sdt| {
+            try expect(@as(?Quantization.Scheme, .fp8_block32), Quantization.Scheme.classify(
+                .init(.{ .dout = 1280, .d = 5120 }, dtype),
+                .init(.{ .dout = 40, .sc = 160 }, sdt),
+            ));
+        }
     }
 
     // GLM uses f32 scales and permits a partial final 128-row tile.
@@ -675,6 +768,382 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
             const normalized = std.math.clamp(host[i] / expected_scales[scale_index], -fp8_max, fp8_max);
             const expected = if (dtype == .f8e4m3fn) zml.floats.Float8E4M3FN.fromF32(normalized).toF32() else zml.floats.Float8E4M3FNUZ.fromF32(normalized).toF32();
             try std.testing.expectEqual(expected, value);
+        }
+    }
+}
+
+test "Quantization.Scheme.classify fp8_block256 and fp8_block512 and blockSize" {
+    const expect = std.testing.expectEqual;
+
+    // Per-output-channel block scales [N, K/bk] in bf16 and f32
+    try expect(@as(?Quantization.Scheme, .fp8_block256), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 2048 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 8 }, .bf16),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_block256), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 2048 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 8 }, .f32),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_block512), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 2048 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 4 }, .bf16),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_block512), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 2048 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 4 }, .f32),
+    ));
+
+    // 2D block scales [divCeil(N, bk), divCeil(K, bk)] including partial tiles
+    try expect(@as(?Quantization.Scheme, .fp8_block256), Quantization.Scheme.classify(
+        .init(.{ .dout = 576, .d = 512 }, .f8e4m3fn),
+        .init(.{ .dout = 3, .sc = 2 }, .f32),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_block512), Quantization.Scheme.classify(
+        .init(.{ .dout = 2112, .d = 1024 }, .f8e4m3fn),
+        .init(.{ .dout = 5, .sc = 2 }, .f32),
+    ));
+
+    // Collision-free boundary preservation: [N, 1] -> fp8_per_channel, [1, 1] -> fp8_per_tensor
+    try expect(@as(?Quantization.Scheme, .fp8_per_channel), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 256 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 1 }, .f32),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_per_channel), Quantization.Scheme.classify(
+        .init(.{ .dout = 7168, .d = 512 }, .f8e4m3fn),
+        .init(.{ .dout = 7168, .sc = 1 }, .bf16),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_per_tensor), Quantization.Scheme.classify(
+        .init(.{ .dout = 256, .d = 256 }, .f8e4m3fn),
+        .init(.{ .dout = 1, .sc = 1 }, .f32),
+    ));
+    try expect(@as(?Quantization.Scheme, .fp8_per_tensor), Quantization.Scheme.classify(
+        .init(.{ .dout = 512, .d = 512 }, .f8e4m3fn),
+        .init(.{ .dout = 1, .sc = 1 }, .bf16),
+    ));
+
+    // blockSize() checks
+    try expect(@as(?i64, 16), Quantization.Scheme.nvfp4.blockSize());
+    try expect(@as(?i64, 32), Quantization.Scheme.mxfp8.blockSize());
+    try expect(@as(?i64, 32), Quantization.Scheme.mxfp4.blockSize());
+    try expect(@as(?i64, 32), Quantization.Scheme.fp8_block32.blockSize());
+    try expect(@as(?i64, 128), Quantization.Scheme.fp8_block128.blockSize());
+    try expect(@as(?i64, 256), Quantization.Scheme.fp8_block256.blockSize());
+    try expect(@as(?i64, 512), Quantization.Scheme.fp8_block512.blockSize());
+    try expect(@as(?i64, null), Quantization.Scheme.fp8_per_channel.blockSize());
+    try expect(@as(?i64, null), Quantization.Scheme.fp8_per_tensor.blockSize());
+}
+
+test "quantizeBlockFp8 and quantizePerTokenFp8 handle zeros, subnormals, non-finite, and arbitrary K" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    // 1. Zero, subnormal, and non-finite safety in quantizeBlockFp8 (.f32 scales)
+    {
+        const rows = 4;
+        const cols = 256;
+        const Local = struct {
+            const Outputs = struct { values: Tensor, scales: Tensor };
+            fn forward(x: Tensor) Outputs {
+                const q = quantizeBlockFp8(x, .k, 256, .f8e4m3fn, .f32);
+                return .{ .values = q.values.convert(.f32), .scales = q.scales };
+            }
+        };
+        const x: Tensor = .init(.{ .m = rows, .k = cols }, .f32);
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{x}, .{});
+        defer exe.deinit();
+
+        var host: [rows * cols]f32 = undefined;
+        for (0..cols) |c| {
+            // Row 0: normal values
+            host[0 * cols + c] = @as(f32, @floatFromInt(@as(i32, @intCast(c % 17)) - 8)) * 25.0;
+            // Row 1: all zeros
+            host[1 * cols + c] = 0.0;
+            // Row 2: tiny subnormals (should not produce Inf/NaN)
+            host[2 * cols + c] = if (c % 2 == 0) 1e-35 else -1e-35;
+            // Row 3: non-finite values (+Inf, -Inf, NaN) mixed with finite
+            host[3 * cols + c] = switch (c % 4) {
+                0 => std.math.inf(f32),
+                1 => -std.math.inf(f32),
+                2 => std.math.nan(f32),
+                else => 42.0,
+            };
+        }
+
+        var buf = try zml.Buffer.fromBytes(io, platform, x.shape(), std.mem.sliceAsBytes(&host));
+        defer buf.deinit();
+        var output: zml.Bufferized(Local.Outputs) = undefined;
+        var runner = try exe.runner(allocator);
+        defer runner.deinit(allocator);
+        runner.run(io, .{buf}, .{&output}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Local.Outputs, &output);
+
+        var values = try output.values.toSliceAlloc(allocator, io);
+        defer values.free(allocator);
+        var scales = try output.scales.toSliceAlloc(allocator, io);
+        defer scales.free(allocator);
+
+        const vals = values.constItems(f32);
+        const sc = scales.constItems(f32);
+        for (sc) |s| try std.testing.expect(std.math.isFinite(s) and s > 0);
+        for (vals) |v| try std.testing.expect(std.math.isFinite(v));
+
+        // Row 0: accurately quantized
+        for (0..cols) |c| {
+            const deq = vals[0 * cols + c] * sc[0];
+            try std.testing.expectApproxEqAbs(host[0 * cols + c], deq, @max(0.5, @abs(host[0 * cols + c]) * 0.1));
+        }
+        // Row 1 (all zeros) and Row 3 (non-finite): safely zeroed, scale = 1.0
+        try std.testing.expectEqual(@as(f32, 1.0), sc[1]);
+        try std.testing.expectEqual(@as(f32, 1.0), sc[3]);
+        for (0..cols) |c| {
+            try std.testing.expectEqual(@as(f32, 0.0), vals[1 * cols + c]);
+            try std.testing.expectEqual(@as(f32, 0.0), vals[3 * cols + c]);
+        }
+    }
+
+    // 2. quantizePerTokenFp8 with arbitrary K = 192 (non-power-of-two, non-multiple of 256)
+    {
+        const rows = 3;
+        const cols = 192;
+        const Local = struct {
+            const Outputs = struct { values: Tensor, scales: Tensor };
+            fn forward(x: Tensor) Outputs {
+                const q = quantizePerTokenFp8(x, .k, .f8e4m3fn, .f32);
+                return .{ .values = q.values.convert(.f32), .scales = q.scales };
+            }
+        };
+        const x: Tensor = .init(.{ .m = rows, .k = cols }, .bf16);
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{x}, .{});
+        defer exe.deinit();
+        try zml.testing.expectEqualShapes(.init(.{ .m = rows, .k = 1 }, .f32), exe.output_shapes[1]);
+
+        var host: [rows * cols]zml.floats.BFloat16 = undefined;
+        for (0..rows) |r| {
+            for (0..cols) |c| {
+                const v = @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + c) % 31)) - 15)) * (@as(f32, @floatFromInt(r + 1)) * 0.75);
+                host[r * cols + c] = .fromF32(v);
+            }
+        }
+        var buf = try zml.Buffer.fromBytes(io, platform, x.shape(), std.mem.sliceAsBytes(&host));
+        defer buf.deinit();
+        var output: zml.Bufferized(Local.Outputs) = undefined;
+        var runner = try exe.runner(allocator);
+        defer runner.deinit(allocator);
+        runner.run(io, .{buf}, .{&output}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Local.Outputs, &output);
+
+        var values = try output.values.toSliceAlloc(allocator, io);
+        defer values.free(allocator);
+        var scales = try output.scales.toSliceAlloc(allocator, io);
+        defer scales.free(allocator);
+
+        for (0..rows) |r| {
+            const s = scales.constItems(f32)[r];
+            try std.testing.expect(std.math.isFinite(s) and s > 0);
+            for (0..cols) |c| {
+                const expected = host[r * cols + c].toF32();
+                const actual = values.constItems(f32)[r * cols + c] * s;
+                try std.testing.expectApproxEqAbs(expected, actual, @max(0.05, @abs(expected) * 0.08));
+            }
+        }
+    }
+}
+
+test "quantizeInput TPU dispatch returns per-token FP8 for Tier 1 and null for Tier 2/3" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    var tpu_platform = platform.*;
+    tpu_platform.target = .tpu;
+
+    // Schemes that should return null on TPU (Tier 2 fused online quant & Tier 3 BF16 dequant)
+    const LocalNull = struct {
+        fn checkNull(x: Tensor, w_dummy_scales: Tensor) Tensor {
+            var tpu_p = zml.Compiler.current().platform.*;
+            tpu_p.target = .tpu;
+            const null_schemes = [_]Quantization.Scheme{
+                .fp8_block256,
+                .fp8_block512,
+                .fp8_block128,
+                .fp8_block32,
+                .mxfp8,
+                .mxfp4,
+                .nvfp4,
+            };
+            for (null_schemes) |s| {
+                const q: Quantization = .{ .scheme = s, .scales = w_dummy_scales };
+                stdx.debug.assert(quantizeInput(q, x, Shape.toTag(.k), &tpu_p) == null, "expected null quantizeInput on TPU for {s}", .{@tagName(s)});
+            }
+            return x;
+        }
+    };
+    const x_t: Tensor = .init(.{ .m = 4, .k = 512 }, .bf16);
+    const s_dummy: Tensor = .init(.{ .n = 4, .k = 1 }, .f32);
+    var exe_null = try platform.compileFn(allocator, io, LocalNull.checkNull, .{ x_t, s_dummy }, .{});
+    defer exe_null.deinit();
+
+    // Tier 1 schemes (.fp8_per_channel, .fp8_per_tensor) should quantize dynamically per-token on TPU
+    inline for (.{ Quantization.Scheme.fp8_per_channel, Quantization.Scheme.fp8_per_tensor }) |scheme| {
+        const LocalT1 = struct {
+            const Outputs = struct { values: Tensor, scales: Tensor };
+            fn forward(x: Tensor, w_scales: Tensor) Outputs {
+                var tpu_p = zml.Compiler.current().platform.*;
+                tpu_p.target = .tpu;
+                const q: Quantization = .{ .scheme = scheme, .scales = w_scales };
+                const res = quantizeInput(q, x, Shape.toTag(.k), &tpu_p) orelse @panic("expected non-null quantizeInput on TPU");
+                stdx.debug.assert(res.values.dtype() == .f8e4m3fn, "expected f8e4m3fn values", .{});
+                stdx.debug.assert(res.scales.dtype() == .f32, "expected f32 scales", .{});
+                stdx.debug.assert(res.global_scale == null, "expected null global_scale", .{});
+                return .{ .values = res.values.convert(.f32), .scales = res.scales };
+            }
+        };
+        const x_in: Tensor = .init(.{ .m = 3, .k = 192 }, .bf16);
+        const w_s: Tensor = if (scheme == .fp8_per_channel) .init(.{ .n = 4, .k = 1 }, .f32) else .init(.{ .n = 1, .k = 1 }, .f32);
+        var exe = try platform.compileFn(allocator, io, LocalT1.forward, .{ x_in, w_s }, .{});
+        defer exe.deinit();
+        try zml.testing.expectEqualShapes(.init(.{ .m = 3, .k = 192 }, .f32), exe.output_shapes[0]);
+        try zml.testing.expectEqualShapes(.init(.{ .m = 3, .k = 1 }, .f32), exe.output_shapes[1]);
+    }
+}
+
+test "decodeE8m0ToF32 handles boundary exponents 0, 1, 127, 253, 254, 255" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    const raw_bytes = [_]u8{ 0, 1, 127, 253, 254, 255 };
+    const Local = struct {
+        fn decodeU8(x: Tensor) Tensor {
+            return decodeE8m0ToF32(x);
+        }
+        fn decodeE8m0(x: Tensor) Tensor {
+            return decodeE8m0ToF32(x);
+        }
+    };
+
+    const u8_t: Tensor = .init(.{raw_bytes.len}, .u8);
+    var exe_u8 = try platform.compileFn(allocator, io, Local.decodeU8, .{u8_t}, .{});
+    defer exe_u8.deinit();
+    var u8_buf = try zml.Buffer.fromBytes(io, platform, u8_t.shape(), &raw_bytes);
+    defer u8_buf.deinit();
+    var out_u8 = try exe_u8.eval(allocator, io, .{u8_buf});
+    defer out_u8.deinit();
+    var res_u8 = try out_u8.toSliceAlloc(allocator, io);
+    defer res_u8.free(allocator);
+
+    const e8m0_t: Tensor = .init(.{raw_bytes.len}, .f8e8m0);
+    var exe_e8m0 = try platform.compileFn(allocator, io, Local.decodeE8m0, .{e8m0_t}, .{});
+    defer exe_e8m0.deinit();
+    var e8m0_buf = try zml.Buffer.fromBytes(io, platform, e8m0_t.shape(), &raw_bytes);
+    defer e8m0_buf.deinit();
+    var out_e8m0 = try exe_e8m0.eval(allocator, io, .{e8m0_buf});
+    defer out_e8m0.deinit();
+    var res_e8m0 = try out_e8m0.toSliceAlloc(allocator, io);
+    defer res_e8m0.free(allocator);
+
+    for ([_][]const f32{ res_u8.constItems(f32), res_e8m0.constItems(f32) }) |got| {
+        try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, 1 << 22))), got[0]); // 2^-127
+        try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, 1 << 23))), got[1]); // 2^-126
+        try std.testing.expectEqual(@as(f32, 1.0), got[2]); // 2^0
+        try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, 253 << 23))), got[3]); // 2^126
+        try std.testing.expect(std.math.isFinite(got[4]));
+        try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, 254 << 23))), got[4]); // 2^127 (no ldexp Inf!)
+        try std.testing.expect(std.math.isNan(got[5])); // 255 -> NaN
+    }
+}
+
+test "toMosaicBlockScales converts 2D, 3D, and partial block_n tiles" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    // 1. 2D [N, K/bk] (block_n = 1) and batched 3D [B, N, K/bk]
+    // Keep n == sk == 8 and b == 2 <= 8 so dims are non-decreasing for canonical TPU host readback.
+    {
+        const n = 8;
+        const sk = 8;
+        const b = 2;
+        const Local = struct {
+            const Outputs = struct { mosaic2d: Tensor, mosaic3d: Tensor };
+            fn forward(s2d: Tensor, s3d: Tensor) Outputs {
+                return .{
+                    .mosaic2d = toMosaicBlockScales(s2d, n, 1),
+                    .mosaic3d = toMosaicBlockScales(s3d, n, 1),
+                };
+            }
+        };
+        const s2d_t: Tensor = .init(.{ .dout = n, .sc = sk }, .f32);
+        const s3d_t: Tensor = .init(.{ .b = b, .dout = n, .sc = sk }, .f32);
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{ s2d_t, s3d_t }, .{});
+        defer exe.deinit();
+        try zml.testing.expectEqualShapes(.init(.{ .sc = sk, .tile_m = 1, .dout = n }, .f32), exe.output_shapes[0]);
+        try zml.testing.expectEqualShapes(.init(.{ .b = b, .sc = sk, .tile_m = 1, .dout = n }, .f32), exe.output_shapes[1]);
+
+        var h2d: [n * sk]f32 = undefined;
+        for (&h2d, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+        var h3d: [b * n * sk]f32 = undefined;
+        for (&h3d, 0..) |*v, i| v.* = @floatFromInt(i + 100);
+
+        var b2d = try zml.Buffer.fromBytes(io, platform, s2d_t.shape(), std.mem.sliceAsBytes(&h2d));
+        defer b2d.deinit();
+        var b3d = try zml.Buffer.fromBytes(io, platform, s3d_t.shape(), std.mem.sliceAsBytes(&h3d));
+        defer b3d.deinit();
+        var out: zml.Bufferized(Local.Outputs) = undefined;
+        var runner = try exe.runner(allocator);
+        defer runner.deinit(allocator);
+        runner.run(io, .{ b2d, b3d }, .{&out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Local.Outputs, &out);
+
+        var m2d_res = try out.mosaic2d.toSliceAlloc(allocator, io);
+        defer m2d_res.free(allocator);
+        for (0..sk) |ki| {
+            for (0..n) |ni| {
+                try std.testing.expectEqual(h2d[ni * sk + ki], m2d_res.constItems(f32)[ki * n + ni]);
+            }
+        }
+        var m3d_res = try out.mosaic3d.toSliceAlloc(allocator, io);
+        defer m3d_res.free(allocator);
+        for (0..b) |bi| {
+            for (0..sk) |ki| {
+                for (0..n) |ni| {
+                    try std.testing.expectEqual(h3d[(bi * n + ni) * sk + ki], m3d_res.constItems(f32)[(bi * sk + ki) * n + ni]);
+                }
+            }
+        }
+    }
+
+    // 2. Tiled block_n = 128 with partial tail N = 576, K = 1024 (s_n = 5, s_k = 8 -> [8, 1, 576])
+    {
+        const n = 576;
+        const block_n = 128;
+        const sn = 5;
+        const sk = 8;
+        const Local = struct {
+            fn forward(s: Tensor) Tensor {
+                return toMosaicBlockScales(s, n, block_n);
+            }
+        };
+        const s_t: Tensor = .init(.{ .dout = sn, .sc = sk }, .bf16);
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{s_t}, .{});
+        defer exe.deinit();
+        try zml.testing.expectEqualShapes(.init(.{ .sc = sk, .tile_m = 1, .dout = n }, .f32), exe.output_shapes[0]);
+
+        var s_host: [sn * sk]zml.floats.BFloat16 = undefined;
+        for (&s_host, 0..) |*v, i| v.* = .fromF32(@floatFromInt(i + 1));
+        var s_buf = try zml.Buffer.fromBytes(io, platform, s_t.shape(), std.mem.sliceAsBytes(&s_host));
+        defer s_buf.deinit();
+        var out = try exe.eval(allocator, io, .{s_buf});
+        defer out.deinit();
+        var res = try out.toSliceAlloc(allocator, io);
+        defer res.free(allocator);
+
+        for (0..sk) |ki| {
+            for (0..n) |ni| {
+                const expected = s_host[(ni / block_n) * sk + ki].toF32();
+                try std.testing.expectEqual(expected, res.constItems(f32)[ki * n + ni]);
+            }
         }
     }
 }

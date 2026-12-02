@@ -187,7 +187,7 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, rout
             return .{ .input = rounded, .output_scale = nvfp4OutputScale(row_scale, linear.quantization.?, ids) };
         },
         .mxfp8 => return .{ .input = if (opts.quantize_input) fly.RoundMxfp8.call(input) else input },
-        .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => return .{ .input = input },
+        .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32, .fp8_block256, .fp8_block512 => return .{ .input = input },
     }
 }
 

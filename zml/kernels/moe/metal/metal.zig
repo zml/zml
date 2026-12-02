@@ -29,7 +29,7 @@ fn quantMode(scheme: ?Quantization.Scheme) QuantMode {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
         .fp8_block128 => .fp8,
-        .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => stdx.debug.panic("metal backend does not support {s} experts", .{@tagName(s)}),
+        .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32, .fp8_block256, .fp8_block512 => stdx.debug.panic("metal backend does not support {s} experts", .{@tagName(s)}),
     };
 }
 

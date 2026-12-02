@@ -145,7 +145,7 @@ pub const PerTokenGroupQuantFp8 = struct {
                 // MXFP8 stores the biased exponent as an E8M0 byte.
                 break :blk .{ scale, if (cfg.quant_scheme == .mxfp8) exponent.to(.i8) else scale.to(scale_dt) };
             },
-            .mxfp4, .nvfp4 => unreachable,
+            .mxfp4, .nvfp4, .fp8_block256, .fp8_block512 => unreachable,
         };
 
         // y_q = clamp(y / y_s, fp8_min, fp8_max).to(output_dtype)
@@ -418,6 +418,7 @@ pub const FusedMoe = struct {
             .nvfp4 => .{ 2, 2 },
             .mxfp4 => .{ 2, 1 },
             .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .{ 1, 1 },
+            .fp8_block256, .fp8_block512 => unreachable,
         } else .{ 1, 1 };
         const block_size_bk = @divExact(block_size_k, weight_packing);
         const block_size_ak = @divExact(block_size_k, input_packing);
@@ -679,6 +680,7 @@ pub const FusedMoe = struct {
                     }
                     break :scaled acc.add(scaled_dot);
                 },
+                .fp8_block256, .fp8_block512 => unreachable,
             } else b.dotOpts(a_val, b_val, acc, .{
                 .input_precision = .tf32,
                 .max_num_imprecise_acc = 0,

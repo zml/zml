@@ -2,13 +2,21 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "mosaic_tpu",
+    srcs = [
+        "blockwise_fp8.zig",
+        "decode_fp8.zig",
+        "w8a16.zig",
+    ],
     import_name = "zml/kernels/scaled_dot/mosaic_tpu",
     main = "mosaic_tpu.zig",
+    tags = ["manual"],
     visibility = ["//visibility:public"],
     deps = [
         "//dsl/mosaic_tpu:builder",
+        "//mlir",
+        "//mlir/dialects/mosaic_tpu",
+        "//stdx",
         "//zml/core",
-        "//zml/quantization",
     ],
 )
 

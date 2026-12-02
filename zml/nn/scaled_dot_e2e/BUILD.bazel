@@ -1,0 +1,83 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+_TPU_COMPAT = select({
+    "//platforms:tpu.enabled": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+zig_library(
+    name = "oracle",
+    import_name = "oracle",
+    main = "oracle.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+zig_library(
+    name = "fixtures",
+    import_name = "fixtures",
+    main = "fixtures.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_test(
+    name = "oracle_test",
+    deps = [":oracle"],
+)
+
+zig_test(
+    name = "tier1_test",
+    main = "tier1_test.zig",
+    tags = ["exclusive"],
+    target_compatible_with = _TPU_COMPAT,
+    deps = [
+        ":fixtures",
+        ":oracle",
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_test(
+    name = "tier2_test",
+    main = "tier2_test.zig",
+    tags = ["exclusive"],
+    target_compatible_with = _TPU_COMPAT,
+    deps = [
+        ":fixtures",
+        ":oracle",
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_test(
+    name = "tier3_test",
+    main = "tier3_test.zig",
+    tags = ["exclusive"],
+    target_compatible_with = _TPU_COMPAT,
+    deps = [
+        ":fixtures",
+        ":oracle",
+        "//stdx",
+        "//zml",
+    ],
+)
+
+zig_test(
+    name = "tier4_test",
+    main = "tier4_test.zig",
+    tags = ["exclusive"],
+    target_compatible_with = _TPU_COMPAT,
+    deps = [
+        ":fixtures",
+        ":oracle",
+        "//stdx",
+        "//zml",
+    ],
+)

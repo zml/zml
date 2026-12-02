@@ -23,6 +23,7 @@ zig_library(
         "//zml/kernels/flash_attention",
         "//zml/kernels/moe",
         "//zml/kernels/paged_attention",
+        "//zml/kernels/scaled_dot",
         "//zml/logo",
         "//zml/meta",
         "//zml/nn",

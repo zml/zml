@@ -1334,8 +1334,14 @@ pub const Buffer = opaque {
     }
 
     pub fn toHostBuffer(self: *const Buffer, api: *const Api, dst: []u8) ApiError!?*Event {
+        return self.toHostBufferWithLayout(api, dst, null);
+    }
+
+    pub fn toHostBufferWithLayout(self: *const Buffer, api: *const Api, dst: []u8, host_layout: ?MemoryLayout) ApiError!?*Event {
+        var c_layout: c.PJRT_Buffer_MemoryLayout = if (host_layout) |hl| hl.toCStruct() else undefined;
         const ret = try api.call(.PJRT_Buffer_ToHostBuffer, .{
             .src = self.inner(),
+            .host_layout = if (host_layout != null) &c_layout else null,
             .dst = dst.ptr,
             .dst_size = dst.len,
         });
