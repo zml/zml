@@ -19,6 +19,7 @@ const Case = struct {
     scale_dtype: ?zml.DataType = null,
     quantize_input: bool = false,
     transposed_scales: bool = false,
+    transposed_weights: bool = false,
     placement: Placement = .after_down,
     bias: bool = false,
     non_unit_scales: bool = false,
@@ -69,10 +70,11 @@ const Case = struct {
 
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
+        const exact_mosaic = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and (c.quantize_input or c.transposed_weights);
         try zml.testing.expectClose(io, output.expected, output.actual, .{
             // Share the NVFP4 comparison budget across CUDA backends.
-            .absolute_tolerance = if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input) 0 else if (c.scheme == .nvfp4) 0.078125 else 0.015625,
-            .relative_tolerance = if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input) 0 else 0.02,
+            .absolute_tolerance = if (exact_mosaic) 0 else if (c.scheme == .nvfp4) 0.078125 else 0.015625,
+            .relative_tolerance = if (exact_mosaic) 0 else 0.02,
             .minimum_close_fraction = 1,
         });
     }
@@ -329,6 +331,12 @@ const Outputs = struct { actual: Tensor, expected: Tensor };
 fn forward(input: Tensor, c: Case) Outputs {
     const canonical = makeExpertFixture(c);
     var prepared = prepareForBackend(canonical, c.backend, c.quantize_input);
+    if (c.transposed_weights) {
+        for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
+            const w = &projection.weight;
+            w.* = w.bitCast(.i8).withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
+        }
+    }
     if (c.transposed_scales) {
         for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
             const scales = &projection.quantization.?.scales;
@@ -374,6 +382,14 @@ fn forward(input: Tensor, c: Case) Outputs {
     }
     if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input) {
         const expected = zml.moe.forwardMoe(input, ids, weights, prepackMxFp4(canonical.gate_up), prepackMxFp4(canonical.down), c.backend, c.expert_mesh, .{
+            .in_specs = .{ .input = data_spec, .ids = data_spec, .weights = data_spec, .gate_up = expert_spec, .down = expert_spec },
+            .out_specs = data_spec,
+        }, options);
+        return .{ .actual = actual, .expected = expected };
+    }
+    if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.transposed_weights) {
+        const baseline = prepareForBackend(canonical, c.backend, c.quantize_input);
+        const expected = zml.moe.forwardMoe(input, ids, weights, baseline.gate_up, baseline.down, c.backend, c.expert_mesh, .{
             .in_specs = .{ .input = data_spec, .ids = data_spec, .weights = data_spec, .gate_up = expert_spec, .down = expert_spec },
             .out_specs = data_spec,
         }, options);
@@ -1040,4 +1056,25 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
     const fp8_exe = try fp8.compile(std.testing.allocator, std.testing.io, platform);
     defer fp8_exe.deinit();
     try fp8.check(std.testing.allocator, std.testing.io, platform, &fp8_exe);
+
+    // Exercise the dual-MXU (tile_n=512) and single-MXU (tile_n=256) W4A16 MXFP4 paths
+    // ([E, K/2, N] i8 weights + [E, K/32, N] i8 scales) and FP8-activation transposed weights
+    // bit-exact against the non-transposed Mosaic TPU path.
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool }{
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = false },
+        .{ .tokens = 5, .width = 256, .intermediate = 128, .quantize_input = false },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = true },
+    }) |variant| {
+        var transposed = case;
+        transposed.tokens = variant.tokens;
+        transposed.quantize_input = variant.quantize_input;
+        transposed.transposed_weights = true;
+        transposed.transposed_scales = true;
+        transposed.width = variant.width;
+        transposed.intermediate = variant.intermediate;
+        const transposed_exe = try transposed.compile(std.testing.allocator, std.testing.io, platform);
+        defer transposed_exe.deinit();
+        try transposed.check(std.testing.allocator, std.testing.io, platform, &transposed_exe);
+    }
 }

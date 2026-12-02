@@ -142,6 +142,7 @@ const Projection = struct {
     block_n: i64 = 1,
     packed_fp4: bool = false,
     per_channel: bool = false,
+    transposed_weights: bool = false,
     transposed_scales: bool = false,
 
     fn nativeMx4(self: Projection, dtype: zml.DataType) bool {
@@ -149,6 +150,9 @@ const Projection = struct {
     }
 
     fn columnTile(self: Projection, dtype: zml.DataType, k: i64, n: i64) i64 {
+        if (self.nativeMx4(dtype) and self.transposed_weights and self.transposed_scales and dtype == .bf16) {
+            return if (@mod(n, 512) == 0) 512 else if (@mod(n, 256) == 0) 256 else 128;
+        }
         if (self.nativeMx4(dtype)) {
             // Leave at least half the 32 MiB VMEM budget for activations, scales, and accumulators.
             for ([_]i64{ 1024, 768 }) |width| {
@@ -170,7 +174,12 @@ const Projection = struct {
         };
         stdx.debug.assert(q.scheme == .fp8_block128 or @mod(input_size, block_k) == 0, "Mosaic {} experts require K divisible by {}, got {}", .{ q.scheme, block_k, input_size });
         const is_fp4 = q.scheme == .mxfp4;
-        var w = linear.weight.withTags(.{ .expert, .out, .in });
+        const transposed_weights = is_fp4 and linear.weight.dtype() == .i8 and
+            linear.tag != zml.Shape.TagUnknown and linear.weight.shape().tag(1) == linear.tag;
+        var w = if (transposed_weights)
+            linear.weight.withTags(.{ .expert, .in, .out })
+        else
+            linear.weight.withTags(.{ .expert, .out, .in });
         if (is_fp4 and w.dtype() == .f4e2m1) {
             w = w.splitAxis(.in, .{ .byte = @divExact(w.dim(.in), 2), .nibble = 2 }).bitCast(.i8).rename(.{ .byte = .in });
         } else if (is_fp4 and w.dtype() == .u8) {
@@ -199,7 +208,7 @@ const Projection = struct {
             .f32, .bf16, .f16 => {},
             else => stdx.debug.panic("Unsupported {} expert scale type {}", .{ q.scheme, scales.dtype() }),
         }
-        return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .per_channel = per_channel, .transposed_scales = transposed_scales };
+        return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .per_channel = per_channel, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
     }
 };
 
@@ -264,10 +273,11 @@ fn groupedProjection(input: Tensor, projection: Projection, group_sizes: Tensor,
         .block_n = projection.block_n,
         .scale_dtype = if (scales) |block_scales| zml.kernel.mosaic_tpu.from(block_scales.dtype()) else .f32,
         .packed_fp4 = projection.packed_fp4,
+        .transposed_weights = projection.transposed_weights,
         .transposed_scales = projection.transposed_scales,
         .out_dtype = gmmDType(out_dtype),
         .acc_dtype = .f32,
-        .size_lhs_sublane = if (quantize_input) 32 else 8,
+        .size_lhs_sublane = if (quantize_input) 32 else if (projection.transposed_weights and projection.transposed_scales and projection.packed_fp4 and @mod(tile_m, 16) == 0) 16 else 8,
         .fuse_act = fuse_act,
     };
 
@@ -291,9 +301,9 @@ fn groupedProjection(input: Tensor, projection: Projection, group_sizes: Tensor,
     return postscaled.slice(.out, .{ .end = out_n }).convert(result_dtype);
 }
 
-fn nativeMx4RowTile(routes: i64, experts: i64, fp8_input: bool) i64 {
-    // Scale the row window with expected routes per expert. One TPU sublane group has eight rows.
-    var rows: i64 = if (fp8_input) 32 else 8;
+fn nativeMx4RowTile(routes: i64, experts: i64, fp8_input: bool, fast_dual_mxu: bool) i64 {
+    // Scale the row window with expected routes per expert. Dual-MXU bf16 requires tile_m % 16 == 0.
+    var rows: i64 = if (fp8_input) 32 else if (fast_dual_mxu) 16 else 8;
     const max_rows: i64 = if (fp8_input) 64 else 128;
     while (rows < max_rows and rows * experts < 16 * routes) rows *= 2;
     return rows;
@@ -355,8 +365,9 @@ pub fn fusedExperts(
 
     const group_sizes = histogramCounts(flat_ids_sort, local_route_mask, gate_up.weight.dim(.expert));
     const activation_dtype: zml.DataType = if (opts.quantize_input) .f8e4m3fn else hidden.dtype();
+    const fast_dual_mxu = !opts.quantize_input and gate_up.transposed_weights and gate_up.transposed_scales and down.transposed_weights and down.transposed_scales;
     const tile_m: i64 = if (gate_up.nativeMx4(activation_dtype) and down.nativeMx4(activation_dtype))
-        nativeMx4RowTile(tokens * ids.dim(.topk), routing.global_num_experts, opts.quantize_input)
+        nativeMx4RowTile(tokens * ids.dim(.topk), routing.global_num_experts, opts.quantize_input, fast_dual_mxu)
     else if (opts.quantize_input) 32 else if (gate_up.scales == null) 128 else if (tokens < 128) 8 else 32;
     const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
     const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
