@@ -337,8 +337,10 @@ pub const Platform = struct {
     target: Target,
     pjrt_api: *const pjrt.Api,
     pjrt_client: *pjrt.Client,
-    /// Set for multi-process jobs. Borrowed: `Distributed` owns this platform.
-    distributed: ?*Distributed,
+    /// This process's index in the job, and the job's process count.
+    /// A platform with `process_count > 1` is owned by a `Distributed`.
+    process_index: u32 = 0,
+    process_count: u32 = 1,
     state: State,
     /// Every device of the job sorted by id, including other processes' devices.
     global_devices: []const *const pjrt.DeviceDescription,
@@ -381,15 +383,15 @@ pub const Platform = struct {
     }
 
     pub fn isDistributed(self: *const Platform) bool {
-        return self.distributed != null;
+        return self.process_count > 1;
     }
 
     pub fn processIndex(self: *const Platform) usize {
-        return if (self.distributed) |d| d.processIndex() else 0;
+        return self.process_index;
     }
 
     fn processCount(self: *const Platform) usize {
-        return if (self.distributed) |d| d.processCount() else 1;
+        return self.process_count;
     }
 
     fn addressableDeviceById(self: *const Platform, id: u32) ?*const Device {
@@ -539,8 +541,8 @@ pub const Platform = struct {
         _ = io;
         _ = allocator;
         // A `Distributed` platform is destroyed by `Distributed.deinit`.
-        std.debug.assert(self.distributed == null);
-        destroy(self);
+        std.debug.assert(!self.isDistributed());
+        destroy(self, null);
     }
 
     pub fn compile(
@@ -760,7 +762,8 @@ pub fn create(
             .target = target,
             .pjrt_api = api,
             .pjrt_client = pjrt_client,
-            .distributed = distributed,
+            .process_index = if (distributed) |d| @intCast(d.processIndex()) else 0,
+            .process_count = if (distributed) |d| @intCast(d.processCount()) else 1,
             .state = State.init(target),
             .meshes = .empty,
             .replicated_mesh = undefined,
@@ -869,14 +872,16 @@ pub fn create(
     return platform;
 }
 
-/// Frees `platform`. For a distributed platform, only `Distributed.deinit` may
-/// call this: it destroys the PJRT client in the job-wide shutdown order.
-pub fn destroy(platform: *Platform) void {
+/// Frees `platform`. `distributed` must be the job that created it, if any:
+/// only `Distributed.deinit` passes it, to destroy the PJRT client in the
+/// job-wide shutdown order.
+pub fn destroy(platform: *Platform, distributed: ?*Distributed) void {
+    std.debug.assert(distributed != null or !platform.isDistributed());
     if (comptime Target.cuda.isEnabled()) {
         platform.state.deinit();
     }
     platform.physical_mesh.deinit(platform.arena.allocator());
-    if (platform.distributed) |d| {
+    if (distributed) |d| {
         d.destroyPjrtClient(platform.pjrt_api, platform.pjrt_client) catch |err| {
             log.err("Distributed platform shutdown failed on process {}: {}", .{ d.processIndex(), err });
         };

@@ -108,7 +108,7 @@ pub const Distributed = struct {
     /// Process 0's server outlives its platform, so followers can finish
     /// their ordered shutdown against it.
     pub fn deinit(self: *Distributed) void {
-        platform_.destroy(self.platform);
+        platform_.destroy(self.platform, self);
         if (self.server) |*server| server.deinit();
         self.threaded.deinit();
         self.allocator.destroy(self);
