@@ -7,6 +7,10 @@ const backward = @import("backward.zig");
 const inference = @import("inference.zig");
 const model = @import("model.zig");
 
+pub const std_options: std.Options = .{
+    .log_level = .info,
+};
+
 pub fn loadWeights(
     comptime T: type,
     layer: *const T,
@@ -26,6 +30,48 @@ pub fn loadWeights(
     try loader.await(io);
 
     return buffers;
+}
+
+fn expectCloseRel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    name: []const u8,
+    got: zml.Buffer,
+    expected: zml.Buffer,
+    opts: zml.testing.CompareOpts,
+) !void {
+    const a = try got.toSliceAlloc(allocator, io);
+    defer a.free(allocator);
+    const b = try expected.toSliceAlloc(allocator, io);
+    defer b.free(allocator);
+
+    var max_err: f32 = 0;
+    var max_log: f32 = 0;
+    var max_ref: f32 = 0;
+    var count_close: usize = 0;
+    var nan_or_inf = false;
+    for (a.constItems(f32), b.constItems(f32)) |l, r| {
+        if (!std.math.isFinite(l) or !std.math.isFinite(r)) {
+            nan_or_inf = true;
+            continue;
+        }
+        const err = @abs(l - r);
+        max_err = @max(max_err, err);
+        max_log = @max(max_ref, l);
+        max_ref = @max(max_ref, r);
+        const scale = @max(@abs(l), @abs(r));
+        if (err <= opts.absolute_tolerance + opts.relative_tolerance * scale) count_close += 1;
+    }
+    log.info("debug - ref Torch: {}, ZML: {}", .{ max_ref, max_log });
+    const n: f32 = @floatFromInt(a.shape.count());
+    const close_fraction = @as(f32, @floatFromInt(count_close)) / n;
+    const ok = !nan_or_inf and close_fraction >= opts.minimum_close_fraction;
+    if (ok) {
+        log.info("{s:<40} max_err={e:<8.4}  OK", .{ name, max_err });
+    } else {
+        log.err("{s:<40} max_err={e:<8.4}  FAIL ({d:.1}% close)", .{ name, max_err, close_fraction * 100 });
+    }
+    if (!ok) return error.TestUnexpectedResult;
 }
 
 fn testBackward(
@@ -77,8 +123,8 @@ fn testBackward(
     defer out.dx.deinit();
     defer out.grad.weight.deinit();
 
-    try zml.testing.expectClose(io, out.dx, expected_dx, opts);
-    try zml.testing.expectClose(io, out.grad.weight, expected_dw, opts);
+    try expectCloseRel(allocator, io, prefix ++ " dx", out.dx, expected_dx, opts);
+    try expectCloseRel(allocator, io, prefix ++ " dw", out.grad.weight, expected_dw, opts);
 }
 
 fn testMlpBackward(
@@ -132,9 +178,66 @@ fn testMlpBackward(
     defer out.grad.c_fc.weight.deinit();
     defer out.grad.c_proj.weight.deinit();
 
-    try zml.testing.expectClose(io, out.dx, expected_dx, opts);
-    try zml.testing.expectClose(io, out.grad.c_fc.weight, expected_dw_fc, opts);
-    try zml.testing.expectClose(io, out.grad.c_proj.weight, expected_dw_proj, opts);
+    // try zml.testing.expectClose(io, out.dx, expected_dx, opts);
+    // try zml.testing.expectClose(io, out.grad.c_fc.weight, expected_dw_fc, opts);
+    // try zml.testing.expectClose(io, out.grad.c_proj.weight, expected_dw_proj, opts);
+
+    try expectCloseRel(allocator, io, prefix ++ " dx", out.dx, expected_dx, opts);
+    try expectCloseRel(allocator, io, prefix ++ ".c_fc dw", out.grad.c_fc.weight, expected_dw_fc, opts);
+    try expectCloseRel(allocator, io, prefix ++ ".c_proj dw", out.grad.c_proj.weight, expected_dw_proj, opts);
+}
+
+fn testAttnBackward(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    layer: model.Attn,
+    layer_weights: zml.Bufferized(model.Attn),
+    opts: zml.testing.CompareOpts,
+) !void {
+    const prefix = "transformer.h.5.attn";
+
+    const x_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".in.0").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".in.0");
+    defer x_buffer.deinit();
+
+    const dy_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".grad_out.0").?);
+    var dy_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_out.0");
+    defer dy_buffer.deinit();
+
+    var expected_dx = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_in.0");
+    defer expected_dx.deinit();
+    var expected_dw_attn = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".c_attn.weight.grad");
+    defer expected_dw_attn.deinit();
+    var expected_dw_proj = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".c_proj.weight.grad");
+    defer expected_dw_proj.deinit();
+
+    const exe = try platform.compileFn(
+        allocator,
+        io,
+        backward.attnBackward,
+        .{ layer, x_tensor, dy_tensor },
+        .{ .meshes = &.{} },
+    );
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ layer_weights, x_buffer, dy_buffer });
+
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+    var out = res.get(zml.Bufferized(backward.Backward(model.Attn)));
+    defer out.dx.deinit();
+    defer out.grad.c_attn.weight.deinit();
+    defer out.grad.c_proj.weight.deinit();
+
+    try expectCloseRel(allocator, io, prefix ++ " dx", out.dx, expected_dx, opts);
+    try expectCloseRel(allocator, io, prefix ++ ".c_attn dw", out.grad.c_attn.weight, expected_dw_attn, opts);
+    try expectCloseRel(allocator, io, prefix ++ ".c_proj dw", out.grad.c_proj.weight, expected_dw_proj, opts);
 }
 
 // Make sure a ZML function yields the same result as PyTorch
@@ -183,7 +286,8 @@ fn testLoss(
     var out_result = res.get(zml.Buffer);
 
     defer out_result.deinit();
-    try zml.testing.expectClose(io, out_result, expected, opts);
+    // try zml.testing.expectClose(io, out_result, expected, opts);
+    try expectCloseRel(allocator, io, "cross-entropy", out_result, expected, opts);
 }
 
 fn testFn(
@@ -230,7 +334,8 @@ fn testFn(
     var out_result = res.get(zml.Buffer);
 
     defer out_result.deinit();
-    try zml.testing.expectClose(io, out_result, expected, opts);
+    //try zml.testing.expectClose(io, out_result, expected, opts);
+    try expectCloseRel(allocator, io, expected_key, out_result, expected, opts);
 }
 
 fn testLayer(
@@ -282,7 +387,27 @@ fn testLayer(
 
     var out_result = res.get(zml.Buffer);
     defer out_result.deinit();
-    try zml.testing.expectClose(io, out_result, out_buffer_expected, opts);
+    //try zml.testing.expectClose(io, out_result, out_buffer_expected, opts);
+    try expectCloseRel(allocator, io, out_key, out_result, out_buffer_expected, opts);
+}
+
+fn testForwardAll(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    gpt: model.Gpt,
+    gpt_weights: zml.Bufferized(model.Gpt),
+    opts: zml.testing.CompareOpts,
+) !void {
+    var buf: [64]u8 = undefined;
+    for (gpt.transformer.h, gpt_weights.transformer.h, 0..) |block, block_w, i| {
+        const attn = try std.fmt.bufPrint(&buf, "transformer.h.{d}.attn", .{i});
+        try testLayer(allocator, io, platform, store, attn, attn, block.attn, block_w.attn, &.{}, opts);
+
+        const name = try std.fmt.bufPrint(&buf, "transformer.h.{d}", .{i});
+        try testLayer(allocator, io, platform, store, name, name, block, block_w, &.{}, opts);
+    }
 }
 
 fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, store: zml.io.TensorStore.View, key: []const u8) !zml.Buffer {
@@ -346,6 +471,7 @@ pub fn main(init: std.process.Init) !void {
     defer model_store.deinit();
 
     var platform: *zml.Platform = try .auto(allocator, io, .{});
+    log.info("platform: {s}", .{@tagName(platform.target)});
     defer platform.deinit(allocator, io);
 
     var activations_store: zml.io.TensorStore = .fromRegistry(
@@ -355,8 +481,6 @@ pub fn main(init: std.process.Init) !void {
     );
     defer activations_store.deinit();
 
-    // ======== GPT ========
-    std.log.info("———— GPT ————", .{});
     const arena = init.arena.allocator(); // USE GPA
     const gpt = try model.Gpt.init(arena, model_store.view(), config);
     var gpt_weights = try loadWeights(
@@ -369,24 +493,27 @@ pub fn main(init: std.process.Init) !void {
     );
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt_weights); // MUST DIE
 
-    //try Gpt.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
+    // try inference.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
 
-    //try testLoss(init.arena.allocator(), io, platform, activations_store.view(), .{ .absolute_tolerance = 1e-6 });
-    //std.log.info("———— linear backward ————", .{});
-    //try testBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-6 });
+    log.info("{s:_^64}", .{" forward "});
+    try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
 
+    log.info("{s:_^64}", .{" cross-entropy backward "});
     try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyBackward, "lm_head.out.0", "y", "lm_head.grad_out.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 
-    std.log.info("———— gelu backward ————", .{});
+    log.info("{s:_^64}", .{" linear backward "});
+    try testBackward(allocator, io, platform, activations_store.view(), backward.linearBackward, "transformer.h.5.mlp.c_proj", gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" gelu backward "});
     const p = "transformer.h.5.mlp.gelu";
     try testFn(allocator, io, platform, activations_store.view(), backward.geluBackward, p ++ ".in.0", p ++ ".grad_out.0", p ++ ".grad_in.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 
-    std.log.info("———— mlp backward ————", .{});
+    log.info("{s:_^64}", .{" mlp backward "});
     try testMlpBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp, gpt_weights.transformer.h[5].mlp, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 
-    std.log.info("———— linear ————", .{});
-    try testBackward(allocator, io, platform, activations_store.view(), backward.linearBackward, "transformer.h.5.mlp.c_proj", gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    std.log.info("———— layernorm ————", .{});
+    log.info("{s:_^64}", .{" layernorm backward "});
     try testBackward(allocator, io, platform, activations_store.view(), backward.layerNormBackward, "transformer.h.5.ln_1", gpt.transformer.h[5].ln_1, gpt_weights.transformer.h[5].ln_1, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" attention backward "});
+    try testAttnBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].attn, gpt_weights.transformer.h[5].attn, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 }
