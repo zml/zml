@@ -181,14 +181,17 @@ register_toolchains("//:translate_c_toolchain")
 register_execution_platforms("//platforms:local_execution_platform")
 
 # Use the ZLS prebuilt with the absolute-path fix for Zig 0.17.
-zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls")
+zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls", dev_dependency = True)
 zls.toolchain(
     zig_version = "0.17.1",
     zls_version = "0.17.0+hermetic.1",
 )
 use_repo(zls, "zls_toolchains")
 
-register_toolchains("@zls_toolchains//:all")
+register_toolchains(
+    "@zls_toolchains//:all",
+    dev_dependency = True,
+)
 
 ###
 
