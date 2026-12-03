@@ -2,8 +2,6 @@
 //! (Apple M5 and later): Q in registers, K/V tiles staged in threadgroup
 //! memory, an online softmax per KV tile.
 
-const std = @import("std");
-
 const metal = @import("zml/core").kernel.metal;
 
 const attention = @import("metal.zig");
@@ -15,8 +13,8 @@ const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const masked_score: f32 = -1.7e38;
-const log2e: f32 = std.math.log2e;
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
 const kU: i32 = 16;
 
 pub const Spec = struct {

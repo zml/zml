@@ -1,6 +1,8 @@
 //! The bodies the Metal flash and paged attention kernels share. Each kernel
 //! locates its query block and K/V rows; the body attends.
 
+const std = @import("std");
+
 const metal = @import("zml/core").kernel.metal;
 
 const Builder = metal.Builder;
@@ -10,6 +12,13 @@ const Value = metal.Value;
 
 pub const nax = @import("nax.zig");
 pub const steel = @import("steel.zig");
+
+/// A masked score: below any real one yet finite, since fast math assumes
+/// no infinities. Halved so subtracting a running maximum cannot overflow.
+pub const masked_score = -std.math.floatMax(f32) / 2.0;
+pub const log2e: f32 = std.math.log2e;
+pub const max_half = 65504.0;
+pub const simd_width = 32;
 
 /// Rows of per-token and head inputs: `token * num_heads + head`.
 pub const TokenHeads = struct {

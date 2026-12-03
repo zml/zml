@@ -15,11 +15,9 @@ const SteelTile = metal.SteelTile;
 const Type = metal.Type;
 const Value = metal.Value;
 
-/// A masked score: below any real one yet finite, since fast math assumes
-/// no infinities. Halved so subtracting a running maximum cannot overflow.
-const masked_score = -std.math.floatMax(f32) / 2.0;
-const log2e: f32 = std.math.log2e;
-const simd_width = 32;
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
 
 pub const Tile = struct { bq: i32, tile_kv: i32, threads: i32 };
 

@@ -14,9 +14,9 @@ const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const masked_score: f32 = -1.7e38;
-const log2e: f32 = std.math.log2e;
-const simd_width: i32 = 32;
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
 
 pub const HostArgs = extern struct {
     num_heads: i32,
