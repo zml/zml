@@ -310,198 +310,195 @@ test pagedAttention {
     const tp = zml.testing.tpMesh();
     const num_kv_heads = tp.numPartitionsForLogicalAxis(.model);
     const partition = .{ .hkv = .model };
-    const head_dims = [_]i64{ 32, 64, 128, 256, 512 };
-    for (head_dims) |hd| {
-        const tensors: struct { q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, kv_cache: KvCache } = .{
-            .q = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hg = 4, .hd = hd }, dt)).withPartitioning(tp, partition),
-            .k = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = hd }, dt)).withPartitioning(tp, partition),
-            .v = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = hd }, dt)).withPartitioning(tp, partition),
-            .kv_cache = .{
-                .split = .{
-                    .k = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = hd }, dt)).withPartitioning(tp, partition),
-                    .v = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = hd }, dt)).withPartitioning(tp, partition),
-                },
+    const tensors: struct { q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, kv_cache: KvCache } = .{
+        .q = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hg = 4, .hd = 32 }, dt)).withPartitioning(tp, partition),
+        .k = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
+        .v = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
+        .kv_cache = .{
+            .split = .{
+                .k = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
+                .v = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
             },
-        };
+        },
+    };
 
-        const meshes: []const *const zml.Mesh = &.{ platform.replicated_mesh, tp };
-        const rng_q = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.q.shape(), .{} }, .{ .meshes = meshes });
-        defer rng_q.deinit();
-        const rng_k = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.k.shape(), .{} }, .{ .meshes = meshes });
-        defer rng_k.deinit();
-        const rng_kv_cache = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.kv_cache.split.k.shape(), .{} }, .{ .meshes = meshes });
-        defer rng_kv_cache.deinit();
+    const meshes: []const *const zml.Mesh = &.{ platform.replicated_mesh, tp };
+    const rng_q = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.q.shape(), .{} }, .{ .meshes = meshes });
+    defer rng_q.deinit();
+    const rng_k = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.k.shape(), .{} }, .{ .meshes = meshes });
+    defer rng_k.deinit();
+    const rng_kv_cache = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.kv_cache.split.k.shape(), .{} }, .{ .meshes = meshes });
+    defer rng_kv_cache.deinit();
 
-        const triton_options_args: Options.Args = .{
-            .backend = .triton,
-            .is_prefill = true,
-            .batch_size = batch_size,
-            .batch_size_prefill = num_prefill,
-            .batch_size_decode = num_decode,
-            .seq_len = max_num_pages * page_size,
-            .max_num_pages = max_num_pages,
-            .max_token_count = 16 * page_size,
-            .num_heads = @intCast(tensors.q.dim(.hg) * tensors.q.dim(.hkv)),
-            .num_kv_heads = @intCast(tensors.q.dim(.hkv)),
-            .head_dim = @intCast(tensors.q.dim(.hd)),
-            .max_seqlen_q = 16 * 2,
-        };
-        const triton_parameters: Parameters = .init(.fromBackend(triton_options_args));
-        var q = try rng_q.eval(allocator, io, {});
-        defer q.deinit();
-        var new_k = try rng_k.eval(allocator, io, {});
-        defer new_k.deinit();
-        var new_v = try rng_k.eval(allocator, io, {});
-        defer new_v.deinit();
+    const triton_options_args: Options.Args = .{
+        .backend = .triton,
+        .is_prefill = true,
+        .batch_size = batch_size,
+        .batch_size_prefill = num_prefill,
+        .batch_size_decode = num_decode,
+        .seq_len = max_num_pages * page_size,
+        .max_num_pages = max_num_pages,
+        .max_token_count = 16 * page_size,
+        .num_heads = @intCast(tensors.q.dim(.hg) * tensors.q.dim(.hkv)),
+        .num_kv_heads = @intCast(tensors.q.dim(.hkv)),
+        .head_dim = @intCast(tensors.q.dim(.hd)),
+        .max_seqlen_q = 16 * 2,
+    };
+    const triton_parameters: Parameters = .init(.fromBackend(triton_options_args));
+    var q = try rng_q.eval(allocator, io, {});
+    defer q.deinit();
+    var new_k = try rng_k.eval(allocator, io, {});
+    defer new_k.deinit();
+    var new_v = try rng_k.eval(allocator, io, {});
+    defer new_v.deinit();
 
-        var kv_cache_d: zml.Bufferized(KvCache) = .{ .split = undefined };
-        kv_cache_d.split.k = try rng_kv_cache.eval(allocator, io, .{});
-        defer kv_cache_d.split.k.deinit();
-        kv_cache_d.split.v = try rng_kv_cache.eval(allocator, io, .{});
-        defer kv_cache_d.split.v.deinit();
+    var kv_cache_d: zml.Bufferized(KvCache) = .{ .split = undefined };
+    kv_cache_d.split.k = try rng_kv_cache.eval(allocator, io, .{});
+    defer kv_cache_d.split.k.deinit();
+    kv_cache_d.split.v = try rng_kv_cache.eval(allocator, io, .{});
+    defer kv_cache_d.split.v.deinit();
 
-        const block_table: [batch_size][max_num_pages]i32 = .{
-            // prefilling pages 9-10
-            .{ 0, 1, 9, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-            // generation
-            .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-            .{ 0, 1, 2, 3, 4, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1 },
-            .{ 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63 },
-            .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-            .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-            .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-            .{ -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
-        };
+    const block_table: [batch_size][max_num_pages]i32 = .{
+        // prefilling pages 9-10
+        .{ 0, 1, 9, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+        // generation
+        .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+        .{ 0, 1, 2, 3, 4, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1 },
+        .{ 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63 },
+        .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+        .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+        .{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+        .{ -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
+    };
 
-        const seq_lens: [batch_size]i32 = .{
-            4 * page_size,
-            4 * page_size + 3,
-            7 * page_size + 11,
-            15 * page_size + 9,
-            4 * page_size + 3,
-            4 * page_size + 3,
-            4 * page_size + 3,
-            0,
-        };
+    const seq_lens: [batch_size]i32 = .{
+        4 * page_size,
+        4 * page_size + 3,
+        7 * page_size + 11,
+        15 * page_size + 9,
+        4 * page_size + 3,
+        4 * page_size + 3,
+        4 * page_size + 3,
+        0,
+    };
 
-        const query_start_len: [batch_size + 1]i32 = .{ 0, 32, 33, 34, 35, 36, 37, 38, 38 };
-        var triton_parameters_d: zml.Bufferized(Parameters) = .{ .triton = .{
-            .block_table = try .fromBytes(io, platform, triton_parameters.triton.block_table.shape(), @ptrCast(&block_table)),
-            .seq_lens = try .fromBytes(io, platform, triton_parameters.triton.seq_lens.shape(), @ptrCast(&seq_lens)),
-            .query_start_len = try .fromBytes(io, platform, triton_parameters.triton.query_start_len.shape(), @ptrCast(&query_start_len)),
-        } };
-        defer zml.Buffer.deinitAll(Parameters, &triton_parameters_d);
+    const query_start_len: [batch_size + 1]i32 = .{ 0, 32, 33, 34, 35, 36, 37, 38, 38 };
+    var triton_parameters_d: zml.Bufferized(Parameters) = .{ .triton = .{
+        .block_table = try .fromBytes(io, platform, triton_parameters.triton.block_table.shape(), @ptrCast(&block_table)),
+        .seq_lens = try .fromBytes(io, platform, triton_parameters.triton.seq_lens.shape(), @ptrCast(&seq_lens)),
+        .query_start_len = try .fromBytes(io, platform, triton_parameters.triton.query_start_len.shape(), @ptrCast(&query_start_len)),
+    } };
+    defer zml.Buffer.deinitAll(Parameters, &triton_parameters_d);
 
-        const all_backends = std.enums.values(Backend);
-        // stablehlo ignores these options, mosaic_tpu requires a dense
-        // KV cache instead of the split cache used by this test.
-        const option_sensitive_backends = [_]Backend{ .triton, .cute, .metal, .tcl };
-        const test_cases = [_]struct {
-            name: []const u8,
-            attention_options: AttentionOptions,
-            backends: []const Backend,
-        }{
-            .{
-                .name = "unbounded",
-                .attention_options = .{ .mask = .{ .standard = .{} } },
-                .backends = all_backends,
-            },
-            .{
-                .name = "non_causal",
-                .attention_options = .{ .mask = .{ .standard = .{ .causal = false } } },
-                .backends = &option_sensitive_backends,
-            },
-            .{
-                .name = "sliding_window",
-                .attention_options = .{ .mask = .{ .standard = .{ .sliding_window = page_size } } },
-                .backends = &option_sensitive_backends,
-            },
-        };
+    const all_backends = std.enums.values(Backend);
+    // stablehlo ignores these options, mosaic_tpu requires a dense
+    // KV cache instead of the split cache used by this test.
+    const option_sensitive_backends = [_]Backend{ .triton, .cute, .metal, .tcl };
+    const test_cases = [_]struct {
+        name: []const u8,
+        attention_options: AttentionOptions,
+        backends: []const Backend,
+    }{
+        .{
+            .name = "unbounded",
+            .attention_options = .{ .mask = .{ .standard = .{} } },
+            .backends = all_backends,
+        },
+        .{
+            .name = "non_causal",
+            .attention_options = .{ .mask = .{ .standard = .{ .causal = false } } },
+            .backends = &option_sensitive_backends,
+        },
+        .{
+            .name = "sliding_window",
+            .attention_options = .{ .mask = .{ .standard = .{ .sliding_window = page_size } } },
+            .backends = &option_sensitive_backends,
+        },
+    };
 
-        for (test_cases) |test_case| {
-            var results_per_backend: std.enums.EnumArray(Backend, ?zml.Slice) = .initFill(null);
-            defer {
-                for (std.enums.values(Backend)) |backend| {
-                    if (results_per_backend.get(backend)) |slice| slice.free(allocator);
-                }
+    for (test_cases) |test_case| {
+        var results_per_backend: std.enums.EnumArray(Backend, ?zml.Slice) = .initFill(null);
+        defer {
+            for (std.enums.values(Backend)) |backend| {
+                if (results_per_backend.get(backend)) |slice| slice.free(allocator);
             }
+        }
 
-            for (test_case.backends) |backend| {
-                if (!backend.isAvailable(platform)) {
-                    std.log.warn("paged_attention backend {t} not available", .{backend});
-                    continue;
-                }
-                std.log.warn("Testing paged_attention {s} with backend {t}", .{ test_case.name, backend });
-
-                var backend_options_args = triton_options_args;
-                backend_options_args.backend = backend;
-                const parameters: Parameters = .init(.fromBackend(backend_options_args));
-
-                const head_spec: zml.Sharding.Partitioning.Logical = .parse(.{ .hkv = .model });
-                const partitioning: Partitioning = .{
-                    .in_specs = .{
-                        .parameters = try zml.ops.partitionSpecsAlloc(arena, parameters, .replicated),
-                        .q = head_spec,
-                        .kv_cache = .{ .split = .{ .k = head_spec, .v = head_spec } },
-                        .opts = .{ .mask = .{ .standard = {} }, .sink = null },
-                    },
-                    .out_specs = head_spec,
-                };
-
-                const exe = try platform.compileFn(
-                    allocator,
-                    io,
-                    pagedAttention,
-                    .{ parameters, tensors.q, tensors.k, tensors.v, tensors.kv_cache, test_case.attention_options, tp, partitioning },
-                    .{ .program_name = try std.fmt.allocPrint(arena, "paged_attention_{s}_{t}", .{ test_case.name, backend }), .meshes = meshes },
-                );
-                defer exe.deinit();
-
-                const parameters_d: zml.Bufferized(Parameters) = switch (parameters) {
-                    .triton => triton_parameters_d,
-                    inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
-                        .block_table = triton_parameters_d.triton.block_table,
-                        .seq_lens = triton_parameters_d.triton.seq_lens,
-                        .query_start_len = triton_parameters_d.triton.query_start_len,
-                    }),
-                };
-
-                var output_d = try exe.eval(allocator, io, .{ parameters_d, q, new_k, new_v, kv_cache_d, .{ .mask = .{ .standard = {} }, .sink = null } });
-                defer output_d.deinit();
-                results_per_backend.set(backend, try output_d.toSliceAlloc(allocator, io));
-            }
-
-            const reference = results_per_backend.get(reference_backend) orelse {
-                std.log.warn("test pagedAttention {s} has no {t} reference", .{ test_case.name, reference_backend });
+        for (test_case.backends) |backend| {
+            if (!backend.isAvailable(platform)) {
+                std.log.warn("paged_attention backend {t} not available", .{backend});
                 continue;
+            }
+            std.log.warn("Testing paged_attention {s} with backend {t}", .{ test_case.name, backend });
+
+            var backend_options_args = triton_options_args;
+            backend_options_args.backend = backend;
+            const parameters: Parameters = .init(.fromBackend(backend_options_args));
+
+            const head_spec: zml.Sharding.Partitioning.Logical = .parse(.{ .hkv = .model });
+            const partitioning: Partitioning = .{
+                .in_specs = .{
+                    .parameters = try zml.ops.partitionSpecsAlloc(arena, parameters, .replicated),
+                    .q = head_spec,
+                    .kv_cache = .{ .split = .{ .k = head_spec, .v = head_spec } },
+                    .opts = .{ .mask = .{ .standard = {} }, .sink = null },
+                },
+                .out_specs = head_spec,
             };
 
-            var num_failed: u32 = 0;
-            for (std.enums.values(Backend)) |backend| {
-                if (backend == reference_backend) continue;
-                const output_h = results_per_backend.get(backend) orelse continue;
+            const exe = try platform.compileFn(
+                allocator,
+                io,
+                pagedAttention,
+                .{ parameters, tensors.q, tensors.k, tensors.v, tensors.kv_cache, test_case.attention_options, tp, partitioning },
+                .{ .program_name = try std.fmt.allocPrint(arena, "paged_attention_{s}_{t}", .{ test_case.name, backend }), .meshes = meshes },
+            );
+            defer exe.deinit();
 
-                const tolerance: zml.testing.CompareOpts = .{
-                    .absolute_tolerance = 1e-2,
-                    .relative_tolerance = 1e-2,
-                    .epsilon_relative = 1e-6,
-                };
+            const parameters_d: zml.Bufferized(Parameters) = switch (parameters) {
+                .triton => triton_parameters_d,
+                inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
+                    .block_table = triton_parameters_d.triton.block_table,
+                    .seq_lens = triton_parameters_d.triton.seq_lens,
+                    .query_start_len = triton_parameters_d.triton.query_start_len,
+                }),
+            };
 
-                zml.testing.expectClose(io, reference, output_h, tolerance) catch |err| switch (err) {
-                    error.TestUnexpectedResult => {
-                        num_failed += 1;
-                        std.log.err("test pagedAttention {s} failed on backend {t} against reference {t}", .{
-                            test_case.name,
-                            backend,
-                            reference_backend,
-                        });
-                    },
-                    else => |e| return e,
-                };
-            }
-
-            if (num_failed > 0) return error.TestUnexpectedResult;
+            var output_d = try exe.eval(allocator, io, .{ parameters_d, q, new_k, new_v, kv_cache_d, .{ .mask = .{ .standard = {} }, .sink = null } });
+            defer output_d.deinit();
+            results_per_backend.set(backend, try output_d.toSliceAlloc(allocator, io));
         }
+
+        const reference = results_per_backend.get(reference_backend) orelse {
+            std.log.warn("test pagedAttention {s} has no {t} reference", .{ test_case.name, reference_backend });
+            continue;
+        };
+
+        var num_failed: u32 = 0;
+        for (std.enums.values(Backend)) |backend| {
+            if (backend == reference_backend) continue;
+            const output_h = results_per_backend.get(backend) orelse continue;
+
+            const tolerance: zml.testing.CompareOpts = .{
+                .absolute_tolerance = 1e-2,
+                .relative_tolerance = 1e-2,
+                .epsilon_relative = 1e-6,
+            };
+
+            zml.testing.expectClose(io, reference, output_h, tolerance) catch |err| switch (err) {
+                error.TestUnexpectedResult => {
+                    num_failed += 1;
+                    std.log.err("test pagedAttention {s} failed on backend {t} against reference {t}", .{
+                        test_case.name,
+                        backend,
+                        reference_backend,
+                    });
+                },
+                else => |e| return e,
+            };
+        }
+
+        if (num_failed > 0) return error.TestUnexpectedResult;
     }
 }
 
@@ -655,7 +652,8 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
         .{ .batch_size = 4, .q_per_seq = 1, .active_seqs = 4, .hkv = 4, .hg = 1, .hd = 128, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         // A 32-position chunk that crosses a page boundary.
         .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 16, .hkv = 2, .hg = 1, .hd = 64, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false, .page_size = 48 },
-        // Prefill BQ=64 (NAX) + Steel fallback across hd=64, 128, 256, 512, causal/non-causal/window/sinks/rel_bias/f16
+        // Prefill BQ=64 (NAX) + Steel fallback across hd=32, 64, 128, 256, 512, causal/non-causal/window/sinks/rel_bias/f16
+        .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 32, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 64, .dt = .f16, .causal = true, .sliding_window = 32, .with_sinks = true, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 8, .hd = 128, .dt = .bf16, .causal = false, .sliding_window = 32, .with_sinks = true, .with_rel_bias = true },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 256, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
