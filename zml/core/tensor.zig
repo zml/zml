@@ -3899,63 +3899,7 @@ pub const Tensor = struct {
                 }
                 break :blk .{ .values = values, .indices = indices };
             },
-            .metal => blk: {
-                const n = self.dim(a);
-                const supported_dtype = switch (self.dtype()) {
-                    .f32, .f16, .bf16 => true,
-                    else => false,
-                };
-                if (supported_dtype and k <= 256 and k <= n and self.shape().count() > 0) {
-                    const last_axis: u4 = self.rank() - 1;
-                    const topk_input = if (a == last_axis) self else self.swapAxes(a, last_axis);
-                    const call_input = if (opts.descending) topk_input else topk_input.negate();
-                    const orig_shape = topk_input.shape();
-                    const flat_input = if (orig_shape.rank() <= 2)
-                        call_input
-                    else
-                        call_input.reshape(.{ @divExact(@as(i64, @intCast(orig_shape.count())), n), n });
-                    const flat_vals_shape = flat_input.shape().setDim(flat_input.rank() - 1, @intCast(k));
-                    const flat_idxs_shape = flat_vals_shape.withDtype(.i32);
-                    const result_types = [_]*const mlir.Type{
-                        mlirx.Type.rankedTensor(ctx.mlir_ctx, flat_vals_shape),
-                        mlirx.Type.rankedTensor(ctx.mlir_ctx, flat_idxs_shape),
-                    };
-                    const layout_1d: []const usize = &.{0};
-                    const layout_2d: []const usize = &.{ 1, 0 };
-                    const layout = if (flat_input.rank() == 2) layout_2d else layout_1d;
-                    const op = stablehlo.custom_call(
-                        ctx.mlir_ctx,
-                        &.{flat_input.value()},
-                        &result_types,
-                        .{
-                            .call_target_name = "__gpu$TopK",
-                            .has_side_effect = false,
-                            .backend_config = .{ .typed_ffi = .dict(ctx.mlir_ctx, &.{}) },
-                            .operand_layouts = &.{layout},
-                            .result_layouts = &.{ layout, layout },
-                        },
-                        ctx.location,
-                    ).appendTo(currentBlock());
-
-                    var values = Tensor._result(flat_vals_shape, op.result(0));
-                    var indices = Tensor._result(flat_idxs_shape, op.result(1));
-                    if (orig_shape.rank() > 2) {
-                        values = values.reshape(orig_shape.setDim(last_axis, @intCast(k)));
-                        indices = indices.reshape(orig_shape.setDim(last_axis, @intCast(k)).withDtype(.i32));
-                    }
-                    if (!opts.descending) values = values.negate();
-                    if (a != last_axis) {
-                        values = values.swapAxes(a, last_axis);
-                        indices = indices.swapAxes(a, last_axis);
-                    }
-                    break :blk .{ .values = values, .indices = indices };
-                }
-                var sorted = self.sort(a, .{ .descending = opts.descending });
-                sorted.values = sorted.values.slice(a, .{ .end = k });
-                sorted.indices = sorted.indices.slice(a, .{ .end = k });
-                break :blk sorted;
-            },
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .furiosa => blk: {
+            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => blk: {
                 var sorted = self.sort(a, .{ .descending = opts.descending });
                 sorted.values = sorted.values.slice(a, .{ .end = k });
                 sorted.indices = sorted.indices.slice(a, .{ .end = k });
