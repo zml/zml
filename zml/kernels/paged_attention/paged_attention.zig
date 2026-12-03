@@ -513,7 +513,6 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
     const allocator = std.testing.allocator;
     const tp = zml.testing.tpMesh();
     const meshes: []const *const zml.Mesh = &.{ platform.replicated_mesh, tp };
-    const page_size: usize = 16;
 
     const Oracle = struct {
         fn readElem(slice: zml.Slice, idx: usize) f64 {
@@ -544,6 +543,7 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
             const hkv: usize = @intCast(q_h.shape.dim(.hkv));
             const hg: usize = @intCast(q_h.shape.dim(.hg));
             const hd: usize = @intCast(q_h.shape.dim(.hd));
+            const block_size: usize = @intCast(kc_h.shape.dim(.k_chunk));
             const nh = hkv * hg;
             const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
             const num_seqs = seq_lens.len;
@@ -586,12 +586,12 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
                             const h = kvh * hg + g;
                             var max_s: f64 = if (sinks_opt) |snk| snk[h] else -std.math.inf(f64);
                             for (kv_lo..kv_hi) |kj| {
-                                const blk = @as(usize, @intCast(block_table[s * max_blocks + (kj / page_size)]));
-                                const in_p = kj % page_size;
+                                const blk = @as(usize, @intCast(block_table[s * max_blocks + (kj / block_size)]));
+                                const in_p = kj % block_size;
                                 var dot: f64 = 0;
                                 for (0..hd) |d| {
                                     const qv = readElem(q_h, (tok * nh + h) * hd + d);
-                                    const kv = readElem(kc_h, ((blk * page_size + in_p) * hkv + kvh) * hd + d);
+                                    const kv = readElem(kc_h, ((blk * block_size + in_p) * hkv + kvh) * hd + d);
                                     dot += qv * kv;
                                 }
                                 var sc = dot * scale;
@@ -613,9 +613,9 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
                             for (0..hd) |d| {
                                 var acc: f64 = 0;
                                 for (kv_lo..kv_hi) |kj| {
-                                    const blk = @as(usize, @intCast(block_table[s * max_blocks + (kj / page_size)]));
-                                    const in_p = kj % page_size;
-                                    const vv = readElem(vc_h, ((blk * page_size + in_p) * hkv + kvh) * hd + d);
+                                    const blk = @as(usize, @intCast(block_table[s * max_blocks + (kj / block_size)]));
+                                    const in_p = kj % block_size;
+                                    const vv = readElem(vc_h, ((blk * block_size + in_p) * hkv + kvh) * hd + d);
                                     acc += scores[kj] * vv;
                                 }
                                 const expected: f64 = if (sum_p > 0.0) acc / sum_p else 0.0;
@@ -642,6 +642,7 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
         sliding_window: ?u32,
         with_sinks: bool,
         with_rel_bias: bool,
+        page_size: usize = 16,
     };
 
     const cases = [_]Case{
@@ -652,6 +653,8 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
         .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 16, .hkv = 2, .hg = 8, .hd = 512, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 16, .hkv = 4, .hg = 4, .hd = 128, .dt = .f16, .causal = true, .sliding_window = 32, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 4, .q_per_seq = 1, .active_seqs = 4, .hkv = 4, .hg = 1, .hd = 128, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
+        // A 32-position chunk that crosses a page boundary.
+        .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 16, .hkv = 2, .hg = 1, .hd = 64, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false, .page_size = 48 },
         // Prefill BQ=64 (NAX) + Steel fallback across hd=64, 128, 256, 512, causal/non-causal/window/sinks/rel_bias/f16
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 64, .dt = .f16, .causal = true, .sliding_window = 32, .with_sinks = true, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 8, .hd = 128, .dt = .bf16, .causal = false, .sliding_window = 32, .with_sinks = true, .with_rel_bias = true },
@@ -669,7 +672,7 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
         const nh = c.hkv * c.hg;
 
         const q_shape: zml.Shape = .init(.{ .b = total_q, .hkv = c.hkv, .hg = c.hg, .hd = c.hd }, c.dt);
-        const kv_shape: zml.Shape = .init(.{ .page = num_pages, .k_chunk = page_size, .hkv = c.hkv, .hd = c.hd }, c.dt);
+        const kv_shape: zml.Shape = .init(.{ .page = num_pages, .k_chunk = c.page_size, .hkv = c.hkv, .hd = c.hd }, c.dt);
         const sink_shape: zml.Shape = .init(.{ .h = nh }, .f32);
         const bias_shape: zml.Shape = .init(.{ .b = total_q, .h = nh, .distance = bias_extent }, .bf16);
 
@@ -716,7 +719,7 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
                 block_table[s * max_blocks + b] = @intCast((s * 7 + b * 3 + ci) % num_pages);
             }
             if (s < c.active_seqs) {
-                const extra = (s * 13 + 7) % (max_blocks * page_size - c.q_per_seq);
+                const extra = (s * 13 + 7) % (max_blocks * c.page_size - c.q_per_seq);
                 seq_lens[s] = @intCast(c.q_per_seq + extra);
                 cu_q[s + 1] = cu_q[s] + @as(i32, @intCast(c.q_per_seq));
             } else {

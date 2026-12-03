@@ -258,6 +258,7 @@ pub const FaVecPaged = struct {
         const C = simd_width;
         const BS = cfg.block_size;
         const PS = cfg.position_stride;
+        const paging: Paging = if (@rem(BS, C) == 0) .one_page else if (BS == 16) .two_pages else .per_row;
         const HG = cfg.heads;
         const NWG = cfg.splits;
         const SPT = cfg.splits_per_tg;
@@ -367,14 +368,12 @@ pub const FaVecPaged = struct {
                 // Hoist page-table lookups out of the 32-row QK and PV inner loops.
                 const page_bytes: u32 = @intCast(BS * PS * 2);
                 const row_bytes: u32 = @intCast(PS * 2);
-                const hoisted_1 = BS >= C;
-                const hoisted_2 = BS == 16;
-                const p0_off = if (hoisted_1 or hoisted_2)
+                const p0_off = if (paging != .per_row)
                     pt.load(ic.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
                 else
                     b.constant(.ulong, 0);
-                const p1_clamped = if (hoisted_2) b.min(ic.add(16), kv_len.sub(1)) else ic;
-                const p1_off = if (hoisted_2)
+                const p1_clamped = if (paging == .two_pages) b.min(ic.add(16), kv_len.sub(1)) else ic;
+                const p1_off = if (paging == .two_pages)
                     pt.load(p1_clamped.div(16)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
                 else
                     p0_off;
@@ -385,7 +384,7 @@ pub const FaVecPaged = struct {
                     const cc = qk.iv;
                     const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
                     const p = b.min(ic.add(row), kv_len.sub(1));
-                    const k_row_ptr = cachedRowPtr(b, k_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, hoisted_1, hoisted_2);
+                    const k_row_ptr = cachedRowPtr(b, k_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
                     const d = vec.dotWithFloat4(b, k_row_ptr, qr);
                     if (R == 1) {
                         s.assign(b.ternary(a.tiisg.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
@@ -423,7 +422,7 @@ pub const FaVecPaged = struct {
                     const cc = pv.iv;
                     const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
                     const p = b.min(ic.add(row), kv_len.sub(1));
-                    const v_row_ptr = cachedRowPtr(b, v_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, hoisted_1, hoisted_2);
+                    const v_row_ptr = cachedRowPtr(b, v_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
                     const w = b.vec(.float4, .{if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row)});
                     vec.accumWeightedRow(b, v_row_ptr, o, w);
                     pv.close();
@@ -534,6 +533,9 @@ pub const FaVecPaged = struct {
         if (first) |*scope| scope.close();
     }
 
+    /// The pages a chunk of 32 positions, starting at a multiple of 32, spans.
+    const Paging = enum { one_page, two_pages, per_row };
+
     fn cachedRowPtr(
         b: *Builder,
         cache: Value,
@@ -545,17 +547,17 @@ pub const FaVecPaged = struct {
         BS: i32,
         PS: i32,
         row_bytes: u32,
-        hoisted_1: bool,
-        hoisted_2: bool,
+        paging: Paging,
     ) Value {
-        if (hoisted_1) {
-            return cache.add(p0_off.add(p.rem(BS).to(.uint).mul(b.constant(.uint, row_bytes))));
-        } else if (hoisted_2) {
-            return cache.add(b.ternary(row.lt(16), p0_off, p1_off).add(p.rem(16).to(.uint).mul(b.constant(.uint, row_bytes))));
+        switch (paging) {
+            .one_page => return cache.add(p0_off.add(p.rem(BS).to(.uint).mul(b.constant(.uint, row_bytes)))),
+            .two_pages => return cache.add(b.ternary(row.lt(16), p0_off, p1_off).add(p.rem(16).to(.uint).mul(b.constant(.uint, row_bytes)))),
+            .per_row => {
+                const page = pt.load(p.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, BS * PS));
+                const in_page = p.rem(BS).to(.uint).mul(b.constant(.uint, PS));
+                return cache.add(page.add(in_page).mul(2));
+            },
         }
-        const page = pt.load(p.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, BS * PS));
-        const in_page = p.rem(BS).to(.uint).mul(b.constant(.uint, PS));
-        return cache.add(page.add(in_page).mul(2));
     }
 };
 
