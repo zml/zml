@@ -7,6 +7,7 @@ const std = @import("std");
 
 const metal = @import("zml/core").kernel.metal;
 const attention = @import("zml/kernels/attention/metal");
+const paged_attn = @import("paged_attn.zig");
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
@@ -129,9 +130,6 @@ pub const PagedDecodeGqa = struct {
         const kv_token_stride = num_kv_heads.to(.ulong).mul(BD);
         const kv_block_stride = kv_token_stride.mul(@as(u64, @intCast(block_size)));
         const head_off = kv_head_idx.to(.ulong).mul(BD);
-        const is_pow2 = block_size > 0 and (block_size & (block_size - 1)) == 0;
-        const block_shift: i32 = if (is_pow2) @intCast(@ctz(@as(u32, @intCast(block_size)))) else 0;
-        const block_mask: i32 = block_size - 1;
 
         var loop = b.openFor(tid, TOTAL_VECS, tgp_size);
         {
@@ -141,10 +139,7 @@ pub const PagedDecodeGqa = struct {
             const pos = ic.add(r);
             var val = b.openIfElse(pos.lt(kv_len), .{.uint4});
             {
-                const blk_idx = if (is_pow2) pos.shr(block_shift) else pos.div(block_size);
-                const in_blk = if (is_pow2) pos.bitAnd(block_mask) else pos.rem(block_size);
-                const pb = block_table.load(blk_idx).to(.ulong);
-                const off = pb.mul(kv_block_stride).add(in_blk.to(.ulong).mul(kv_token_stride)).add(head_off).add(dv.mul(8).to(.ulong));
+                const off = paged_attn.pagedOffset(block_table, pos, block_size, kv_token_stride, kv_block_stride).add(head_off).add(dv.mul(8).to(.ulong));
                 val.yieldThen(.{kv_cache.add(off).to(.uint4).load(0)});
             }
             {

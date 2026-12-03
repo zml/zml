@@ -107,13 +107,8 @@ pub const PagedAttnNax = struct {
         }
 
         pub fn rowPtr(self: Rows, pos: Value, d: Value) Value {
-            const block_size = self.block_size;
-            const is_pow2 = (block_size & (block_size - 1)) == 0;
-            const block_shift: i32 = if (is_pow2) @intCast(@ctz(@as(u32, @intCast(block_size)))) else 0;
-            const blk_idx = if (is_pow2) pos.shr(block_shift) else pos.div(block_size);
-            const in_blk = if (is_pow2) pos.bitAnd(block_size - 1) else pos.rem(block_size);
-            const pb = self.block_table.load(blk_idx).to(.ulong);
-            return self.cache.add(pb.mul(self.block_stride).add(in_blk.to(.ulong).mul(self.token_stride)).add(self.head_off).add(d.to(.ulong)));
+            const off = paged_attn.pagedOffset(self.block_table, pos, self.block_size, self.token_stride, self.block_stride);
+            return self.cache.add(off.add(self.head_off).add(d.to(.ulong)));
         }
     };
 

@@ -458,6 +458,14 @@ pub const TiledHostArgs = extern struct {
 
 pub const TiledArgs: metal.Struct = .of("paged_attention_args", TiledHostArgs);
 
+/// The element offset of position `pos` in a paged cache: page
+/// `block_table[pos / block_size]` of `block_stride` elements, with
+/// positions `token_stride` elements apart in a page.
+pub fn pagedOffset(block_table: Value, pos: Value, block_size: i32, token_stride: Value, block_stride: Value) Value {
+    const p = pos.to(.uint);
+    return block_table.load(p.div(block_size)).to(.ulong).mul(block_stride).add(p.rem(block_size).to(.ulong).mul(token_stride));
+}
+
 /// A tiled kernel's query block: each sequence starts a new block of `bq`
 /// queries, so the blocks of sequence s start at `cu_seqlens_q[s] / bq + s`.
 pub const QueryBlock = struct {
@@ -597,17 +605,12 @@ pub const PagedAttentionTiled = struct {
     const Rows = struct {
         block_table: Value,
         token_stride: Value,
+        block_stride: Value,
         head_off: Value,
         block_size: i32,
 
         pub fn offset(self: Rows, pos: Value) Value {
-            const block_size = self.block_size;
-            const block_is_pow2 = (block_size & (block_size - 1)) == 0;
-            const block_shift: i32 = if (block_is_pow2) @intCast(@ctz(@as(u32, @intCast(block_size)))) else 0;
-            const blk_idx = if (block_is_pow2) pos.shr(block_shift) else pos.div(block_size);
-            const in_blk = if (block_is_pow2) pos.bitAnd(block_size - 1) else pos.rem(block_size);
-            const pb = self.block_table.load(blk_idx).to(.long);
-            return pb.mul(self.token_stride.mul(block_size)).add(in_blk.to(.long).mul(self.token_stride)).add(self.head_off);
+            return pagedOffset(self.block_table, pos, self.block_size, self.token_stride, self.block_stride).add(self.head_off);
         }
     };
 
@@ -627,10 +630,12 @@ pub const PagedAttentionTiled = struct {
         const loc = locateQueryBlock(b, a, BQ, HEAD_SIZE, q_block_global_idx, head_idx, q_stride, thread_idx, NUM_THREADS);
         const seq_len = a.context_lens.load(loc.seq_idx).to(.int);
         const first_token = loc.q_seq_start.add(loc.q_pos_start);
+        const token_stride = num_kv_heads.to(.ulong).mul(HEAD_SIZE);
         const rows: Rows = .{
             .block_table = a.block_tables.add(loc.seq_idx.mul(a.args.field("max_num_blocks_per_seq"))),
-            .token_stride = num_kv_heads.mul(HEAD_SIZE),
-            .head_off = kv_head_idx.to(.long).mul(HEAD_SIZE),
+            .token_stride = token_stride,
+            .block_stride = token_stride.mul(@as(u64, @intCast(cfg.block_size))),
+            .head_off = kv_head_idx.to(.ulong).mul(HEAD_SIZE),
             .block_size = cfg.block_size,
         };
         steel.attend(b, scalar, HEAD_SIZE, .{ .tid = thread_idx, .sg = a.sg_idx, .lane = a.lane }, a.shared_mem, .{
