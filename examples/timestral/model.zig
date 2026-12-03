@@ -179,7 +179,7 @@ pub const PatchBuilder = struct {
         assertTags(rows.values, .{ .row, .time });
         assertTags(rows.mask, .{ .row, .time });
         // Scaling locations and scale for all timesteps
-        var stats = scaling.computeCausalStatistics(
+        var time_stats = scaling.computeCausalStatistics(
             rows.values,
             rows.mask,
             .{
@@ -190,18 +190,43 @@ pub const PatchBuilder = struct {
         );
         // Use only the last value in each patch for its whole patch
         const ps: u31 = @intCast(self.options.patch_size);
-        stats.scales = scaling.patchwiseBroadcastLast(stats.scales, .time, ps);
-        stats.locations = scaling.patchwiseBroadcastLast(stats.locations, .time, ps);
+        time_stats.scales = scaling.patchwiseBroadcastLast(time_stats.scales, .time, ps);
+        time_stats.locations = scaling.patchwiseBroadcastLast(time_stats.locations, .time, ps);
         // Scale inputs with locations and scales
-        const scaled = scaling.scaleByAffineAsinh(rows.values, rows.mask, stats, self.options.use_asinh);
+        const scaled = scaling.scaleByAffineAsinh(rows.values, rows.mask, time_stats, self.options.use_asinh);
+
+        // Preserve only one value per patch in the stats (the broadcased one)
+        const locations = self.toPatches(time_stats.locations).slice(.h, .single(0));
+        const scales = self.toPatches(time_stats.scales).slice(.h, .single(0));
 
         return .{
             .rows = .{
                 .values = assertedTags(self.toPatches(scaled), .{ .row, .token, .h }),
                 .mask = assertedTags(self.toPatches(rows.mask), .{ .row, .token, .h }),
             },
-            .stats = stats,
+            .stats = .{
+                .locations = assertedTags(locations, .{ .row, .token }),
+                .scales = assertedTags(scales, .{ .row, .token }),
+            },
         };
+    }
+
+    /// Denormalize with last values in the input.
+    pub fn denormalize(self: PatchBuilder, y: Tensor, stats: scaling.LocationScales) Tensor {
+        assertTags(y, .{ .row, .time, .quantile });
+        assertTags(stats.locations, .{ .row, .token });
+        assertTags(stats.scales, .{ .row, .token });
+
+        const last_loc = stats.locations.slice(.token, .single(-1)).broad(y.shape());
+        const last_scale = stats.scales.slice(.token, .single(-1)).broad(y.shape());
+
+        const out = scaling.denormalizeQuantiles(
+            y,
+            .{ .locations = last_loc, .scales = last_scale },
+            self.options.use_asinh,
+            .quantile,
+        );
+        return assertedTags(out, .{ .row, .time, .quantile });
     }
 
     /// Split the `.time` axis into a `.token` sequence axis and a `.h` patch dimension.
@@ -524,6 +549,8 @@ pub const Model = struct {
         const qtls = self.head.forward(h.slice(.token, .{ .start = x_enc.dim(.token) }));
         assertTags(qtls, .{ .row, .time, .quantile });
 
-        return qtls;
+        // Denormalized quantiles
+        const out = self.patch_builder.denormalize(qtls, patches.stats);
+        return out;
     }
 };
