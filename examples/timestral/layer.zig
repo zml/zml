@@ -140,17 +140,15 @@ pub const FusedSwiGlu = struct {
     }
 };
 
-/// Multi-head attention over the time axis (`is_time=True`) or the variate axis.
+/// Multi-head attention.
 ///
-/// Time attention applies RoPE; variate attention has no positional encoding. With the
-/// `sdpa_sigmoid` gate, the attention output is multiplied by `sigmoid(x @ W_g)` before
-/// the output projection.
+/// If passed through, applies RoPE. With the `sdpa_sigmoid` gate, the attention output is
+/// multiplied by `sigmoid(x @ W_g)` before the output projection.
 pub const Attention = struct {
     pub const AttentionGate = enum { none, sdpa_sigmoid };
 
     const Options = struct {
         num_heads: u32,
-        is_time: bool,
     };
 
     options: Options,
@@ -169,13 +167,13 @@ pub const Attention = struct {
 
     pub fn init(store: zml.io.TensorStore.View, options: Options) Attention {
         const gate = if (store.hasKey("_gate"))
-            loadLinear(store.withPrefix("_gate"), .{ .hidden, .in })
+            loadLinear(store.withPrefix("_gate"), .{ .d, .in })
         else
             null;
         return .{
             .options = options,
-            .wQKV = loadLinear(store.withPrefix("wQKV"), .{ .hidden, .in }),
-            .wO = loadLinear(store.withPrefix("wO"), .{ .out, .hidden }),
+            .wQKV = loadLinear(store.withPrefix("wQKV"), .{ .qkv_proj, .in }),
+            .wO = loadLinear(store.withPrefix("wO"), .{ .out, .d }),
             .gate = gate,
         };
     }
@@ -186,42 +184,42 @@ pub const Attention = struct {
         if (buf.gate) |*g| zml.nn.Linear.unloadBuffers(g);
     }
 
-    pub fn forward(self: Attention, x: Tensor, mask: Tensor, sin_cos: SinCosRope.CosSin) Tensor {
-        assertTags(x, .{ .row, .token, .hidden });
-        assertTags(sin_cos.cos, .{ .row, .token, .hd });
-        if (self.options.is_time) {
-            assertTags(mask, .{ .row, .token_q, .token_k });
-        } else {
-            assertTags(mask, .{ .token, .row_q, .row_k });
-        }
+    /// Attend over `seq_axis` of `x`; all other axes of `x` (besides `hidden_axis`) are batch axes.
+    ///
+    /// - `x`: carries `seq_axis` and `hidden_axis`, plus any batch axes.
+    /// - `mask`: boolean, `true` where attention is allowed; carries `.q` and `.k` (query/key
+    ///   positions along `seq_axis`) and must broadcast to the attention scores.
+    /// - `rope`: optional; `cos`/`sin` carry `seq_axis` and `.hd`, plus a subset of `x`'s batch axes.
+    ///
+    /// Returns a tensor with the same tags as `x`.
+    pub fn forward(
+        self: Attention,
+        x: Tensor,
+        mask: Tensor,
+        seq_axis: anytype,
+        hidden_axis: anytype,
+        rope: ?SinCosRope.CosSin,
+    ) Tensor {
+        // Project input: `hidden_axis` -> `.qkv_proj`
+        const qkv_proj = self.wQKV.forward(x.renameTag(hidden_axis, .in), x.dtype());
 
-        var qkv = self.forwardQKV(x);
+        // Split dimension: `.qkv_proj` -> `.hd, .h`
+        var qkv = self.splitQKV(qkv_proj);
+        if (rope) |rp| qkv = applyRotary(qkv, rp, .hd);
 
-        var h: Tensor = undefined;
+        // Rename for sdpa: `seq_axis` -> `.q` / `.k`
+        qkv.q = qkv.q.renameTag(seq_axis, .q);
+        qkv.k = qkv.k.renameTag(seq_axis, .k);
+        qkv.v = qkv.v.renameTag(seq_axis, .k);
+
         // TODO: apply config.split_context_horizon_attn to reduce size of attention matrix
-        if (self.options.is_time) {
-            qkv = applyRotary(qkv, sin_cos, .hd);
-            qkv.q = qkv.q.renameTag(.token, .q);
-            qkv.k = qkv.k.renameTag(.token, .k);
-            qkv.v = qkv.v.renameTag(.token, .k);
-            const msk = mask.renameTag(.token_q, .q).renameTag(.token_k, .k);
-            h = sdpa(qkv, msk);
-            h = h.renameTag(.q, .token);
-        } else {
-            qkv.q = qkv.q.renameTag(.row, .q);
-            qkv.k = qkv.k.renameTag(.row, .k);
-            qkv.v = qkv.v.renameTag(.row, .k);
-            const msk = mask.renameTag(.row_q, .q).renameTag(.row_k, .k);
-            h = sdpa(qkv, msk);
-            h = h.renameTag(.q, .row);
-        }
+        var h = sdpa(qkv, mask).mergeTranspose(.{ .h, .hd }, .d).renameTag(.q, seq_axis);
 
         if (self.gate) |gate| {
-            const g = gate.forward(x.renameTag(.hidden, .in), x.dtype());
+            const g = gate.forward(x.renameTag(hidden_axis, .in), x.dtype());
             h = .mul(h, g.sigmoid());
         }
-        const out = self.wO.forward(h, h.dtype()).renameTag(.out, .hidden);
-        return assertedTags(out, .{ .row, .token, .hidden });
+        return self.wO.forward(h, h.dtype()).renameTag(.out, hidden_axis);
     }
 
     const QKV = struct {
@@ -230,19 +228,17 @@ pub const Attention = struct {
         v: Tensor,
     };
 
-    /// Project and fused the input into Q, K, V heads.
-    fn forwardQKV(self: Attention, x: Tensor) QKV {
-        assertTags(x, .{ .row, .token, .hidden });
-        const qkv = self.wQKV.forward(x.renameTag(.hidden, .in), x.dtype());
-        const q, const k, const v = qkv.splitAxis(.hidden, .{
+    /// Split the input into Q, K, V heads.
+    fn splitQKV(self: Attention, qkv: Tensor) QKV {
+        const q, const k, const v = qkv.splitAxis(.qkv_proj, .{
             .qkv = 3,
             .hd = self.headDim(),
             .h = self.options.num_heads,
         }).chunkExact(.qkv, 3);
         return .{
-            .q = assertedTags(q.squeeze(.qkv), .{ .row, .token, .hd, .h }),
-            .k = assertedTags(k.squeeze(.qkv), .{ .row, .token, .hd, .h }),
-            .v = assertedTags(v.squeeze(.qkv), .{ .row, .token, .hd, .h }),
+            .q = q.squeeze(.qkv),
+            .k = k.squeeze(.qkv),
+            .v = v.squeeze(.qkv),
         };
     }
 
@@ -254,11 +250,14 @@ pub const Attention = struct {
         return .concatenate(&.{ x2.negate(), x1 }, axis);
     }
 
-    /// Rotate `q`, `k` along the head-dim `axis`; `cos`/`sin` broadcast to `q`'s shape (e.g. over `.head`).
-    fn applyRotary(qkv: QKV, sin_cos: SinCosRope.CosSin, axis: anytype) QKV {
+    /// Rotate `q`, `k` along `axis` (the head dim, e.g. `.hd`).
+    ///
+    /// `cos`/`sin` must carry `axis` and a subset of `q`'s other axes; they are broadcast to `q`'s shape
+    /// (e.g. over the heads axis `.h`).
+    fn applyRotary(qkv: QKV, rope: SinCosRope.CosSin, axis: anytype) QKV {
         const shape = qkv.q.shape();
-        const cos = sin_cos.cos.broad(shape);
-        const sin = sin_cos.sin.broad(shape);
+        const cos = rope.cos.broad(shape);
+        const sin = rope.sin.broad(shape);
         const q: Tensor = .add(.mul(qkv.q, cos), .mul(rotateHalf(qkv.q, axis), sin));
         const k: Tensor = .add(.mul(qkv.k, cos), .mul(rotateHalf(qkv.k, axis), sin));
         return .{ .q = q, .k = k, .v = qkv.v };
@@ -271,14 +270,23 @@ pub const Attention = struct {
         const dtype = qkv.q.dtype();
         const attn_mask = mask.select(.scalar(0, dtype), .scalar(-std.math.inf(f32), dtype));
 
-        const out = zml.nn.sdpa(qkv.q, qkv.k, qkv.v, .{ .attn_mask = attn_mask });
-        return out.mergeTranspose(.{ .h, .hd }, .hidden);
+        return zml.nn.sdpa(qkv.q, qkv.k, qkv.v, .{ .attn_mask = attn_mask });
     }
 };
 
+/// Multi-head attention over the time or variate axis.
+///
+/// Time attention applies RoPE; variate attention has no positional encoding. With the
+/// `sdpa_sigmoid` gate, the attention output is multiplied by `sigmoid(x @ W_g)` before
+/// the output projection.
 /// The attention(s) of one layer kind, in order, each a pre-norm residual, then one MLP.
 pub const TransformerBlock = struct {
     pub const Kind = enum { time, variate };
+
+    pub const Mask = struct {
+        time: Tensor,
+        variate: Tensor,
+    };
 
     /// Ordered attention axes each layer kind runs before its shared MLP.
     pub const KindList = struct {
@@ -307,7 +315,43 @@ pub const TransformerBlock = struct {
             return fromString(s) orelse error.InvalidCharacter;
         }
     };
-    const AttentionBlock = struct { attention: Attention, norm: RmsNorm, kind: Kind };
+
+    /// Normalize input and dispatch attention between time and variate coordinates.
+    const AttentionBlock = struct {
+        attention: Attention,
+        norm: RmsNorm,
+        kind: Kind,
+
+        pub fn unloadBuffers(buf: *zml.Bufferized(AttentionBlock)) void {
+            Attention.unloadBuffers(&buf.attention);
+            RmsNorm.unloadBuffers(&buf.norm);
+        }
+
+        pub fn forward(
+            self: AttentionBlock,
+            x: Tensor,
+            mask: Mask,
+            rope: SinCosRope.CosSin,
+        ) Tensor {
+            assertTags(x, .{ .row, .token, .hidden });
+            assertTags(mask.time, .{ .row, .token_q, .token_k });
+            assertTags(mask.variate, .{ .token, .row_q, .row_k });
+            assertTags(rope.cos, .{ .row, .token, .hd });
+
+            var h: Tensor = self.norm.forward(x);
+            if (self.kind == .time) {
+                const msk = mask.time.renameTag(.token_q, .q).renameTag(.token_k, .k);
+                h = self.attention.forward(h, msk, .token, .hidden, rope);
+            } else {
+                const msk = mask.variate.renameTag(.row_q, .q).renameTag(.row_k, .k);
+                h = self.attention.forward(h, msk, .row, .hidden, null);
+            }
+
+            const out: Tensor = .add(x, h);
+            return assertedTags(out, .{ .row, .token, .hidden });
+        }
+    };
+
     const AttentionBlockList = stdx.BoundedArray(AttentionBlock, KindList.max_size);
 
     attns: AttentionBlockList,
@@ -326,7 +370,7 @@ pub const TransformerBlock = struct {
         for (kinds.inner.slice(), 0..) |kd, i| {
             const attention: Attention = .init(
                 attns_store.withLayer(i),
-                .{ .num_heads = options.num_heads, .is_time = kd == .time },
+                .{ .num_heads = options.num_heads },
             );
             const norm: RmsNorm = .init(attn_norms_store.withLayer(i), options.eps);
             attns.appendAssumeCapacity(.{ .attention = attention, .norm = norm, .kind = kd });
@@ -340,30 +384,16 @@ pub const TransformerBlock = struct {
 
     pub fn unloadBuffers(buf: *zml.Bufferized(TransformerBlock)) void {
         for (buf.attns.slice()) |*an| {
-            Attention.unloadBuffers(&an.attention);
-            RmsNorm.unloadBuffers(&an.norm);
+            AttentionBlock.unloadBuffers(an);
         }
         RmsNorm.unloadBuffers(&buf.mlp_norm);
         FusedSwiGlu.unloadBuffers(&buf.mlp);
     }
 
-    pub const Inputs = struct {
-        inputs: Tensor,
-        time_mask: Tensor,
-        variate_mask: Tensor,
-        cos_sin: SinCosRope.CosSin,
-    };
-
-    pub fn forward(self: TransformerBlock, x: Inputs) Tensor {
-        // The residual stream carries `.in`.
-        var h = x.inputs;
+    pub fn forward(self: TransformerBlock, x: Tensor, mask: Mask, rope: SinCosRope.CosSin) Tensor {
+        var h = x;
         for (self.attns.slice()) |an| {
-            const mask = switch (an.kind) {
-                .time => x.time_mask,
-                .variate => x.variate_mask,
-            };
-            const normed = an.norm.forward(h);
-            h = .add(h, an.attention.forward(normed, mask, x.cos_sin));
+            h = an.forward(h, mask, rope);
         }
         const normed = self.mlp_norm.forward(h);
         return .add(h, self.mlp.forward(normed));

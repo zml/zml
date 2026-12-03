@@ -73,13 +73,13 @@ pub fn main(init: std.process.Init) !void {
         .{ .inner = loaded.weights.transformer.layers[0].mlp },
     );
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.model.transformer.layers[0].attns.get(0).attention },
+        AttentionTest{ .inner = loaded.model.transformer.layers[0].attns.get(0).attention, .is_time = true },
         "model.transformer.layers.0.attns.0",
         .{ .inner = loaded.weights.transformer.layers[0].attns.get(0).attention },
     );
     // Layer 3 is `time_variate`: attention 1 is the variate one.
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.model.transformer.layers[3].attns.get(1).attention },
+        AttentionTest{ .inner = loaded.model.transformer.layers[3].attns.get(1).attention, .is_time = false },
         "model.transformer.layers.3.attns.1",
         .{ .inner = loaded.weights.transformer.layers[3].attns.get(1).attention },
     );
@@ -219,20 +219,20 @@ const FusedSwiGluTest = struct {
 
 const AttentionTest = struct {
     inner: layer.Attention,
+    is_time: bool,
 
     pub fn forward(self: AttentionTest, x: Tensor, mask: Tensor, cos: Tensor, sin: Tensor) Tensor {
-        const tagged_mask = if (self.inner.options.is_time)
-            mask.squeeze(1).withTags(.{ .row, .token_q, .token_k })
-        else
-            mask.squeeze(1).withTags(.{ .token, .row_q, .row_k });
-        return self.inner.forward(
-            x.withTags(.{ .row, .token, .hidden }),
-            tagged_mask,
-            .{
+        const tagged_x = x.withTags(.{ .row, .token, .hidden });
+        if (self.is_time) {
+            const tagged_mask = mask.squeeze(1).withTags(.{ .row, .q, .k });
+            return self.inner.forward(tagged_x, tagged_mask, .token, .hidden, .{
                 .cos = cos.withTags(.{ .row, .token, .hd }),
                 .sin = sin.withTags(.{ .row, .token, .hd }),
-            },
-        );
+            });
+        } else {
+            const tagged_mask = mask.squeeze(1).withTags(.{ .token, .q, .k });
+            return self.inner.forward(tagged_x, tagged_mask, .row, .hidden, null);
+        }
     }
 };
 
@@ -291,15 +291,17 @@ const TransformerBlockTest = struct {
     inner: layer.TransformerBlock,
 
     pub fn forward(self: TransformerBlockTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, cos: Tensor, sin: Tensor) Tensor {
-        return self.inner.forward(.{
-            .inputs = x.withTags(.{ .row, .token, .hidden }),
-            .time_mask = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
-            .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
-            .cos_sin = .{
+        return self.inner.forward(
+            x.withTags(.{ .row, .token, .hidden }),
+            .{
+                .time = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
+                .variate = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
+            },
+            .{
                 .cos = cos.withTags(.{ .row, .token, .hd }),
                 .sin = sin.withTags(.{ .row, .token, .hd }),
             },
-        });
+        );
     }
 };
 
