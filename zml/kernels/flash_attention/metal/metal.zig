@@ -82,24 +82,16 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
         break :blk platform.coreCountPerDevice() orelse std.debug.panic("Metal device has no core_count attribute", .{});
     };
     const launch = vecLaunch(nrows, @divExact(num_heads, num_kv_heads), keys, @intCast(core_count));
-    const num_tgs = @divExact(launch.splits, launch.splits_per_threadgroup);
     const args: flash_attn.FaVec.HostArgs = .{ .num_heads = num_heads, .n_kv = num_kv_heads, .k_len = keys, .scale = scale };
-    const cfg: flash_attn.FaVec.Cfg = .{
-        .head_dim = head_dim,
-        .heads = launch.heads,
-        .splits = launch.splits,
-        .splits_per_tg = launch.splits_per_threadgroup,
-    };
 
-    const dst = if (num_tgs == 1) q.shape() else zml.Shape.init(.{nrows * (head_dim * launch.splits + 2 * launch.splits)}, .f32);
+    const dst = if (launch.splits == 1) q.shape() else zml.Shape.init(.{nrows * (head_dim * launch.splits + 2 * launch.splits)}, .f32);
     const out = flash_attn.FaVec.Kernel.call(.{ .q = q, .k = k, .v = v, .token_index = positions }, .{ .dst = dst }, .{
-        .cfg = cfg,
-        .grid = .{ @intCast(num_tgs), @intCast(@divExact(num_heads, launch.heads)), @intCast(batch) },
+        .cfg = .{ .head_dim = head_dim, .heads = launch.heads, .splits = launch.splits },
+        .grid = .{ @intCast(@divExact(launch.splits, launch.splits_per_threadgroup)), @intCast(@divExact(num_heads, launch.heads)), @intCast(batch) },
         .threadgroup = .{ 32, @intCast(launch.heads * launch.splits_per_threadgroup), 1 },
-        .threadgroup_memory = flash_attn.FaVec.threadgroupMemory(cfg),
         .constants = .{ .args = .of(args) },
     }).dst;
-    if (num_tgs == 1) return out;
+    if (launch.splits == 1) return out;
 
     return flash_attn.FaVecReduce.Kernel.call(.{ .htmp = out, .token_index = positions }, .{ .dst = q.shape() }, .{
         .cfg = .{ .splits = launch.splits, .head_dim = head_dim },
