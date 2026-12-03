@@ -119,6 +119,10 @@ pub const Options = struct {
     /// CuTe additionally rounds the intermediate activation to BF16 before quantizing.
     input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16 } = .automatic,
     routing_weight_placement: RoutingWeightPlacement = .after_down,
+    /// Which value of each route is rounded to the input dtype before the routes are summed in FP32.
+    /// They only differ for weights applied after the down projection: kernels that store the
+    /// projection of each route and weigh it while summing round it unweighted.
+    route_rounding: enum { weighted, unweighted } = .weighted,
 };
 
 /// Negative expert IDs denote nonlocal routes and contribute zero, including bias.
@@ -144,12 +148,13 @@ pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up:
     var activated = opts.activation.applyActivation(projected, .concatenated);
     if (opts.routing_weight_placement == .before_down) activated = activated.mul(weights.broad(activated.shape()));
     var output = project(activated.rename(.{ .out = .in }), down, ids, opts, input.dtype());
-    if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
-    output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
     // Each route is stored in the activation dtype before the top-k reduction.
     // Without the barrier, XLA may elide that rounding (excess precision).
-    return output.convert(input.dtype()).optimizationBarrier().convert(.f32)
-        .reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
+    if (opts.route_rounding == .unweighted) output = output.convert(input.dtype()).optimizationBarrier().convert(.f32);
+    if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
+    if (opts.route_rounding == .weighted) output = output.convert(input.dtype()).optimizationBarrier().convert(.f32);
+    output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
+    return output.reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
         .sum(.topk).squeeze(.topk).convert(input.dtype());
 }
 
