@@ -7,6 +7,18 @@ const model = @import("model.zig");
 
 const Args = struct {
     model: []const u8,
+    input: []const u8,
+
+    pub const help =
+        \\Use timestral --model=<path> --input=<path>
+        \\
+        \\ Run Timestral forecasting.
+        \\
+        \\ Options:
+        \\   --model=<path>    Path to the model repository
+        \\   --input=<path>    Safetensors file with an `input` tensor (batch, variate, time).
+        \\
+    ;
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -32,8 +44,10 @@ pub fn main(init: std.process.Init) !void {
     const forecaster: model.Model = .init(allocator, store.view(), config.value);
     defer forecaster.deinit(allocator);
 
-    // Dummy input
-    const input: zml.Tensor = .init(.{ .batch = 1, .variate = 1, .time = 320 }, .f32);
+    const input_shape: zml.Shape, const input_bytes: []u8 = try readInput(allocator, io, platform, args.input);
+    defer allocator.free(input_bytes);
+
+    const input: zml.Tensor = .fromShape(input_shape);
 
     var executable = try platform.compile(allocator, io, forecaster, .forward, .{input}, .{});
     defer executable.deinit();
@@ -47,17 +61,7 @@ pub fn main(init: std.process.Init) !void {
     try loader.load(io, model.Model, &forecaster, &weights, &store, .{});
     try loader.await(io);
 
-    // Dummy data
-    const buf: []f32 = try allocator.alloc(f32, 320);
-    defer allocator.free(buf);
-    for (buf, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) - 30.0;
-    @memset(buf[0..3], std.math.nan(f32)); // leading missing data: the series starts late
-    for ([_]usize{ 10, 121, 164 }) |i| buf[i] = std.math.inf(f32); // isolated +inf values
-    buf[150] = -std.math.inf(f32); // and one -inf
-    @memset(buf[180..182], std.math.nan(f32)); // a gap inside the context
-
-    const input_slice: zml.Slice = .init(input.shape(), std.mem.sliceAsBytes(buf));
-    var input_buffer: zml.Buffer = try .fromSlice(io, platform, input_slice);
+    var input_buffer: zml.Buffer = try .fromBytes(io, platform, input_shape, input_bytes);
     defer input_buffer.deinit();
 
     var exe_args = try executable.args(allocator);
@@ -79,6 +83,28 @@ pub fn main(init: std.process.Init) !void {
         "\n\nThe result is {d}\n",
         .{result_slice},
     );
+}
+
+/// Reads the `input` tensor of a safetensors file into host memory, owned by the caller.
+fn readInput(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !struct { zml.Shape, []u8 } {
+    var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
+    defer registry.deinit();
+
+    var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
+    defer store.deinit();
+
+    const key = "inputs";
+    const shape = store.getShape(key) orelse return error.NotFound;
+
+    const bytes = try allocator.alloc(u8, shape.byteSize());
+    errdefer allocator.free(bytes);
+
+    var io_buffer: [8 * 1024]u8 = undefined;
+    var reader = try store.getReader(key, io, &io_buffer);
+    defer reader.deinit();
+    _ = try reader.interface.readSliceAll(bytes);
+
+    return .{ shape.withTags(.{ .batch, .variate, .time }), bytes };
 }
 
 pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
