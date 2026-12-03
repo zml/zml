@@ -15,6 +15,13 @@ const Value = metal.Value;
 /// and, over sorted routes, write back in route order.
 pub const Projection = enum { gate_up, down };
 
+/// How a kernel reads a global scale: one per expert, or for gate-up with `pair`, one per
+/// expert and half (`[E, 2]`).
+pub const GlobalScale = struct {
+    op: @import("zml/quantization").Quantization.GlobalScale.Operation,
+    pair: bool = false,
+};
+
 pub const QuantMode = enum {
     none,
     fp8_block128,
@@ -22,19 +29,11 @@ pub const QuantMode = enum {
     nvfp4,
 };
 
-pub const GateUpGScaleMode = enum {
-    none,
-    per_expert,
-    per_expert_pair,
-};
-
 /// Compile-time activation & epilogue configuration specialized into each kernel.
 pub const ActCfg = struct {
     activation: ?api.Activation = null,
-    gu_gscale_mode: GateUpGScaleMode = .none,
-    gu_gscale_reciprocal: bool = false,
-    has_down_gscale: bool = false,
-    dn_gscale_reciprocal: bool = false,
+    gu_gscale: ?GlobalScale = null,
+    dn_gscale: ?GlobalScale = null,
     /// Where this kernel applies the routing weights, if it does.
     rw: ?api.RoutingWeightPlacement = null,
     scale_f32: bool = false,
@@ -45,7 +44,7 @@ pub const ActCfg = struct {
     }
 
     pub fn hasInputTransform(self: ActCfg) bool {
-        return self.activation != null or self.gu_gscale_mode != .none or self.rw == .before_down;
+        return self.activation != null or self.gu_gscale != null or self.rw == .before_down;
     }
 };
 
@@ -157,8 +156,8 @@ pub fn softcap4(b: *Builder, x: Value, cap: Value) Value {
 }
 
 pub fn applyAct4(b: *Builder, cfg: ActCfg, g_in: Value, u_in: Value, gs_g: Value, gs_u: Value, rw_before: Value) Value {
-    const g = if (cfg.gu_gscale_mode != .none) g_in.mul(gs_g) else g_in;
-    const u = if (cfg.isGated() and cfg.gu_gscale_mode != .none) u_in.mul(gs_u) else u_in;
+    const g = if (cfg.gu_gscale != null) g_in.mul(gs_g) else g_in;
+    const u = if (cfg.isGated() and cfg.gu_gscale != null) u_in.mul(gs_u) else u_in;
     const y = if (cfg.activation) |act| activate4(b, act, g, u) else g;
     return if (cfg.rw == .before_down) y.mul(rw_before) else y;
 }
@@ -196,30 +195,28 @@ fn clampToLimit(b: *Builder, g: Value, u: Value, limit: ?f32) struct { Value, Va
 
 pub fn getGateUpGScales(b: *Builder, cfg: ActCfg, gu_gscale: Value, e: Value) struct { Value, Value } {
     const one = b.constant(.float, 1.0);
-    return switch (cfg.gu_gscale_mode) {
-        .none => .{ one, one },
-        .per_expert => blk: {
-            const raw = gu_gscale.load(e);
-            const gs = if (cfg.gu_gscale_reciprocal) one.div(raw) else raw;
-            break :blk .{ gs, gs };
-        },
-        .per_expert_pair => blk: {
-            const base = e.to(.ulong).mul(@as(u64, 2));
-            const raw_g = gu_gscale.load(base);
-            const raw_u = gu_gscale.load(base.add(@as(u64, 1)));
-            break :blk .{
-                if (cfg.gu_gscale_reciprocal) one.div(raw_g) else raw_g,
-                if (cfg.gu_gscale_reciprocal) one.div(raw_u) else raw_u,
-            };
-        },
-    };
+    const gs = cfg.gu_gscale orelse return .{ one, one };
+    if (!gs.pair) {
+        const s = asMultiplier(one, gs, gu_gscale.load(e));
+        return .{ s, s };
+    }
+    const base = e.to(.ulong).mul(@as(u64, 2));
+    const raw_g = gu_gscale.load(base);
+    const raw_u = gu_gscale.load(base.add(@as(u64, 1)));
+    return .{ asMultiplier(one, gs, raw_g), asMultiplier(one, gs, raw_u) };
 }
 
 pub fn getDownGScale(b: *Builder, cfg: ActCfg, dn_gscale: Value, e: Value) Value {
     const one = b.constant(.float, 1.0);
-    if (!cfg.has_down_gscale) return one;
-    const raw = dn_gscale.load(e);
-    return if (cfg.dn_gscale_reciprocal) one.div(raw) else raw;
+    const gs = cfg.dn_gscale orelse return one;
+    return asMultiplier(one, gs, dn_gscale.load(e));
+}
+
+fn asMultiplier(one: Value, gs: GlobalScale, scale: Value) Value {
+    return switch (gs.op) {
+        .multiply => scale,
+        .divide => one.div(scale),
+    };
 }
 
 /// Splits a 16-byte `uint4` into two `vec<act_scalar, 4>` (for 16-bit `bfloat`/`half`).

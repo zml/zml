@@ -22,7 +22,6 @@ const qmm = @import("qmm.zig");
 const routing_k = @import("routing.zig");
 
 const ActCfg = common.ActCfg;
-const GateUpGScaleMode = common.GateUpGScaleMode;
 const MoeKernelParams = common.MoeKernelParams;
 const QuantMode = common.QuantMode;
 
@@ -105,42 +104,43 @@ fn prepareScale(linear: nn.Linear, mode: QuantMode, k: i64) PreparedScale {
     };
 }
 
+/// A global scale as the kernels read it, `[E]` or `[E, 2]`, and how they apply it.
 const PreparedGlobalScale = struct {
-    tensor: ?Tensor,
-    mode: GateUpGScaleMode,
-    reciprocal: bool = false,
+    tensor: Tensor,
+    cfg: common.GlobalScale,
 };
 
-fn prepareGlobalScale(linear: nn.Linear, num_experts: i64) PreparedGlobalScale {
-    const q = linear.quantization orelse return .{ .tensor = null, .mode = .none };
-    const gs = q.global_scale orelse return .{ .tensor = null, .mode = .none };
+fn prepareGlobalScale(linear: nn.Linear, num_experts: i64) ?PreparedGlobalScale {
+    const gs = (linear.quantization orelse return null).global_scale orelse return null;
     const s = gs.value.convert(.f32);
     const flat = if (s.shape().count() == 1) s.asScalar() else s;
-    const reciprocal = gs.operation == .divide;
     if (flat.rank() == 0) {
-        return .{ .tensor = flat.broad(zml.Shape.init(.{num_experts}, .f32)), .mode = .per_expert, .reciprocal = reciprocal };
+        return .{ .tensor = flat.broad(zml.Shape.init(.{num_experts}, .f32)), .cfg = .{ .op = gs.operation } };
     }
     if (flat.rank() == 1) {
         stdx.debug.assert(flat.dim(0) == num_experts, "metal moe global_scale expected length {}, got {f}", .{ num_experts, flat.shape() });
-        return .{ .tensor = flat, .mode = .per_expert, .reciprocal = reciprocal };
+        return .{ .tensor = flat, .cfg = .{ .op = gs.operation } };
     }
     stdx.debug.assert(flat.rank() == 2 and flat.dim(0) == num_experts and flat.dim(1) == 2, "metal moe expected global_scale [E] or [E, 2], got {f}", .{flat.shape()});
-    return .{ .tensor = flat, .mode = .per_expert_pair, .reciprocal = reciprocal };
+    return .{ .tensor = flat, .cfg = .{ .op = gs.operation, .pair = true } };
 }
 
-fn applyGlobalScaleHlo(output: Tensor, gs: PreparedGlobalScale, expert_ids: Tensor) Tensor {
-    const scale = gs.tensor orelse return output.convert(.f32);
+fn applyGlobalScaleHlo(output: Tensor, linear: nn.Linear, expert_ids: Tensor) Tensor {
+    const out = output.convert(.f32);
+    const gs = (linear.quantization orelse return out).global_scale orelse return out;
+    const scale = gs.asMultiplier();
+    if (scale.rank() == 0) return out.mul(scale.broad(out.shape()));
+    const pair = scale.rank() == 2;
     const safe_ids = expert_ids.maximum(.scalar(0, .i32));
-    const tagged_scale = if (gs.mode == .per_expert_pair) scale.withTags(.{ .expert, .proj }) else scale.withTags(.{.expert});
+    const tagged_scale = if (pair) scale.withTags(.{ .expert, .proj }) else scale.withTags(.{.expert});
     var selected = tagged_scale.gather(.{ .expert = safe_ids }, .{});
-    if (gs.mode == .per_expert_pair) {
+    if (pair) {
         const mid = @divExact(output.dim(.out), 2);
         selected = selected.appendAxes(.{.mid})
             .broad(zml.Shape.init(.{ .r = output.dim(.r), .proj = 2, .mid = mid }, .f32))
             .merge(.{ .out = .{ .proj, .mid } });
     }
-    const mult = if (gs.reciprocal) Tensor.scalar(1.0, .f32).broad(selected.shape()).div(selected) else selected;
-    return output.convert(.f32).mul(mult.broad(output.shape().withDtype(.f32)));
+    return out.mul(selected.broad(out.shape()));
 }
 
 /// The activations Triton multiplies, in BF16, which holds them exactly.
@@ -195,17 +195,15 @@ fn emulateMxfp8(rows: Tensor, axis: anytype) Tensor {
 
 fn makeActCfg(
     activation: ?Activation,
-    gu_gscale: PreparedGlobalScale,
-    dn_gscale: PreparedGlobalScale,
+    gu_gscale: ?PreparedGlobalScale,
+    dn_gscale: ?PreparedGlobalScale,
     rw: ?RoutingWeightPlacement,
     scale_f32: bool,
 ) ActCfg {
     return .{
         .activation = activation,
-        .gu_gscale_mode = gu_gscale.mode,
-        .gu_gscale_reciprocal = gu_gscale.reciprocal,
-        .has_down_gscale = dn_gscale.mode != .none,
-        .dn_gscale_reciprocal = dn_gscale.reciprocal,
+        .gu_gscale = if (gu_gscale) |g| g.cfg else null,
+        .dn_gscale = if (dn_gscale) |g| g.cfg else null,
         .rw = rw,
         .scale_f32 = scale_f32,
     };
@@ -217,8 +215,8 @@ const ProjSpec = struct {
     w: Tensor,
     scale: PreparedScale,
     route_weights: Tensor,
-    gu_gscale: PreparedGlobalScale,
-    dn_gscale: PreparedGlobalScale,
+    gu_gscale: ?PreparedGlobalScale,
+    dn_gscale: ?PreparedGlobalScale,
     out_shape: zml.Shape,
     mode: QuantMode,
     act_dtype: zml.DataType,
@@ -232,11 +230,11 @@ const ProjSpec = struct {
     }
 
     fn guGScaleTensor(self: ProjSpec) Tensor {
-        return self.gu_gscale.tensor orelse self.route_weights;
+        return if (self.gu_gscale) |g| g.tensor else self.route_weights;
     }
 
     fn dnGScaleTensor(self: ProjSpec) Tensor {
-        return self.dn_gscale.tensor orelse self.route_weights;
+        return if (self.dn_gscale) |g| g.tensor else self.route_weights;
     }
 
     fn actCfg(self: ProjSpec) ActCfg {
@@ -327,7 +325,7 @@ fn runActivate(
     routes: Tensor,
     order: Tensor,
     route_weights: Tensor,
-    gu_gscale: PreparedGlobalScale,
+    gu_gscale: ?PreparedGlobalScale,
     num_routes: i64,
     intermediate: i64,
     num_experts: i64,
@@ -345,13 +343,13 @@ fn runActivate(
             .expert_ids = routes,
             .order = order,
             .route_weights = route_weights,
-            .gu_gscale = gu_gscale.tensor orelse route_weights,
+            .gu_gscale = if (gu_gscale) |g| g.tensor else route_weights,
         },
         .{ .out = out_shape },
         .{
             .cfg = .{
                 .act_scalar = actScalar(act_dtype),
-                .act = makeActCfg(activation, gu_gscale, .{ .tensor = null, .mode = .none }, rw, false),
+                .act = makeActCfg(activation, gu_gscale, null, rw, false),
                 .use_order = use_order,
             },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },
@@ -492,12 +490,12 @@ pub fn fusedExperts(
     const down_scale = prepareScale(down_, mode, intermediate);
     const gate_up_gscale = prepareGlobalScale(gate_up_, num_experts);
     const down_gscale = prepareGlobalScale(down_, num_experts);
-    stdx.debug.assert(down_gscale.mode != .per_expert_pair, "metal moe expected a scalar or [E] down global_scale", .{});
+    stdx.debug.assert(down_gscale == null or !down_gscale.?.cfg.pair, "metal moe expected a scalar or [E] down global_scale", .{});
 
     switch (mode) {
         .none => {
             stdx.debug.assert(gate_up_scale.tensor == null and down_scale.tensor == null, "metal backend expected scales to be null for unquantized weights", .{});
-            stdx.debug.assert(gate_up_gscale.mode == .none and down_gscale.mode == .none, "metal backend expected global scales to be null for unquantized weights", .{});
+            stdx.debug.assert(gate_up_gscale == null and down_gscale == null, "metal backend expected global scales to be null for unquantized weights", .{});
             const is_valid = switch (hidden_states.dtype()) {
                 .bf16, .f16, .f32 => true,
                 else => false,
@@ -535,7 +533,6 @@ pub fn fusedExperts(
     const tokens = if (quantize_input) emulateInput(hidden, .d, mode, gate_up_, opts) else hidden.convert(act_dtype);
 
     const rw = opts.routing_weight_placement;
-    const no_gscale: PreparedGlobalScale = .{ .tensor = null, .mode = .none };
 
     const gu_shape = zml.Shape.init(.{ .r = num_routes, .out = gate_up_n }, act_dtype);
     const down_f32_shape = zml.Shape.init(.{ .r = num_routes, .d = out_d }, .f32);
@@ -544,8 +541,8 @@ pub fn fusedExperts(
         .w = gate_up_w,
         .scale = gate_up_scale,
         .route_weights = route_weights,
-        .gu_gscale = no_gscale,
-        .dn_gscale = no_gscale,
+        .gu_gscale = null,
+        .dn_gscale = null,
         .out_shape = gu_shape,
         .mode = mode,
         .act_dtype = act_dtype,
@@ -569,7 +566,7 @@ pub fn fusedExperts(
         const pre_activate = !use_fused_down_reduce and (num_routes >= 32);
 
         const down_input = if (quantize_input) blk: {
-            var activated = opts.activation.applyActivation(applyGlobalScaleHlo(gu_out, gate_up_gscale, routes), .concatenated);
+            var activated = opts.activation.applyActivation(applyGlobalScaleHlo(gu_out, gate_up_, routes), .concatenated);
             if (opts.routing_weight_placement == .before_down) {
                 activated = activated.mul(route_weights.broad(activated.shape()));
             }
@@ -585,7 +582,7 @@ pub fn fusedExperts(
             .w = down_w,
             .scale = down_scale,
             .route_weights = route_weights,
-            .gu_gscale = if (down_pre_done) no_gscale else gate_up_gscale,
+            .gu_gscale = if (down_pre_done) null else gate_up_gscale,
             .dn_gscale = down_gscale,
             .out_shape = if (use_fused_down_reduce) zml.Shape.init(.{ .t = num_tokens, .d = out_d }, act_dtype) else down_f32_shape,
             .mode = mode,
@@ -629,7 +626,7 @@ pub fn fusedExperts(
     const down_input = if (quantize_input) blk: {
         const sorted_ids = routes.gather(.{ .r = order.withTags(.{.sorted}) }, .{}).rename(.{ .sorted = .r });
         const sorted_rw = route_weights.gather(.{ .r = order.withTags(.{.sorted}) }, .{}).rename(.{ .sorted = .r });
-        var activated = opts.activation.applyActivation(applyGlobalScaleHlo(gu_out, gate_up_gscale, sorted_ids), .concatenated);
+        var activated = opts.activation.applyActivation(applyGlobalScaleHlo(gu_out, gate_up_, sorted_ids), .concatenated);
         if (opts.routing_weight_placement == .before_down) {
             activated = activated.mul(sorted_rw.broad(activated.shape()));
         }
@@ -641,7 +638,7 @@ pub fn fusedExperts(
         .w = down_w,
         .scale = down_scale,
         .route_weights = route_weights,
-        .gu_gscale = no_gscale,
+        .gu_gscale = null,
         .dn_gscale = down_gscale,
         .out_shape = down_f32_shape,
         .mode = mode,

@@ -329,7 +329,7 @@ test "routing kernels emit verified AIR" {
     };
     for (activations) |activation| {
         var act: ActCfg = .{ .activation = activation, .rw = .before_down };
-        act.gu_gscale_mode = if (act.isGated()) .per_expert_pair else .per_expert;
+        act.gu_gscale = .{ .op = .multiply, .pair = act.isGated() };
         allocator.free(try Activate.Kernel.emit(allocator, .{ .act_scalar = .bfloat, .act = act, .use_order = true }));
     }
 }
