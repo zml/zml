@@ -338,6 +338,14 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
         return;
     }
 
+    if (comptime meta.isBoundedArray(Model)) {
+        bufferized_.len = model.len;
+        for (model.constSlice(), bufferized_.slice()) |src, *dst| {
+            try bufferizeInner(allocator, src, dst);
+        }
+        return;
+    }
+
     const type_info = @typeInfo(ModelBufferized);
     switch (type_info) {
         .@"struct" => |struct_type_info| {
