@@ -6,6 +6,7 @@ const stdx = zml.stdx;
 const main_ = @import("main.zig");
 const masking = @import("masking.zig");
 const model = @import("model.zig");
+const layer = @import("layer.zig");
 
 const Tensor = zml.Tensor;
 
@@ -55,14 +56,58 @@ pub fn main(init: std.process.Init) !void {
         .activations = activation_store.view(),
     };
 
+    // Individual layers.
+    try ctx.testLayer(
+        SinCosRopeTest{ .inner = loaded.model.transformer.rope },
+        "model.transformer.rope",
+        {},
+    );
+    try ctx.testLayer(
+        RmsNormTest{ .inner = loaded.model.transformer.out_norm },
+        "model.transformer.out_norm",
+        .{ .inner = loaded.weights.transformer.out_norm },
+    );
+    try ctx.testLayer(
+        FusedSwiGluTest{ .inner = loaded.model.transformer.layers[0].mlp },
+        "model.transformer.layers.0.mlp",
+        .{ .inner = loaded.weights.transformer.layers[0].mlp },
+    );
+    try ctx.testLayer(
+        AttentionTest{ .inner = loaded.model.transformer.layers[0].attns.get(0).attention },
+        "model.transformer.layers.0.attns.0",
+        .{ .inner = loaded.weights.transformer.layers[0].attns.get(0).attention },
+    );
+    // Layer 3 is `time_variate`: attention 1 is the variate one.
+    try ctx.testLayer(
+        AttentionTest{ .inner = loaded.model.transformer.layers[3].attns.get(1).attention },
+        "model.transformer.layers.3.attns.1",
+        .{ .inner = loaded.weights.transformer.layers[3].attns.get(1).attention },
+    );
+
+    // Bigger blocks from `model`.
     try ctx.testLayer(PreprocessorTargetsSeriesTest{}, "preprocessor_targets", {});
     try ctx.testLayer(PreprocessorRowsTest{}, "preprocessor_rows", {});
     try ctx.testLayer(PatchBuilderTest{ .inner = loaded.model.patch_builder }, "model.patch_builder", {});
-    try ctx.testLayer(AttentionLocatorTest{ .inner = loaded.model.attn_locator }, "model.attn_locator", {});
     try ctx.testLayer(
         PatchRepresentationTest{ .inner = loaded.model.representation },
         "model.patch_representation",
         .{ .inner = loaded.weights.representation },
+    );
+    try ctx.testLayer(AttentionLocatorTest{ .inner = loaded.model.attn_locator }, "model.attn_locator", {});
+    try ctx.testLayer(
+        TransformerBlockTest{ .inner = loaded.model.transformer.layers[0] },
+        "model.transformer.layers.0",
+        .{ .inner = loaded.weights.transformer.layers[0] },
+    );
+    try ctx.testLayer(
+        TransformerBlockTest{ .inner = loaded.model.transformer.layers[3] },
+        "model.transformer.layers.3",
+        .{ .inner = loaded.weights.transformer.layers[3] },
+    );
+    try ctx.testLayer(
+        TransformerTest{ .inner = loaded.model.transformer },
+        "model.transformer",
+        .{ .inner = loaded.weights.transformer },
     );
 }
 
@@ -73,12 +118,12 @@ const TestContext = struct {
     platform: *const zml.Platform,
     activations: zml.io.TensorStore.View,
 
-    fn testLayer(self: TestContext, layer: anytype, name: []const u8, layer_weights: zml.Bufferized(@TypeOf(layer))) !void {
+    fn testLayer(self: TestContext, layr: anytype, name: []const u8, layer_weights: zml.Bufferized(@TypeOf(layr))) !void {
         return zml.testing.testLayer(
             self.allocator,
             self.io,
             self.platform,
-            layer,
+            layr,
             .forward,
             self.activations,
             name,
@@ -133,18 +178,57 @@ const LoadedModel = struct {
     }
 };
 
-/// `testLayer` creates untagged inputs and passes the layer by value.
+const SinCosRopeTest = struct {
+    inner: layer.SinCosRope,
+
+    pub fn forward(self: SinCosRopeTest, _: Tensor, positions: Tensor) layer.SinCosRope.CosSin {
+        return self.inner.forward(positions, .dim_head);
+    }
+};
+
+const RmsNormTest = struct {
+    inner: layer.RmsNorm,
+
+    pub fn forward(self: RmsNormTest , x: Tensor) Tensor {
+        return self.inner.forward(x.withPartialTags(.{.hidden}));
+    }
+};
+
+const FusedSwiGluTest = struct {
+    inner: layer.FusedSwiGlu,
+
+    pub fn forward(self: FusedSwiGluTest, x: Tensor) Tensor {
+        return self.inner.forward(x.withPartialTags(.{.hidden}));
+    }
+};
+
+const AttentionTest = struct {
+    inner: layer.Attention,
+
+    pub fn forward(self: AttentionTest, x: Tensor, mask: Tensor, cos: Tensor, sin: Tensor) Tensor {
+        const tagged_mask = if (self.inner.options.is_time)
+            mask.squeeze(1).withTags(.{ .row, .token_q, .token_k })
+        else
+            mask.squeeze(1).withTags(.{ .token, .row_q, .row_k });
+        return self.inner.forward(
+            x.withTags(.{ .row, .token, .hidden }),
+            tagged_mask,
+            .{
+                .cos = cos.withTags(.{ .row, .token, .hd }),
+                .sin = sin.withTags(.{ .row, .token, .hd }),
+            },
+        );
+    }
+};
+
 const PreprocessorTargetsSeriesTest = struct {
     pub fn forward(_: PreprocessorTargetsSeriesTest, targets: Tensor) model.PreProcessor.TargetsSeries {
         return .make(targets.withTags(.{ .batch, .variate, .time }));
     }
 };
 
-/// `testLayer` creates untagged inputs and passes the layer by value.
 const PreprocessorRowsTest = struct {
-    const Rows = @typeInfo(@TypeOf(model.PreProcessor.forward)).@"fn".return_type.?;
-
-    pub fn forward(_: PreprocessorRowsTest, values: Tensor, mask: Tensor) Rows {
+    pub fn forward(_: PreprocessorRowsTest, values: Tensor, mask: Tensor) model.PreProcessor.Rows {
         return .make(.{
             .values = values.withTags(.{ .batch, .variate, .time }),
             .mask = mask.withTags(.{ .batch, .variate, .time }),
@@ -152,11 +236,10 @@ const PreprocessorRowsTest = struct {
     }
 };
 
-/// `testLayer` creates untagged inputs and passes the layer by value.
 const PatchBuilderTest = struct {
     inner: model.PatchBuilder,
 
-    pub fn forward(self: PatchBuilderTest, values: Tensor, mask: Tensor) @typeInfo(@TypeOf(model.PatchBuilder.forward)).@"fn".return_type.? {
+    pub fn forward(self: PatchBuilderTest, values: Tensor, mask: Tensor) model.PatchBuilder.Output {
         return self.inner.forward(.{
             .values = values.withTags(.{ .row, .time }),
             .mask = mask.withTags(.{ .row, .time }),
@@ -167,9 +250,8 @@ const PatchBuilderTest = struct {
     }
 };
 
-/// `testLayer` creates untagged inputs and passes the layer by value.
 const PatchRepresentationTest = struct {
-    inner: @FieldType(model.Model, "representation"),
+    inner: model.PatchRepresentation,
 
     pub fn forward(self: PatchRepresentationTest, values: Tensor, mask: Tensor) Tensor {
         return self.inner.forward(.{
@@ -179,14 +261,42 @@ const PatchRepresentationTest = struct {
     }
 };
 
-/// `testLayer` creates untagged inputs and passes the layer by value.
 const AttentionLocatorTest = struct {
     inner: model.AttentionLocator,
 
-    pub fn forward(self: AttentionLocatorTest, observed: Tensor, group: Tensor) @typeInfo(@TypeOf(model.AttentionLocator.forward)).@"fn".return_type.? {
+    pub fn forward(self: AttentionLocatorTest, observed: Tensor, group: Tensor) model.AttentionLocator.Location {
         return self.inner.forward(
             observed.withTags(.{ .row, .token, .h }),
             group.withTags(.{.row}),
         );
+    }
+};
+
+const TransformerBlockTest = struct {
+    inner: layer.TransformerBlock,
+
+    pub fn forward(self: TransformerBlockTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, cos: Tensor, sin: Tensor) Tensor {
+        return self.inner.forward(.{
+            .inputs = x.withTags(.{ .row, .token, .hidden }),
+            .time_mask = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
+            .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
+            .cos_sin = .{
+                .cos = cos.withTags(.{ .row, .token, .hd }),
+                .sin = sin.withTags(.{ .row, .token, .hd }),
+            },
+        });
+    }
+};
+
+const TransformerTest = struct {
+    inner: model.Transformer,
+
+    pub fn forward(self: TransformerTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, positions: Tensor) Tensor {
+        return self.inner.forward(.{
+            .inputs = x.withTags(.{ .row, .token, .hidden }),
+            .time_mask = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
+            .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
+            .positions = positions.withTags(.{ .row, .token }),
+        });
     }
 };
