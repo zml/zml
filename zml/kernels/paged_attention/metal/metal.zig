@@ -226,13 +226,12 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
             .sliding_window = opts.sliding_window,
         };
         const nrows = ctx.total_q_tokens * ctx.num_heads;
-        const launch = vecLaunch(nrows, group, span, core_count);
+        const launch = vecLaunch(nrows, span, core_count);
         const num_tgs = @divExact(launch.splits, launch.splits_per_threadgroup);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
             .head_dim = ctx.head_dim,
             .block_size = ctx.block_size,
             .position_stride = ctx.num_kv_heads * ctx.head_dim,
-            .heads = launch.heads,
             .splits = launch.splits,
             .splits_per_tg = launch.splits_per_threadgroup,
             .sinks = opts.sinks != null,
@@ -250,8 +249,8 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
             .rel_bias = ctx.rel_bias,
         }, .{ .dst = dst }, .{
             .cfg = cfg,
-            .grid = .{ @intCast(num_tgs), @intCast(@divExact(ctx.num_heads, launch.heads)), @intCast(ctx.total_q_tokens) },
-            .threadgroup = .{ 32, @intCast(launch.heads * launch.splits_per_threadgroup), 1 },
+            .grid = .{ @intCast(num_tgs), @intCast(ctx.num_heads), @intCast(ctx.total_q_tokens) },
+            .threadgroup = .{ 32, @intCast(launch.splits_per_threadgroup), 1 },
             .threadgroup_memory = paged_attn.FaVecPaged.threadgroupMemory(cfg),
             .constants = .{ .args = .of(args) },
         }).dst;
@@ -459,29 +458,24 @@ fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32
 }
 
 const VecLaunch = struct {
-    heads: i32,
     splits: i32,
     splits_per_threadgroup: i32,
 };
 
 /// At most 256 threads, which every Apple GPU pipeline accepts. Splits past a
 /// row's length exit early, so `splits` follows the core and row counts.
-fn vecLaunch(rows: i32, group: i32, span: i32, cores: i32) VecLaunch {
-    var heads: i32 = @min(group, 4);
-    while (@rem(group, heads) != 0) heads -= 1;
+fn vecLaunch(rows: i32, span: i32, cores: i32) VecLaunch {
     const want: i32 = if (rows <= 2 * cores) 128 else 64;
     const chunks = @divFloor(span + 31, 32);
     var splits: i32 = 1;
     while (splits * 2 <= @min(want, chunks)) splits *= 2;
-    return .{ .heads = heads, .splits = splits, .splits_per_threadgroup = @min(splits, @divFloor(8, heads)) };
+    return .{ .splits = splits, .splits_per_threadgroup = @min(splits, 8) };
 }
 
 test vecLaunch {
-    try std.testing.expectEqual(VecLaunch{ .heads = 4, .splits = 128, .splits_per_threadgroup = 2 }, vecLaunch(16, 4, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .heads = 2, .splits = 64, .splits_per_threadgroup = 4 }, vecLaunch(256, 2, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .heads = 4, .splits = 64, .splits_per_threadgroup = 2 }, vecLaunch(512, 4, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .heads = 3, .splits = 8, .splits_per_threadgroup = 2 }, vecLaunch(48, 6, 288, 40));
-    try std.testing.expectEqual(VecLaunch{ .heads = 1, .splits = 1, .splits_per_threadgroup = 1 }, vecLaunch(8, 1, 20, 40));
+    try std.testing.expectEqual(VecLaunch{ .splits = 128, .splits_per_threadgroup = 8 }, vecLaunch(16, 128000, 40));
+    try std.testing.expectEqual(VecLaunch{ .splits = 64, .splits_per_threadgroup = 8 }, vecLaunch(256, 128000, 40));
+    try std.testing.expectEqual(VecLaunch{ .splits = 1, .splits_per_threadgroup = 1 }, vecLaunch(8, 20, 40));
 }
 
 test gqaDecodeLaunch {

@@ -135,8 +135,8 @@ pub fn loadRelBias(b: *Builder, rel_bias: Value, row_head: Value, distance: Valu
     return in_range.results[0];
 }
 
-/// fa_vec_paged: bf16 decode over paged caches. Simdgroup s takes query head
-/// s % heads of the threadgroup's KV head group and position split s / heads.
+/// fa_vec_paged: bf16 decode over paged caches, one query head per
+/// threadgroup. Simdgroup s takes position split s of the threadgroup.
 pub const FaVecPaged = struct {
     pub const Cfg = struct {
         /// The key and value head dimension.
@@ -145,7 +145,6 @@ pub const FaVecPaged = struct {
         block_size: i32,
         /// The in-page position stride, n_kv * head_dim elements.
         position_stride: i32,
-        heads: i32,
         splits: i32,
         /// Number of splits processed per threadgroup (>= 1, divides `splits`).
         /// When > 1, splits within the threadgroup are reduced in threadgroup
@@ -164,7 +163,7 @@ pub const FaVecPaged = struct {
         // (eliminating FaVecPagedReduce). When NTG > 1, skip TG memory & barriers
         // to preserve full warp occupancy.
         if (cfg.splits_per_tg <= 1 or cfg.splits_per_tg != cfg.splits) return 0;
-        const slots: u64 = @intCast(cfg.heads * (cfg.splits_per_tg - 1));
+        const slots: u64 = @intCast(cfg.splits_per_tg - 1);
         const per_slot: u64 = @intCast(cfg.head_dim + 2);
         return slots * per_slot * @sizeOf(f32);
     }
@@ -259,7 +258,6 @@ pub const FaVecPaged = struct {
         const BS = cfg.block_size;
         const PS = cfg.position_stride;
         const paging: Paging = if (@rem(BS, C) == 0) .one_page else if (BS == 16) .two_pages else .per_row;
-        const HG = cfg.heads;
         const NWG = cfg.splits;
         const SPT = cfg.splits_per_tg;
         const NTG = @divExact(NWG, SPT);
@@ -268,14 +266,11 @@ pub const FaVecPaged = struct {
 
         const num_heads = a.args.field("num_heads");
         const group = num_heads.div(a.args.field("n_kv"));
-        const groups = group.div(HG);
         const r = a.tgpig.at(2).to(.int);
-        const tg_head = a.tgpig.at(1).to(.int);
-        const ikv = tg_head.div(groups);
-        const h_in_tg = a.sgitg.rem(HG).to(.int);
-        const s_in_tg = a.sgitg.div(HG).to(.int);
+        const iq2 = a.tgpig.at(1).to(.int);
+        const ikv = iq2.div(group);
+        const s_in_tg = a.sgitg.to(.int);
         const tg_x = a.tgpig.at(0).to(.int);
-        const iq2 = ikv.mul(group).add(tg_head.rem(groups).mul(HG)).add(h_in_tg);
         const iwg = tg_x.mul(SPT).add(s_in_tg);
         const rid = r.to(.long).mul(num_heads.to(.uint)).add(iq2);
         const nrows = a.tgpg.at(2).to(.long).mul(num_heads.to(.uint));
@@ -447,13 +442,13 @@ pub const FaVecPaged = struct {
         if (intra_tg) {
             const shared = shared_opt.?;
             const smem_o4 = shared.to(.float4);
-            const smem_sm = shared.add(HG * (SPT - 1) * D);
+            const smem_sm = shared.add((SPT - 1) * D);
 
             // Non-zero splits in the threadgroup stage their (o, S, M) into shared memory.
             var stage = b.openIf(s_in_tg.gt(0).bitAnd(iwg.lt(live)));
             {
                 var first_s = if (R > 1) b.openIf(sub.eq(0)) else null;
-                const slot = h_in_tg.mul(SPT - 1).add(s_in_tg.sub(1));
+                const slot = s_in_tg.sub(1);
                 vec.storeOutput(b, smem_o4.add(slot.mul(D4)), o, null, false);
                 var lane0 = b.openIf(a.tiisg.eq(0));
                 {
@@ -471,14 +466,13 @@ pub const FaVecPaged = struct {
             var reducer = b.openIf(s_in_tg.eq(0));
             {
                 var first_r = if (R > 1) b.openIf(sub.eq(0)) else null;
-                const head_base = h_in_tg.mul(SPT - 1);
                 const m_all = b.local(.float, M.rvalue());
                 const sink_val = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
                 if (sink_val) |sv| m_all.assign(b.max(m_all.rvalue(), sv));
                 var find_max = b.openForOpts(b.constant(.int, 1), SPT, 1, full);
                 {
                     const k = find_max.iv;
-                    const k_slot = head_base.add(k.sub(1));
+                    const k_slot = k.sub(1);
                     const mk = b.ternary(k.lt(live), smem_sm.load(k_slot.mul(2).add(1)), b.constant(.float, -flt_max / 2.0));
                     m_all.assign(b.max(m_all.rvalue(), mk));
                     find_max.close();
@@ -498,7 +492,7 @@ pub const FaVecPaged = struct {
                     const k = merge.iv;
                     var k_live = b.openIf(k.lt(live));
                     {
-                        const k_slot = head_base.add(k.sub(1));
+                        const k_slot = k.sub(1);
                         const wk = b.fast().exp2(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
                         s_all.assign(s_all.add(smem_sm.load(k_slot.mul(2)).mul(wk)));
                         vec.accumFloat4(b, smem_o4.add(k_slot.mul(D4)), o, wk);
@@ -605,10 +599,8 @@ fn relativeBias(b: *Builder, rel_bias: Value, row: Value, distance: Value, exten
 /// fa_vec_paged_reduce: merges the fa_vec_paged split partials.
 pub const FaVecPagedReduce = struct {
     pub const Cfg = struct {
-        /// Number of threadgroup partials per row in `htmp`.
+        /// Number of partials per row in `htmp`.
         splits: i32,
-        /// Splits already merged inside each threadgroup by `FaVecPaged`.
-        splits_per_tg: i32 = 1,
         /// The head dimension.
         head_dim: i32,
         /// Adds a sink logit per query token and head, `sinks[tokens, heads]`.
@@ -640,7 +632,6 @@ pub const FaVecPagedReduce = struct {
             .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
         });
         const NWG = cfg.splits;
-        const SPT = cfg.splits_per_tg;
         if (NWG > 4 * simd_width) std.debug.panic("fa_vec_paged_reduce: {d} splits, at most {d}", .{ NWG, 4 * simd_width });
         const NP = @divFloor(NWG + simd_width - 1, simd_width);
         const DV = cfg.head_dim;
@@ -655,12 +646,7 @@ pub const FaVecPagedReduce = struct {
         const live = b.local(.int, 0);
         var real = b.openIf(r.lt(a.cu_seqlens_q.load(a.args.field("num_seqs"))));
         {
-            const raw_live = liveSplits(b, sequenceOf(b, a, r), NWG * SPT);
-            const live_tgs = if (SPT > 1)
-                b.ternary(raw_live.gt(0), raw_live.add(SPT - 1).div(SPT), b.constant(.int, 0))
-            else
-                raw_live;
-            live.assign(live_tgs);
+            live.assign(liveSplits(b, sequenceOf(b, a, r), NWG));
             real.close();
         }
         var empty = b.openIf(live.le(0));
@@ -1108,13 +1094,13 @@ pub const PagedAttentionTiled = struct {
 test "the paged attention kernels emit verified modules" {
     const allocator = std.testing.allocator;
     for ([_]i32{ 32, 64, 128, 256, 512 }) |head_dim| {
-        for ([_][3]i32{ .{ 1, 1, 1 }, .{ 4, 1, 1 }, .{ 2, 4, 4 }, .{ 2, 8, 4 }, .{ 4, 128, 2 } }) |launch| {
-            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 16, .position_stride = 2 * head_dim, .heads = launch[0], .splits = launch[1], .splits_per_tg = launch[2] }));
-            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .heads = launch[0], .splits = launch[1], .splits_per_tg = launch[2], .sinks = true, .bias_extent = 1024 }));
+        for ([_][2]i32{ .{ 1, 1 }, .{ 8, 8 }, .{ 128, 8 } }) |launch| {
+            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 16, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1] }));
+            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1], .sinks = true, .bias_extent = 1024 }));
         }
-        for ([_][2]i32{ .{ 8, 4 }, .{ 64, 2 } }) |red| {
-            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = red[0], .splits_per_tg = red[1], .head_dim = head_dim }));
-            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = red[0], .splits_per_tg = red[1], .head_dim = head_dim, .sinks = true }));
+        for ([_]i32{ 16, 128 }) |splits| {
+            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim }));
+            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim, .sinks = true }));
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
