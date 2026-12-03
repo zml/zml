@@ -51,7 +51,8 @@ pub const Block = struct {
     q: Value,
     out: Value,
     q_stride: Value,
-    /// Queries of the block to attend.
+    /// Queries of the block to attend; the rows past it hold zero queries
+    /// and are not written.
     valid_q: Value,
     /// With it, the rows from `valid_q` up to this are written as zeros.
     zero_rows_to: ?Value = null,
@@ -211,7 +212,6 @@ pub fn attend(
         }
 
         const q_abs_pos = blk.context_len.add(blk.q_pos_start).add(th.sg.mul(8)).add(coord.row).to(.int);
-        const row_masked = th.sg.mul(8).add(coord.row).ge(valid_q);
         var tile_no_mask = if (blk.rel_bias != null)
             b.constant(.bool, false)
         else
@@ -221,7 +221,7 @@ pub fn attend(
             if (blk.sliding_window) |window| tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(window)));
         }
 
-        var masking = b.openIfElse(tile_no_mask.bitAnd(row_masked.eq(false)), .{});
+        var masking = b.openIfElse(tile_no_mask, .{});
         {
             s_tile.scale(b, scale_log2);
             masking.elseBranch();
@@ -234,7 +234,7 @@ pub fn attend(
                     var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
                     const kv_pos = tile_start.add(@as(i32, @intCast(kk * 8 + jj))).add(coord.col);
                     if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent).mul(log2e));
-                    var masked = row_masked.bitOr(kv_pos.ge(seq_len));
+                    var masked = kv_pos.ge(seq_len);
                     if (blk.causal) masked = masked.bitOr(kv_pos.gt(q_abs_pos));
                     if (blk.sliding_window) |window| masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(window)));
                     elems[jj] = b.ternary(masked, masked_score, s);
