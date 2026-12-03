@@ -1169,6 +1169,7 @@ pub const QuantizeNvfp4Rows = struct {
 
     fn run(b: *Builder, c: Cfg) tri.FinishError!void {
         if (c.scale_dtype != .f8e4m3fn and c.scale_dtype != .i8) return error.InvalidMlir;
+        if (!supports(c.activation)) return error.InvalidMlir;
         const a = try b.declareArgs(.{
             .x = .{ .ptr = c.input_dtype },
             .weights = .{ .ptr = c.weight_dtype orelse .f32 },
@@ -1188,15 +1189,11 @@ pub const QuantizeNvfp4Rows = struct {
         var parts: [2]Value = undefined;
         for (&parts, 0..) |*part, parity| {
             const column = pair.mul(2).add(@as(i64, @intCast(parity)));
-            var value = if (c.activation) |activation| switch (activation) {
-                .capped_swiglu => |caps| blk: {
-                    const offsets = row.mul(2 * c.width).add(column);
-                    const gate = ld(b, a.x.addPtr(offsets), in_row, c.input_dtype, 0).to(.f32);
-                    const up = ld(b, a.x.addPtr(offsets.add(c.width)), in_row, c.input_dtype, 0).to(.f32);
-                    const sigmoid = b.constant(.f32, 1.0).div(b.exp(b.constant(.f32, 0.0).sub(gate)).add(1.0));
-                    break :blk softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap));
-                },
-                else => return error.InvalidMlir,
+            var value = if (c.activation) |activation| blk: {
+                const offsets = row.mul(2 * c.width).add(column);
+                const gate = ld(b, a.x.addPtr(offsets), in_row, c.input_dtype, 0).to(.f32);
+                const up = ld(b, a.x.addPtr(offsets.add(c.width)), in_row, c.input_dtype, 0).to(.f32);
+                break :blk activate(b, activation, .{ .gate_up = .{ .gate = gate, .up = up } });
             } else ld(b, a.x.addPtr(row.mul(c.width).add(column)), in_row, c.input_dtype, 0).to(.f32);
             if (weight) |w| value = value.mul(w);
             // Rows are rounded to BF16 like the inputs of BF16 GEMMs.
@@ -1233,12 +1230,6 @@ pub const QuantizeNvfp4Rows = struct {
         const block = ar(b, @divExact(half, 8));
         const scales = toFp8(b, chosen.scales, c.scale_dtype);
         b.storeOpts(a.scales.addPtr(row.mul(blocks).add(block)), scales, .{ .mask = block.lt(blocks) });
-    }
-
-    /// `cap * tanh(x / cap)`, with the tanh written over the exponential Triton lowers.
-    fn softcap(b: *Builder, x: Value, cap: f32) Value {
-        const tanh = b.constant(.f32, 1.0).sub(b.constant(.f32, 2.0).div(b.exp(x.mul(2.0 / cap)).add(1.0)));
-        return tanh.mul(cap);
     }
 
     /// The codes of the blocks whose largest magnitude maps to `value_max`, with their
@@ -1498,36 +1489,84 @@ pub const Down = struct {
     }
 };
 
-/// The activation fused into the gate/up epilogue, computed in FP32 from the BF16-rounded projection.
-pub const FusedActivation = union(enum) {
-    /// `silu(min(gate, limit)) * clamp(up, -limit, limit)` over row-interleaved gate/up pairs.
-    /// A limit of 0 disables clamping.
-    swiglu: struct { limit: f32 },
-    /// `max(up, 0)²` over a single projection.
-    relu2,
+/// Activations produced by one gate/up program, from `widthDivisor()` times as many weight rows.
+/// The narrow gated tile produces two complete scale groups.
+pub fn upColumns(activation: Activation, tokens: i64) i64 {
+    return if (activation.widthDivisor() == 2 and tokens <= 8) 64 else 128;
+}
 
-    /// Ratio of the gate/up projection rows to the activated width.
-    pub fn widthDivisor(self: FusedActivation) i64 {
-        return switch (self) {
-            .swiglu => 2,
-            .relu2 => 1,
-        };
-    }
-
-    /// Gate/up weight rows per program; the narrowest tile produces two complete scale groups.
-    pub fn upTileRows(self: FusedActivation, tokens: i64) i64 {
-        return switch (self) {
-            .swiglu => if (tokens > 8) 256 else 128,
-            // 256 would require intermediate % 256 == 0.
-            .relu2 => 128,
-        };
-    }
-
-    /// Activations produced by one gate/up program.
-    pub fn upColumns(self: FusedActivation, tokens: i64) i64 {
-        return @divExact(self.upTileRows(tokens), self.widthDivisor());
-    }
+/// What an activation reads per output: gated activations take a gate and an up value.
+pub const Projected = union(enum) {
+    up: Value,
+    gate_up: struct { gate: Value, up: Value },
 };
+
+/// `activation` in FP32, as `Activation.applyActivation` computes it.
+pub fn activate(b: *Builder, activation: Activation, x: Projected) Value {
+    switch (x) {
+        .up => |up| return switch (activation) {
+            .gelu => gelu(b, up),
+            .relu => up.maximum(0.0),
+            .relu2 => relu2: {
+                const r = up.maximum(0.0);
+                break :relu2 r.mul(r);
+            },
+            .silu => silu(b, up),
+            .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => std.debug.panic("activation {s} reads a gate and an up value", .{@tagName(activation)}),
+        },
+        .gate_up => |projected| {
+            var gate = projected.gate;
+            var up = projected.up;
+            return switch (activation) {
+                .swiglu => |swiglu| {
+                    if (swiglu.scale != null) @panic("Triton MoE kernels do not support swiglu scale");
+                    if (swiglu.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    if (swiglu.bias) |bias| up = up.add(bias);
+                    return up.mul(silu(b, gate));
+                },
+                .swiglu_step => |step| {
+                    gate = silu(b, gate);
+                    if (step.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    return gate.mul(up);
+                },
+                .capped_swiglu => |caps| {
+                    const sigmoid = b.constant(.f32, 1.0).div(b.exp(b.constant(.f32, 0.0).sub(gate)).add(1.0));
+                    return softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap));
+                },
+                .geglu, .geglu_tanh => gelu(b, gate).mul(up),
+                .gelu, .relu, .relu2, .silu => std.debug.panic("activation {s} reads a single projection", .{@tagName(activation)}),
+            };
+        },
+    }
+}
+
+/// `x * sigmoid(x)` as `x / (1 + exp(-x))`.
+fn silu(b: *Builder, x: Value) Value {
+    const ex = b.externElementwise(&.{x.mul(-1.0)}, x.shape().constSlice(), .f32, "libdevice", "", "__nv_expf");
+    return b.divRn(x, ex.add(1.0));
+}
+
+/// The tanh approximation, as `Tensor.gelu`.
+fn gelu(b: *Builder, x: Value) Value {
+    const inner = x.add(x.mul(x).mul(x).mul(0.044715)).mul(std.math.sqrt(2.0 / std.math.pi));
+    return tanh(b, inner, 2.0).add(1.0).mul(x).mul(0.5);
+}
+
+/// `cap * tanh(x / cap)`.
+fn softcap(b: *Builder, x: Value, cap: f32) Value {
+    return tanh(b, x, 2.0 / cap).mul(cap);
+}
+
+/// `tanh(x * twice / 2)` over the exponential Triton lowers.
+fn tanh(b: *Builder, x: Value, twice: f32) Value {
+    return b.constant(.f32, 1.0).sub(b.constant(.f32, 2.0).div(b.exp(x.mul(twice)).add(1.0)));
+}
 
 const GemmConfig = struct {
     tokens: i64,
@@ -1536,7 +1575,7 @@ const GemmConfig = struct {
     experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    activation: FusedActivation,
+    activation: Activation,
     scale_stride: i64,
     routing_weight_placement: RoutingWeightPlacement = .before_down,
     bn: i64,
@@ -1558,7 +1597,7 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
     {
         const count = if (c.tokens == 1) ci(b, 1) else b.load(a.sched.addPtr(nt).addPtr(tile));
         const pair = if (c.tokens == 1) b.full(&.{c.bn}, 0, .i32).add(tile) else if (is_up) ld(b, a.map.addPtr(tile.mul(c.bn).add(n)), n.lt(count), .i32, 0) else n;
-        const width: i64 = if (is_up) c.activation.upTileRows(c.tokens) else 128;
+        const width: i64 = if (is_up) c.activation.widthDivisor() * upColumns(c.activation, c.tokens) else 128;
         const ksize = if (is_up) c.hidden else c.intermediate;
         const rows = if (is_up) c.activation.widthDivisor() * c.intermediate else c.hidden;
         const m = block.mul(width).add(ar(b, width));
@@ -1597,24 +1636,12 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
             break :live_row b.reshape(v, &.{ 1, width }).to(.bf16);
         } else b.permute(loop.results[0], &.{ 1, 0 }).to(.bf16);
         if (is_up) {
-            const columns = c.activation.upColumns(c.tokens);
-            var mid = switch (c.activation) {
-                .swiglu => |swiglu| swiglu: {
-                    const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
-                    var g = halves[0];
-                    var u = halves[1];
-                    if (swiglu.limit > 0) {
-                        g = g.minimum(swiglu.limit);
-                        u = u.minimum(swiglu.limit).maximum(-swiglu.limit);
-                    }
-                    const ex = b.externElementwise(&.{g.mul(-1.0)}, &.{ epilogue_n, columns }, .f32, "libdevice", "", "__nv_expf");
-                    break :swiglu u.mul(b.divRn(g, ex.add(1.0)));
-                },
-                .relu2 => relu2: {
-                    const r = acc.to(.f32).maximum(0.0);
-                    break :relu2 r.mul(r);
-                },
-            };
+            const columns = upColumns(c.activation, c.tokens);
+            var mid = activate(b, c.activation, if (c.activation.widthDivisor() == 2) gated: {
+                // Gate and up rows are interleaved pairwise.
+                const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
+                break :gated .{ .gate_up = .{ .gate = halves[0], .up = halves[1] } };
+            } else .{ .up = acc.to(.f32) });
             if (c.routing_weight_placement == .before_down) {
                 const rw = if (c.tokens == 1) b.load(a.rw.addPtr(tile)) else ld(b, a.rw.addPtr(pair), n.lt(count), .f32, 0).expandDims(1);
                 mid = mid.mul(rw);

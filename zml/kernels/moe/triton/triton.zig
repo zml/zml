@@ -59,11 +59,9 @@ pub fn fusedExperts(
     // HACK(Corentin): only rely on the scheme of gate_up for now.
 
     if (gate_up.quantization) |q| switch (q.scheme) {
-        // The specialized kernels fuse SwiGLU and ReLU²; other activations are graph ops between the general GEMMs.
+        // The specialized kernels fuse every activation into their gate/up epilogue.
         .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
-            if (fusedActivation(options.activation)) |activation| {
-                return fusedExpertsMxfp4(input, routing, gate_up, down, activation, options.routing_weight_placement);
-            }
+            return fusedExpertsMxfp4(input, routing, gate_up, down, options.activation, options.routing_weight_placement);
         },
         else => {},
     };
@@ -1175,21 +1173,6 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     };
 }
 
-/// The activation computed by the fused MXFP4 kernels, or null for activations they do not fuse.
-/// Panics on SwiGLU parameters they do not support.
-fn fusedActivation(activation: Activation) ?kernels.FusedActivation {
-    return switch (activation) {
-        .swiglu => |swiglu| {
-            stdx.debug.assert(swiglu.limit != null, "triton backend requires swiglu limit to be set", .{});
-            stdx.debug.assert(swiglu.bias == null, "triton backend requires swiglu bias to be null", .{});
-            stdx.debug.assert(swiglu.scale == null, "triton backend requires swiglu scale to be null", .{});
-            return .{ .swiglu = .{ .limit = swiglu.limit.? } };
-        },
-        .relu2 => .relu2,
-        else => null,
-    };
-}
-
 pub const Config = struct {
     tokens: i64,
     hidden: i64,
@@ -1198,7 +1181,7 @@ pub const Config = struct {
     global_experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    activation: kernels.FusedActivation,
+    activation: Activation,
     /// Scale the activation before FP8 quantization, or scale the down result before reduction.
     routing_weight_placement: RoutingWeightPlacement = .before_down,
 
@@ -1217,10 +1200,17 @@ pub const Config = struct {
             return error.InvalidHiddenShape;
         }
 
-        switch (c.activation) {
-            .swiglu => |swiglu| if (!std.math.isFinite(swiglu.limit) or swiglu.limit < 0) return error.InvalidScale,
-            .relu2 => {},
-        }
+        const limit: ?f32 = switch (c.activation) {
+            .swiglu => |swiglu| swiglu.limit,
+            .swiglu_step => |step| step.limit,
+            .capped_swiglu => |caps| {
+                if (!std.math.isFinite(caps.gate_cap) or caps.gate_cap <= 0 or
+                    !std.math.isFinite(caps.up_cap) or caps.up_cap <= 0) return error.InvalidCap;
+                return;
+            },
+            .gelu, .relu, .relu2, .silu, .geglu, .geglu_tanh => null,
+        };
+        if (limit) |l| if (!std.math.isFinite(l) or l < 0) return error.InvalidLimit;
     }
 };
 
@@ -1288,11 +1278,11 @@ pub fn fusedExpertsMxfp4(
     routing: LocalRouting,
     gate_up: nn.Linear,
     down: nn.Linear,
-    activation: kernels.FusedActivation,
+    activation: Activation,
     routing_weight_placement: RoutingWeightPlacement,
 ) zml.Tensor {
     stdx.debug.assert(input.dtype() == .bf16, "triton backend only supports bf16 inputs, got {}", .{input.dtype()});
-    stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend expects gate_up bias and down bias to be null", .{});
+    stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend does not support projection bias for MXFP4 experts on CUDA", .{});
 
     const gq = gate_up.quantization orelse @panic("triton backend requires gate_up quantization to be set");
     const dq = down.quantization orelse @panic("triton backend requires down quantization to be set");
@@ -1323,7 +1313,7 @@ pub fn fusedExpertsMxfp4(
         .routing_weight_placement = routing_weight_placement,
     };
 
-    cfg.validate() catch @panic("Invalid MXFP4 MoE configuration");
+    cfg.validate() catch |err| std.debug.panic("Invalid MXFP4 MoE configuration {}: {}", .{ cfg, err });
     validateInputs(cfg, x, ids, scales, gate_up.weight, gq.scales, down.weight, dq.scales);
 
     const bn = 16;
@@ -1385,7 +1375,7 @@ pub fn fusedExpertsMxfp4(
         sched = s.sched;
     }
 
-    const up_columns = cfg.activation.upColumns(cfg.tokens);
+    const up_columns = kernels.upColumns(cfg.activation, cfg.tokens);
     const m = kernels.GateUp.Kernel.call(
         .{ .q = q.q, .s = q.s, .w = gate_up.weight.bitCast(.u8), .ws = gq.scales.bitCast(.u8), .ids = ids, .rw = scales, .map = map, .sched = sched },
         .{ .mid = .init(.{ tile_count * bn, cfg.intermediate }, .f8e4m3fn), .ms = .init(.{ tile_count * bn, @divTrunc(cfg.intermediate, 32) }, .u8) },

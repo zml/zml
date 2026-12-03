@@ -331,10 +331,9 @@ fn forward(input: Tensor, c: Case) Outputs {
         }, options);
         return .{ .actual = actual, .expected = expected };
     }
-    // The specialized MXFP4 SwiGLU and ReLU² kernels read MXFP8 activations and store each
-    // route's unweighted down projection in BF16.
-    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and
-        (c.activation == .swiglu or c.activation == .relu2) and zml.Compiler.current().platform.target == .cuda;
+    // The specialized MXFP4 kernels read MXFP8 activations and store each route's
+    // unweighted down projection in BF16.
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
     // Keep the oracle input replicated so token sharding does not change its GEMM rounding.
     const expected = reference.reference(input.replicate(), ids, weights, canonical.gate_up, canonical.down, .{
         .activation = c.activation,
@@ -618,6 +617,7 @@ test "Triton compatibility matrix" {
         .biases = &.{ false, true },
     }, .{});
 
+    // On CUDA, MXFP4 experts take the specialized path, covered below.
     if (platform.target != .cuda) {
         // Other platforms retain the general MXFP4 path and its full contract.
         try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
@@ -627,49 +627,29 @@ test "Triton compatibility matrix" {
             .placements = &.{ .before_down, .after_down },
             .biases = &.{ false, true },
         }, .{});
-        return;
     }
-
-    // Preserve the 12 supported cases from the former general MXFP4 matrix.
-    // Its other 252 cases require activations or projection bias unsupported
-    // by the simplified path. The former specialized matrix remains below.
-    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
-        .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &.{gated_activations[1]},
-        .quantize_inputs = &.{ false, true },
-        .placements = &.{ .before_down, .after_down },
-    }, .{});
-
-    // Activations other than SwiGLU and ReLU² keep the general MXFP4 path and its full contract.
-    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
-        .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(gated_activations[4..].* ++ [_]Activation{ .relu, .silu, .gelu }),
-        .quantize_inputs = &.{ false, true },
-        .placements = &.{ .before_down, .after_down },
-        .biases = &.{ false, true },
-    }, .{});
 }
 
-// Keep triton mxfp4 separate because it only supports a subset for now
+// On CUDA, Triton MXFP4 experts take the specialized kernels.
 test "Triton MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
     if (platform.target != .cuda) return error.SkipZigTest;
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // The merged backend uses the former specialized MXFP4 path: clipped
-    // SwiGLU or ReLU² without projection bias, with unconditional MXFP8 activations.
+    // The specialized path fuses every activation, without projection bias. Its activations
+    // are always MXFP8, so quantize_input has no effect.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(clipped_swiglu ++ [_]Activation{.relu2}),
-        .quantize_inputs = &.{ false, true },
+        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .relu2 }),
         .placements = &.{ .before_down, .after_down },
     }, .{});
 
-    // The wide shapes sum enough terms to tell which value of a route is rounded,
-    // and their intermediate width differs from the hidden one, as ReLU² has a single up projection.
+    // The wide shapes sum enough terms to tell which value of a route is rounded, and their
+    // intermediate width differs from the hidden one, as non-gated activations have a single
+    // up projection. Besides clipped SwiGLU and ReLU², GELU and GeGLU cover the tanh.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(clipped_swiglu ++ [_]Activation{.relu2}),
+        .activations = &(clipped_swiglu ++ [_]Activation{ .relu2, .gelu, .geglu_tanh }),
         .placements = &.{ .before_down, .after_down },
         .shapes = &specialized_shapes,
     }, .{});
