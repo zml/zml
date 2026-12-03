@@ -114,18 +114,6 @@ pub fn VecRow(comptime scalar: Scalar) type {
     };
 }
 
-/// Bounds-checked BF16 relative position bias lookup (0 when out of range).
-pub fn loadRelBias(b: *Builder, rel_bias: Value, row_head: Value, distance: Value, extent: Value) Value {
-    var in_range = b.openIfElse(distance.ge(0).bitAnd(distance.lt(extent)), .{.float});
-    {
-        in_range.yieldThen(.{rel_bias.load(row_head.mul(extent.to(.ulong)).add(distance.to(.ulong))).to(.float)});
-    }
-    {
-        in_range.yieldElse(.{b.constant(.float, 0.0)});
-    }
-    return in_range.results[0];
-}
-
 /// fa_vec_paged: bf16 decode over paged caches, one query head per
 /// threadgroup. Simdgroup s takes position split s of the threadgroup.
 pub const FaVecPaged = struct {

@@ -111,7 +111,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
     const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_tile.bq - 1, steel_tile.bq));
 
     // Apple M5+ NAX tile geometry.
-    const nax_spec = flash_attn_nax.specFor(head_dim).?;
+    const nax_spec = flash_attn_nax.FaNax.tileSpec(head_dim).?;
     const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_spec.bq - 1, nax_spec.bq));
     const nax_args: flash_attn_nax.FaNax.HostArgs = .{
         .num_heads = @intCast(num_heads),

@@ -6,6 +6,7 @@
 const std = @import("std");
 
 const metal = @import("zml/core").kernel.metal;
+const attention = @import("zml/kernels/attention/metal");
 const paged_attn = @import("paged_attn.zig");
 
 const ArgSpec = metal.ArgSpec;
@@ -307,7 +308,7 @@ pub const PagedDecodeGqa = struct {
             if (cfg.has_rel_bias) {
                 var add_bias = b.openIf(in_kv);
                 {
-                    logit.assign(logit.add(paged_attn.loadRelBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), bias_extent).mul(log2e)));
+                    logit.assign(logit.add(attention.loadRelBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), bias_extent).mul(log2e)));
                     add_bias.close();
                 }
             }

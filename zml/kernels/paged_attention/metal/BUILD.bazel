@@ -15,6 +15,7 @@ zig_library(
     visibility = ["//visibility:public"],
     deps = [
         "//zml/core",
+        "//zml/kernels/attention/metal",
         "//zml/kernels/paged_attention/options",
     ],
 )
