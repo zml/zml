@@ -30,12 +30,10 @@ const simd_width: i32 = 32;
 pub const Args: metal.Struct = .{ .name = "paged_decode_gqa_args", .fields = &.{
     .{ .name = "num_heads", .type = .int },
     .{ .name = "num_kv_heads", .type = .int },
-    .{ .name = "block_size", .type = .int },
     .{ .name = "max_blocks", .type = .int },
     .{ .name = "num_seqs", .type = .int },
     .{ .name = "sliding_window", .type = .int },
     .{ .name = "bias_extent", .type = .int },
-    .{ .name = "splits", .type = .int },
     .{ .name = "heads_per_tg", .type = .int },
     .{ .name = "scale", .type = .float },
 } };
@@ -43,12 +41,10 @@ pub const Args: metal.Struct = .{ .name = "paged_decode_gqa_args", .fields = &.{
 pub const HostArgs = extern struct {
     num_heads: i32,
     num_kv_heads: i32,
-    block_size: i32,
     max_blocks: i32,
     num_seqs: i32,
     sliding_window: i32,
     bias_extent: i32,
-    splits: i32,
     heads_per_tg: i32,
     scale: f32,
 };
@@ -92,14 +88,11 @@ fn findSequence(
     const q_len = cu_seqlens_q.load(idx.add(1)).sub(q_start);
     const q_pos = r.sub(q_start);
     const kv_len = seq_lens.load(idx).sub(q_len).add(q_pos).add(1);
-    const kv_lo = if (has_window)
-        b.ternary(sliding_window.ge(0), b.max(0, kv_len.sub(sliding_window)), b.constant(.int, 0))
-    else
-        b.constant(.int, 0);
+    const kv_lo = if (has_window) b.max(0, kv_len.sub(sliding_window)) else b.constant(.int, 0);
     return .{ .idx = idx, .kv_len = kv_len, .kv_lo = kv_lo };
 }
 
-fn computeLiveSplits(b: *Builder, seq: SeqInfo, comptime BK: i32, splits: Value) Value {
+fn computeLiveSplits(b: *Builder, seq: SeqInfo, comptime BK: i32, splits: i32) Value {
     const chunks = seq.kv_len.add(BK - 1).div(BK).sub(seq.kv_lo.div(BK));
     return b.ternary(seq.kv_len.le(seq.kv_lo), b.constant(.int, 0), b.min(splits, b.max(0, chunks)));
 }
@@ -181,12 +174,6 @@ pub const PagedDecodeGqa = struct {
     }
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        if (!cfg.dtype.eql(.bfloat) and !cfg.dtype.eql(.half)) {
-            std.debug.panic("paged_decode_gqa: unsupported dtype {s}", .{cfg.dtype.name()});
-        }
-        if (cfg.block_size <= 0) {
-            std.debug.panic("paged_decode_gqa: block_size must be > 0, got {d}", .{cfg.block_size});
-        }
         const T = cfg.dtype;
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
@@ -212,7 +199,7 @@ pub const PagedDecodeGqa = struct {
                 inline 32, 64, 128, 256, 512 => |hd| impl(b, scalar, hd, comptime bk(hd), cfg, a),
                 else => std.debug.panic("paged_decode_gqa: unsupported head_dim {d}", .{cfg.head_dim}),
             },
-            else => unreachable,
+            else => std.debug.panic("paged_decode_gqa: unsupported dtype {s}", .{cfg.dtype.name()}),
         }
     }
 
@@ -233,7 +220,6 @@ pub const PagedDecodeGqa = struct {
         const num_seqs = a.args.field("num_seqs");
         const sliding_window = a.args.field("sliding_window");
         const bias_extent = a.args.field("bias_extent");
-        const splits = a.args.field("splits");
         const hg = a.args.field("heads_per_tg");
         const scale = a.args.field("scale");
 
@@ -267,7 +253,7 @@ pub const PagedDecodeGqa = struct {
         }
 
         const seq = findSequence(b, a.cu_seqlens_q, a.seq_lens, num_seqs, sliding_window, r, cfg.has_window);
-        const live = if (cfg.splits > 1) computeLiveSplits(b, seq, BK, splits) else b.constant(.int, 1);
+        const live = if (cfg.splits > 1) computeLiveSplits(b, seq, BK, cfg.splits) else b.constant(.int, 1);
         if (cfg.splits > 1) {
             b.returnIf(iwg.ge(live));
         }
@@ -402,7 +388,7 @@ pub const PagedDecodeGqa = struct {
             const inv_sum = b.ternary(S.gt(0.0), b.lift(1.0).div(S), 0.0);
             vec.storeOutput(b, a.dst.to(T4).add(rid.mul(D4)), o, inv_sum, true);
         } else {
-            const nwg_u = splits.to(.ulong);
+            const nwg_u = b.constant(.ulong, cfg.splits);
             vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(nwg_u)), o, nwg_u, iwg.to(.ulong));
             var lane0 = b.openIf(a.lane.eq(0));
             {
@@ -435,9 +421,6 @@ pub const PagedDecodeGqaReduce = struct {
     });
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        if (!cfg.dtype.eql(.bfloat) and !cfg.dtype.eql(.half)) {
-            std.debug.panic("paged_decode_gqa_reduce: unsupported dtype {s}", .{cfg.dtype.name()});
-        }
         if (cfg.splits < 1 or cfg.splits > 64) {
             std.debug.panic("paged_decode_gqa_reduce: splits {d} out of range (1..64)", .{cfg.splits});
         }
@@ -465,12 +448,10 @@ pub const PagedDecodeGqaReduce = struct {
         const num_heads = a.args.field("num_heads");
         const num_seqs = a.args.field("num_seqs");
         const sliding_window = a.args.field("sliding_window");
-        const splits = a.args.field("splits");
 
         const rid = a.tgp.x().to(.ulong);
         const r = a.tgp.x().div(num_heads.to(.uint)).to(.int);
         const i = a.tgp.y().to(.int).mul(@as(i32, @intCast(simdgroups))).add(a.sgid.to(.int));
-        b.returnIf(i.ge(D4));
 
         const dst4 = a.dst.to(T4).add(rid.mul(D4));
 
@@ -479,7 +460,7 @@ pub const PagedDecodeGqaReduce = struct {
         {
             const seq = findSequence(b, a.cu_seqlens_q, a.seq_lens, num_seqs, sliding_window, r, cfg.has_window);
             const live_val = switch (PagedDecodeGqa.bk(BD)) {
-                inline 16, 32 => |bk_v| computeLiveSplits(b, seq, bk_v, splits),
+                inline 16, 32 => |bk_v| computeLiveSplits(b, seq, bk_v, cfg.splits),
                 else => unreachable,
             };
             live.assign(live_val);
@@ -496,7 +477,7 @@ pub const PagedDecodeGqaReduce = struct {
             empty.close();
         }
 
-        const nwg_u = splits.to(.ulong);
+        const nwg_u = b.constant(.ulong, cfg.splits);
         const ss = a.htmp.add(a.tgpg.x().to(.ulong).mul(BD).mul(nwg_u)).add(rid.mul(nwg_u.mul(2)));
 
         const mj = b.array(.float, @intCast(NP));

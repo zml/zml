@@ -98,7 +98,6 @@ pub const PagedAttnNax = struct {
     pub const Args: metal.Struct = .{ .name = "pa_nax_args", .fields = &.{
         .{ .name = "num_heads", .type = .int },
         .{ .name = "num_kv_heads", .type = .int },
-        .{ .name = "block_size", .type = .int },
         .{ .name = "max_num_blocks_per_seq", .type = .int },
         .{ .name = "num_seqs", .type = .int },
         .{ .name = "total_q_tokens", .type = .int },
@@ -110,7 +109,6 @@ pub const PagedAttnNax = struct {
     pub const HostArgs = extern struct {
         num_heads: i32,
         num_kv_heads: i32,
-        block_size: i32,
         max_num_blocks_per_seq: i32,
         num_seqs: i32,
         total_q_tokens: i32,

@@ -278,12 +278,10 @@ fn dispatchDecodeGqa(ctx: DispatchCtx, span: i32, core_count: i32) zml.Tensor {
     const args: paged_decode_gqa.HostArgs = .{
         .num_heads = ctx.num_heads,
         .num_kv_heads = ctx.num_kv_heads,
-        .block_size = ctx.block_size,
         .max_blocks = ctx.max_blocks,
         .num_seqs = ctx.num_seqs,
         .sliding_window = ctx.opts.sliding_window,
         .bias_extent = ctx.bias_extent,
-        .splits = launch.splits,
         .heads_per_tg = launch.heads,
         .scale = ctx.opts.scale,
     };
@@ -382,7 +380,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
     const nax_args: paged_attn_nax.PagedAttnNax.HostArgs = .{
         .num_heads = ctx.num_heads,
         .num_kv_heads = ctx.num_kv_heads,
-        .block_size = ctx.block_size,
         .max_num_blocks_per_seq = ctx.max_blocks,
         .num_seqs = ctx.num_seqs,
         .total_q_tokens = ctx.total_q_tokens,
