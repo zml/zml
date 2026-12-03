@@ -46,7 +46,8 @@ pub const Config = struct {
 
     /// Head dimensions rotated by RoPE; the rest pass through unrotated.
     pub fn ropeDim(self: Config) u32 {
-        return @intFromFloat(self.headDim() * self.rope_partial_factor);
+        const head_dim: f64 = @floatFromInt(self.headDim());
+        return @intFromFloat(head_dim * self.rope_partial_factor);
     }
 
     pub fn numQuantiles(self: Config) u32 {
@@ -215,7 +216,7 @@ const PatchRepresentation = struct {
     forecast_query: Tensor,
 
     pub fn init(store: zml.io.TensorStore.View, patch_size: u32) PatchRepresentation {
-        const query = store.createTensor("forecast_query", .{.d}, .replicated, .{ .d = .replicated });
+        const query = store.createTensor("forecast_query", .{.hidden}, .replicated, .{ .hidden = .replicated });
         return .{
             .patch_size = patch_size,
             .patch_proj = .init(store.withPrefix("patch_proj")),
@@ -223,20 +224,20 @@ const PatchRepresentation = struct {
         };
     }
 
-    /// Embed `{.row, .time}` rows into `{.row, .token, .d}` patch tokens.
+    /// Embed `{.row, .time}` rows into `{.row, .token, .hidden}` patch tokens.
     pub fn forward(self: *const PatchRepresentation, rows: PatchBuilder.PatchRows) Tensor {
         assertTags(rows.values, .{ .row, .token, .h });
         assertTags(rows.mask, .{ .row, .token, .h });
         const dtype = rows.values.dtype();
         const x: Tensor = .concatenate(&[_]Tensor{ rows.values, rows.mask.not().convert(dtype) }, .h);
-        const out = self.patch_proj.forward(x.renameTag(.h, .in)).renameTag(.out, .d);
-        return assertedTags(out, .{ .row, .token, .d });
+        const out = self.patch_proj.forward(x.renameTag(.h, .in)).renameTag(.out, .hidden);
+        return assertedTags(out, .{ .row, .token, .hidden });
     }
 
-    pub fn forecast_tokens(self: *const PatchRepresentation, rows: u32, n_patches: u32) Tensor {
-        assertTags(self.forecast_query, .{.d});
-        const token = self.forecast_query.reshape(.{ .batch = 1, .token = 1, .d = .auto });
-        return token.broad(token.shape().setDim(.batch, rows).setDim(.token, n_patches));
+    pub fn forecast_tokens(self: *const PatchRepresentation, rows: i64, n_patches: i64) Tensor {
+        assertTags(self.forecast_query, .{.hidden});
+        const token = self.forecast_query.reshape(.{ .row = 1, .token = 1, .hidden = .auto });
+        return token.broad(token.shape().setDim(.row, rows).setDim(.token, n_patches));
     }
 };
 
@@ -273,86 +274,133 @@ pub const AttentionLocator = struct {
 
 pub const Transformer = struct {
     pub const Options = struct {
-        block_schedule: []const Config.KindList,
         d_model: u32,
-        num_heads: u32,
-        mlp_hidden_dim: u32,
         rope_theta: f32,
-        rope_partial_factor: f32,
+        rope_dim: u32,
+        num_heads: u32,
         norm_eps: f32,
-        attn_bias: bool,
-        mlp_bias: bool,
-        time_attn_gate: Config.AttentionGate,
-        variate_attn_gate: Config.AttentionGate,
+        block_schedule: []const layer.TransformerBlock.KindList,
     };
 
-    options: Options,
+    layers: []layer.TransformerBlock,
     rope: layer.SinCosRope,
     out_norm: layer.RmsNorm,
 
-    pub fn init(store: zml.io.TensorStore.View, options: Options) Transformer {
-        const rope_dim = options.d_model / options.num_heads;
-        const rope_dim_f32: f32 = @floatFromInt(rope_dim);
+    pub fn init(
+        allocator: std.mem.Allocator,
+        store: zml.io.TensorStore.View,
+        options: Options,
+    ) Transformer {
+        const layers = allocator.alloc(layer.TransformerBlock, options.block_schedule.len) catch @panic("OOM");
+        const layer_store = store.withPrefix("layers");
+        for (layers, options.block_schedule, 0..) |*lay, *bs, i| {
+            lay.* = .init(
+                layer_store.withLayer(i),
+                .{ .num_heads = options.num_heads, .eps = options.norm_eps },
+                bs.*,
+            );
+        }
+
         return .{
-            .options = options,
+            .layers = layers,
             .rope = .{
-                .dim = rope_dim,
+                .dim = options.d_model / options.num_heads,
+                .rotary_dim = options.rope_dim,
                 .base = options.rope_theta,
-                .rotary_dim = @intFromFloat(rope_dim_f32 * options.rope_partial_factor),
                 .dtype = .f32,
             },
             .out_norm = .init(store.withPrefix("out_norm"), options.norm_eps),
         };
     }
 
-    /// Run the stack on `patches` `(R, N, D)` with integer time `positions` `(R, N)`.
-    pub fn forward(
-        self: Transformer,
-        patches: Tensor,
-        mask: AttentionLocator.Mask,
+    pub fn deinit(self: Transformer, allocator: std.mem.Allocator) void {
+        allocator.free(self.layers);
+    }
+
+    pub const Inputs = struct {
+        inputs: Tensor,
+        time_mask: Tensor,
+        variate_mask: Tensor,
         positions: Tensor,
-    ) Tensor {
-        assertTags(patches, .{ .row, .token, .d });
-        assertTags(mask.time, .{ .row, .token_q, .token_k });
-        assertTags(mask.variate, .{ .token, .row_q, .row_k });
-        assertTags(positions, .{.row});
-        const rope = self.rope(patches, positions);
-        _ = rope;
+    };
+
+    /// Run the stack on `inputs` `(R, N, D)` with integer time `positions` `(R, N)`."""
+    pub fn forward(self: Transformer, x: Inputs) Tensor {
+        assertTags(x.inputs, .{ .row, .token, .hidden });
+        assertTags(x.positions, .{ .row, .token });
+        assertTags(x.variate_mask, .{ .token, .row_q, .row_k });
+        assertTags(x.time_mask, .{ .row, .token_q, .token_k });
+
+        const cos_sin = self.rope.forward(x.positions, .hd);
+        assertTags(cos_sin.cos, .{ .row, .token, .hd });
+
+        var h = x.inputs;
+        for (self.layers) |lay| {
+            h = lay.forward(.{
+                .inputs = h,
+                .time_mask = x.time_mask,
+                .variate_mask = x.variate_mask,
+                .cos_sin = cos_sin,
+            });
+        }
+        return self.out_norm.forward(h);
     }
 };
 
 pub const Model = struct {
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
-    attn_masking: AttentionLocator,
+    attn_locator: AttentionLocator,
     transformer: Transformer,
 
-    pub fn init(store: zml.io.TensorStore.View, config: Config) Model {
+    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
         return .{
             .representation = .init(store.withPrefix("representation"), config.patch_size),
             .patch_builder = .{ .options = config.pick(PatchBuilder.Options) },
-            .attn_masking = .{
+            .attn_locator = .{
                 .options = config.pick(AttentionLocator.Options),
                 .horizon_patches = config.block_size,
             },
-            .transformer = .init(
-                store.withPrefix("transformer"),
-                config.pick(Transformer.Options),
-            ),
+            .transformer = .init(allocator, store.withPrefix("transformer"), .{
+                .d_model = config.d_model,
+                .rope_theta = config.rope_theta,
+                .rope_dim = config.ropeDim(),
+                .num_heads = config.num_heads,
+                .norm_eps = config.norm_eps,
+                .block_schedule = config.block_schedule,
+            }),
         };
     }
 
     pub fn forward(self: Model, targets: Tensor) Tensor {
+        // Tokens for past time steps
         assertTags(targets, .{ .batch, .variate, .time });
         const preprocessed = PreProcessor.forward(targets);
         const patches = self.patch_builder.forward(preprocessed);
-        const reprs = self.representation.forward(patches.rows);
+        const x_enc = self.representation.forward(patches.rows);
+        assertTags(x_enc, .{ .row, .token, .hidden });
 
-        const attn_loc = self.attn_masking.forward(
+        // Tokens for future/forecast time steps
+        const x_dec = self.representation.forecast_tokens(
+            x_enc.dim(.row),
+            self.attn_locator.horizon_patches,
+        );
+        assertTags(x_dec, .{ .row, .token, .hidden });
+
+        // Whole window tokens: past+future
+        const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
+
+        const attn_loc = self.attn_locator.forward(
             patches.rows.mask,
             preprocessed.group,
         );
-        _ = attn_loc;
-        return reprs;
+        const out = self.transformer.forward(.{
+            .inputs = x,
+            // TODO take attention locator Location
+            .time_mask = attn_loc.time_mask,
+            .variate_mask = attn_loc.variate_mask,
+            .positions = attn_loc.positions,
+        });
+        return out;
     }
 };
