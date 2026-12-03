@@ -564,6 +564,31 @@ pub const FaVecPagedReduce = struct {
     }
 };
 
+/// The runtime arguments of the tiled kernels, paged_attention_tiled and pa_nax.
+pub const TiledArgs: metal.Struct = .{ .name = "paged_attention_args", .fields = &.{
+    .{ .name = "num_heads", .type = .int },
+    .{ .name = "num_kv_heads", .type = .int },
+    .{ .name = "max_num_blocks_per_seq", .type = .int },
+    .{ .name = "num_seqs", .type = .int },
+    .{ .name = "total_q_tokens", .type = .int },
+    .{ .name = "sliding_window", .type = .int },
+    .{ .name = "bias_extent", .type = .int },
+    .{ .name = "scale", .type = .float },
+} };
+
+pub const TiledHostArgs = extern struct {
+    num_heads: i32,
+    num_kv_heads: i32,
+    max_num_blocks_per_seq: i32,
+    num_seqs: i32,
+    total_q_tokens: i32,
+    /// Below 0 for global attention.
+    sliding_window: i32,
+    /// 0 without a relative bias.
+    bias_extent: i32,
+    scale: f32,
+};
+
 /// paged_attention_tiled: FlashAttention-2 over 8x8 simdgroup matrices, causal
 /// or bidirectional, one threadgroup per (query head, query block).
 pub const PagedAttentionTiled = struct {
@@ -587,7 +612,7 @@ pub const PagedAttentionTiled = struct {
         .name = "paged_attention_tiled",
         .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "context_lens", "cu_seqlens_q", "sinks", "rel_bias" },
         .outputs = &.{"out"},
-        .constants = &.{ "num_kv_heads", "scale", "max_num_blocks_per_seq", "q_stride", "kv_block_stride", "kv_head_stride", "num_seqs", "total_q_tokens", "sliding_window" },
+        .constants = &.{"args"},
         .run = run,
     });
 
@@ -613,25 +638,15 @@ pub const PagedAttentionTiled = struct {
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const T = cfg.dtype;
-        const int_arg: ArgSpec = .{ .constant = .int };
-        const float_arg: ArgSpec = .{ .constant = .float };
         const a = try b.declareArgs(.{
             .out = .{ .buffer = .{ .type = T, .restrict = true } },
             .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .num_kv_heads = int_arg,
-            .scale = float_arg,
+            .args = .{ .constant_struct = TiledArgs },
             .block_tables = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
             .context_lens = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
-            .max_num_blocks_per_seq = int_arg,
-            .q_stride = int_arg,
-            .kv_block_stride = int_arg,
-            .kv_head_stride = int_arg,
             .cu_seqlens_q = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
-            .num_seqs = int_arg,
-            .total_q_tokens = int_arg,
-            .sliding_window = int_arg,
             .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
             .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
             .shared_mem = .{ .threadgroup = .char },
@@ -670,11 +685,16 @@ pub const PagedAttentionTiled = struct {
         const head_idx = a.tgp.x().to(.int);
         const q_block_global_idx = a.tgp.y().to(.int);
         const num_heads = a.tgpg.x().to(.int);
-        const kv_head_idx = head_idx.div(num_heads.div(a.num_kv_heads));
-        const kv_token_stride = a.num_kv_heads.mul(a.kv_head_stride);
+        const num_kv_heads = a.args.field("num_kv_heads");
+        const num_seqs = a.args.field("num_seqs");
+        const total_q_tokens = a.args.field("total_q_tokens");
+        const sliding_window = a.args.field("sliding_window");
+        const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
+        const q_stride = num_heads.mul(HEAD_SIZE);
+        const kv_token_stride = num_kv_heads.mul(HEAD_SIZE);
 
         const first_seq = b.local(.int, 0);
-        const last_seq = b.local(.int, a.num_seqs);
+        const last_seq = b.local(.int, num_seqs);
         var search = b.openLoop(.{});
         {
             search.body(first_seq.lt(last_seq));
@@ -693,22 +713,22 @@ pub const PagedAttentionTiled = struct {
             search.close();
         }
         // Blocks past the last active sequence zero the trailing padding rows.
-        var is_pad = b.openIf(first_seq.ge(a.num_seqs));
+        var is_pad = b.openIf(first_seq.ge(num_seqs));
         {
-            const total_real = a.cu_seqlens_q.load(a.num_seqs);
-            const first_pad_block = total_real.div(BQ).add(a.num_seqs);
+            const total_real = a.cu_seqlens_q.load(num_seqs);
+            const first_pad_block = total_real.div(BQ).add(num_seqs);
             const pad_row_start = total_real.add(q_block_global_idx.sub(first_pad_block).mul(BQ));
-            var has_pad = b.openIf(pad_row_start.lt(a.total_q_tokens));
+            var has_pad = b.openIf(pad_row_start.lt(total_q_tokens));
             {
-                const pad_rows = b.min(BQ, a.total_q_tokens.sub(pad_row_start));
-                const pad_base = a.out.add(pad_row_start.to(.long).mul(a.q_stride)).add(head_idx.mul(HEAD_SIZE));
+                const pad_rows = b.min(BQ, total_q_tokens.sub(pad_row_start));
+                const pad_base = a.out.add(pad_row_start.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
                 const zero_v = b.constant(.uint4, 0);
                 var z = b.openFor(thread_idx, pad_rows.mul(HEAD_VEC), NUM_THREADS);
                 {
                     const i = z.iv;
                     const r = i.div(HEAD_VEC);
                     const dv = i.rem(HEAD_VEC);
-                    pad_base.add(r.to(.long).mul(a.q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, zero_v);
+                    pad_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, zero_v);
                     z.close();
                 }
                 has_pad.close();
@@ -734,9 +754,9 @@ pub const PagedAttentionTiled = struct {
         const K_smem = Q_smem;
         const V_smem = K_smem.add(TILE_KV * LD);
 
-        const scale_log2 = a.scale.mul(log2e);
+        const scale_log2 = a.args.field("scale").mul(log2e);
 
-        const q_base = a.q.add(q_seq_start.add(q_pos_start).to(.long).mul(a.q_stride)).add(head_idx.mul(HEAD_SIZE));
+        const q_base = a.q.add(q_seq_start.add(q_pos_start).to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
         const Q_smem_v = Q_smem.to(.uint4);
         var load_q = b.openFor(thread_idx, BQ * HEAD_VEC, NUM_THREADS);
         {
@@ -745,7 +765,7 @@ pub const PagedAttentionTiled = struct {
             const dv = i.rem(HEAD_VEC);
             var value = b.openIfElse(r.lt(valid_q), .{.uint4});
             {
-                value.yieldThen(.{q_base.add(r.to(.long).mul(a.q_stride).add(dv.mul(VEC_IO))).to(.uint4).load(0)});
+                value.yieldThen(.{q_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).load(0)});
             }
             {
                 value.yieldElse(.{b.constant(.uint4, 0)});
@@ -770,12 +790,12 @@ pub const PagedAttentionTiled = struct {
         const o_tile = SteelTile(.float, 1, TD).initZero(b);
         const s_tile = SteelTile(.float, 1, TK).initUndefined(b);
 
-        const block_table = a.block_tables.add(seq_idx.mul(a.max_num_blocks_per_seq));
+        const block_table = a.block_tables.add(seq_idx.mul(a.args.field("max_num_blocks_per_seq")));
         const min_q_pos = context_len.add(q_pos_start);
         const max_q_pos = context_len.add(q_pos_start).add(valid_q).sub(1);
         const num_kv_tiles = seq_len.add(TILE_KV - 1).div(TILE_KV);
         const kb_start = if (cfg.has_window)
-            b.max(0, min_q_pos.add(1).sub(a.sliding_window)).div(TILE_KV)
+            b.max(0, min_q_pos.add(1).sub(sliding_window)).div(TILE_KV)
         else
             b.constant(.int, 0);
         const kb_end = if (cfg.causal)
@@ -805,7 +825,7 @@ pub const PagedAttentionTiled = struct {
                     const blk_idx = if (block_is_pow2) kv_pos.shr(block_shift) else kv_pos.div(BLOCK_SIZE);
                     const in_blk = if (block_is_pow2) kv_pos.bitAnd(block_mask) else kv_pos.rem(BLOCK_SIZE);
                     const pb = block_table.load(blk_idx).to(.long);
-                    const off = pb.mul(a.kv_block_stride).add(in_blk.to(.long).mul(kv_token_stride)).add(kv_head_idx.to(.long).mul(a.kv_head_stride));
+                    const off = pb.mul(kv_token_stride.mul(BLOCK_SIZE)).add(in_blk.to(.long).mul(kv_token_stride)).add(kv_head_idx.to(.long).mul(HEAD_SIZE));
                     const k_ptr = a.k_cache.add(off);
                     const v_ptr = a.v_cache.add(off);
                     var loop = b.openForOpts(a.lane.mul(VEC).to(.int), HEAD_SIZE, simd_width * VEC, unroll);
@@ -850,7 +870,7 @@ pub const PagedAttentionTiled = struct {
                 tile_start.add(TILE_KV).le(seq_len);
             if (cfg.bias_extent == 0) {
                 if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(TILE_KV - 1).le(min_q_pos));
-                if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(a.sliding_window)));
+                if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(sliding_window)));
             }
 
             var masking = b.openIfElse(tile_no_mask.bitAnd(row_masked.eq(false)), .{});
@@ -868,7 +888,7 @@ pub const PagedAttentionTiled = struct {
                         if (cfg.bias_extent > 0) s = s.add(relativeBias(b, a.rel_bias, row_head, q_abs_pos.sub(kv_pos), cfg.bias_extent).mul(log2e));
                         var masked = row_masked.bitOr(kv_pos.ge(seq_len));
                         if (cfg.causal) masked = masked.bitOr(kv_pos.gt(q_abs_pos));
-                        if (cfg.has_window) masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(a.sliding_window)));
+                        if (cfg.has_window) masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(sliding_window)));
                         elems[jj] = b.ternary(masked, masked_score, s);
                     }
                     s_tile.setFrag(0, k, b.vec(.float2, .{ elems[0], elems[1] }));
@@ -922,7 +942,7 @@ pub const PagedAttentionTiled = struct {
         o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD);
         b.threadgroupBarrier(.mem_threadgroup);
 
-        const out_base = a.out.add(q_seq_start.add(q_pos_start).to(.long).mul(a.q_stride)).add(head_idx.mul(HEAD_SIZE));
+        const out_base = a.out.add(q_seq_start.add(q_pos_start).to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
         const O_smem_v = O_smem.to(.uint4);
         var write_out = b.openFor(thread_idx, valid_q.mul(HEAD_VEC), NUM_THREADS);
         {
@@ -930,7 +950,7 @@ pub const PagedAttentionTiled = struct {
             const r = i.div(HEAD_VEC);
             const dv = i.rem(HEAD_VEC);
             const value = O_smem_v.load(r.mul(LD_VEC).add(dv));
-            out_base.add(r.to(.long).mul(a.q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, value);
+            out_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, value);
             write_out.close();
         }
     }

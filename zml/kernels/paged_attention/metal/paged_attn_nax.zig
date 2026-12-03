@@ -89,28 +89,6 @@ pub const PagedAttnNax = struct {
         has_rel_bias: bool = false,
     };
 
-    pub const Args: metal.Struct = .{ .name = "pa_nax_args", .fields = &.{
-        .{ .name = "num_heads", .type = .int },
-        .{ .name = "num_kv_heads", .type = .int },
-        .{ .name = "max_num_blocks_per_seq", .type = .int },
-        .{ .name = "num_seqs", .type = .int },
-        .{ .name = "total_q_tokens", .type = .int },
-        .{ .name = "sliding_window", .type = .int },
-        .{ .name = "bias_extent", .type = .int },
-        .{ .name = "scale", .type = .float },
-    } };
-
-    pub const HostArgs = extern struct {
-        num_heads: i32,
-        num_kv_heads: i32,
-        max_num_blocks_per_seq: i32,
-        num_seqs: i32,
-        total_q_tokens: i32,
-        sliding_window: i32,
-        bias_extent: i32,
-        scale: f32,
-    };
-
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "pa_nax",
         .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "context_lens", "cu_seqlens_q", "sinks", "rel_bias" },
@@ -150,7 +128,7 @@ pub const PagedAttnNax = struct {
             .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
             .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
             .out = .{ .buffer = .{ .type = T } },
-            .args = .{ .constant_struct = Args },
+            .args = .{ .constant_struct = paged_attn.TiledArgs },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
             .sg = .{ .simdgroup_index_in_threadgroup = .uint },

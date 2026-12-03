@@ -354,7 +354,7 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
     };
     const nax_spec = paged_attn_nax.PagedAttnNax.tileSpec(nax_cfg);
     const nax_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + nax_bq - 1, nax_bq) + ctx.num_seqs);
-    const nax_args: paged_attn_nax.PagedAttnNax.HostArgs = .{
+    const args: paged_attn.TiledHostArgs = .{
         .num_heads = ctx.num_heads,
         .num_kv_heads = ctx.num_kv_heads,
         .max_num_blocks_per_seq = ctx.max_blocks,
@@ -364,10 +364,6 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
         .bias_extent = ctx.bias_extent,
         .scale = ctx.scale,
     };
-
-    const q_stride = ctx.num_heads * ctx.head_dim;
-    const kv_head_stride = ctx.head_dim;
-    const kv_block_stride = ctx.block_size * ctx.num_kv_heads * ctx.head_dim;
 
     return metal.callDual(
         paged_attn.PagedAttentionTiled.Kernel,
@@ -388,24 +384,14 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
             .grid = .{ @intCast(ctx.num_heads), steel_q_blocks, 1 },
             .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
             .threadgroup_memory = paged_attn.PagedAttentionTiled.threadgroupMemory(steel_cfg),
-            .constants = .{
-                .num_kv_heads = .of(ctx.num_kv_heads),
-                .scale = .of(ctx.scale),
-                .max_num_blocks_per_seq = .of(ctx.max_blocks),
-                .q_stride = .of(q_stride),
-                .kv_block_stride = .of(kv_block_stride),
-                .kv_head_stride = .of(kv_head_stride),
-                .num_seqs = .of(ctx.num_seqs),
-                .total_q_tokens = .of(ctx.total_q_tokens),
-                .sliding_window = .of(ctx.sliding_window),
-            },
+            .constants = .{ .args = .of(args) },
         },
         .{
             .cfg = nax_cfg,
             .grid = .{ @intCast(ctx.num_heads), nax_q_blocks, 1 },
             .threadgroup = .{ @intCast(nax_spec.tgpSize()), 1, 1 },
             .threadgroup_memory = nax_spec.smemBytes(dtype.size()),
-            .constants = .{ .args = .of(nax_args) },
+            .constants = .{ .args = .of(args) },
         },
     ).out;
 }
