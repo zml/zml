@@ -585,26 +585,13 @@ pub const Model = struct {
                 .options = config.pick(AttentionLocator.Options),
                 .horizon_patches = config.block_size,
             },
-            .transformer = .init(allocator, store.withPrefix("transformer"), .{
-                .d_model = config.d_model,
-                .rope_theta = config.rope_theta,
-                .rope_dim = config.ropeDim(),
-                .num_heads = config.num_heads,
-                .norm_eps = config.norm_eps,
-                .block_schedule = config.block_schedule,
-            }),
-            .head = .init(store.withPrefix("head"), .{
-                .num_quantiles = config.numQuantiles(),
-                .patch_size = config.patch_size,
-                .quantile_width_factor = config.quantile_width_factor,
-                .quantile_knots = config.quantile_knots,
-                .median_index = config.medianIndex(),
-            }),
-            .refiner = .init(.{
-                .patch_size = config.patch_size,
-                .median_index = config.medianIndex(),
-                .minimum_scale = config.minimum_scale,
-            }),
+            .transformer = .init(
+                allocator,
+                store.withPrefix("transformer"),
+                config.pick(Transformer.Options),
+            ),
+            .head = .init(store.withPrefix("head"), config.pick(QuantileHead.Options)),
+            .refiner = .init(config.pick(QuantileRefiner.Options)),
         };
     }
 
