@@ -40,6 +40,19 @@ pub const Config = struct {
     attend_missing_patches: bool,
     quantile_width_factor: f32,
 
+    pub fn headDim(self: Config) u32 {
+        return self.d_model / self.num_heads;
+    }
+
+    /// Head dimensions rotated by RoPE; the rest pass through unrotated.
+    pub fn ropeDim(self: Config) u32 {
+        return @intFromFloat(self.headDim() * self.rope_partial_factor);
+    }
+
+    pub fn numQuantiles(self: Config) u32 {
+        return @intCast(self.quantile_knots.len);
+    }
+
     pub fn pick(self: Config, comptime SubConf: type) SubConf {
         return meta.shallowPick(self, SubConf);
     }
