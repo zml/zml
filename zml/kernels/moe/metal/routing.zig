@@ -1,5 +1,5 @@
-//! Pure-Zig `dsl/metal` MoE routing, top-k reduction, and activation kernels:
-//! - `ArgsortTiles` (`moe_argsort_tiles`): 1-TG 256-thread counting sort + expert-aligned tile table (`E <= 512`)
+//! MoE routing, top-k reduction, and activation kernels:
+//! - `ArgsortTiles` (`moe_argsort_tiles`): counting sort by expert + expert-aligned tile table (`E <= 512`)
 //! - `ReduceTopK` (`moe_reduce_topk`): sums `down_out[num_tokens, topk, D]` -> `out[num_tokens, D]`
 //! - `Activate` (`moe_activate`): pre-activates `gate_up` output `[R, 2*I or I]` -> `[R, I]`
 
@@ -15,7 +15,7 @@ const Value = metal.Value;
 const common = @import("common.zig");
 const ActCfg = common.ActCfg;
 
-/// 1-TG (256 threads) atomic counting sort (`E <= 512`) that builds an expert-aligned
+/// Single-threadgroup (256 threads) counting sort (`E <= 512`) that builds an expert-aligned
 /// `tile_table`: one span per expert when `tile_bm == 0`, else `ceil(count / tile_bm)` tiles.
 pub const ArgsortTiles = struct {
     pub const Cfg = struct {};

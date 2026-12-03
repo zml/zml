@@ -1,7 +1,6 @@
-//! Unified pure-Zig `dsl/metal` MoE QMM kernels for both Apple M5+ NAX (`16x16`
-//! `NaxTile`) and Apple M1–M4 Steel (`8x8` `SteelTile`) tiers:
-//! - `moe_qmm_nax`: expert-aligned NAX `BM in {32, 64}` (`BN=64, BK=64, TGP=128`)
-//! - `moe_qmm_steel`: expert-aligned Steel `BM in {16, 32}` (`BK=32`)
+//! MoE matmul over expert-aligned row tiles:
+//! - `moe_qmm_nax`: NAX `NaxTile`s, `BM` 32 or 64 (`BN = 64, BK = 64`).
+//! - `moe_qmm_steel`: 8x8 simdgroup `SteelTile`s, `BM` 16 or 32 (`BK = 32`).
 
 const std = @import("std");
 

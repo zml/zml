@@ -1,10 +1,7 @@
-//! Pure-Zig `dsl/metal` MoE GEMV kernels:
-//! - `UnsortedGemv` (`moe_gemv_unsorted`): Regime 1A unsorted per-route GEMV
-//! - `DownReduceGemv` (`moe_gemv_down_reduce`): Regime 1B fused down_proj + activation + top-k reduction
-//! - `GroupedGemv` (`moe_gemv_grouped`): Regime 2 zero-spill `kROWS = 2, SG = 4` expert-grouped GEMV
-//!   with dedicated `kROWS = 1` tail/single-route fast path
-//!
-//! Supports Dense (BF16/F16/F32), FP8 block-128, MXFP8, and NVFP4.
+//! MoE GEMV kernels:
+//! - `UnsortedGemv` (`moe_gemv_unsorted`): per-route GEMV, routes in their original order.
+//! - `DownReduceGemv` (`moe_gemv_down_reduce`): down projection fused with the activation and the top-k sum.
+//! - `GroupedGemv` (`moe_gemv_grouped`): routes grouped by expert, two at a time.
 
 const std = @import("std");
 

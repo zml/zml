@@ -1,15 +1,8 @@
-//! Metal MoE backend implemented 100% in pure Zig via `dsl/metal` (`zml.kernel.metal`).
-//!
-//! Covers BF16/F16/F32, FP8 block-128, MXFP8, and NVFP4 across
-//! three hardware-tuned regimes with seamless dual-tier Apple M5+ NAX / M1-M4 Steel dispatch:
-//!   - Regime 1 (BS=1 / Small-R decode): zero sort, zero gather/permute, fused activation +
-//!     routing weights + top-k reduction (2 dispatches/layer total!).
-//!   - Regime 2 (BS=4..32 batched decode & sparse avg_r < 4): single 1-TG `moe_argsort_tiles`
-//!     per layer + zero-spill `kROWS=2, SG=4` expert-grouped GEMV + fused activation + direct
-//!     unpermute scatter.
-//!   - Regime 3 (Prefill / large R): single 1-TG `moe_argsort_tiles` per layer +
-//!     expert-aligned NAX (M5+) / Steel (M1-M4) QMM via `metal.callDual` with zero-copy `Xs`
-//!     gather, fused activation, and zero-copy `Ys` unpermute scatter.
+//! Metal MoE backend written with `zml.kernel.metal`, for BF16/F16/F32, FP8 block-128, MXFP8
+//! and NVFP4 experts. One token, few routes, or more than 512 experts run a per-route GEMV.
+//! Otherwise a single-threadgroup argsort (at most 512 experts) groups the routes by expert for
+//! a grouped GEMV, or for a tiled matmul (NAX on M5 and later, Steel before) from 128 routes
+//! once each expert averages 4.
 
 const std = @import("std");
 
@@ -641,9 +634,6 @@ pub fn fusedExperts(
         },
     };
 
-    // =========================================================================
-    // Regime 1: BS=1 / Small-R (R<=16) / E>512 Unsorted Decode (ZERO sort!)
-    // =========================================================================
     if (num_tokens == 1 or num_routes <= 16 or num_experts > 512) {
         const gu_out = launchUnsortedGemv(routes, gu_spec, false);
 
@@ -691,7 +681,6 @@ pub fn fusedExperts(
             },
         };
 
-        // Fuse topk reduction directly into down_proj for BS=1..2 decode -> 2 dispatches/layer!
         if (use_fused_down_reduce) {
             return launchUnsortedGemv(routes, down_spec, true);
         }
@@ -699,18 +688,11 @@ pub fn fusedExperts(
         return runReduceTopK(down_f32, routes, num_tokens, topk, out_d, num_experts, act_dtype);
     }
 
-    // =========================================================================
-    // Sorted Regimes (E <= 512):
-    //   - Regime 2 (BS=4..32 Batched Decode & Sparse avg_r < 4): Grouped GEMV
-    //   - Regime 3 (Prefill R >= 128 & avg_r >= 4): Dual-Tier NAX/Steel QMM
-    // =========================================================================
     const sorted_plan: SortedPlan = blk: {
         const avg_r = @divTrunc(num_routes, num_experts);
         if (!(num_routes >= 128 and avg_r >= 4)) {
             break :blk .{ .tiles = runArgsortTiles(routes, num_routes, num_experts, 0, null), .qmm_bm = null };
         }
-        // Steel uses bm16 (BM=16, BN=32) up to avg_r < 24; NAX uses high-occupancy
-        // bm32 (BN=64, iters=1, <14KB shmem) down to avg_r >= 4 and bm64 for avg_r >= 40.
         const bm_steel: i32 = if (avg_r >= 24) 32 else 16;
         const bm_nax: ?i32 = if (act_dtype == .f32) null else if (avg_r >= 40) 64 else 32;
         break :blk .{

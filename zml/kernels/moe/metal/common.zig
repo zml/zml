@@ -1,5 +1,5 @@
-//! Shared types, parameter structs, quantization decoders, and fused activation
-//! helpers for the pure-Zig `dsl/metal` MoE kernels.
+//! Shared types, parameter structs, quantization decoders, and activation helpers
+//! for the Metal MoE kernels.
 
 const std = @import("std");
 
