@@ -89,7 +89,7 @@ pub const PreProcessor = struct {
         }
     };
 
-    const Rows = struct {
+    pub const Rows = struct {
         /// Time series and covariate values.
         values: Tensor,
         /// Validity mask.
@@ -162,12 +162,12 @@ pub const PatchBuilder = struct {
 
     options: Options,
 
-    const PatchRows = struct {
+    pub const PatchRows = struct {
         values: Tensor,
         mask: Tensor,
     };
 
-    const Output = struct {
+    pub const Output = struct {
         rows: PatchRows,
         stats: scaling.LocationScales,
     };
@@ -210,7 +210,7 @@ pub const PatchBuilder = struct {
     }
 };
 
-const PatchRepresentation = struct {
+pub const PatchRepresentation = struct {
     patch_size: u32,
     patch_proj: layer.ResidualBlock,
     forecast_query: Tensor,
@@ -254,7 +254,7 @@ pub const AttentionLocator = struct {
     options: Options,
     horizon_patches: u32,
 
-    const Location = struct {
+    pub const Location = struct {
         time_mask: Tensor,
         variate_mask: Tensor,
         positions: Tensor,
