@@ -138,7 +138,6 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
     const y2 = p.dot(v, .k).transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }); // {b, q, dout}
 
     // backward
-
     const proj = linearBackward(attn.c_proj, y2, gradOut); //  {b, t, dout=384}
 
     const dy = proj.dx
@@ -171,4 +170,30 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
         .n_head = attn.n_head,
         .n_embd = attn.n_embd,
     } };
+}
+pub fn blockBackward(block: model.Block, input: zml.Tensor, dout: zml.Tensor) Backward(model.Block) {
+    // forward
+    // a   = ln_1(x)
+    // x1  = x + attn(a)        // first residual
+    // b   = ln_2(x1)
+    // out = x1 + mlp(b)        // second residual
+    const x = input.withTags(.{ .b, .t, .d });
+    const dy = dout.withTags(.{ .b, .t, .d });
+    const a = block.ln_1.forward(x);
+    const x1 = x.add(block.attn.forward(a));
+    const b = block.ln_2.forward(x1);
+
+    // backward
+    // dx1 += dout , db += backwardMlp(dout)
+    // dx1 += layerNormBackward(db)
+    // dx += dx1, da = backwardAttn(dx1)
+    // dx += layerNormBackward(da)
+    const mlp = mlpBackward(block.mlp, b, dy);
+    const ln2 = layerNormBackward(block.ln_2, x1, mlp.dx);
+    const dx1 = dy.add(ln2.dx);
+    const attn: Backward(model.Attn) = attnBackward(block.attn, a, dx1);
+    const ln1 = layerNormBackward(block.ln_1, x, attn.dx);
+    const dx = dx1.add(ln1.dx);
+
+    return .{ .dx = dx, .grad = .{ .ln_1 = ln1.grad, .attn = attn.grad, .ln_2 = ln2.grad, .mlp = mlp.grad } };
 }
