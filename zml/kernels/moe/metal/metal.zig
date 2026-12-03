@@ -124,7 +124,10 @@ fn prepareWeightBytes(linear: nn.Linear, mode: QuantMode) Tensor {
     const w = linear.weight;
     return switch (mode) {
         .none => w,
-        .fp8_block128, .fp8_per_channel, .mxfp8 => w.bitCast(.u8),
+        .fp8_block128, .fp8_per_channel, .mxfp8 => blk: {
+            stdx.debug.assert(w.dtype() == .f8e4m3fn, "metal moe fp8 expected f8e4m3fn weight, got {}", .{w.dtype()});
+            break :blk w.bitCast(.u8);
+        },
         .nvfp4, .mxfp4 => if (w.dtype() == .u8)
             w
         else blk: {
@@ -620,6 +623,7 @@ fn fusedExpertsImpl(
     const down_scale = prepareScale(down_, mode);
     const gate_up_gscale = prepareGlobalScale(gate_up_, num_experts);
     const down_gscale = prepareGlobalScale(down_, num_experts);
+    stdx.debug.assert(down_gscale.mode != .per_expert_pair, "metal moe expected a scalar or [E] down global_scale", .{});
 
     switch (mode) {
         .none => {
