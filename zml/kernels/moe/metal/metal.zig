@@ -7,6 +7,7 @@
 const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
+const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const nn = @import("zml/nn");
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
@@ -21,59 +22,15 @@ const qmm = @import("qmm.zig");
 const routing_k = @import("routing.zig");
 
 const ActCfg = common.ActCfg;
-const ActKind = common.ActKind;
 const GateUpGScaleMode = common.GateUpGScaleMode;
 const MoeActParams = common.MoeActParams;
 const MoeKernelParams = common.MoeKernelParams;
 const QuantMode = common.QuantMode;
-const RouteWeightMode = common.RouteWeightMode;
 
 test {
     _ = routing_k;
     _ = gemv;
     _ = qmm;
-}
-
-const ActSpec = struct {
-    kind: ActKind,
-    has_limit: bool = false,
-    has_bias: bool = false,
-    param0: f32 = 0,
-    param1: f32 = 0,
-
-    pub fn isGated(self: ActSpec) bool {
-        return self.kind.isGated();
-    }
-};
-
-fn activationSpec(act: Activation) ActSpec {
-    return switch (act) {
-        .swiglu => |p| blk: {
-            stdx.debug.assert(p.scale == null, "metal moe backend doesn't support swiglu scale", .{});
-            break :blk .{
-                .kind = .swiglu,
-                .has_limit = p.limit != null,
-                .has_bias = p.bias != null,
-                .param0 = p.limit orelse 0,
-                .param1 = p.bias orelse 0,
-            };
-        },
-        .swiglu_step => |p| .{
-            .kind = .swiglu_step,
-            .has_limit = p.limit != null,
-            .param0 = p.limit orelse 0,
-        },
-        .geglu, .geglu_tanh => .{ .kind = .geglu_tanh },
-        .capped_swiglu => |p| .{
-            .kind = .capped_swiglu,
-            .param0 = p.gate_cap,
-            .param1 = p.up_cap,
-        },
-        .silu => .{ .kind = .silu },
-        .gelu => .{ .kind = .gelu },
-        .relu => .{ .kind = .relu },
-        .relu2 => .{ .kind = .relu2 },
-    };
 }
 
 fn quantMode(scheme: ?Quantization.Scheme) QuantMode {
@@ -238,23 +195,21 @@ fn emulateMxfp8(rows: Tensor, axis: anytype) Tensor {
 }
 
 fn makeActCfg(
-    act: ActSpec,
+    activation: ?Activation,
     gu_gscale: PreparedGlobalScale,
     dn_gscale: PreparedGlobalScale,
-    rw_mode: RouteWeightMode,
+    rw: ?RoutingWeightPlacement,
     round_act: bool,
     output_f32: bool,
     scale_f32: bool,
 ) ActCfg {
     return .{
-        .kind = act.kind,
-        .has_limit = act.has_limit,
-        .has_bias = act.has_bias,
+        .activation = activation,
         .gu_gscale_mode = gu_gscale.mode,
         .gu_gscale_reciprocal = gu_gscale.reciprocal,
         .has_down_gscale = dn_gscale.mode != .none,
         .dn_gscale_reciprocal = dn_gscale.reciprocal,
-        .rw_mode = rw_mode,
+        .rw = rw,
         .round_act = round_act,
         .output_f32 = output_f32,
         .scale_f32 = scale_f32,
@@ -272,8 +227,8 @@ const ProjSpec = struct {
     out_shape: zml.Shape,
     mode: QuantMode,
     act_dtype: zml.DataType,
-    act: ActSpec,
-    rw_mode: RouteWeightMode,
+    activation: ?Activation,
+    rw: ?RoutingWeightPlacement,
     round_act: bool,
     output_f32: bool,
     params: MoeKernelParams,
@@ -292,10 +247,10 @@ const ProjSpec = struct {
 
     fn actCfg(self: ProjSpec) ActCfg {
         return makeActCfg(
-            self.act,
+            self.activation,
             self.gu_gscale,
             self.dn_gscale,
-            self.rw_mode,
+            self.rw,
             self.round_act,
             self.output_f32,
             self.scale.is_f32,
@@ -375,8 +330,8 @@ fn runActivate(
     intermediate: i64,
     num_experts: i64,
     act_dtype: zml.DataType,
-    act: ActSpec,
-    rw_mode: RouteWeightMode,
+    activation: Activation,
+    rw: RoutingWeightPlacement,
     use_order: bool,
 ) Tensor {
     const vec_cols = ceilDivU32(intermediate, 4);
@@ -394,7 +349,7 @@ fn runActivate(
         .{
             .cfg = .{
                 .act_scalar = actScalar(act_dtype),
-                .act = makeActCfg(act, gu_gscale, .{ .tensor = null, .mode = .none }, rw_mode, false, false, false),
+                .act = makeActCfg(activation, gu_gscale, .{ .tensor = null, .mode = .none }, rw, false, false, false),
                 .use_order = use_order,
             },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },
@@ -404,8 +359,6 @@ fn runActivate(
                     .r = @intCast(num_routes),
                     .i = @intCast(intermediate),
                     .e = @intCast(num_experts),
-                    .act_param0 = act.param0,
-                    .act_param1 = act.param1,
                 }),
             },
         },
@@ -516,6 +469,7 @@ pub fn fusedExperts(
     stdx.debug.assert(gate_up_.bias == null, "metal backend doesn't support gate_up bias", .{});
     stdx.debug.assert(down_.bias == null, "metal backend doesn't support down bias", .{});
     stdx.debug.assert(opts.normalize.per_route_after_down == null, "metal backend does not support normalize.per_route_after_down", .{});
+    if (opts.activation == .swiglu) stdx.debug.assert(opts.activation.swiglu.scale == null, "metal moe backend doesn't support swiglu scale", .{});
 
     const mode = quantMode(gate_up_.quantizationScheme());
     const down_mode = quantMode(down_.quantizationScheme());
@@ -526,8 +480,7 @@ pub fn fusedExperts(
     const topk = routing.ids.dim(.topk);
     const num_routes = num_tokens * topk;
     const gate_up_n = gate_up_.weight.dim(1);
-    const act = activationSpec(opts.activation);
-    const intermediate = if (act.isGated()) @divExact(gate_up_n, 2) else gate_up_n;
+    const intermediate = @divExact(gate_up_n, opts.activation.widthDivisor());
     const out_d = down_.weight.dim(1);
     stdx.debug.assert(@rem(d, 4) == 0 and @rem(intermediate, 4) == 0 and @rem(out_d, 4) == 0, "metal moe expected widths that are multiples of 4, got {}, {} and {}", .{ d, intermediate, out_d });
 
@@ -580,11 +533,7 @@ pub fn fusedExperts(
     const hidden = hidden_states.reshape(.{ .token = num_tokens, .d = d }).withTags(.{ .token, .d });
     const tokens = if (quantize_input) emulateInput(hidden, .d, mode, gate_up_, opts) else hidden.convert(act_dtype);
 
-    const rw_mode: RouteWeightMode = switch (opts.routing_weight_placement) {
-        .before_down => .before_down,
-        .after_down => .after_down,
-    };
-    const none_act: ActSpec = .{ .kind = .none };
+    const rw = opts.routing_weight_placement;
     const no_gscale: PreparedGlobalScale = .{ .tensor = null, .mode = .none };
 
     const gu_shape = zml.Shape.init(.{ .r = num_routes, .out = gate_up_n }, act_dtype);
@@ -599,8 +548,8 @@ pub fn fusedExperts(
         .out_shape = gu_shape,
         .mode = mode,
         .act_dtype = act_dtype,
-        .act = none_act,
-        .rw_mode = .none,
+        .activation = null,
+        .rw = null,
         .round_act = false,
         .output_f32 = false,
         .params = .{
@@ -612,8 +561,6 @@ pub fn fusedExperts(
             .num_tokens = @intCast(num_tokens),
             .stride_x_is_token = 1,
             .scatter_out_by_order = 0,
-            .act_param0 = 0,
-            .act_param1 = 0,
         },
     };
 
@@ -630,12 +577,11 @@ pub fn fusedExperts(
             }
             break :blk emulateInput(activated, .out, mode, down_, opts);
         } else if (pre_activate)
-            runActivate(gu_out, routes, routes, route_weights, gate_up_gscale, num_routes, intermediate, num_experts, act_dtype, act, rw_mode, false)
+            runActivate(gu_out, routes, routes, route_weights, gate_up_gscale, num_routes, intermediate, num_experts, act_dtype, opts.activation, rw, false)
         else
             gu_out;
 
         const down_pre_done = quantize_input or pre_activate;
-        const down_act = if (down_pre_done) none_act else act;
         const down_spec: ProjSpec = .{
             .x = down_input,
             .w = down_w,
@@ -646,8 +592,8 @@ pub fn fusedExperts(
             .out_shape = if (use_fused_down_reduce) zml.Shape.init(.{ .t = num_tokens, .d = out_d }, act_dtype) else down_f32_shape,
             .mode = mode,
             .act_dtype = act_dtype,
-            .act = down_act,
-            .rw_mode = if (down_pre_done and opts.routing_weight_placement == .before_down) .none else rw_mode,
+            .activation = if (down_pre_done) null else opts.activation,
+            .rw = if (down_pre_done and rw == .before_down) null else rw,
             .round_act = true,
             .output_f32 = !use_fused_down_reduce,
             .params = .{
@@ -659,8 +605,6 @@ pub fn fusedExperts(
                 .num_tokens = @intCast(num_tokens),
                 .stride_x_is_token = 0,
                 .scatter_out_by_order = 0,
-                .act_param0 = down_act.param0,
-                .act_param1 = down_act.param1,
             },
         };
 
@@ -695,7 +639,7 @@ pub fn fusedExperts(
             activated = activated.mul(sorted_rw.broad(activated.shape()));
         }
         break :blk emulateInput(activated, .out, mode, down_, opts);
-    } else runActivate(gu_out, routes, order, route_weights, gate_up_gscale, num_routes, intermediate, num_experts, act_dtype, act, rw_mode, true);
+    } else runActivate(gu_out, routes, order, route_weights, gate_up_gscale, num_routes, intermediate, num_experts, act_dtype, opts.activation, rw, true);
 
     const down_f32 = sorted_plan.launch(.{
         .x = down_input,
@@ -707,8 +651,8 @@ pub fn fusedExperts(
         .out_shape = down_f32_shape,
         .mode = mode,
         .act_dtype = act_dtype,
-        .act = none_act,
-        .rw_mode = if (opts.routing_weight_placement == .before_down) .none else rw_mode,
+        .activation = null,
+        .rw = if (rw == .before_down) null else rw,
         .round_act = true,
         .output_f32 = true,
         .params = .{
@@ -720,8 +664,6 @@ pub fn fusedExperts(
             .num_tokens = @intCast(num_tokens),
             .stride_x_is_token = 0,
             .scatter_out_by_order = 1,
-            .act_param0 = 0,
-            .act_param1 = 0,
         },
     });
     return runReduceTopK(down_f32, routes, num_tokens, topk, out_d, num_experts, act_dtype);

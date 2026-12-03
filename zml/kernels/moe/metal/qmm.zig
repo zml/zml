@@ -469,7 +469,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 var m_loop = b.openFor(m_init, rows, @as(i32, tgp_size / bn));
                 {
                     const m = m_loop.iv;
-                    const sc = if (self.cfg.act.rw_mode == .after_down) dn_gs.mul(self.row_rw.load(m)) else dn_gs;
+                    const sc = if (self.cfg.act.rw == .after_down) dn_gs.mul(self.row_rw.load(m)) else dn_gs;
                     const v = self.ys_f32.load(m.mul(@as(i32, bn)).add(col)).mul(sc);
                     const dst_row = b.ternary(scatter.ne(0), self.row_orig.load(m), self.y_row.add(m)).to(.ulong);
                     common.storeOutElem(act_scalar, self.cfg.act, self.out, dst_row.mul(n_u64).add(self.y_col.add(col).to(.ulong)), v);
@@ -586,7 +586,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 stride_x_is_token.eq(0).bitAnd(k_dim.ge(@as(i32, bk))).bitAnd(k_dim.bitAnd(7).eq(0))
             else
                 null;
-            const direct_out: ?Value = if (tier == .nax and !cfg.act.output_f32 and !cfg.act.has_down_gscale and cfg.act.rw_mode == .none)
+            const direct_out: ?Value = if (tier == .nax and !cfg.act.output_f32 and !cfg.act.has_down_gscale and cfg.act.rw == null)
                 a.p.field("scatter_out_by_order").eq(0)
             else
                 null;
@@ -597,7 +597,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 const orow = a.order.load(s);
                 row_orig.store(tid, orow);
                 row_x_idx.store(tid, b.ternary(stride_x_is_token.ne(0), orow.div(a.p.field("topk")), s));
-                row_rw.store(tid, if (cfg.act.rw_mode != .none) a.route_weights.load(orow) else b.constant(.float, 1.0));
+                row_rw.store(tid, if (cfg.act.rw != null) a.route_weights.load(orow) else b.constant(.float, 1.0));
                 load_meta.close();
             }
 
@@ -701,7 +701,7 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
                 const ir = try Qmm(tier).Kernel.emit(allocator, .{
                     .mode = mode,
                     .act_scalar = sc,
-                    .act = .{ .kind = .none, .rw_mode = .after_down, .output_f32 = true },
+                    .act = .{ .rw = .after_down, .output_f32 = true },
                     .bm = bm,
                 });
                 defer allocator.free(ir);

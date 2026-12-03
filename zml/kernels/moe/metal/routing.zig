@@ -5,6 +5,7 @@
 
 const std = @import("std");
 
+const Activation = @import("zml/kernels/moe/api").Activation;
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
 const Builder = metal.Builder;
@@ -277,8 +278,6 @@ pub const Activate = struct {
         const r_dim = a.p.field("r");
         const i_dim = a.p.field("i");
         const e_dim = a.p.field("e");
-        const p0 = a.p.field("act_param0");
-        const p1 = a.p.field("act_param1");
 
         const s = a.gid.y().to(.int);
         const col0 = a.gid.x().to(.int).mul(4);
@@ -290,11 +289,11 @@ pub const Activate = struct {
         b.returnIf(e.lt(0).bitOr(e.ge(e_dim)));
 
         const gs_g, const gs_u = common.getGateUpGScales(b, cfg.act, a.gu_gscale, e);
-        const rw = if (cfg.act.rw_mode == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
+        const rw = if (cfg.act.rw == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
         const s_u64 = s.to(.ulong);
         const i_u64 = i_dim.to(.ulong);
-        const in_stride = if (cfg.act.kind.isGated()) i_u64.mul(@as(u64, 2)) else i_u64;
-        const y = common.loadAct4At(b, act_scalar, cfg.act, a.gu_out.add(s_u64.mul(in_stride)), col0, i_dim, gs_g, gs_u, rw, p0, p1);
+        const in_stride = if (cfg.act.isGated()) i_u64.mul(@as(u64, 2)) else i_u64;
+        const y = common.loadAct4At(b, act_scalar, cfg.act, a.gu_out.add(s_u64.mul(in_stride)), col0, i_dim, gs_g, gs_u, rw);
         common.storeFloat4AsVec4(act_scalar, a.out, s_u64.mul(i_u64).add(col0.to(.ulong)), y);
     }
 };
@@ -309,27 +308,20 @@ test "routing kernels emit verified AIR" {
     inline for (.{ Scalar.bfloat, Scalar.half, Scalar.float }) |sc| {
         allocator.free(try ReduceTopK.Kernel.emit(allocator, .{ .out_scalar = sc }));
     }
-    inline for (.{
-        common.ActKind.none,
-        common.ActKind.swiglu,
-        common.ActKind.swiglu_step,
-        common.ActKind.geglu_tanh,
-        common.ActKind.capped_swiglu,
-        common.ActKind.silu,
-        common.ActKind.gelu,
-        common.ActKind.relu,
-        common.ActKind.relu2,
-    }) |kind| {
-        allocator.free(try Activate.Kernel.emit(allocator, .{
-            .act_scalar = .bfloat,
-            .act = .{
-                .kind = kind,
-                .has_limit = kind == .swiglu or kind == .swiglu_step,
-                .has_bias = kind == .swiglu,
-                .gu_gscale_mode = if (kind.isGated()) .per_expert_pair else .per_expert,
-                .rw_mode = .before_down,
-            },
-            .use_order = true,
-        }));
+    const activations = [_]?Activation{
+        null,
+        .{ .swiglu = .{ .limit = 7, .bias = 1 } },
+        .{ .swiglu_step = .{ .limit = 7 } },
+        .geglu_tanh,
+        .{ .capped_swiglu = .{ .gate_cap = 30, .up_cap = 30 } },
+        .silu,
+        .gelu,
+        .relu,
+        .relu2,
+    };
+    for (activations) |activation| {
+        var act: ActCfg = .{ .activation = activation, .rw = .before_down };
+        act.gu_gscale_mode = if (act.isGated()) .per_expert_pair else .per_expert;
+        allocator.free(try Activate.Kernel.emit(allocator, .{ .act_scalar = .bfloat, .act = act, .use_order = true }));
     }
 }

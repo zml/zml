@@ -3,6 +3,7 @@
 
 const std = @import("std");
 
+const api = @import("zml/kernels/moe/api");
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
 const Builder = metal.Builder;
@@ -17,53 +18,32 @@ pub const QuantMode = enum {
     nvfp4,
 };
 
-pub const ActKind = enum(u8) {
-    none = 0,
-    swiglu = 1,
-    swiglu_step = 2,
-    geglu_tanh = 3,
-    capped_swiglu = 4,
-    silu = 5,
-    gelu = 6,
-    relu = 7,
-    relu2 = 8,
-
-    pub fn isGated(self: ActKind) bool {
-        return switch (self) {
-            .swiglu, .swiglu_step, .geglu_tanh, .capped_swiglu => true,
-            .none, .silu, .gelu, .relu, .relu2 => false,
-        };
-    }
-};
-
-pub const GateUpGScaleMode = enum(u8) {
-    none = 0,
-    per_expert = 1,
-    per_expert_pair = 2,
-};
-
-pub const RouteWeightMode = enum(u8) {
-    none = 0,
-    before_down = 1,
-    after_down = 2,
+pub const GateUpGScaleMode = enum {
+    none,
+    per_expert,
+    per_expert_pair,
 };
 
 /// Compile-time activation & epilogue configuration specialized into each kernel.
 pub const ActCfg = struct {
-    kind: ActKind = .none,
-    has_limit: bool = false,
-    has_bias: bool = false,
+    activation: ?api.Activation = null,
     gu_gscale_mode: GateUpGScaleMode = .none,
     gu_gscale_reciprocal: bool = false,
     has_down_gscale: bool = false,
     dn_gscale_reciprocal: bool = false,
-    rw_mode: RouteWeightMode = .none,
+    /// Where this kernel applies the routing weights, if it does.
+    rw: ?api.RoutingWeightPlacement = null,
     round_act: bool = false,
     output_f32: bool = false,
     scale_f32: bool = false,
 
+    pub fn isGated(self: ActCfg) bool {
+        const act = self.activation orelse return false;
+        return act.widthDivisor() == 2;
+    }
+
     pub fn hasInputTransform(self: ActCfg) bool {
-        return self.kind != .none or self.gu_gscale_mode != .none or self.rw_mode == .before_down;
+        return self.activation != null or self.gu_gscale_mode != .none or self.rw == .before_down;
     }
 };
 
@@ -72,11 +52,6 @@ pub const MoeActParams = extern struct {
     r: i32,
     i: i32,
     e: i32,
-    pad0: i32 = 0,
-    act_param0: f32,
-    act_param1: f32,
-    pad1: i32 = 0,
-    pad2: i32 = 0,
 };
 
 pub const MoeActParamsStruct: metal.Struct = .{
@@ -85,11 +60,6 @@ pub const MoeActParamsStruct: metal.Struct = .{
         .{ .name = "r", .type = .int },
         .{ .name = "i", .type = .int },
         .{ .name = "e", .type = .int },
-        .{ .name = "pad0", .type = .int },
-        .{ .name = "act_param0", .type = .float },
-        .{ .name = "act_param1", .type = .float },
-        .{ .name = "pad1", .type = .int },
-        .{ .name = "pad2", .type = .int },
     },
 };
 
@@ -103,10 +73,6 @@ pub const MoeKernelParams = extern struct {
     num_tokens: i32,
     stride_x_is_token: i32,
     scatter_out_by_order: i32,
-    act_param0: f32,
-    act_param1: f32,
-    pad0: i32 = 0,
-    pad1: i32 = 0,
 };
 
 pub const MoeKernelParamsStruct: metal.Struct = .{
@@ -120,10 +86,6 @@ pub const MoeKernelParamsStruct: metal.Struct = .{
         .{ .name = "num_tokens", .type = .int },
         .{ .name = "stride_x_is_token", .type = .int },
         .{ .name = "scatter_out_by_order", .type = .int },
-        .{ .name = "act_param0", .type = .float },
-        .{ .name = "act_param1", .type = .float },
-        .{ .name = "pad0", .type = .int },
-        .{ .name = "pad1", .type = .int },
     },
 };
 
@@ -214,49 +176,27 @@ pub fn softcap4(b: *Builder, x: Value, cap: Value) Value {
     return b.precise().tanh(b.clamp(x.div(cap), -10.0, 10.0)).mul(cap);
 }
 
-pub fn applyAct4(
-    b: *Builder,
-    cfg: ActCfg,
-    g_in: Value,
-    u_in: Value,
-    gs_g: Value,
-    gs_u: Value,
-    rw_before: Value,
-    p0: Value,
-    p1: Value,
-) Value {
-    var g = if (cfg.gu_gscale_mode != .none) g_in.mul(gs_g) else g_in;
-    if (cfg.kind == .none) {
-        return if (cfg.rw_mode == .before_down) g.mul(rw_before) else g;
-    }
-    var u = if (cfg.kind.isGated() and cfg.gu_gscale_mode != .none) u_in.mul(gs_u) else u_in;
+pub fn applyAct4(b: *Builder, cfg: ActCfg, g_in: Value, u_in: Value, gs_g: Value, gs_u: Value, rw_before: Value) Value {
+    const g = if (cfg.gu_gscale_mode != .none) g_in.mul(gs_g) else g_in;
+    const u = if (cfg.isGated() and cfg.gu_gscale_mode != .none) u_in.mul(gs_u) else u_in;
+    const y = if (cfg.activation) |act| activate4(b, act, g, u) else g;
+    return if (cfg.rw == .before_down) y.mul(rw_before) else y;
+}
 
-    var y = switch (cfg.kind) {
-        .none => unreachable,
-        .swiglu => blk: {
-            if (cfg.has_limit) {
-                const p0_v = p0.to(.float4);
-                g = b.min(g, p0_v);
-                u = b.clamp(u, p0_v.neg(), p0_v);
-            }
-            if (cfg.has_bias) {
-                u = u.add(p1);
-            }
-            break :blk silu4(b, g).mul(u);
+fn activate4(b: *Builder, act: api.Activation, g: Value, u: Value) Value {
+    return switch (act) {
+        .swiglu => |p| blk: {
+            const gl, const ul = clampToLimit(b, g, u, p.limit);
+            break :blk silu4(b, gl).mul(if (p.bias) |bias| ul.add(bias) else ul);
         },
-        .swiglu_step => blk: {
-            g = silu4(b, g);
-            if (cfg.has_limit) {
-                const p0_v = p0.to(.float4);
-                g = b.min(g, p0_v);
-                u = b.clamp(u, p0_v.neg(), p0_v);
-            }
-            break :blk g.mul(u);
+        .swiglu_step => |p| blk: {
+            const gl, const ul = clampToLimit(b, silu4(b, g), u, p.limit);
+            break :blk gl.mul(ul);
         },
-        .geglu_tanh => geluTanh4(b, g).mul(u),
-        .capped_swiglu => blk: {
+        .geglu, .geglu_tanh => geluTanh4(b, g).mul(u),
+        .capped_swiglu => |p| blk: {
             const sig = b.constant(.float4, 1.0).div(b.exp(g.neg()).add(1.0));
-            break :blk softcap4(b, g, p0).mul(sig).mul(softcap4(b, u, p1));
+            break :blk softcap4(b, g, b.lift(p.gate_cap)).mul(sig).mul(softcap4(b, u, b.lift(p.up_cap)));
         },
         .silu => silu4(b, g),
         .gelu => geluTanh4(b, g),
@@ -266,10 +206,12 @@ pub fn applyAct4(
             break :blk r.mul(r);
         },
     };
-    if (cfg.rw_mode == .before_down) {
-        y = y.mul(rw_before);
-    }
-    return y;
+}
+
+/// `min(g, limit)` and `clamp(u, -limit, limit)`.
+fn clampToLimit(b: *Builder, g: Value, u: Value, limit: ?f32) struct { Value, Value } {
+    const l = limit orelse return .{ g, u };
+    return .{ b.min(g, l), b.clamp(u, -l, l) };
 }
 
 pub fn roundAct4(act_scalar: Scalar, cfg: ActCfg, v: Value) Value {
@@ -341,16 +283,14 @@ pub fn loadAct4At(
     gs_g: Value,
     gs_u: Value,
     rw_before: Value,
-    p0: Value,
-    p1: Value,
 ) Value {
     const g = loadVec4AsFloat4(act_scalar, row_base, k);
     if (!cfg.hasInputTransform()) return g;
-    const u = if (cfg.kind.isGated())
+    const u = if (cfg.isGated())
         loadVec4AsFloat4(act_scalar, row_base, k_dim.add(k))
     else
         b.constant(.float4, 0.0);
-    return roundAct4(act_scalar, cfg, applyAct4(b, cfg, g, u, gs_g, gs_u, rw_before, p0, p1));
+    return roundAct4(act_scalar, cfg, applyAct4(b, cfg, g, u, gs_g, gs_u, rw_before));
 }
 
 pub fn loadAct1At(
@@ -363,17 +303,15 @@ pub fn loadAct1At(
     gs_g: Value,
     gs_u: Value,
     rw_before: Value,
-    p0: Value,
-    p1: Value,
 ) Value {
     const g_raw = row_base.load(k);
     const g = if (act_scalar == .float) g_raw else g_raw.to(.float);
     if (!cfg.hasInputTransform()) return g;
-    const u = if (cfg.kind.isGated()) blk: {
+    const u = if (cfg.isGated()) blk: {
         const u_raw = row_base.load(k_dim.add(k));
         break :blk if (act_scalar == .float) u_raw else u_raw.to(.float);
     } else b.constant(.float, 0.0);
-    const y = applyAct4(b, cfg, g.to(.float4), u.to(.float4), gs_g, gs_u, rw_before, p0, p1).x();
+    const y = applyAct4(b, cfg, g.to(.float4), u.to(.float4), gs_g, gs_u, rw_before).x();
     return if (cfg.round_act and act_scalar != .float)
         y.to(.{ .scalar = act_scalar }).to(.float)
     else

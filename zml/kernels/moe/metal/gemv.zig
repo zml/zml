@@ -32,8 +32,6 @@ const GemvCtx = struct {
     n0: Value,
     k_dim: Value,
     n_dim: Value,
-    p0: Value,
-    p1: Value,
     lane: Value,
     gs_g: Value,
     gs_u: Value,
@@ -60,7 +58,7 @@ const GemvCtx = struct {
                     const xf = if (!self.act_cfg.hasInputTransform())
                         common.loadVec4AsFloat4(act_scalar, xrow, kv)
                     else
-                        common.loadAct4At(b, act_scalar, self.act_cfg, xrow, kv, self.k_dim, self.gs_g, self.gs_u, rw_before[r], self.p0, self.p1);
+                        common.loadAct4At(b, act_scalar, self.act_cfg, xrow, kv, self.k_dim, self.gs_g, self.gs_u, rw_before[r]);
                     xr[r][v] = if (keep_packed) xf.to(vec4) else xf;
                 }
             }
@@ -147,7 +145,7 @@ const GemvCtx = struct {
                 {
                     const k = tail_loop.iv;
                     var xv: [k_rows]Value = undefined;
-                    inline for (0..k_rows) |r| xv[r] = common.loadAct1At(b, act_scalar, self.act_cfg, self.x.add(x_row_off[r]), k, self.k_dim, self.gs_g, self.gs_u, rw_before[r], self.p0, self.p1);
+                    inline for (0..k_rows) |r| xv[r] = common.loadAct1At(b, act_scalar, self.act_cfg, self.x.add(x_row_off[r]), k, self.k_dim, self.gs_g, self.gs_u, rw_before[r]);
                     inline for (0..kCOLS) |c| {
                         const w_raw = wcol[c].load(k);
                         const wv = if (act_scalar == .float) w_raw else w_raw.to(.float);
@@ -209,7 +207,7 @@ const GemvCtx = struct {
                 {
                     const k = tail_loop.iv;
                     var xv: [k_rows]Value = undefined;
-                    inline for (0..k_rows) |r| xv[r] = common.loadAct1At(b, act_scalar, self.act_cfg, self.x.add(x_row_off[r]), k, self.k_dim, self.gs_g, self.gs_u, rw_before[r], self.p0, self.p1);
+                    inline for (0..k_rows) |r| xv[r] = common.loadAct1At(b, act_scalar, self.act_cfg, self.x.add(x_row_off[r]), k, self.k_dim, self.gs_g, self.gs_u, rw_before[r]);
                     inline for (0..kCOLS) |c| {
                         var v = common.dec1E4m3Over256(wcol[c].load(k));
                         switch (self.mode) {
@@ -282,8 +280,6 @@ fn makeCtx(b: *Builder, mode: QuantMode, act_cfg: ActCfg, a: anytype, e: Value, 
         .n0 = n0,
         .k_dim = k_dim,
         .n_dim = n_dim,
-        .p0 = a.p.field("act_param0"),
-        .p1 = a.p.field("act_param1"),
         .lane = lane,
         .gs_g = gs_g,
         .gs_u = gs_u,
@@ -345,15 +341,15 @@ fn GemvKernel(comptime kind: GemvKind) type {
                 const orow = a.order.load(s);
                 orig_r[r] = orow;
                 x_off[r] = b.ternary(stride_x_is_token.ne(0), orow.div(topk), s).to(.ulong).mul(x_stride);
-                rw_b[r] = if (ctx.act_cfg.rw_mode == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
-                rw_a[r] = if (ctx.act_cfg.rw_mode == .after_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
+                rw_b[r] = if (ctx.act_cfg.rw == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
+                rw_a[r] = if (ctx.act_cfg.rw == .after_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
             }
 
             const acc = ctx.expertBlock(act_scalar, k_rows, e, x_off, rw_b);
             inline for (0..k_rows) |r| {
                 const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, @intCast(r)));
                 const dst_row = b.ternary(scatter.ne(0), orig_r[r], s).to(.ulong);
-                const out_scale = if (ctx.act_cfg.rw_mode == .after_down) dn_gs.mul(rw_a[r]) else dn_gs;
+                const out_scale = if (ctx.act_cfg.rw == .after_down) dn_gs.mul(rw_a[r]) else dn_gs;
                 emitSimdSumStore(b, act_scalar, ctx.act_cfg, a.out, dst_row, ctx.n0, ctx.n_dim, ctx.lane, acc[r], out_scale);
             }
         }
@@ -396,7 +392,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
             const lane = a.lane.to(.int);
             const n0 = a.tgid.x().to(.int).mul(@as(i32, @intCast(cfg.sg))).add(a.sgid.to(.int)).mul(@as(i32, kCOLS));
             const k_u64 = k_dim.to(.ulong);
-            const x_stride = if (cfg.act.kind.isGated()) k_u64.mul(@as(u64, 2)) else k_u64;
+            const x_stride = if (cfg.act.isGated()) k_u64.mul(@as(u64, 2)) else k_u64;
 
             switch (kind) {
                 .unsorted => {
@@ -414,10 +410,10 @@ fn GemvKernel(comptime kind: GemvKind) type {
                         invalid.close();
                     }
                     const x_row_idx = b.ternary(a.p.field("stride_x_is_token").ne(0), ri.div(a.p.field("topk")), ri).to(.ulong);
-                    const rw_b = if (cfg.act.rw_mode == .before_down) a.route_weights.load(ri) else b.constant(.float, 1.0);
+                    const rw_b = if (cfg.act.rw == .before_down) a.route_weights.load(ri) else b.constant(.float, 1.0);
                     const acc = makeCtx(b, cfg.mode, cfg.act, a, e, n0, k_dim, n_dim, lane).expertBlock(act_scalar, 1, e, .{x_row_idx.mul(x_stride)}, .{rw_b});
                     var out_scale = common.getDownGScale(b, cfg.act, a.dn_gscale, e);
-                    if (cfg.act.rw_mode == .after_down) out_scale = out_scale.mul(a.route_weights.load(ri));
+                    if (cfg.act.rw == .after_down) out_scale = out_scale.mul(a.route_weights.load(ri));
                     emitSimdSumStore(b, act_scalar, cfg.act, a.out, ri.to(.ulong), n0, n_dim, lane, acc[0], out_scale);
                 },
                 .down_reduce => {
@@ -434,10 +430,10 @@ fn GemvKernel(comptime kind: GemvKind) type {
                         const e = a.expert_ids.load(ri);
                         var valid = b.openIf(e.ge(0).bitAnd(e.lt(e_dim)));
                         {
-                            const rw_b = if (cfg.act.rw_mode == .before_down) a.route_weights.load(ri) else b.constant(.float, 1.0);
+                            const rw_b = if (cfg.act.rw == .before_down) a.route_weights.load(ri) else b.constant(.float, 1.0);
                             const acc = makeCtx(b, cfg.mode, cfg.act, a, e, n0, k_dim, n_dim, lane).expertBlock(act_scalar, 1, e, .{ri.to(.ulong).mul(x_stride)}, .{rw_b});
                             var out_scale = common.getDownGScale(b, cfg.act, a.dn_gscale, e);
-                            if (cfg.act.rw_mode == .after_down) out_scale = out_scale.mul(a.route_weights.load(ri));
+                            if (cfg.act.rw == .after_down) out_scale = out_scale.mul(a.route_weights.load(ri));
                             inline for (0..kCOLS) |c| total_acc[c].assign(b.fma(acc[0][c], out_scale, total_acc[c]));
                             valid.close();
                         }
@@ -489,8 +485,8 @@ test "gemv kernels emit verified AIR across all formats" {
         .{ QuantMode.nvfp4, Scalar.bfloat, 4 },
     }) |entry| {
         const mode, const act_scalar, const sg = entry;
-        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .kind = .swiglu, .has_limit = true, .rw_mode = .after_down, .output_f32 = true }, .sg = sg }));
-        allocator.free(try DownReduceGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .kind = .geglu_tanh, .rw_mode = .before_down, .round_act = true } }));
-        allocator.free(try GroupedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .kind = .none, .rw_mode = .after_down, .output_f32 = true } }));
+        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .{ .swiglu = .{ .limit = 7 } }, .rw = .after_down, .output_f32 = true }, .sg = sg }));
+        allocator.free(try DownReduceGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .geglu_tanh, .rw = .before_down, .round_act = true } }));
+        allocator.free(try GroupedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .rw = .after_down, .output_f32 = true } }));
     }
 }
