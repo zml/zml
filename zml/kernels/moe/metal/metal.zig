@@ -156,21 +156,24 @@ fn prepareScale(linear: nn.Linear, mode: QuantMode) PreparedScale {
 const PreparedGlobalScale = struct {
     tensor: ?Tensor,
     mode: GateUpGScaleMode,
+    reciprocal: bool = false,
 };
 
 fn prepareGlobalScale(linear: nn.Linear, num_experts: i64) PreparedGlobalScale {
     const q = linear.quantization orelse return .{ .tensor = null, .mode = .none };
     const gs = q.global_scale orelse return .{ .tensor = null, .mode = .none };
-    const mult = gs.asMultiplier().convert(.f32);
-    if (mult.rank() == 0) {
-        return .{ .tensor = mult.broad(zml.Shape.init(.{num_experts}, .f32)), .mode = .per_expert };
+    const s = gs.value.convert(.f32);
+    const flat = if (s.shape().count() == 1) s.asScalar() else s;
+    const reciprocal = gs.operation == .divide;
+    if (flat.rank() == 0) {
+        return .{ .tensor = flat.broad(zml.Shape.init(.{num_experts}, .f32)), .mode = .per_expert, .reciprocal = reciprocal };
     }
-    if (mult.rank() == 1) {
-        stdx.debug.assert(mult.dim(0) == num_experts, "metal moe global_scale expected length {}, got {f}", .{ num_experts, mult.shape() });
-        return .{ .tensor = mult, .mode = .per_expert };
+    if (flat.rank() == 1) {
+        stdx.debug.assert(flat.dim(0) == num_experts, "metal moe global_scale expected length {}, got {f}", .{ num_experts, flat.shape() });
+        return .{ .tensor = flat, .mode = .per_expert, .reciprocal = reciprocal };
     }
-    stdx.debug.assert(mult.rank() == 2 and mult.dim(0) == num_experts and mult.dim(1) == 2, "metal moe expected global_scale [E] or [E, 2], got {f}", .{mult.shape()});
-    return .{ .tensor = mult, .mode = .per_expert_pair };
+    stdx.debug.assert(flat.rank() == 2 and flat.dim(0) == num_experts and flat.dim(1) == 2, "metal moe expected global_scale [E] or [E, 2], got {f}", .{flat.shape()});
+    return .{ .tensor = flat, .mode = .per_expert_pair, .reciprocal = reciprocal };
 }
 
 fn applyGlobalScaleHlo(output: Tensor, gs: PreparedGlobalScale, expert_ids: Tensor) Tensor {
@@ -184,7 +187,8 @@ fn applyGlobalScaleHlo(output: Tensor, gs: PreparedGlobalScale, expert_ids: Tens
             .broad(zml.Shape.init(.{ .r = output.dim(.r), .proj = 2, .mid = mid }, .f32))
             .merge(.{ .out = .{ .proj, .mid } });
     }
-    return output.convert(.f32).mul(selected.broad(output.shape().withDtype(.f32)));
+    const mult = if (gs.reciprocal) Tensor.scalar(1.0, .f32).broad(selected.shape()).div(selected) else selected;
+    return output.convert(.f32).mul(mult.broad(output.shape().withDtype(.f32)));
 }
 
 /// The activations Triton multiplies, in BF16, which holds them exactly.
@@ -239,8 +243,8 @@ fn emulateMxfp8(rows: Tensor, axis: anytype) Tensor {
 
 fn makeActCfg(
     act: ActSpec,
-    gu_gscale_mode: GateUpGScaleMode,
-    has_down_gscale: bool,
+    gu_gscale: PreparedGlobalScale,
+    dn_gscale: PreparedGlobalScale,
     rw_mode: RouteWeightMode,
     round_act: bool,
     output_f32: bool,
@@ -250,8 +254,10 @@ fn makeActCfg(
         .kind = act.kind,
         .has_limit = act.has_limit,
         .has_bias = act.has_bias,
-        .gu_gscale_mode = gu_gscale_mode,
-        .has_down_gscale = has_down_gscale,
+        .gu_gscale_mode = gu_gscale.mode,
+        .gu_gscale_reciprocal = gu_gscale.reciprocal,
+        .has_down_gscale = dn_gscale.mode != .none,
+        .dn_gscale_reciprocal = dn_gscale.reciprocal,
         .rw_mode = rw_mode,
         .round_act = round_act,
         .output_f32 = output_f32,
@@ -291,8 +297,8 @@ const ProjSpec = struct {
     fn actCfg(self: ProjSpec) ActCfg {
         return makeActCfg(
             self.act,
-            self.gu_gscale.mode,
-            self.dn_gscale.mode != .none,
+            self.gu_gscale,
+            self.dn_gscale,
             self.rw_mode,
             self.round_act,
             self.output_f32,
@@ -431,7 +437,7 @@ fn runActivate(
         .{
             .cfg = .{
                 .act_scalar = actScalar(act_dtype),
-                .act = makeActCfg(act, gu_gscale.mode, false, rw_mode, false, false, false),
+                .act = makeActCfg(act, gu_gscale, .{ .tensor = null, .mode = .none }, rw_mode, false, false, false),
                 .use_order = use_order,
             },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },

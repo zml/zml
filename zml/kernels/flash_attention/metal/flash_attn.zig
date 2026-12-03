@@ -167,7 +167,7 @@ pub const FaVec = struct {
         }
         if (cfg.splits_per_tg < 1 or @rem(cfg.splits, cfg.splits_per_tg) != 0)
             std.debug.panic("fa_vec: splits_per_tg {d} must divide splits {d}", .{ cfg.splits_per_tg, cfg.splits });
-        const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true } };
+        const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } };
         const intra_tg_reduce = cfg.splits_per_tg > 1 and cfg.splits_per_tg == cfg.splits;
         if (intra_tg_reduce) {
             const a = try b.declareArgs(.{
@@ -175,8 +175,8 @@ pub const FaVec = struct {
                 .q = char_in,
                 .k = char_in,
                 .v = char_in,
-                .token_index = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .dst = .{ .buffer = .{ .type = .char } },
+                .token_index = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
+                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
                 .shared = .{ .threadgroup = .float },
                 .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
@@ -191,8 +191,8 @@ pub const FaVec = struct {
                 .q = char_in,
                 .k = char_in,
                 .v = char_in,
-                .token_index = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .dst = .{ .buffer = .{ .type = .char } },
+                .token_index = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
+                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
                 .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
                 .tiisg = .{ .thread_index_in_simdgroup = .ushort },
@@ -296,12 +296,13 @@ pub const FaVec = struct {
                 }
 
                 const pos = ic.add(a.tiisg.to(.int));
-                const score = b.ternary(pos.lt(kv_len), s.mul(a.args.field("scale")), b.constant(.float, -max_half));
+                const scale_log2 = a.args.field("scale").mul(@as(f32, std.math.log2e));
+                const score = b.ternary(pos.lt(kv_len), s.mul(scale_log2), b.constant(.float, -max_half));
 
                 const m = M.rvalue();
                 M.assign(b.simdMax(b.max(M.rvalue(), score)));
-                const ms = b.exp(m.sub(M));
-                const vs = b.exp(score.sub(M));
+                const ms = b.fast().exp2(m.sub(M));
+                const vs = b.fast().exp2(score.sub(M));
                 S.assign(S.mul(ms).add(b.simdSum(vs)));
 
                 var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
@@ -372,7 +373,7 @@ pub const FaVec = struct {
                     find_max.close();
                 }
 
-                const w0 = b.exp(M.sub(m_all));
+                const w0 = b.fast().exp2(M.sub(m_all));
                 const s_all = b.local(.float, S.mul(w0));
                 var scale0 = b.openForOpts(b.constant(.short, 0), NI, 1, full);
                 {
@@ -386,7 +387,7 @@ pub const FaVec = struct {
                     var k_live = b.openIf(k.lt(live));
                     {
                         const k_slot = head_base.add(k.sub(1));
-                        const wk = b.exp(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
+                        const wk = b.fast().exp2(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
                         s_all.assign(s_all.add(smem_sm.load(k_slot.mul(2)).mul(wk)));
                         vec.accumFloat4(b, smem_o4.add(k_slot.mul(D4)), o, wk);
                         k_live.close();
@@ -446,9 +447,9 @@ pub const FaVecReduce = struct {
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const a = try b.declareArgs(.{
             .args = .{ .constant_struct = FaVec.Args },
-            .htmp = .{ .buffer = .{ .type = .char, .const_ = true } },
-            .token_index = .{ .buffer = .{ .type = .int, .const_ = true } },
-            .dst = .{ .buffer = .{ .type = .char } },
+            .htmp = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } },
+            .token_index = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
             .tgpig = .{ .threadgroup_position_in_grid = .uint2 },
             .tgpg = .{ .threadgroups_per_grid = .uint2 },
             .tiisg = .{ .thread_index_in_simdgroup = .ushort },
@@ -491,7 +492,7 @@ pub const FaVecReduce = struct {
         var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
         {
             const j = weigh.iv;
-            Mj.store(j, b.exp(Mj.load(j).sub(m)));
+            Mj.store(j, b.fast().exp2(Mj.load(j).sub(m)));
             sum.assign(sum.add(Sj.load(j).mul(Mj.load(j))));
             weigh.close();
         }
@@ -567,12 +568,12 @@ pub const FaTiled = struct {
         if (!supported(cfg)) std.debug.panic("fa_tiled: {s} at head size {d} and tiles {d}, {d}, {d} unsupported", .{ cfg.dtype.name(), cfg.head_size, cfg.bq, cfg.tile_kv, cfg.num_threads });
         const T = cfg.dtype;
         const int_arg: ArgSpec = .{ .constant = .int };
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .out = .{ .buffer = .{ .type = T } },
-            .q = .{ .buffer = .{ .type = T, .const_ = true } },
-            .k = .{ .buffer = .{ .type = T, .const_ = true } },
-            .v = .{ .buffer = .{ .type = T, .const_ = true } },
+            .out = .{ .buffer = .{ .type = T, .restrict = true } },
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .token_index = int_in,
             .live = int_in,
             .num_kv_heads = int_arg,

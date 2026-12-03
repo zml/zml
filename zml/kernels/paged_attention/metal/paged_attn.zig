@@ -203,8 +203,8 @@ pub const FaVecPaged = struct {
         }
         if (cfg.splits_per_tg < 1 or @rem(cfg.splits, cfg.splits_per_tg) != 0)
             std.debug.panic("fa_vec_paged: splits_per_tg {d} must divide splits {d}", .{ cfg.splits_per_tg, cfg.splits });
-        const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true } };
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const intra_tg_reduce = cfg.splits_per_tg > 1 and cfg.splits_per_tg == cfg.splits;
         if (intra_tg_reduce) {
             const a = try b.declareArgs(.{
@@ -215,9 +215,9 @@ pub const FaVecPaged = struct {
                 .block_tables = int_in,
                 .seq_lens = int_in,
                 .cu_seqlens_q = int_in,
-                .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-                .dst = .{ .buffer = .{ .type = .char } },
+                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
                 .shared = .{ .threadgroup = .float },
                 .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
@@ -235,9 +235,9 @@ pub const FaVecPaged = struct {
                 .block_tables = int_in,
                 .seq_lens = int_in,
                 .cu_seqlens_q = int_in,
-                .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-                .dst = .{ .buffer = .{ .type = .char } },
+                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
                 .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
                 .tiisg = .{ .thread_index_in_simdgroup = .ushort },
@@ -342,9 +342,11 @@ pub const FaVecPaged = struct {
         }
 
         // A sink is one more logit with a zero value. With splits, the reduction adds it.
+        const log2e: f32 = std.math.log2e;
+        const scale_log2 = a.args.field("scale").mul(log2e);
         const sinked = cfg.sinks and NWG == 1;
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
-        const M = if (sinked) b.local(.float, a.sinks.load(rid)) else b.local(.float, -flt_max / 2.0);
+        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, -flt_max / 2.0);
 
         // When intra_tg is active, idle simdgroups skip KV work but still reach the barrier.
         var active = if (intra_tg) b.openIf(iwg.lt(live)) else null;
@@ -399,15 +401,15 @@ pub const FaVecPaged = struct {
 
                 const pos = ic.add(a.tiisg.to(.int));
                 const in_kv = pos.lt(kv_len).bitAnd(pos.ge(kv_lo));
-                var logit = s.mul(a.args.field("scale"));
+                var logit = s.mul(scale_log2);
                 // The query is at kv_len - 1.
-                if (cfg.bias_extent > 0) logit = logit.add(relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent));
+                if (cfg.bias_extent > 0) logit = logit.add(relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
                 const score = b.ternary(in_kv, logit, b.constant(.float, -max_half));
 
                 const m = M.rvalue();
                 M.assign(b.simdMax(b.max(M.rvalue(), score)));
-                const ms = b.exp(m.sub(M));
-                const vs = b.exp(score.sub(M));
+                const ms = b.fast().exp2(m.sub(M));
+                const vs = b.fast().exp2(score.sub(M));
                 S.assign(S.mul(ms).add(b.simdSum(vs)));
 
                 var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
@@ -472,7 +474,7 @@ pub const FaVecPaged = struct {
                 var first_r = if (R > 1) b.openIf(sub.eq(0)) else null;
                 const head_base = h_in_tg.mul(SPT - 1);
                 const m_all = b.local(.float, M.rvalue());
-                const sink_val = if (cfg.sinks) a.sinks.load(rid) else null;
+                const sink_val = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
                 if (sink_val) |sv| m_all.assign(b.max(m_all.rvalue(), sv));
                 var find_max = b.openForOpts(b.constant(.int, 1), SPT, 1, full);
                 {
@@ -483,9 +485,9 @@ pub const FaVecPaged = struct {
                     find_max.close();
                 }
 
-                const w0 = b.exp(M.sub(m_all));
+                const w0 = b.fast().exp2(M.sub(m_all));
                 const s_all = b.local(.float, S.mul(w0));
-                if (sink_val) |sv| s_all.assign(s_all.add(b.exp(sv.sub(m_all))));
+                if (sink_val) |sv| s_all.assign(s_all.add(b.fast().exp2(sv.sub(m_all))));
                 var scale0 = b.openForOpts(b.constant(.short, 0), NI, 1, full);
                 {
                     o.store(scale0.iv, o.load(scale0.iv).mul(w0));
@@ -498,7 +500,7 @@ pub const FaVecPaged = struct {
                     var k_live = b.openIf(k.lt(live));
                     {
                         const k_slot = head_base.add(k.sub(1));
-                        const wk = b.exp(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
+                        const wk = b.fast().exp2(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
                         s_all.assign(s_all.add(smem_sm.load(k_slot.mul(2)).mul(wk)));
                         vec.accumFloat4(b, smem_o4.add(k_slot.mul(D4)), o, wk);
                         k_live.close();
@@ -622,14 +624,14 @@ pub const FaVecPagedReduce = struct {
     });
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
             .args = .{ .constant_struct = FaVecPaged.Args },
-            .htmp = .{ .buffer = .{ .type = .char, .const_ = true } },
+            .htmp = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } },
             .seq_lens = int_in,
             .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-            .dst = .{ .buffer = .{ .type = .char } },
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
             .tgpig = .{ .threadgroup_position_in_grid = .uint2 },
             .tgpg = .{ .threadgroups_per_grid = .uint2 },
             .tiisg = .{ .thread_index_in_simdgroup = .ushort },
@@ -684,17 +686,18 @@ pub const FaVecPagedReduce = struct {
             mx.assign(b.max(mx.rvalue(), Mj.load(j)));
             load.close();
         }
-        const sink = if (cfg.sinks) a.sinks.load(rid) else null;
+        const log2e: f32 = std.math.log2e;
+        const sink = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
         const m = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x) else b.simdMax(mx.rvalue());
         const sum = b.local(.float, 0.0);
         var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
         {
             const j = weigh.iv;
-            Mj.store(j, b.exp(Mj.load(j).sub(m)));
+            Mj.store(j, b.fast().exp2(Mj.load(j).sub(m)));
             sum.assign(sum.add(Sj.load(j).mul(Mj.load(j))));
             weigh.close();
         }
-        const S = if (sink) |x| b.simdSum(sum.rvalue()).add(b.exp(x.sub(m))) else b.simdSum(sum.rvalue());
+        const S = if (sink) |x| b.simdSum(sum.rvalue()).add(b.fast().exp2(x.sub(m))) else b.simdSum(sum.rvalue());
         const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
 
         const htmp4 = a.htmp.to(.float4).add(rid.mul(DV4).mul(NWG));
@@ -818,25 +821,25 @@ pub const PagedAttentionTiled = struct {
         const int_arg: ArgSpec = .{ .constant = .int };
         const float_arg: ArgSpec = .{ .constant = .float };
         const a = try b.declareArgs(.{
-            .out = .{ .buffer = .{ .type = T } },
-            .q = .{ .buffer = .{ .type = T, .const_ = true } },
-            .k_cache = .{ .buffer = .{ .type = T, .const_ = true } },
-            .v_cache = .{ .buffer = .{ .type = T, .const_ = true } },
+            .out = .{ .buffer = .{ .type = T, .restrict = true } },
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .num_kv_heads = int_arg,
             .scale = float_arg,
             .softcapping = float_arg,
-            .block_tables = .{ .buffer = .{ .type = .uint, .const_ = true } },
-            .context_lens = .{ .buffer = .{ .type = .uint, .const_ = true } },
+            .block_tables = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
+            .context_lens = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
             .max_num_blocks_per_seq = int_arg,
             .q_stride = int_arg,
             .kv_block_stride = int_arg,
             .kv_head_stride = int_arg,
-            .cu_seqlens_q = .{ .buffer = .{ .type = .int, .const_ = true } },
+            .cu_seqlens_q = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
             .num_seqs = int_arg,
             .total_q_tokens = int_arg,
             .sliding_window = int_arg,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
             .tgpg = .{ .threadgroups_per_grid = .uint3 },

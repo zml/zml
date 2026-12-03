@@ -188,17 +188,17 @@ pub const PagedDecodeGqa = struct {
             std.debug.panic("paged_decode_gqa: block_size must be > 0, got {d}", .{cfg.block_size});
         }
         const T = cfg.dtype;
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .q = .{ .buffer = .{ .type = T, .const_ = true } },
-            .k_cache = .{ .buffer = .{ .type = T, .const_ = true } },
-            .v_cache = .{ .buffer = .{ .type = T, .const_ = true } },
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .block_tables = int_in,
             .seq_lens = int_in,
             .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .dst = .{ .buffer = .{ .type = .char } },
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
             .args = .{ .constant_struct = Args },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
@@ -288,9 +288,11 @@ pub const PagedDecodeGqa = struct {
             zero_o.close();
         }
 
+        const log2e: f32 = std.math.log2e;
+        const scale_log2 = scale.mul(log2e);
         const sinked = cfg.has_sinks and (cfg.splits == 1);
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
-        const M = if (sinked) b.local(.float, a.sinks.load(rid)) else b.local(.float, masked_score);
+        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
 
         const kv_smem = a.shared_mem.to(T);
         const ic0 = b.local(.int, seq.kv_lo.div(BK).add(iwg));
@@ -333,11 +335,11 @@ pub const PagedDecodeGqa = struct {
             const lane_i = a.lane.to(.int);
             const pos = ic.add(lane_i);
             const in_kv = lane_i.lt(BK).bitAnd(pos.lt(seq.kv_len)).bitAnd(pos.ge(seq.kv_lo));
-            const logit = b.local(.float, s.mul(scale));
+            const logit = b.local(.float, s.mul(scale_log2));
             if (cfg.has_rel_bias) {
                 var add_bias = b.openIf(in_kv);
                 {
-                    logit.assign(logit.add(paged_attn.loadRelBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), bias_extent)));
+                    logit.assign(logit.add(paged_attn.loadRelBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), bias_extent).mul(log2e)));
                     add_bias.close();
                 }
             }
@@ -347,11 +349,11 @@ pub const PagedDecodeGqa = struct {
             const grown_m = b.max(prev_m, b.simdMax(score));
             const grew = grown_m.gt(prev_m);
             const was_empty = if (sinked) b.constant(.bool, false) else prev_m.le(masked_score);
-            const ms = b.ternary(grew, b.ternary(was_empty, 0.0, b.exp(prev_m.sub(grown_m))), 1.0);
+            const ms = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_m.sub(grown_m))), 1.0);
             const eff_m = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_m);
             M.assign(grown_m);
 
-            const vs = b.ternary(in_kv, b.exp(score.sub(eff_m)), 0.0);
+            const vs = b.ternary(in_kv, b.fast().exp2(score.sub(eff_m)), 0.0);
             S.assign(S.mul(ms).add(b.simdSum(vs)));
 
             var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
@@ -441,13 +443,13 @@ pub const PagedDecodeGqaReduce = struct {
         }
         const T = cfg.dtype;
         const T4: Type = .vec(T.scalar, 4);
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .htmp = .{ .buffer = .{ .type = .float, .const_ = true } },
+            .htmp = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
             .seq_lens = int_in,
             .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-            .dst = .{ .buffer = .{ .type = T } },
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = T, .restrict = true } },
             .args = .{ .constant_struct = Args },
             .tgp = .{ .threadgroup_position_in_grid = .uint2 },
             .tgpg = .{ .threadgroups_per_grid = .uint2 },
@@ -511,7 +513,8 @@ pub const PagedDecodeGqaReduce = struct {
             load.close();
         }
 
-        const sink_val = if (cfg.has_sinks) a.sinks.load(rid) else b.constant(.float, masked_score);
+        const log2e: f32 = std.math.log2e;
+        const sink_val = if (cfg.has_sinks) a.sinks.load(rid).mul(log2e) else b.constant(.float, masked_score);
         const m = if (cfg.has_sinks) b.max(b.simdMax(mx.rvalue()), sink_val) else b.simdMax(mx.rvalue());
 
         const sum = b.local(.float, 0.0);
@@ -520,14 +523,14 @@ pub const PagedDecodeGqaReduce = struct {
             const j = weigh.iv;
             const idx = a.lane.to(.int).add(j.to(.int).mul(simd_width));
             const ok = idx.lt(live).bitAnd(mj.load(j).gt(masked_score));
-            const w = b.ternary(ok, b.exp(mj.load(j).sub(m)), 0.0);
+            const w = b.ternary(ok, b.fast().exp2(mj.load(j).sub(m)), 0.0);
             mj.store(j, w);
             sum.assign(sum.add(sj.load(j).mul(w)));
             weigh.close();
         }
 
         const total_s = if (cfg.has_sinks)
-            b.simdSum(sum.rvalue()).add(b.exp(sink_val.sub(m)))
+            b.simdSum(sum.rvalue()).add(b.fast().exp2(sink_val.sub(m)))
         else
             b.simdSum(sum.rvalue());
         const inv_sum = b.ternary(total_s.gt(0.0), b.lift(1.0).div(total_s), 0.0);

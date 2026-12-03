@@ -56,7 +56,9 @@ pub const ActCfg = struct {
     has_limit: bool = false,
     has_bias: bool = false,
     gu_gscale_mode: GateUpGScaleMode = .none,
+    gu_gscale_reciprocal: bool = false,
     has_down_gscale: bool = false,
+    dn_gscale_reciprocal: bool = false,
     rw_mode: RouteWeightMode = .none,
     round_act: bool = false,
     output_f32: bool = false,
@@ -278,21 +280,31 @@ pub fn roundAct4(act_scalar: Scalar, cfg: ActCfg, v: Value) Value {
 }
 
 pub fn getGateUpGScales(b: *Builder, cfg: ActCfg, gu_gscale: Value, e: Value) struct { Value, Value } {
+    const one = b.constant(.float, 1.0);
     return switch (cfg.gu_gscale_mode) {
-        .none => .{ b.constant(.float, 1.0), b.constant(.float, 1.0) },
+        .none => .{ one, one },
         .per_expert => blk: {
-            const gs = gu_gscale.load(e);
+            const raw = gu_gscale.load(e);
+            const gs = if (cfg.gu_gscale_reciprocal) one.div(raw) else raw;
             break :blk .{ gs, gs };
         },
         .per_expert_pair => blk: {
             const base = e.to(.ulong).mul(@as(u64, 2));
-            break :blk .{ gu_gscale.load(base), gu_gscale.load(base.add(@as(u64, 1))) };
+            const raw_g = gu_gscale.load(base);
+            const raw_u = gu_gscale.load(base.add(@as(u64, 1)));
+            break :blk .{
+                if (cfg.gu_gscale_reciprocal) one.div(raw_g) else raw_g,
+                if (cfg.gu_gscale_reciprocal) one.div(raw_u) else raw_u,
+            };
         },
     };
 }
 
 pub fn getDownGScale(b: *Builder, cfg: ActCfg, dn_gscale: Value, e: Value) Value {
-    return if (cfg.has_down_gscale) dn_gscale.load(e) else b.constant(.float, 1.0);
+    const one = b.constant(.float, 1.0);
+    if (!cfg.has_down_gscale) return one;
+    const raw = dn_gscale.load(e);
+    return if (cfg.dn_gscale_reciprocal) one.div(raw) else raw;
 }
 
 /// Splits a 16-byte `uint4` into two `vec<act_scalar, 4>` (for 16-bit `bfloat`/`half`).
