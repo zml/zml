@@ -65,18 +65,31 @@ pub const Config = struct {
     }
 };
 
-pub const Roles = enum(u8) {
+pub const Role = enum(u8) {
     target = 0,
     past_covariate = 1,
     know_covariate = 2,
+
+    pub fn intoTensor(self: Role) Tensor {
+        return .scalar(@backingInt(self), .u8);
+    }
+
+    pub fn selectIn(self: Role, roles: Tensor) Tensor {
+        const dtype = roles.dtype();
+        return .cmp(roles, .EQ, self.intoTensor().convert(dtype));
+    }
 };
 
 // TODO we will need to merge all inputs into one (with roles) to handle fixed shape.
 // TODO missing left pad_to_patch when not a multiple of 32
+
+/// Handle user input and computes mask, roles, and batch id.
 pub const PreProcessor = struct {
-    /// Series whose dimensions are predicted.
+    /// Series whose dimensions are predicted, with shape `{.batch, variate, .time}`.
     pub const TargetsSeries = struct {
+        /// Values with non-finite entries replaced with 0, shape `{.batch, .variate, .time}`.
         values: Tensor,
+        /// Validity mask, false where original data was non-finite, shape `{.batch, .variate, .time}`.
         mask: Tensor,
 
         /// Compute mask from infinite and NaN data and replace missing values.
@@ -93,27 +106,40 @@ pub const PreProcessor = struct {
                 .mask = assertedTags(mask, .{ .batch, .variate, .time }),
             };
         }
+
+        pub fn batchSize(self: TargetsSeries) i64 {
+            return self.values.dim(.batch);
+        }
+
+        pub fn variateCount(self: TargetsSeries) i64 {
+            return self.values.dim(.variate);
+        }
+
+        pub fn timeSteps(self: TargetsSeries) i64 {
+            return self.values.dim(.time);
+        }
     };
 
+    /// Preprocessed inputs with variates and batch reshaped in a single dimension.
     pub const Rows = struct {
-        /// Time series and covariate values.
+        /// Time series and covariate values, shape `{.row, .time}`.
         values: Tensor,
-        /// Validity mask.
+        /// Validity mask, shape `{.row, .time}`.
         mask: Tensor,
-        /// Type of the time series covariate (target, past only, or known future).
+        /// Type of the time series covariate (target, past only, or known future), shape `{.row}`.
         roles: Tensor,
-        /// Index in the batch.
+        /// Index in the batch, shape `{.row}`.
         group: Tensor,
 
         pub fn make(targets: TargetsSeries) Rows {
             assertTags(targets.values, .{ .batch, .variate, .time });
             assertTags(targets.mask, .{ .batch, .variate, .time });
 
-            const n_batch = targets.values.dim(.batch);
-            const n_variate = targets.values.dim(.variate);
+            const n_batch = targets.batchSize();
+            const n_variate = targets.variateCount();
 
             const values = ffillMissing(targets.values, targets.mask, .time);
-            const roles = Tensor.scalar(@backingInt(Roles.target), .u8)
+            const roles = Role.target.intoTensor()
                 .broad(.init(.{ .batch = n_batch, .variate = n_variate }, .u8));
             const group = Tensor.arange(.{ .end = n_batch }, .u32)
                 .withTags(.{.batch})
@@ -127,7 +153,15 @@ pub const PreProcessor = struct {
             };
         }
 
-        pub fn asRows(x: Tensor) Tensor {
+        pub fn rowCount(self: Rows) i64 {
+            return self.values.dim(.row);
+        }
+
+        pub fn timeSteps(self: Rows) i64 {
+            return self.values.dim(.time);
+        }
+
+        fn asRows(x: Tensor) Tensor {
             return x.merge(.{ .row = .{ .batch, .variate } });
         }
 
@@ -153,10 +187,22 @@ pub const PreProcessor = struct {
 
     pub fn forward(targets: Tensor) Rows {
         assertTags(targets, .{ .batch, .variate, .time });
-        return .make(.make(targets));
+        const out: Rows = .make(.make(targets));
+        assertTags(out.values, .{ .row, .time });
+        assertTags(out.mask, .{ .row, .time });
+        assertTags(out.roles, .{.row});
+        assertTags(out.group, .{.row});
+        return out;
     }
 };
 
+/// Splits rows over a time horizon into patches of `patch_size` dimensions.
+///
+/// The remaining dimension for the sequence of time is called `.token` and the
+/// new dimension inside a patch is called `.patch_time`. It will become an hidden
+/// dimension in the neural net.
+///
+/// The builder scales the inputs
 pub const PatchBuilder = struct {
     pub const Options = struct {
         minimum_scale: f32,
@@ -169,7 +215,9 @@ pub const PatchBuilder = struct {
     options: Options,
 
     pub const PatchRows = struct {
+        /// Scaled values split in patches, shape `{.row, .token, .patch_time}`.
         values: Tensor,
+        /// Validity mask split in patches, shape `{.row, .token, .patch_time}`.
         mask: Tensor,
     };
 
@@ -184,8 +232,14 @@ pub const PatchBuilder = struct {
     pub fn forward(self: PatchBuilder, rows: PreProcessor.Rows) Output {
         assertTags(rows.values, .{ .row, .time });
         assertTags(rows.mask, .{ .row, .time });
+        stdx.debug.assert(
+            @rem(rows.timeSteps(), self.options.patch_size) == 0,
+            "Time steps is not an multiple of the patch_size",
+            .{},
+        );
+
         // Scaling locations and scale for all timesteps
-        var time_stats = scaling.computeCausalStatistics(
+        var stats = scaling.computeCausalStatistics(
             rows.values,
             rows.mask,
             .{
@@ -194,21 +248,28 @@ pub const PatchBuilder = struct {
             },
             .time,
         );
+
+        // Reshape in patches
+        stats.locations = self.toPatches(stats.locations);
+        stats.scales = self.toPatches(stats.scales);
+        const vals = self.toPatches(rows.values);
+        const mask = self.toPatches(rows.mask);
+
         // Use only the last value in each patch for its whole patch
-        const ps: u31 = @intCast(self.options.patch_size);
-        time_stats.scales = scaling.patchwiseBroadcastLast(time_stats.scales, .time, ps);
-        time_stats.locations = scaling.patchwiseBroadcastLast(time_stats.locations, .time, ps);
+        stats.locations = scaling.broadcastLast(stats.locations, .patch_time);
+        stats.scales = scaling.broadcastLast(stats.scales, .patch_time);
+
         // Scale inputs with locations and scales
-        const scaled = scaling.scaleByAffineAsinh(rows.values, rows.mask, time_stats, self.options.use_asinh);
+        const scaled = scaling.scaleByAffineAsinh(vals, mask, stats, self.options.use_asinh);
 
         // Preserve only one value per patch in the stats (the broadcased one)
-        const locations = self.toPatches(time_stats.locations).slice(.patch_time, .single(0));
-        const scales = self.toPatches(time_stats.scales).slice(.patch_time, .single(0));
+        const locations = stats.locations.slice(.patch_time, .single(0));
+        const scales = stats.scales.slice(.patch_time, .single(0));
 
         return .{
             .rows = .{
-                .values = assertedTags(self.toPatches(scaled), .{ .row, .token, .patch_time }),
-                .mask = assertedTags(self.toPatches(rows.mask), .{ .row, .token, .patch_time }),
+                .values = assertedTags(scaled, .{ .row, .token, .patch_time }),
+                .mask = assertedTags(mask, .{ .row, .token, .patch_time }),
             },
             .stats = .{
                 .locations = assertedTags(locations, .{ .row, .token }),
@@ -223,15 +284,13 @@ pub const PatchBuilder = struct {
         assertTags(stats.locations, .{ .row, .token });
         assertTags(stats.scales, .{ .row, .token });
 
-        const last_loc = stats.locations.slice(.token, .single(-1)).broad(y.shape());
-        const last_scale = stats.scales.slice(.token, .single(-1)).broad(y.shape());
+        const last_stats: scaling.LocationScales = .{
+            .locations = stats.locations.slice(.token, .single(-1)).broad(y.shape()),
+            .scales = stats.scales.slice(.token, .single(-1)).broad(y.shape()),
+        };
 
-        const out = scaling.denormalizeQuantiles(
-            y,
-            .{ .locations = last_loc, .scales = last_scale },
-            self.options.use_asinh,
-            .quantile,
-        );
+        const inverted = scaling.invertAffineAsinh(y, last_stats, self.options.use_asinh);
+        const out = scaling.clampNonFiniteAlongAxis(inverted, .quantile);
         return assertedTags(out, .{ .row, .time, .quantile });
     }
 
@@ -241,9 +300,11 @@ pub const PatchBuilder = struct {
     }
 };
 
+/// Initial time-series embedding time patches into a neural-net hidden dimmension.
 pub const PatchRepresentation = struct {
     patch_size: u32,
     patch_proj: layer.ResidualBlock,
+    /// Learned embedding used as input token for each forecast patch, shape `{.hidden}`.
     forecast_query: Tensor,
 
     pub fn init(store: zml.io.TensorStore.View, patch_size: u32) PatchRepresentation {
@@ -277,7 +338,7 @@ pub const PatchRepresentation = struct {
     }
 };
 
-pub const AttentionLocator = struct {
+pub const AttentionPlanner = struct {
     pub const Options = struct {
         attend_missing_patches: bool,
     };
@@ -285,13 +346,16 @@ pub const AttentionLocator = struct {
     options: Options,
     horizon_patches: u32,
 
-    pub const Location = struct {
+    pub const Plan = struct {
+        /// Attention mask across time tokens within a row, shape `{.row, .token_q, .token_k}`.
         time_mask: Tensor,
+        /// Attention mask across rows of the same group at each token, shape `{.token, .row_q, .row_k}`.
         variate_mask: Tensor,
+        /// Integer time positions used for RoPE, shape `{.row, .token}`.
         positions: Tensor,
     };
 
-    pub fn forward(self: *const AttentionLocator, observed: Tensor, group: Tensor) Location {
+    pub fn forward(self: *const AttentionPlanner, observed: Tensor, group: Tensor) Plan {
         assertTags(observed, .{ .row, .token, .patch_time });
         const observed_patches = observed.any(.patch_time).squeeze(.patch_time);
 
@@ -361,29 +425,22 @@ pub const Transformer = struct {
         layer.RmsNorm.unloadBuffers(&buf.out_norm);
     }
 
-    pub const Inputs = struct {
-        inputs: Tensor,
-        time_mask: Tensor,
-        variate_mask: Tensor,
-        positions: Tensor,
-    };
-
     /// Run the stack on `inputs` `(R, N, D)` with integer time `positions` `(R, N)`."""
-    pub fn forward(self: Transformer, x: Inputs) Tensor {
-        assertTags(x.inputs, .{ .row, .token, .hidden });
-        assertTags(x.positions, .{ .row, .token });
-        assertTags(x.variate_mask, .{ .token, .row_q, .row_k });
-        assertTags(x.time_mask, .{ .row, .token_q, .token_k });
+    pub fn forward(self: Transformer, inputs: Tensor, plan: AttentionPlanner.Plan) Tensor {
+        assertTags(inputs, .{ .row, .token, .hidden });
+        assertTags(plan.positions, .{ .row, .token });
+        assertTags(plan.variate_mask, .{ .token, .row_q, .row_k });
+        assertTags(plan.time_mask, .{ .row, .token_q, .token_k });
 
-        const cos_sin = self.rope.forward(x.positions, .hd);
+        const cos_sin = self.rope.forward(plan.positions, .hd);
         assertTags(cos_sin.cos, .{ .row, .token, .hd });
 
-        var h = x.inputs;
+        var h = inputs;
         for (self.layers) |lay| {
             h = lay.forward(.{
                 .inputs = h,
-                .time_mask = x.time_mask,
-                .variate_mask = x.variate_mask,
+                .time_mask = plan.time_mask,
+                .variate_mask = plan.variate_mask,
                 .cos_sin = cos_sin,
             });
         }
@@ -415,22 +472,25 @@ pub const QuantileHead = struct {
         layer.ResidualBlock.unloadBuffers(&buf.projection);
     }
 
-    /// `(R, N, D)` to normalized quantiles `(R, N * patch_size, Q)` in at least fp32.
+    /// `(R, N, D)` to normalized quantiles logits `(R, N * patch_size, Q)` in at least fp32.
     pub fn forward(self: QuantileHead, x: Tensor) Tensor {
         assertTags(x, .{ .row, .token, .hidden });
-        const raw = self.projection.forward(x.renameTag(.hidden, .in)).renameTag(.out, .hidden);
-        //         *leading, n_patches, _ = raw.shape
+        // Projections spits out quantiles logits for each of the time steps in the patch.
+        // The median is in normalized space, and other quantiles are gap from the median.
+        const raw = self.projection.forward(x.renameTag(.hidden, .in));
         const preds = raw.splitAxis(
-            .hidden,
-            .{ .time = self.opts.patch_size, .quantile = self.opts.num_quantiles },
+            .out,
+            .{ .patch_time = self.opts.patch_size, .quantile = self.opts.num_quantiles },
         );
+
+        // Turn the quantiles gaps from the median into order sequence of normalized quantiles.
         const qtls = monotoneQuantiles(
             preds,
             self.opts.quantile_knots,
             self.opts.median_index,
             self.opts.quantile_width_factor,
         );
-        return qtls.merge(.{ .time = .{ .token, .time } });
+        return qtls.merge(.{ .time = .{ .token, .patch_time } });
     }
 
     /// Non-crossing quantiles from raw head outputs along the last axis (`monotone_cumsum`).
@@ -485,24 +545,17 @@ pub const QuantileHead = struct {
     }
 };
 
-pub const QuantileRefiner = struct {
+/// Moves each horizon patch from the last-context frame to its own frame.
+pub const HorizonReframer = struct {
     pub const Options = struct {
         patch_size: u32,
         median_index: u32,
         minimum_scale: f32,
     };
 
-    pub const Inputs = struct {
-        context: Tensor,
-        quantiles: Tensor,
-        mask: Tensor,
-        target_rows: Tensor,
-        stats: scaling.LocationScales,
-    };
-
     options: Options,
 
-    pub fn init(options: Options) QuantileRefiner {
+    pub fn init(options: Options) HorizonReframer {
         return .{ .options = options };
     }
 
@@ -510,24 +563,30 @@ pub const QuantileRefiner = struct {
     ///
     /// The model denormalizes the whole block `(R, H * patch_size, Q)` with the frame of the
     /// last context patch. The first horizon patch keeps that frame; each later one is
-    /// re-denormalized with :func:`timestral.scaler.advancing_block_frames`. Covariate rows
-    /// keep their quantiles.
-    pub fn forward(self: QuantileRefiner, in: Inputs) Tensor {
-        assertTags(in.context, .{ .row, .time });
-        assertTags(in.mask, .{ .row, .time });
-        assertTags(in.quantiles, .{ .row, .time, .quantile });
-        assertTags(in.target_rows, .{.row});
-        assertTags(in.stats.locations, .{ .row, .token });
-        assertTags(in.stats.scales, .{ .row, .token });
+    /// re-denormalized with `advancingBlockFrame`. Covariate rows keep their quantiles.
+    pub fn forward(
+        self: HorizonReframer,
+        quantiles: Tensor,
+        rows: PreProcessor.Rows,
+        stats: scaling.LocationScales,
+    ) Tensor {
+        assertTags(rows.values, .{ .row, .time });
+        assertTags(rows.mask, .{ .row, .time });
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(rows.roles, .{.row});
+        assertTags(stats.locations, .{ .row, .token });
+        assertTags(stats.scales, .{ .row, .token });
 
-        const loc0 = in.stats.locations.slice(.token, .single(-1));
-        const scale0 = in.stats.scales.slice(.token, .single(-1));
-        // assertTags(loc0, .{.row});
-        // assertTags(scale0, .{.row});
-        const median = in.quantiles.slice(.quantile, .single(self.options.median_index))
+        const target_rows = Role.target.selectIn(rows.roles);
+
+        const loc0 = stats.locations.slice(.token, .single(-1));
+        assertTags(loc0, .{.row});
+        const scale0 = stats.scales.slice(.token, .single(-1));
+        assertTags(scale0, .{.row});
+        const median = quantiles.slice(.quantile, .single(self.options.median_index))
             .splitAxis(.time, .{ .token = .auto, .patch_time = self.options.patch_size })
             .convert(.f64);
-        // assertTags(median, .{ .row, .token, .patch_time });
+        assertTags(median, .{ .row, .token, .patch_time });
 
         const sinh_median: Tensor = t: {
             const shape = median.shape();
@@ -535,13 +594,14 @@ pub const QuantileRefiner = struct {
             const diff: Tensor = .sub(median, loc0.broad(shape).convert(dtype));
             break :t .div(diff, scale0.broad(shape).convert(dtype));
         };
-        // assertTags(sinh_median, .{ .row, .token, .patch_time });
-        const stats_j = scaling.advancingBlockFrames(in.context, in.mask, sinh_median, self.options.minimum_scale)
-            .convert(in.quantiles.dtype());
-        // assertTags(stats_j.locations, .{ .row, .token });
-        // assertTags(stats_j.scales, .{ .row, .token });
+        assertTags(sinh_median, .{ .row, .token, .patch_time });
+
+        const stats_j = scaling.advancingBlockFrames(rows.values, rows.mask, sinh_median, self.options.minimum_scale)
+            .convert(quantiles.dtype());
+        assertTags(stats_j.locations, .{ .row, .token });
+        assertTags(stats_j.scales, .{ .row, .token });
         const first: Tensor = .cmp(.iota(stats_j.locations.shape(), .token), .EQ, .scalar(0, .i32));
-        // assertTags(first, .{ .row, .token }); // bool
+        assertTags(first, .{ .row, .token });
 
         const loc_j = first.select(loc0.broad(first.shape()), stats_j.locations)
             .stutter1d(.token, self.options.patch_size)
@@ -549,40 +609,40 @@ pub const QuantileRefiner = struct {
         const scale_j = first.select(scale0.broad(first.shape()), stats_j.scales)
             .stutter1d(.token, self.options.patch_size)
             .renameTag(.token, .time);
-        // assertTags(loc_j, .{ .row, .time });
-        // assertTags(scale_j, .{ .row, .time });
+        assertTags(loc_j, .{ .row, .time });
+        assertTags(scale_j, .{ .row, .time });
 
         const sinh_norm: Tensor = t: {
-            const s = in.quantiles.shape();
-            break :t .div(.sub(in.quantiles, loc0.broad(s)), scale0.broad(s));
+            const s = quantiles.shape();
+            break :t .div(.sub(quantiles, loc0.broad(s)), scale0.broad(s));
         };
-        // assertTags(sinh_norm, .{ .row, .time, .quantile });
+        assertTags(sinh_norm, .{ .row, .time, .quantile });
         const refined: Tensor = t: {
             const s = sinh_norm.shape();
             const r: Tensor = .add(.mul(sinh_norm, scale_j.broad(s)), loc_j.broad(s));
             break :t scaling.clampNonFiniteAlongAxis(r, .quantile);
         };
-        // assertTags(refined, .{ .row, .time, .quantile });
+        assertTags(refined, .{ .row, .time, .quantile });
 
-        // assertTags(out, .{ .row, .time, .quantile });
-        return in.target_rows.broad(in.quantiles.shape()).select(refined, in.quantiles);
+        const out = target_rows.broad(quantiles.shape()).select(refined, quantiles);
+        return assertedTags(out, .{ .row, .time, .quantile });
     }
 };
 
 pub const Model = struct {
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
-    attn_locator: AttentionLocator,
+    attn_planner: AttentionPlanner,
     transformer: Transformer,
     head: QuantileHead,
-    refiner: QuantileRefiner,
+    reframer: HorizonReframer,
 
     pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
         return .{
             .representation = .init(store.withPrefix("representation"), config.patch_size),
             .patch_builder = .{ .options = config.pick(PatchBuilder.Options) },
-            .attn_locator = .{
-                .options = config.pick(AttentionLocator.Options),
+            .attn_planner = .{
+                .options = config.pick(AttentionPlanner.Options),
                 .horizon_patches = config.block_size,
             },
             .transformer = .init(
@@ -591,7 +651,7 @@ pub const Model = struct {
                 config.pick(Transformer.Options),
             ),
             .head = .init(store.withPrefix("head"), config.pick(QuantileHead.Options)),
-            .refiner = .init(config.pick(QuantileRefiner.Options)),
+            .reframer = .init(config.pick(HorizonReframer.Options)),
         };
     }
 
@@ -614,44 +674,30 @@ pub const Model = struct {
         assertTags(x_enc, .{ .row, .token, .hidden });
 
         // Tokens for future/forecast time steps
-        const horizon_patches = self.attn_locator.horizon_patches;
+        const horizon_patches = self.attn_planner.horizon_patches;
         const x_dec = self.representation.forecast_tokens(x_enc.dim(.row), horizon_patches);
         assertTags(x_dec, .{ .row, .token, .hidden });
 
         // Whole window tokens (past+future) passed through transformer
         const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
-        const attn_loc = self.attn_locator.forward(
+        const attn_plan = self.attn_planner.forward(
             patches.rows.mask,
             preprocessed.group,
         );
-        const h = self.transformer.forward(.{
-            .inputs = x,
-            // TODO take attention locator Location
-            .time_mask = attn_loc.time_mask,
-            .variate_mask = attn_loc.variate_mask,
-            .positions = attn_loc.positions,
-        });
+        const h = self.transformer.forward(x, attn_plan);
         assertTags(h, .{ .row, .token, .hidden });
 
-        // Decode heads over forecast horizon
-        const qtls = self.head.forward(h.slice(.token, .{ .start = x_enc.dim(.token) }));
-        assertTags(qtls, .{ .row, .time, .quantile });
+        // Decode heads over forecast horizon produce quantile logits yet to be turned into quantiles.
+        const qlogits = self.head.forward(h.slice(.token, .{ .start = x_enc.dim(.token) }));
+        assertTags(qlogits, .{ .row, .time, .quantile });
 
-        // Denormalized quantiles
-        const denorm = self.patch_builder.denormalize(qtls, patches.stats);
+        // Reverse the scaling applied during preprocessing
+        const denorm = self.patch_builder.denormalize(qlogits, patches.stats);
         assertTags(denorm, .{ .row, .time, .quantile });
 
-        // WIP
-        // TODO take preprocessed as input
-        const out = self.refiner.forward(.{
-            .context = preprocessed.values,
-            .mask = preprocessed.mask,
-            .quantiles = denorm,
-            // TODO smart role utilities (as tensor, select from enum...)
-            .target_rows = .cmp(preprocessed.roles, .EQ, .scalar(@backingInt(Roles.target), preprocessed.roles.dtype())),
-            .stats = patches.stats,
-        });
+        // Reframe quantile logits in their own frame and converts gaps to median to quantiles.
+        const quantiles = self.reframer.forward(denorm, preprocessed, patches.stats);
 
-        return out;
+        return quantiles;
     }
 };
