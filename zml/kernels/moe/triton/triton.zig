@@ -4,6 +4,7 @@ const Activation = @import("zml/kernels/moe/api").Activation;
 const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
+const Norm = @import("zml/kernels/moe/api").Norm;
 const nvfp4OutputScale = @import("zml/kernels/moe/api").nvfp4OutputScale;
 const Options = @import("zml/kernels/moe/api").Options;
 const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
@@ -62,8 +63,11 @@ pub fn fusedExperts(
     if (gate_up.quantization) |q| switch (q.scheme) {
         // The specialized kernels fuse every activation into their gate/up epilogue.
         .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
-            stdx.debug.assert(options.normalize.per_route_after_down == null, "triton backend's fused MXFP4 kernels sum the routes in their Combine kernel: they don't support normalize.per_route_after_down yet", .{});
-            return fusedExpertsMxfp4(input, routing, gate_up, down, options.activation, options.routing_weight_placement);
+            return fusedExpertsMxfp4(input, routing, gate_up, down, .{
+                .activation = options.activation,
+                .routing_weight_placement = options.routing_weight_placement,
+                .norm = options.normalize.per_route_after_down,
+            });
         },
         else => {},
     };
@@ -1284,8 +1288,12 @@ pub fn fusedExpertsMxfp4(
     routing: LocalRouting,
     gate_up: nn.Linear,
     down: nn.Linear,
-    activation: Activation,
-    routing_weight_placement: RoutingWeightPlacement,
+    opts: struct {
+        activation: Activation,
+        routing_weight_placement: RoutingWeightPlacement,
+        /// Normalizes each route after the down projection; requires after_down.
+        norm: ?Norm,
+    },
 ) zml.Tensor {
     stdx.debug.assert(input.dtype() == .bf16, "triton backend only supports bf16 inputs, got {}", .{input.dtype()});
     stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend does not support projection bias for MXFP4 experts on CUDA", .{});
@@ -1315,8 +1323,8 @@ pub fn fusedExpertsMxfp4(
         .experts = experts,
         .global_experts = routing.global_num_experts,
         .topk = topk,
-        .activation = activation,
-        .routing_weight_placement = routing_weight_placement,
+        .activation = opts.activation,
+        .routing_weight_placement = opts.routing_weight_placement,
     };
 
     cfg.validate() catch |err| std.debug.panic("Invalid MXFP4 MoE configuration {}: {}", .{ cfg, err });
@@ -1430,22 +1438,34 @@ pub fn fusedExpertsMxfp4(
         },
     );
 
-    return kernels.Combine.Kernel.call(
+    const rms: ?Norm.Rms = if (opts.norm) |norm| switch (norm) {
+        .rms => |rms| rms,
+    } else null;
+    const norm_scale: ?Tensor = if (rms) |r| r.scale else null;
+    const combine_cfg: kernels.Combine.Cfg = .{
+        .tokens = cfg.tokens,
+        .hidden = cfg.hidden,
+        .topk = cfg.topk,
+        .expert_offset = cfg.expert_offset,
+        .experts = cfg.experts,
+        .routing_weight_placement = cfg.routing_weight_placement,
+        .bn = bn,
+        .norm = if (rms) |r| .{
+            .eps = r.eps,
+            // Inside a shard, a per-expert scale holds the local experts, indexed like the weights.
+            .scale = if (norm_scale) |scale| (if (scale.shape().hasTag(.expert) != null) .per_expert else .shared) else null,
+        } else null,
+    };
+    const grid = kernels.Combine.grid(combine_cfg);
+    const num_warps = kernels.Combine.numWarps(combine_cfg);
+    const y = if (norm_scale) |scale| kernels.Combine.ScaledKernel.call(
+        .{ .d = d.d, .ids = ids, .perm = perm, .rw = scales, .scale = scale.convert(.f32) },
+        .{ .y = x.shape() },
+        .{ .cfg = combine_cfg, .grid = grid, .num_warps = num_warps, .num_stages = 1 },
+    ).y else kernels.Combine.Kernel.call(
         .{ .d = d.d, .ids = ids, .perm = perm, .rw = scales },
         .{ .y = x.shape() },
-        .{
-            .cfg = .{
-                .tokens = cfg.tokens,
-                .hidden = cfg.hidden,
-                .topk = cfg.topk,
-                .expert_offset = cfg.expert_offset,
-                .experts = cfg.experts,
-                .routing_weight_placement = cfg.routing_weight_placement,
-                .bn = bn,
-            },
-            .grid = .{ @intCast(cfg.tokens), @intCast(@divTrunc(cfg.hidden + kernels.combineBlock(cfg.tokens, cfg.hidden) - 1, kernels.combineBlock(cfg.tokens, cfg.hidden))), 1 },
-            .num_warps = 4,
-            .num_stages = 1,
-        },
-    ).y.reshape(input.shape().dims()).withTags(input.shape());
+        .{ .cfg = combine_cfg, .grid = grid, .num_warps = num_warps, .num_stages = 1 },
+    ).y;
+    return y.reshape(input.shape().dims()).withTags(input.shape());
 }
