@@ -70,7 +70,32 @@ const Case = struct {
 
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
-        const exact_mosaic = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and (c.quantize_input or c.transposed_weights);
+        const exact_mosaic = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input;
+        const fused_tpu_mx4 = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.transposed_weights and !c.quantize_input;
+        if (fused_tpu_mx4) {
+            const exp_s = try output.expected.toSliceAlloc(allocator, io);
+            defer exp_s.free(allocator);
+            const act_s = try output.actual.toSliceAlloc(allocator, io);
+            defer act_s.free(allocator);
+            var sq_err: f64 = 0;
+            var sq_ref: f64 = 0;
+            var max_err: f64 = 0;
+            var max_ref: f64 = 0;
+            for (exp_s.items(zml.floats.BFloat16), act_s.items(zml.floats.BFloat16)) |e_bf, a_bf| {
+                const e: f64 = e_bf.toF32();
+                const a: f64 = a_bf.toF32();
+                try std.testing.expect(std.math.isFinite(a));
+                const d = @abs(a - e);
+                sq_err += d * d;
+                sq_ref += e * e;
+                max_err = @max(max_err, d);
+                max_ref = @max(max_ref, @abs(e));
+            }
+            const rel_rms = @sqrt(sq_err / @max(sq_ref, 1e-12));
+            try std.testing.expect(rel_rms < 0.01);
+            try std.testing.expect(max_err <= @max(0.05 * max_ref, 0.0625));
+            return;
+        }
         try zml.testing.expectClose(io, output.expected, output.actual, .{
             // Share the NVFP4 comparison budget across CUDA backends.
             .absolute_tolerance = if (exact_mosaic) 0 else if (c.scheme == .nvfp4) 0.078125 else 0.015625,
@@ -382,14 +407,6 @@ fn forward(input: Tensor, c: Case) Outputs {
     }
     if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input) {
         const expected = zml.moe.forwardMoe(input, ids, weights, prepackMxFp4(canonical.gate_up), prepackMxFp4(canonical.down), c.backend, c.expert_mesh, .{
-            .in_specs = .{ .input = data_spec, .ids = data_spec, .weights = data_spec, .gate_up = expert_spec, .down = expert_spec },
-            .out_specs = data_spec,
-        }, options);
-        return .{ .actual = actual, .expected = expected };
-    }
-    if (c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.transposed_weights) {
-        const baseline = prepareForBackend(canonical, c.backend, c.quantize_input);
-        const expected = zml.moe.forwardMoe(input, ids, weights, baseline.gate_up, baseline.down, c.backend, c.expert_mesh, .{
             .in_specs = .{ .input = data_spec, .ids = data_spec, .weights = data_spec, .gate_up = expert_spec, .down = expert_spec },
             .out_specs = data_spec,
         }, options);
@@ -1057,20 +1074,29 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
     defer fp8_exe.deinit();
     try fp8.check(std.testing.allocator, std.testing.io, platform, &fp8_exe);
 
-    // Exercise the dual-MXU (tile_n=512) and single-MXU (tile_n=256) W4A16 MXFP4 paths
-    // ([E, K/2, N] i8 weights + [E, K/32, N] i8 scales) and FP8-activation transposed weights
-    // bit-exact against the non-transposed Mosaic TPU path.
-    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool, bias: bool }{
+    // Exercise the dual-MXU (fused SwiGLU + 1D-pipelined full-N) and single-MXU W4A16 MXFP4 paths
+    // ([E, K/2, N] i8 weights + [E, K/32, N] i8 scales) including DeepSeek-V4.1 dimensions
+    // (width=5120, intermediate=2304, swiglu limit=10.0) and FP8-activation transposed weights.
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool, bias: bool, limit: ?f32 = null, experts: i64 = 4, topk: i64 = 2 }{
         .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
         .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = true },
         .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
         .{ .tokens = 5, .width = 256, .intermediate = 128, .quantize_input = false, .bias = false },
         .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = true, .bias = false },
+        .{ .tokens = 1, .width = 5120, .intermediate = 2304, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 32, .width = 5120, .intermediate = 2304, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 64, .width = 5120, .intermediate = 2304, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 256, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 512, .width = 2560, .intermediate = 512, .quantize_input = false, .bias = false, .limit = 10.0, .experts = 8, .topk = 6 },
+        .{ .tokens = 1024, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false, .limit = 10.0, .experts = 8, .topk = 6 },
     }) |variant| {
         var transposed = case;
         transposed.tokens = variant.tokens;
+        transposed.experts = variant.experts;
+        transposed.topk = variant.topk;
         transposed.quantize_input = variant.quantize_input;
         transposed.bias = variant.bias;
+        transposed.activation = .{ .swiglu = .{ .limit = variant.limit } };
         transposed.transposed_weights = true;
         transposed.transposed_scales = true;
         transposed.width = variant.width;
