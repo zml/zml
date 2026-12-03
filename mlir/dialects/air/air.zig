@@ -566,11 +566,6 @@ pub fn atomic_store(ctx: *mlir.Context, pointer: *const mlir.Value, value: *cons
 
 pub const atomic_add_s = atomicRmw("air.atomic.add.s").call;
 pub const atomic_add_u = atomicRmw("air.atomic.add.u").call;
-pub const atomic_max_s = atomicRmw("air.atomic.max.s").call;
-pub const atomic_max_u = atomicRmw("air.atomic.max.u").call;
-pub const atomic_min_s = atomicRmw("air.atomic.min.s").call;
-pub const atomic_min_u = atomicRmw("air.atomic.min.u").call;
-pub const atomic_xchg = atomicRmw("air.atomic.xchg").call;
 
 pub const NaxMatrixOpts = struct {
     transpose_a: bool = false,

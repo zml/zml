@@ -11,12 +11,7 @@ const operation_names: []const []const u8 = &.{
     "air.atomic.add.s",
     "air.atomic.add.u",
     "air.atomic.load",
-    "air.atomic.max.s",
-    "air.atomic.max.u",
-    "air.atomic.min.s",
-    "air.atomic.min.u",
     "air.atomic.store",
-    "air.atomic.xchg",
     "air.ceil",
     "air.clamp",
     "air.clamp.s",
@@ -318,7 +313,7 @@ test "all AIR operations construct and verify" {
     for ([_]*const mlir.Value{ dev_ptr, tg_ptr }) |ptr| {
         try ops.append(std.testing.allocator, air.atomic_load(ctx, ptr, loc).appendTo(block));
         try ops.append(std.testing.allocator, air.atomic_store(ctx, ptr, i, loc).appendTo(block));
-        inline for (.{ air.atomic_add_s, air.atomic_add_u, air.atomic_max_s, air.atomic_max_u, air.atomic_min_s, air.atomic_min_u, air.atomic_xchg }) |op| {
+        inline for (.{ air.atomic_add_s, air.atomic_add_u }) |op| {
             try ops.append(std.testing.allocator, op(ctx, ptr, i, loc).appendTo(block));
         }
     }
@@ -353,12 +348,7 @@ test "AIR operations round trip through their custom assembly" {
         \\  air.atomic.store %g, %12 : !llvm.ptr<1>, i32
         \\  %13 = air.atomic.add.s %g, %i : !llvm.ptr<1>, i32 -> i32
         \\  %14 = air.atomic.add.u %p, %i : !llvm.ptr<3>, i32 -> i32
-        \\  %15 = air.atomic.max.s %g, %i : !llvm.ptr<1>, i32 -> i32
-        \\  %16 = air.atomic.max.u %p, %i : !llvm.ptr<3>, i32 -> i32
-        \\  %17 = air.atomic.min.s %g, %i : !llvm.ptr<1>, i32 -> i32
-        \\  %18 = air.atomic.min.u %p, %i : !llvm.ptr<3>, i32 -> i32
-        \\  %19 = air.atomic.xchg %g, %13 : !llvm.ptr<1>, i32 -> i32
-        \\  %20 = air.nax_matrix_16x32x16_multiply_accumulate %na, %nb, %nc, false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>
+        \\  %15 = air.nax_matrix_16x32x16_multiply_accumulate %na, %nb, %nc, false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>
         \\  return
         \\}
     ;

@@ -40,8 +40,7 @@ minus the type suffix its operand and result types determine:
   `simdgroup_matrix<T, 8, 8>` is a `vector<64xT>`, and `thread_elements()` its
   elements 0 and 1.
 - 32-bit relaxed integer atomics on device (`!llvm.ptr<1>`) and threadgroup
-  (`!llvm.ptr<3>`) pointers: `atomic.load`, `atomic.store`, `atomic.add.{s,u}`,
-  `atomic.max.{s,u}`, `atomic.min.{s,u}`, and `atomic.xchg`.
+  (`!llvm.ptr<3>`) pointers: `atomic.load`, `atomic.store` and `atomic.add.{s,u}`.
 - Apple M5+ NAX cooperative tensor multiply-accumulate:
   `nax_matrix_16x32x16_multiply_accumulate` (`vector<8xT>, vector<16xT>, vector<16xCT>`),
   with `transpose_a`, `transpose_b`, and `fastmath` attributes.

@@ -1633,35 +1633,6 @@ pub const Builder = struct {
         return self.emit(op, .{ .value = target.pointee });
     }
 
-    /// 32-bit relaxed atomic fetch-max on `ptr[index]`; returns the previous value.
-    pub fn atomicFetchMax(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
-        const target = self.atomicTarget(ptr, index, "atomicFetchMax");
-        const v = self.convert(self.lift(val), target.pointee);
-        const op = if (target.pointee.scalar.isUnsigned())
-            air.atomic_max_u(self.ctx, target.ptr, v.inner, self.loc())
-        else
-            air.atomic_max_s(self.ctx, target.ptr, v.inner, self.loc());
-        return self.emit(op, .{ .value = target.pointee });
-    }
-
-    /// 32-bit relaxed atomic fetch-min on `ptr[index]`; returns the previous value.
-    pub fn atomicFetchMin(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
-        const target = self.atomicTarget(ptr, index, "atomicFetchMin");
-        const v = self.convert(self.lift(val), target.pointee);
-        const op = if (target.pointee.scalar.isUnsigned())
-            air.atomic_min_u(self.ctx, target.ptr, v.inner, self.loc())
-        else
-            air.atomic_min_s(self.ctx, target.ptr, v.inner, self.loc());
-        return self.emit(op, .{ .value = target.pointee });
-    }
-
-    /// 32-bit relaxed atomic exchange on `ptr[index]`; returns the previous value.
-    pub fn atomicExchange(self: *Builder, ptr: Value, index: anytype, val: anytype) Value {
-        const target = self.atomicTarget(ptr, index, "atomicExchange");
-        const v = self.convert(self.lift(val), target.pointee);
-        return self.emit(air.atomic_xchg(self.ctx, target.ptr, v.inner, self.loc()), .{ .value = target.pointee });
-    }
-
     pub const NaxMmaOpts = struct {
         transpose_b: bool = false,
     };
@@ -2487,21 +2458,12 @@ test "32-bit integer atomics on device and threadgroup pointers" {
     b.atomicStore(a.ti, a.lane, li);
     b.atomicStore(a.du, 0, lu);
 
-    const s_add = b.atomicFetchAdd(a.di, a.lane, 1);
+    const s_add = b.atomicFetchAdd(a.ti, a.lane, 1);
     const u_add = b.atomicFetchAdd(a.du, a.lane, 1);
-    const s_max = b.atomicFetchMax(a.ti, 0, s_add);
-    const u_max = b.atomicFetchMax(a.tu, 0, u_add);
-    const s_min = b.atomicFetchMin(a.di, 1, s_max);
-    const u_min = b.atomicFetchMin(a.du, 1, u_max);
-    const s_xchg = b.atomicExchange(a.ti, 1, s_min);
-    const u_xchg = b.atomicExchange(a.tu, 1, u_min);
-
     try std.testing.expect(s_add.type_().eql(.int));
     try std.testing.expect(u_add.type_().eql(.uint));
-    try std.testing.expect(s_xchg.type_().eql(.int));
-    try std.testing.expect(u_xchg.type_().eql(.uint));
-    a.di.store(2, s_xchg);
-    a.du.store(2, u_xchg);
+    a.di.store(2, s_add);
+    a.du.store(2, u_add);
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
@@ -2510,11 +2472,6 @@ test "32-bit integer atomics on device and threadgroup pointers" {
         "air.atomic.store",
         "air.atomic.add.s",
         "air.atomic.add.u",
-        "air.atomic.max.s",
-        "air.atomic.max.u",
-        "air.atomic.min.s",
-        "air.atomic.min.u",
-        "air.atomic.xchg",
         "!llvm.ptr<1>",
         "!llvm.ptr<3>",
     });

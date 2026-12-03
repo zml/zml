@@ -387,11 +387,6 @@ class AIR_AtomicRmwOp<string mnemonic> : AIR_Op<mnemonic> {
 
 def AIR_AtomicAddSOp : AIR_AtomicRmwOp<"atomic.add.s">;
 def AIR_AtomicAddUOp : AIR_AtomicRmwOp<"atomic.add.u">;
-def AIR_AtomicMaxSOp : AIR_AtomicRmwOp<"atomic.max.s">;
-def AIR_AtomicMaxUOp : AIR_AtomicRmwOp<"atomic.max.u">;
-def AIR_AtomicMinSOp : AIR_AtomicRmwOp<"atomic.min.s">;
-def AIR_AtomicMinUOp : AIR_AtomicRmwOp<"atomic.min.u">;
-def AIR_AtomicXchgOp : AIR_AtomicRmwOp<"atomic.xchg">;
 
 //===----------------------------------------------------------------------===//
 // Apple M5+ NAX cooperative tensor multiply-accumulate
