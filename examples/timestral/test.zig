@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     try ctx.testLayer(PreprocessorTargetsSeriesTest{}, "preprocessor_targets", {});
     try ctx.testLayer(PreprocessorRowsTest{}, "preprocessor_rows", {});
     try ctx.testLayer(PatchBuilderTest{ .inner = loaded.model.patch_builder }, "model.patch_builder", {});
-    try ctx.testLayer(AttentionLocatorTest{ .inner = loaded.model.attn_masking }, "model.attn_masking", {});
+    try ctx.testLayer(AttentionLocatorTest{ .inner = loaded.model.attn_locator }, "model.attn_locator", {});
     try ctx.testLayer(
         PatchRepresentationTest{ .inner = loaded.model.representation },
         "model.patch_representation",
