@@ -117,88 +117,6 @@ pub const PagedAttnNax = struct {
         }
     };
 
-    const SeqLoc = struct {
-        seq_idx: Value,
-        q_seq_start: Value,
-        cur_q_len: Value,
-        q_pos_start: Value,
-    };
-
-    fn findSeqOrZeroPadding(
-        b: *Builder,
-        comptime spec: nax.Spec,
-        a: anytype,
-        head_idx: Value,
-        q_block_global_idx: Value,
-        tid: Value,
-    ) SeqLoc {
-        const BQ = spec.bq;
-        const BD = spec.bd;
-        const HEAD_VEC = comptime @divExact(BD, 8);
-        const num_seqs = a.args.field("num_seqs");
-        const num_heads = a.args.field("num_heads");
-        const total_q_tokens = a.args.field("total_q_tokens");
-
-        const first_seq = b.local(.int, 0);
-        const last_seq = b.local(.int, num_seqs);
-        var search = b.openLoop(.{});
-        {
-            search.body(first_seq.lt(last_seq));
-        }
-        {
-            const mid = first_seq.add(last_seq).add(1).shr(1);
-            var half = b.openIfElse(a.cu_seqlens_q.load(mid).div(BQ).add(mid).le(q_block_global_idx), .{});
-            {
-                first_seq.assign(mid);
-                half.elseBranch();
-            }
-            {
-                last_seq.assign(mid.sub(1));
-                half.close();
-            }
-            search.close();
-        }
-
-        var is_pad = b.openIf(first_seq.ge(num_seqs));
-        {
-            const total_real = a.cu_seqlens_q.load(num_seqs);
-            const first_pad_block = total_real.div(BQ).add(num_seqs);
-            const pad_row_start = total_real.add(q_block_global_idx.sub(first_pad_block).mul(BQ));
-            var has_pad = b.openIf(pad_row_start.lt(total_q_tokens));
-            {
-                const pad_rows = b.min(BQ, total_q_tokens.sub(pad_row_start));
-                const q_stride = num_heads.to(.long).mul(BD);
-                const pad_base = a.out.add(pad_row_start.to(.long).mul(q_stride).add(head_idx.to(.long).mul(BD)));
-                const z = b.constant(.uint4, 0);
-                var loop = b.openFor(tid, pad_rows.mul(HEAD_VEC), comptime spec.tgpSize());
-                {
-                    const idx = loop.iv;
-                    const r = idx.div(HEAD_VEC);
-                    const dv = idx.rem(HEAD_VEC);
-                    pad_base.add(r.to(.long).mul(q_stride).add(dv.mul(8))).to(.uint4).store(0, z);
-                    loop.close();
-                }
-                has_pad.close();
-            }
-            b.return_();
-            is_pad.close();
-        }
-
-        const seq_idx = first_seq.rvalue();
-        const q_seq_start = a.cu_seqlens_q.load(seq_idx);
-        const cur_q_len = a.cu_seqlens_q.load(seq_idx.add(1)).sub(q_seq_start);
-        const q_block_start = q_seq_start.div(BQ).add(seq_idx);
-        const q_pos_start = q_block_global_idx.sub(q_block_start).mul(BQ);
-        b.returnIf(q_pos_start.ge(cur_q_len));
-
-        return .{
-            .seq_idx = seq_idx,
-            .q_seq_start = q_seq_start,
-            .cur_q_len = cur_q_len,
-            .q_pos_start = q_pos_start,
-        };
-    }
-
     fn impl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: Cfg, a: anytype) void {
         const BQ = spec.bq;
         const BD = spec.bd;
@@ -212,10 +130,10 @@ pub const PagedAttnNax = struct {
         const max_blocks = a.args.field("max_num_blocks_per_seq");
         const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
 
-        const loc = findSeqOrZeroPadding(b, spec, a, head_idx, q_block_global_idx, th.tid);
+        const q_stride = num_heads.to(.long).mul(BD);
+        const loc = paged_attn.locateQueryBlock(b, a, BQ, BD, q_block_global_idx, head_idx, q_stride, th.tid, comptime spec.tgpSize());
         const seq_len = a.context_lens.load(loc.seq_idx);
         const first_token = loc.q_seq_start.add(loc.q_pos_start);
-        const q_stride = num_heads.to(.long).mul(BD);
         const q_block_off = first_token.to(.long).mul(q_stride).add(head_idx.to(.long).mul(BD));
         const block_table = a.block_tables.add(loc.seq_idx.to(.long).mul(max_blocks));
 

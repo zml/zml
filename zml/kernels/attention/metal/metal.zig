@@ -95,6 +95,20 @@ pub fn onlineMax(b: *Builder, max_score: Value, tile_max: Value, sinked: bool) s
     return .{ factor, max };
 }
 
+/// Zeros `rows` rows of `head_dim` elements, `stride` elements apart, from
+/// `base`, with the `threads` threads of the threadgroup.
+pub fn zeroRows(b: *Builder, base: Value, rows: Value, stride: Value, comptime head_dim: i32, tid: Value, comptime threads: i32) void {
+    const HEAD_VEC = @divExact(head_dim, 8);
+    const zero = b.constant(.uint4, 0);
+    var loop = b.openFor(tid, rows.mul(HEAD_VEC), threads);
+    {
+        const r = loop.iv.div(HEAD_VEC);
+        const dv = loop.iv.rem(HEAD_VEC);
+        base.add(r.to(.long).mul(stride).add(dv.mul(8))).to(.uint4).store(0, zero);
+        loop.close();
+    }
+}
+
 /// Bounds-checked BF16 relative position bias lookup (0 when out of range).
 pub fn loadRelBias(b: *Builder, rel_bias: Value, row_head: Value, distance: Value, extent: Value) Value {
     var in_range = b.openIfElse(distance.ge(0).bitAnd(distance.lt(extent)), .{.float});

@@ -458,6 +458,84 @@ pub const TiledHostArgs = extern struct {
 
 pub const TiledArgs: metal.Struct = .of("paged_attention_args", TiledHostArgs);
 
+/// A tiled kernel's query block: each sequence starts a new block of `bq`
+/// queries, so the blocks of sequence s start at `cu_seqlens_q[s] / bq + s`.
+pub const QueryBlock = struct {
+    seq_idx: Value,
+    q_seq_start: Value,
+    cur_q_len: Value,
+    /// The block's first query within the sequence.
+    q_pos_start: Value,
+};
+
+/// Finds query block `block` of the tiled kernels' `a`. Blocks past the last
+/// sequence zero the padding rows they cover, and they and blocks past their
+/// sequence's queries return.
+pub fn locateQueryBlock(
+    b: *Builder,
+    a: anytype,
+    comptime bq: i32,
+    comptime head_dim: i32,
+    block: Value,
+    head: Value,
+    q_stride: Value,
+    tid: Value,
+    comptime threads: i32,
+) QueryBlock {
+    const num_seqs = a.args.field("num_seqs");
+    const total_q_tokens = a.args.field("total_q_tokens");
+
+    const first_seq = b.local(.int, 0);
+    const last_seq = b.local(.int, num_seqs);
+    var search = b.openLoop(.{});
+    {
+        search.body(first_seq.lt(last_seq));
+    }
+    {
+        const mid = first_seq.add(last_seq).add(1).shr(1);
+        var half = b.openIfElse(a.cu_seqlens_q.load(mid).div(bq).add(mid).le(block), .{});
+        {
+            first_seq.assign(mid);
+            half.elseBranch();
+        }
+        {
+            last_seq.assign(mid.sub(1));
+            half.close();
+        }
+        search.close();
+    }
+
+    var is_pad = b.openIf(first_seq.ge(num_seqs));
+    {
+        const total_real = a.cu_seqlens_q.load(num_seqs);
+        const first_pad_block = total_real.div(bq).add(num_seqs);
+        const pad_row_start = total_real.add(block.sub(first_pad_block).mul(bq));
+        var has_pad = b.openIf(pad_row_start.lt(total_q_tokens));
+        {
+            const pad_rows = b.min(bq, total_q_tokens.sub(pad_row_start));
+            const pad_base = a.out.add(pad_row_start.to(.long).mul(q_stride).add(head.to(.long).mul(head_dim)));
+            attention.zeroRows(b, pad_base, pad_rows, q_stride, head_dim, tid, threads);
+            has_pad.close();
+        }
+        b.return_();
+        is_pad.close();
+    }
+
+    const seq_idx = first_seq.rvalue();
+    const q_seq_start = a.cu_seqlens_q.load(seq_idx);
+    const cur_q_len = a.cu_seqlens_q.load(seq_idx.add(1)).sub(q_seq_start);
+    const q_block_start = q_seq_start.div(bq).add(seq_idx);
+    const q_pos_start = block.sub(q_block_start).mul(bq);
+    b.returnIf(q_pos_start.ge(cur_q_len));
+
+    return .{
+        .seq_idx = seq_idx,
+        .q_seq_start = q_seq_start,
+        .cur_q_len = cur_q_len,
+        .q_pos_start = q_pos_start,
+    };
+}
+
 /// paged_attention_tiled: FlashAttention-2 over 8x8 simdgroup matrices, causal
 /// or bidirectional, one threadgroup per (query head, query block).
 pub const PagedAttentionTiled = struct {
@@ -537,74 +615,20 @@ pub const PagedAttentionTiled = struct {
         const tile = comptime steel.tileConfig(HEAD_SIZE).?;
         const BQ = tile.bq;
         const NUM_THREADS = tile.threads;
-        const VEC_IO: i32 = 8;
-        const HEAD_VEC: i32 = @divExact(HEAD_SIZE, VEC_IO);
 
         const thread_idx = a.tpt.x().to(.int);
         const head_idx = a.tgp.x().to(.int);
         const q_block_global_idx = a.tgp.y().to(.int);
         const num_heads = a.tgpg.x().to(.int);
         const num_kv_heads = a.args.field("num_kv_heads");
-        const num_seqs = a.args.field("num_seqs");
-        const total_q_tokens = a.args.field("total_q_tokens");
         const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
         const q_stride = num_heads.mul(HEAD_SIZE);
 
-        const first_seq = b.local(.int, 0);
-        const last_seq = b.local(.int, num_seqs);
-        var search = b.openLoop(.{});
-        {
-            search.body(first_seq.lt(last_seq));
-        }
-        {
-            const mid = first_seq.add(last_seq).add(1).div(2);
-            var half = b.openIfElse(a.cu_seqlens_q.load(mid).div(BQ).add(mid).le(q_block_global_idx), .{});
-            {
-                first_seq.assign(mid);
-                half.elseBranch();
-            }
-            {
-                last_seq.assign(mid.sub(1));
-                half.close();
-            }
-            search.close();
-        }
-        // Blocks past the last active sequence zero the trailing padding rows.
-        var is_pad = b.openIf(first_seq.ge(num_seqs));
-        {
-            const total_real = a.cu_seqlens_q.load(num_seqs);
-            const first_pad_block = total_real.div(BQ).add(num_seqs);
-            const pad_row_start = total_real.add(q_block_global_idx.sub(first_pad_block).mul(BQ));
-            var has_pad = b.openIf(pad_row_start.lt(total_q_tokens));
-            {
-                const pad_rows = b.min(BQ, total_q_tokens.sub(pad_row_start));
-                const pad_base = a.out.add(pad_row_start.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
-                const zero_v = b.constant(.uint4, 0);
-                var z = b.openFor(thread_idx, pad_rows.mul(HEAD_VEC), NUM_THREADS);
-                {
-                    const i = z.iv;
-                    const r = i.div(HEAD_VEC);
-                    const dv = i.rem(HEAD_VEC);
-                    pad_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, zero_v);
-                    z.close();
-                }
-                has_pad.close();
-            }
-            b.return_();
-            is_pad.close();
-        }
-
-        const seq_idx = first_seq.rvalue();
-        const q_seq_start = a.cu_seqlens_q.load(seq_idx);
-        const cur_batch_query_len = a.cu_seqlens_q.load(seq_idx.add(1)).sub(q_seq_start);
-        const q_block_start = q_seq_start.div(BQ).add(seq_idx);
-        const q_pos_start = q_block_global_idx.sub(q_block_start).mul(BQ);
-        b.returnIf(q_pos_start.ge(cur_batch_query_len));
-
-        const seq_len = a.context_lens.load(seq_idx).to(.int);
-        const first_token = q_seq_start.add(q_pos_start);
+        const loc = locateQueryBlock(b, a, BQ, HEAD_SIZE, q_block_global_idx, head_idx, q_stride, thread_idx, NUM_THREADS);
+        const seq_len = a.context_lens.load(loc.seq_idx).to(.int);
+        const first_token = loc.q_seq_start.add(loc.q_pos_start);
         const rows: Rows = .{
-            .block_table = a.block_tables.add(seq_idx.mul(a.args.field("max_num_blocks_per_seq"))),
+            .block_table = a.block_tables.add(loc.seq_idx.mul(a.args.field("max_num_blocks_per_seq"))),
             .token_stride = num_kv_heads.mul(HEAD_SIZE),
             .head_off = kv_head_idx.to(.long).mul(HEAD_SIZE),
             .block_size = cfg.block_size,
@@ -613,10 +637,10 @@ pub const PagedAttentionTiled = struct {
             .q = a.q.add(first_token.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE)),
             .out = a.out.add(first_token.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE)),
             .q_stride = q_stride,
-            .valid_q = b.min(BQ, cur_batch_query_len.sub(q_pos_start)),
+            .valid_q = b.min(BQ, loc.cur_q_len.sub(loc.q_pos_start)),
             .seq_len = seq_len,
-            .context_len = seq_len.sub(cur_batch_query_len),
-            .q_pos_start = q_pos_start,
+            .context_len = seq_len.sub(loc.cur_q_len),
+            .q_pos_start = loc.q_pos_start,
             .scale = a.args.field("scale"),
             .causal = cfg.causal,
             .sliding_window = if (cfg.has_window) a.args.field("sliding_window") else null,

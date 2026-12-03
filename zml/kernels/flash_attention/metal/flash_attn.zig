@@ -365,8 +365,6 @@ pub const FaTiled = struct {
         const tile = comptime steel.tileConfig(HEAD_SIZE).?;
         const BQ = tile.bq;
         const NUM_THREADS = tile.threads;
-        const VEC_IO: i32 = 8;
-        const HEAD_VEC: i32 = @divExact(HEAD_SIZE, VEC_IO);
 
         const thread_idx = a.tpt.x().to(.int);
         const head_idx = a.tgp.x().to(.int);
@@ -386,15 +384,7 @@ pub const FaTiled = struct {
 
         var dead = b.openIf(valid_q.le(0));
         {
-            const zero_v = b.constant(.uint4, 0);
-            var zero = b.openFor(thread_idx, block_rows.mul(HEAD_VEC), NUM_THREADS);
-            {
-                const i = zero.iv;
-                const r = i.div(HEAD_VEC);
-                const dv = i.rem(HEAD_VEC);
-                out_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, zero_v);
-                zero.close();
-            }
+            attention.zeroRows(b, out_base, block_rows, q_stride, HEAD_SIZE, thread_idx, NUM_THREADS);
             b.return_();
             dead.close();
         }

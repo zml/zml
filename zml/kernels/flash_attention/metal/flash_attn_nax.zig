@@ -5,7 +5,8 @@
 const std = @import("std");
 
 const metal = @import("zml/core").kernel.metal;
-const nax = @import("zml/kernels/attention/metal").nax;
+const attention = @import("zml/kernels/attention/metal");
+const nax = attention.nax;
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
@@ -73,34 +74,6 @@ pub const FaNax = struct {
         }
     }
 
-    fn zeroOutRows(
-        b: *Builder,
-        comptime spec: nax.Spec,
-        out_base: Value,
-        row_begin: anytype,
-        row_end: Value,
-        q_stride: Value,
-        tid: Value,
-    ) void {
-        const HEAD_VEC = comptime @divExact(spec.bd, 8);
-        const begin = b.lift(row_begin);
-        const nrows = row_end.sub(begin);
-        var has_rows = b.openIf(nrows.gt(0));
-        {
-            const total_vecs = nrows.mul(HEAD_VEC);
-            const z = b.constant(.uint4, 0);
-            var loop = b.openFor(tid, total_vecs, comptime spec.tgpSize());
-            {
-                const idx = loop.iv;
-                const r = begin.add(idx.div(HEAD_VEC));
-                const dv = idx.rem(HEAD_VEC);
-                out_base.add(r.to(.long).mul(q_stride).add(dv.mul(8))).to(.uint4).store(0, z);
-                loop.close();
-            }
-            has_rows.close();
-        }
-    }
-
     /// K or V rows of the batch row and KV head, `stride` elements apart.
     const Rows = struct {
         base: Value,
@@ -141,7 +114,7 @@ pub const FaNax = struct {
 
         var dead = b.openIf(valid_q.le(0));
         {
-            zeroOutRows(b, spec, out_block, 0, block_rows, q_stride, th.tid);
+            attention.zeroRows(b, out_block, block_rows, q_stride, BD, th.tid, comptime spec.tgpSize());
             b.return_();
             dead.close();
         }
@@ -164,7 +137,7 @@ pub const FaNax = struct {
 
         var trailing = b.openIf(valid_q.lt(block_rows));
         {
-            zeroOutRows(b, spec, out_block, valid_q, block_rows, q_stride, th.tid);
+            attention.zeroRows(b, out_block.add(valid_q.to(.long).mul(q_stride)), block_rows.sub(valid_q), q_stride, BD, th.tid, comptime spec.tgpSize());
             trailing.close();
         }
     }
