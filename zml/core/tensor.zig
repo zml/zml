@@ -2216,6 +2216,33 @@ pub const Tensor = struct {
             return res;
         }
 
+        test absolute {
+            { //  Start without anything else goes to the end
+                const s: Slice = .{ .start = 1 };
+                const a1 = s.absolute(10);
+                try std.testing.expectEqual(a1.start, 1);
+                try std.testing.expectEqual(a1.end, 10);
+            }
+            { // Start and end define a slice
+                const s: Slice = .{ .start = 1, .end = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 5);
+            }
+            { // Start and len define a slice
+                const s: Slice = .{ .start = 1, .len = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 6);
+            }
+            { // Singleton
+                const s: Slice = .{ .start = 4, .singleton = true };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 4);
+                try std.testing.expectEqual(a.end, 5);
+            }
+        }
+
         const to_the_end = std.math.maxInt(i64);
 
         pub fn format(s: Slice, writer: *std.Io.Writer) !void {
