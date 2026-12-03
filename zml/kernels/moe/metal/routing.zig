@@ -1,6 +1,5 @@
 //! Pure-Zig `dsl/metal` MoE routing, top-k reduction, and activation kernels:
 //! - `ArgsortTiles` (`moe_argsort_tiles`): 1-TG 256-thread counting sort + expert-aligned tile table (`E <= 512`)
-//! - `ArgsortPacked` (`moe_argsort_packed`): 1-TG 256-thread counting sort + `sorted_experts` (`E <= 512`)
 //! - `ReduceTopK` (`moe_reduce_topk`): sums `down_out[num_tokens, topk, D]` -> `out[num_tokens, D]`
 //! - `Activate` (`moe_activate`): pre-activates `gate_up` output `[R, 2*I or I]` -> `[R, I]`
 
@@ -16,198 +15,164 @@ const Value = metal.Value;
 const common = @import("common.zig");
 const ActCfg = common.ActCfg;
 
-/// 1-TG (256 threads) atomic counting sort (`E <= 512`).
-/// - `!packed_mode` (`moe_argsort_tiles`): builds expert-aligned `tile_table`
-///   (`tile_bm == 0` -> 1 span/expert for Regime 2; `tile_bm > 0` -> `ceil(count/tile_bm)` tiles for Regime 3)
-/// - `packed_mode` (`moe_argsort_packed`): emits `sorted_experts` for packed BM=16 QMM tiles
-fn Argsort(comptime packed_mode: bool) type {
-    return struct {
-        pub const Cfg = struct {};
+/// 1-TG (256 threads) atomic counting sort (`E <= 512`) that builds an expert-aligned
+/// `tile_table`: one span per expert when `tile_bm == 0`, else `ceil(count / tile_bm)` tiles.
+pub const ArgsortTiles = struct {
+    pub const Cfg = struct {};
 
-        /// `4 * 513 * sizeof(int)` (8208B) for tiles, `3 * 513 * sizeof(int)` aligned up to 16B (6160B) for packed.
-        pub const threadgroup_memory: u64 = std.mem.alignForward(
-            u64,
-            (if (packed_mode) 3 else 4) * 513 * @sizeOf(i32),
-            16,
-        );
+    pub const threadgroup_memory: u64 = 4 * 513 * @sizeOf(i32);
 
-        pub const Kernel = metal.Kernel(Cfg, .{
-            .name = if (packed_mode) "moe_argsort_packed" else "moe_argsort_tiles",
-            .inputs = &.{"expert_ids"},
-            .outputs = if (packed_mode) &.{ "order", "sorted_experts" } else &.{ "order", "tile_table" },
-            .constants = &.{"dims"},
-            .run = run,
+    pub const Kernel = metal.Kernel(Cfg, .{
+        .name = "moe_argsort_tiles",
+        .inputs = &.{"expert_ids"},
+        .outputs = &.{ "order", "tile_table" },
+        .constants = &.{"dims"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, _: Cfg) metal.FinishError!void {
+        const a = try b.declareArgs(.{
+            .expert_ids = .{ .buffer = .{ .type = .int, .const_ = true } },
+            .order = .{ .buffer = .{ .type = .int } },
+            .tile_table = .{ .buffer = .{ .type = .int4 } },
+            .dims = .{ .constant = .int4 },
+            .shmem = .{ .threadgroup = .int },
+            .tid = .{ .thread_index_in_threadgroup = .uint },
         });
 
-        fn run(b: *Builder, _: Cfg) metal.FinishError!void {
-            const a = if (packed_mode) try b.declareArgs(.{
-                .expert_ids = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .order = .{ .buffer = .{ .type = .int } },
-                .sorted_experts = .{ .buffer = .{ .type = .int } },
-                .dims = .{ .constant = .int4 },
-                .shmem = .{ .threadgroup = .int },
-                .tid = .{ .thread_index_in_threadgroup = .uint },
-            }) else try b.declareArgs(.{
-                .expert_ids = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .order = .{ .buffer = .{ .type = .int } },
-                .tile_table = .{ .buffer = .{ .type = .int4 } },
-                .dims = .{ .constant = .int4 },
-                .shmem = .{ .threadgroup = .int },
-                .tid = .{ .thread_index_in_threadgroup = .uint },
-            });
+        const r_dim = b.max(a.dims.x(), 0);
+        const e_dim = a.dims.y();
+        const tile_bm = a.dims.z();
+        const max_tiles = b.max(a.dims.w(), 0);
 
-            const r_dim = b.max(a.dims.x(), 0);
-            const e_dim = a.dims.y();
-            const tile_bm: Value = if (!packed_mode) a.dims.z() else undefined;
-            const max_tiles: Value = if (!packed_mode) b.max(a.dims.w(), 0) else undefined;
+        b.returnIf(e_dim.le(0).bitOr(e_dim.gt(512)));
 
-            b.returnIf(e_dim.le(0).bitOr(e_dim.gt(512)));
+        const tid = a.tid.to(.int);
+        const count = a.shmem;
+        const offset = a.shmem.add(513);
+        const cursor = a.shmem.add(1026);
+        const tile_off = a.shmem.add(1539);
 
-            const tid = a.tid.to(.int);
-            const count = a.shmem;
-            const offset = a.shmem.add(513);
-            const cursor = a.shmem.add(1026);
-            const tile_off: Value = if (!packed_mode) a.shmem.add(1539) else undefined;
-
-            // Clear counts (256 threads cover 0..E <= 512).
-            var clear = b.openFor(tid, e_dim.add(1), 256);
-            {
-                b.atomicStore(count, clear.iv, 0);
-                clear.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            // Histogram over all R routes.
-            var hist = b.openFor(tid, r_dim, 256);
-            {
-                const e = a.expert_ids.load(hist.iv);
-                const valid = e.ge(0).bitAnd(e.lt(e_dim));
-                const bucket = b.ternary(valid, e, e_dim);
-                _ = b.atomicFetchAdd(count, bucket, 1);
-                hist.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            // Prefix sums for row offsets (and tile offsets when building tile_table).
-            var is_t0 = b.openIf(tid.eq(0));
-            {
-                const row_acc = b.local(.int, 0);
-                if (packed_mode) {
-                    var scan = b.openFor(0, e_dim.add(1), 1);
-                    {
-                        const e = scan.iv;
-                        offset.store(e, row_acc);
-                        row_acc.assign(row_acc.add(b.atomicLoad(count, e)));
-                        scan.close();
-                    }
-                } else {
-                    const tile_acc = b.local(.int, 0);
-                    var scan = b.openFor(0, e_dim, 1);
-                    {
-                        const e = scan.iv;
-                        const c = b.atomicLoad(count, e);
-                        offset.store(e, row_acc);
-                        tile_off.store(e, tile_acc);
-                        row_acc.assign(row_acc.add(c));
-                        var pos = b.openIf(c.gt(0));
-                        {
-                            var is_tiled = b.openIfElse(tile_bm.gt(0), .{});
-                            {
-                                tile_acc.assign(tile_acc.add(c.add(tile_bm).sub(1).div(tile_bm)));
-                                is_tiled.elseBranch();
-                            }
-                            {
-                                tile_acc.assign(tile_acc.add(1));
-                                is_tiled.close();
-                            }
-                            pos.close();
-                        }
-                        scan.close();
-                    }
-                    offset.store(e_dim, row_acc);
-                    tile_off.store(e_dim, tile_acc);
-                }
-                is_t0.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            var init_cur = b.openFor(tid, e_dim.add(1), 256);
-            {
-                b.atomicStore(cursor, init_cur.iv, offset.load(init_cur.iv));
-                init_cur.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            // Scatter original route indices (and valid expert ids in packed mode) into sorted positions.
-            var scat = b.openFor(tid, r_dim, 256);
-            {
-                const r = scat.iv;
-                const e = a.expert_ids.load(r);
-                const valid = e.ge(0).bitAnd(e.lt(e_dim));
-                const bucket = b.ternary(valid, e, e_dim);
-                const pos = b.atomicFetchAdd(cursor, bucket, 1);
-                a.order.store(pos, r);
-                if (packed_mode) {
-                    a.sorted_experts.store(pos, b.ternary(valid, e, -1));
-                }
-                scat.close();
-            }
-
-            if (!packed_mode) {
-                // Build expert-aligned tile table in parallel across experts.
-                var build_tt = b.openFor(tid, e_dim, 256);
-                {
-                    const e = build_tt.iv;
-                    const c = b.atomicLoad(count, e);
-                    var has_rows = b.openIf(c.gt(0));
-                    {
-                        const row_start = offset.load(e);
-                        const t0 = tile_off.load(e);
-                        var mode_if = b.openIfElse(tile_bm.le(0), .{});
-                        {
-                            var in_b = b.openIf(t0.lt(max_tiles));
-                            {
-                                a.tile_table.store(t0, b.vec(.int4, .{ e, row_start, c, 0 }));
-                                in_b.close();
-                            }
-                            mode_if.elseBranch();
-                        }
-                        {
-                            const nt = c.add(tile_bm).sub(1).div(tile_bm);
-                            var t_loop = b.openFor(0, nt, 1);
-                            {
-                                const t = t_loop.iv;
-                                const idx = t0.add(t);
-                                var in_b = b.openIf(idx.lt(max_tiles));
-                                {
-                                    const t_off = t.mul(tile_bm);
-                                    const rows = b.min(tile_bm, c.sub(t_off));
-                                    a.tile_table.store(idx, b.vec(.int4, .{ e, row_start.add(t_off), rows, 0 }));
-                                    in_b.close();
-                                }
-                                t_loop.close();
-                            }
-                            mode_if.close();
-                        }
-                        has_rows.close();
-                    }
-                    build_tt.close();
-                }
-
-                // Mark unused trailing tile slots with expert_id = -1.
-                const total_tiles = tile_off.load(e_dim);
-                var pad_tt = b.openFor(total_tiles.add(tid), max_tiles, 256);
-                {
-                    a.tile_table.store(pad_tt.iv, b.vec(.int4, .{ -1, 0, 0, 0 }));
-                    pad_tt.close();
-                }
-            }
+        // Clear counts (256 threads cover 0..E <= 512).
+        var clear = b.openFor(tid, e_dim.add(1), 256);
+        {
+            b.atomicStore(count, clear.iv, 0);
+            clear.close();
         }
-    };
-}
+        b.threadgroupBarrier(.mem_threadgroup);
 
-pub const ArgsortTiles = Argsort(false);
-pub const ArgsortPacked = Argsort(true);
+        // Histogram over all R routes.
+        var hist = b.openFor(tid, r_dim, 256);
+        {
+            const e = a.expert_ids.load(hist.iv);
+            const valid = e.ge(0).bitAnd(e.lt(e_dim));
+            const bucket = b.ternary(valid, e, e_dim);
+            _ = b.atomicFetchAdd(count, bucket, 1);
+            hist.close();
+        }
+        b.threadgroupBarrier(.mem_threadgroup);
+
+        // Prefix sums for row and tile offsets.
+        var is_t0 = b.openIf(tid.eq(0));
+        {
+            const row_acc = b.local(.int, 0);
+            const tile_acc = b.local(.int, 0);
+            var scan = b.openFor(0, e_dim, 1);
+            {
+                const e = scan.iv;
+                const c = b.atomicLoad(count, e);
+                offset.store(e, row_acc);
+                tile_off.store(e, tile_acc);
+                row_acc.assign(row_acc.add(c));
+                var pos = b.openIf(c.gt(0));
+                {
+                    var is_tiled = b.openIfElse(tile_bm.gt(0), .{});
+                    {
+                        tile_acc.assign(tile_acc.add(c.add(tile_bm).sub(1).div(tile_bm)));
+                        is_tiled.elseBranch();
+                    }
+                    {
+                        tile_acc.assign(tile_acc.add(1));
+                        is_tiled.close();
+                    }
+                    pos.close();
+                }
+                scan.close();
+            }
+            offset.store(e_dim, row_acc);
+            tile_off.store(e_dim, tile_acc);
+            is_t0.close();
+        }
+        b.threadgroupBarrier(.mem_threadgroup);
+
+        var init_cur = b.openFor(tid, e_dim.add(1), 256);
+        {
+            b.atomicStore(cursor, init_cur.iv, offset.load(init_cur.iv));
+            init_cur.close();
+        }
+        b.threadgroupBarrier(.mem_threadgroup);
+
+        // Scatter original route indices into sorted positions.
+        var scat = b.openFor(tid, r_dim, 256);
+        {
+            const r = scat.iv;
+            const e = a.expert_ids.load(r);
+            const valid = e.ge(0).bitAnd(e.lt(e_dim));
+            const bucket = b.ternary(valid, e, e_dim);
+            const pos = b.atomicFetchAdd(cursor, bucket, 1);
+            a.order.store(pos, r);
+            scat.close();
+        }
+
+        // Build expert-aligned tile table in parallel across experts.
+        var build_tt = b.openFor(tid, e_dim, 256);
+        {
+            const e = build_tt.iv;
+            const c = b.atomicLoad(count, e);
+            var has_rows = b.openIf(c.gt(0));
+            {
+                const row_start = offset.load(e);
+                const t0 = tile_off.load(e);
+                var mode_if = b.openIfElse(tile_bm.le(0), .{});
+                {
+                    var in_b = b.openIf(t0.lt(max_tiles));
+                    {
+                        a.tile_table.store(t0, b.vec(.int4, .{ e, row_start, c, 0 }));
+                        in_b.close();
+                    }
+                    mode_if.elseBranch();
+                }
+                {
+                    const nt = c.add(tile_bm).sub(1).div(tile_bm);
+                    var t_loop = b.openFor(0, nt, 1);
+                    {
+                        const t = t_loop.iv;
+                        const idx = t0.add(t);
+                        var in_b = b.openIf(idx.lt(max_tiles));
+                        {
+                            const t_off = t.mul(tile_bm);
+                            const rows = b.min(tile_bm, c.sub(t_off));
+                            a.tile_table.store(idx, b.vec(.int4, .{ e, row_start.add(t_off), rows, 0 }));
+                            in_b.close();
+                        }
+                        t_loop.close();
+                    }
+                    mode_if.close();
+                }
+                has_rows.close();
+            }
+            build_tt.close();
+        }
+
+        // Mark unused trailing tile slots with expert_id = -1.
+        const total_tiles = tile_off.load(e_dim);
+        var pad_tt = b.openFor(total_tiles.add(tid), max_tiles, 256);
+        {
+            a.tile_table.store(pad_tt.iv, b.vec(.int4, .{ -1, 0, 0, 0 }));
+            pad_tt.close();
+        }
+    }
+};
 
 /// Sums `down_out[num_tokens, topk, D]` (`float`) -> `out[num_tokens, D]` (`out_scalar`),
 /// skipping invalid routes where `expert_ids[t * topk + k] < 0 || >= E`.
@@ -403,11 +368,6 @@ test "routing kernels emit verified AIR" {
     const allocator = std.testing.allocator;
     {
         const ir = try ArgsortTiles.Kernel.emit(allocator, .{});
-        defer allocator.free(ir);
-        try std.testing.expect(std.mem.indexOf(u8, ir, "air.atomic") != null);
-    }
-    {
-        const ir = try ArgsortPacked.Kernel.emit(allocator, .{});
         defer allocator.free(ir);
         try std.testing.expect(std.mem.indexOf(u8, ir, "air.atomic") != null);
     }

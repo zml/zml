@@ -1,13 +1,7 @@
 //! Unified pure-Zig `dsl/metal` MoE QMM kernels for both Apple M5+ NAX (`16x16`
 //! `NaxTile`) and Apple M1–M4 Steel (`8x8` `SteelTile`) tiers:
-//! - `QmmNax` (`moe_qmm_nax`): expert-aligned NAX `BM in {16, 32, 64}` (`BK=64, TGP=128`)
-//! - `QmmNaxPacked` (`moe_qmm_nax_packed`): multi-expert packed NAX `BM=16, BN=128, BK=64`
-//! - `QmmSteel` (`moe_qmm_steel`): expert-aligned Steel `BM in {16, 32}` (`BK=32`)
-//! - `QmmSteelPacked` (`moe_qmm_steel_packed`): multi-expert packed Steel `BM=16, BN=32, BK=32`
-//!
-//! Shares `loadXsTile`, `MoeWsLoader`, segment scanning, and epilogue scatter across
-//! both tiers and modes via comptime specialization, while preserving NAX `direct_x` /
-//! `direct_out` fast paths, `.required_threads_per_threadgroup = true`, and Steel `f32`.
+//! - `moe_qmm_nax`: expert-aligned NAX `BM in {32, 64}` (`BN=64, BK=64, TGP=128`)
+//! - `moe_qmm_steel`: expert-aligned Steel `BM in {16, 32}` (`BK=32`)
 
 const std = @import("std");
 
@@ -29,7 +23,7 @@ pub const Tier = enum { nax, steel };
 
 pub fn bnForBm(tier: Tier, bm: u32) u32 {
     return switch (tier) {
-        .nax => if (bm == 16) 128 else 64,
+        .nax => 64,
         .steel => if (bm == 32) 64 else 32,
     };
 }
@@ -41,26 +35,22 @@ pub fn tgpForBm(tier: Tier, bm: u32) u32 {
     };
 }
 
-pub fn threadgroupMemory(tier: Tier, bm: u32, act_scalar: Scalar, packed_mode: bool) u64 {
+pub fn threadgroupMemory(tier: Tier, bm: u32, act_scalar: Scalar) u64 {
     const elem_bytes: u64 = act_scalar.size();
     const bk_pad: u64 = (if (tier == .nax) @as(u64, 64) else 32) + 16 / elem_bytes;
     const bn: u64 = bnForBm(tier, bm);
     const smem_xw: u64 = (bn + bm) * bk_pad * elem_bytes;
     const smem_y: u64 = @as(u64, bm) * bn * @sizeOf(f32);
-    const smem_bytes: u64 = std.mem.alignForward(u64, if (packed_mode) smem_xw else @max(smem_xw, smem_y), 16);
-    const aux_arrays: u64 = if (packed_mode) 4 else 3;
-    return std.mem.alignForward(u64, smem_bytes + aux_arrays * @as(u64, bm) * @sizeOf(i32), 16);
+    const smem_bytes: u64 = std.mem.alignForward(u64, @max(smem_xw, smem_y), 16);
+    return std.mem.alignForward(u64, smem_bytes + 3 * @as(u64, bm) * @sizeOf(i32), 16);
 }
 
-/// Coalesced 2-thread-per-row weight loader parameterized over `(bk, bn, bk_pad, tgp_size, act_scalar)`:
-/// - NAX (`bk=64, tgp=128`): 32 elems/thread, `iters = (bn * 2) / 128` (1 for `bn=64`, 2 for `bn=128`)
-/// - Steel (`bk=32, tgp=64|128`): 16 elems/thread, `iters = 1`
+/// Coalesced 2-thread-per-row weight loader: one `bn`-row tile per threadgroup of `2 * bn` threads,
+/// `bk / 2` elements per thread (32 on NAX, 16 on Steel).
 fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usize, comptime bk_pad: usize, comptime tgp_size: usize) type {
     const elems_per_thr: usize = bk / 2;
-    const rows_per_iter: usize = tgp_size / 2;
-    const iters: usize = bn / rows_per_iter;
     comptime {
-        if (iters * rows_per_iter != bn) @compileError("MoeWsLoader: bn must be divisible by tgp_size / 2");
+        if (tgp_size != 2 * bn) @compileError("MoeWsLoader: expects two threads per weight row");
         if (elems_per_thr % 16 != 0) @compileError("MoeWsLoader: elems_per_thr must be a multiple of 16");
     }
     const is_16bit = (act_scalar == .bfloat or act_scalar == .half);
@@ -75,11 +65,11 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
         kk0: Value,
         k_dim: Value,
         k_aligned_vec: Value,
-        valid_n: [iters]Value,
-        dst_ptr: [iters]Value,
-        w_row: [iters]Value,
-        s_row: [iters]Value,
-        pc_scale: [iters]Value,
+        valid_n: Value,
+        dst_ptr: Value,
+        w_row: Value,
+        s_row: Value,
+        pc_scale: Value,
 
         pub fn init(b: *Builder, mode: QuantMode, act_cfg: ActCfg, ws: Value, w_base: Value, s_base: Value, e: Value, y_col: Value, k_dim: Value, n_dim: Value, tid: Value) Self {
             const kk0 = tid.bitAnd(1).mul(@as(i32, elems_per_thr));
@@ -100,44 +90,39 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                 .fp8_block128, .fp8_per_channel, .mxfp8 => kk0.to(.ulong),
             };
 
-            var self: Self = .{
+            const k_aligned_vec = switch (mode) {
+                .none => if (is_16bit) k_dim.bitAnd(7).eq(0) else k_dim.bitAnd(3).eq(0),
+                else => k_dim.bitAnd(15).eq(0),
+            };
+            const n = y_col.add(local_row);
+            const safe_n = b.min(n, n_dim.sub(1));
+            const en = e_u64.mul(n_u64).add(safe_n.to(.ulong));
+            const dst_ptr = ws.add(local_row.mul(@as(i32, bk_pad)).add(kk0));
+            const valid_n = n.lt(n_dim);
+            const w_row = w_base.add(en.mul(row_w_bytes).add(kk0_w_bytes));
+            var pc_scale = b.constant(.float, 256.0);
+            const s_row = switch (mode) {
+                .fp8_block128 => s_base.add(e_u64.mul(nb_u64).add(safe_n.shr(7).to(.ulong)).mul(kb_u64).mul(@as(u64, if (act_cfg.scale_f32) 4 else 2))),
+                .fp8_per_channel => blk: {
+                    pc_scale = common.loadF8Scale(act_cfg, s_base, en).mul(256.0);
+                    break :blk s_base;
+                },
+                .mxfp8 => s_base.add(en.mul(k_u64.div(@as(u64, 32)))),
+                .mxfp4, .nvfp4 => s_base.add(en.mul(k_u64.div(@as(u64, if (mode == .nvfp4) 16 else 32)))),
+                .none => s_base,
+            };
+            return .{
                 .mode = mode,
                 .act_cfg = act_cfg,
                 .kk0 = kk0,
                 .k_dim = k_dim,
-                .k_aligned_vec = switch (mode) {
-                    .none => if (is_16bit) k_dim.bitAnd(7).eq(0) else k_dim.bitAnd(3).eq(0),
-                    else => k_dim.bitAnd(15).eq(0),
-                },
-                .valid_n = undefined,
-                .dst_ptr = undefined,
-                .w_row = undefined,
-                .s_row = undefined,
-                .pc_scale = undefined,
+                .k_aligned_vec = k_aligned_vec,
+                .valid_n = valid_n,
+                .dst_ptr = dst_ptr,
+                .w_row = w_row,
+                .s_row = s_row,
+                .pc_scale = pc_scale,
             };
-
-            inline for (0..iters) |it| {
-                const n_row = if (it == 0) local_row else local_row.add(@as(i32, @intCast(it * rows_per_iter)));
-                const n = y_col.add(n_row);
-                const safe_n = b.min(n, n_dim.sub(1));
-                const en = e_u64.mul(n_u64).add(safe_n.to(.ulong));
-
-                self.dst_ptr[it] = ws.add(n_row.mul(@as(i32, bk_pad)).add(kk0));
-                self.valid_n[it] = n.lt(n_dim);
-                self.w_row[it] = w_base.add(en.mul(row_w_bytes).add(kk0_w_bytes));
-                self.pc_scale[it] = b.constant(.float, 256.0);
-                self.s_row[it] = switch (mode) {
-                    .fp8_block128 => s_base.add(e_u64.mul(nb_u64).add(safe_n.shr(7).to(.ulong)).mul(kb_u64).mul(@as(u64, if (act_cfg.scale_f32) 4 else 2))),
-                    .fp8_per_channel => blk: {
-                        self.pc_scale[it] = common.loadF8Scale(act_cfg, s_base, en).mul(256.0);
-                        break :blk s_base;
-                    },
-                    .mxfp8 => s_base.add(en.mul(k_u64.div(@as(u64, 32)))),
-                    .mxfp4, .nvfp4 => s_base.add(en.mul(k_u64.div(@as(u64, if (mode == .nvfp4) 16 else 32)))),
-                    .none => s_base,
-                };
-            }
-            return self;
         }
 
         fn emitFp4Group16(self: Self, b: *Builder, dst: Value, w_ptr: Value, s_row: Value, kg: Value, comptime grp: usize) void {
@@ -197,116 +182,115 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const k0 = k_base.add(self.kk0);
             const full_chunk = k0.add(@as(i32, elems_per_thr)).le(self.k_dim);
 
-            inline for (0..iters) |it| {
-                const dst = self.dst_ptr[it];
-                var if_valid = b.openIfElse(self.valid_n[it].bitAnd(k0.lt(self.k_dim)), .{});
-                {
-                    switch (self.mode) {
-                        .none => {
-                            const w_ptr = self.w_row[it].to(act_type).add(k_base.to(.ulong));
-                            var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_aligned_vec), .{});
-                            {
-                                if (is_16bit) {
-                                    inline for (0..elems_per_thr / 8) |j| {
-                                        const off: i32 = @intCast(j * 8);
-                                        const h0, const h1 = common.splitUint4ToHalf4Pair(b, act_scalar, w_ptr.add(off).to(.uint4).load(0));
-                                        dst.add(off).to(vec4).store(0, h0);
-                                        dst.add(off + 4).to(vec4).store(0, h1);
-                                    }
-                                } else {
-                                    inline for (0..elems_per_thr / 4) |j| {
-                                        const off: i32 = @intCast(j * 4);
-                                        dst.add(off).to(.float4).store(0, w_ptr.add(off).to(.float4).load(0));
-                                    }
-                                }
-                                if_vec.elseBranch();
-                            }
-                            {
-                                self.loadScalarTail(b, dst, w_ptr, k0, null);
-                                if_vec.close();
-                            }
-                        },
-                        .fp8_block128, .fp8_per_channel, .mxfp8 => {
-                            const w_ptr = self.w_row[it].add(k_base.to(.ulong));
-                            const sc = switch (self.mode) {
-                                .fp8_block128 => common.loadF8Scale(self.act_cfg, self.s_row[it], k0.shr(7)).mul(256.0),
-                                .fp8_per_channel => self.pc_scale[it],
-                                .mxfp8 => common.decE8m0Scale(b, self.s_row[it].load(k0.shr(5)), 256.0),
-                                else => unreachable,
-                            };
-                            var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_aligned_vec), .{});
-                            {
-                                inline for (0..elems_per_thr / 16) |j| {
-                                    const off: i32 = @intCast(j * 16);
-                                    const q = w_ptr.add(off).to(.uint4).load(0);
-                                    inline for (0..4) |sub| {
-                                        const v = common.dec4E4m3Over256(b, q.at(@as(i32, @intCast(sub)))).mul(sc);
-                                        common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, @intCast(sub * 4)), v);
-                                    }
-                                }
-                                if_vec.elseBranch();
-                            }
-                            {
-                                self.loadScalarTail(b, dst, w_ptr, k0, sc);
-                                if_vec.close();
-                            }
-                        },
-                        .mxfp4, .nvfp4 => {
-                            const w_ptr = self.w_row[it].add(k_base.shr(1).to(.ulong));
-                            if (comptime elems_per_thr == 32) {
-                                var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_dim.bitAnd(31).eq(0)), .{});
-                                {
-                                    const q = w_ptr.to(.uint4).load(0);
-                                    const sc0, const sc1 = if (self.mode == .nvfp4) blk: {
-                                        const g0 = k0.shr(4);
-                                        break :blk .{
-                                            common.decE4m3ScaleX2p22(b, self.s_row[it].load(g0)),
-                                            common.decE4m3ScaleX2p22(b, self.s_row[it].load(g0.add(1))),
-                                        };
-                                    } else blk: {
-                                        const sc_both = common.decE8m0Scale(b, self.s_row[it].load(k0.shr(5)), 16384.0);
-                                        break :blk .{ sc_both, sc_both };
-                                    };
-                                    inline for (0..4) |sub| {
-                                        const sc = if (sub < 2) sc0 else sc1;
-                                        const v0, const v1 = common.dec8E2m1Over16384(b, q.at(@as(i32, @intCast(sub))));
-                                        common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8)), v0.mul(sc));
-                                        common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8 + 4)), v1.mul(sc));
-                                    }
-                                    if_vec.elseBranch();
-                                }
-                                {
-                                    inline for (0..2) |grp| self.loadFp4Group16(b, dst, w_ptr, self.s_row[it], k0, grp);
-                                    if_vec.close();
+            const dst = self.dst_ptr;
+            var if_valid = b.openIfElse(self.valid_n.bitAnd(k0.lt(self.k_dim)), .{});
+            {
+                switch (self.mode) {
+                    .none => {
+                        const w_ptr = self.w_row.to(act_type).add(k_base.to(.ulong));
+                        var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_aligned_vec), .{});
+                        {
+                            if (is_16bit) {
+                                inline for (0..elems_per_thr / 8) |j| {
+                                    const off: i32 = @intCast(j * 8);
+                                    const h0, const h1 = common.splitUint4ToHalf4Pair(b, act_scalar, w_ptr.add(off).to(.uint4).load(0));
+                                    dst.add(off).to(vec4).store(0, h0);
+                                    dst.add(off + 4).to(vec4).store(0, h1);
                                 }
                             } else {
-                                inline for (0..elems_per_thr / 16) |grp| self.loadFp4Group16(b, dst, w_ptr, self.s_row[it], k0, grp);
+                                inline for (0..elems_per_thr / 4) |j| {
+                                    const off: i32 = @intCast(j * 4);
+                                    dst.add(off).to(.float4).store(0, w_ptr.add(off).to(.float4).load(0));
+                                }
                             }
-                        },
-                    }
-                    if_valid.elseBranch();
+                            if_vec.elseBranch();
+                        }
+                        {
+                            self.loadScalarTail(b, dst, w_ptr, k0, null);
+                            if_vec.close();
+                        }
+                    },
+                    .fp8_block128, .fp8_per_channel, .mxfp8 => {
+                        const w_ptr = self.w_row.add(k_base.to(.ulong));
+                        const sc = switch (self.mode) {
+                            .fp8_block128 => common.loadF8Scale(self.act_cfg, self.s_row, k0.shr(7)).mul(256.0),
+                            .fp8_per_channel => self.pc_scale,
+                            .mxfp8 => common.decE8m0Scale(b, self.s_row.load(k0.shr(5)), 256.0),
+                            else => unreachable,
+                        };
+                        var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_aligned_vec), .{});
+                        {
+                            inline for (0..elems_per_thr / 16) |j| {
+                                const off: i32 = @intCast(j * 16);
+                                const q = w_ptr.add(off).to(.uint4).load(0);
+                                inline for (0..4) |sub| {
+                                    const v = common.dec4E4m3Over256(b, q.at(@as(i32, @intCast(sub)))).mul(sc);
+                                    common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, @intCast(sub * 4)), v);
+                                }
+                            }
+                            if_vec.elseBranch();
+                        }
+                        {
+                            self.loadScalarTail(b, dst, w_ptr, k0, sc);
+                            if_vec.close();
+                        }
+                    },
+                    .mxfp4, .nvfp4 => {
+                        const w_ptr = self.w_row.add(k_base.shr(1).to(.ulong));
+                        if (comptime elems_per_thr == 32) {
+                            var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_dim.bitAnd(31).eq(0)), .{});
+                            {
+                                const q = w_ptr.to(.uint4).load(0);
+                                const sc0, const sc1 = if (self.mode == .nvfp4) blk: {
+                                    const g0 = k0.shr(4);
+                                    break :blk .{
+                                        common.decE4m3ScaleX2p22(b, self.s_row.load(g0)),
+                                        common.decE4m3ScaleX2p22(b, self.s_row.load(g0.add(1))),
+                                    };
+                                } else blk: {
+                                    const sc_both = common.decE8m0Scale(b, self.s_row.load(k0.shr(5)), 16384.0);
+                                    break :blk .{ sc_both, sc_both };
+                                };
+                                inline for (0..4) |sub| {
+                                    const sc = if (sub < 2) sc0 else sc1;
+                                    const v0, const v1 = common.dec8E2m1Over16384(b, q.at(@as(i32, @intCast(sub))));
+                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8)), v0.mul(sc));
+                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8 + 4)), v1.mul(sc));
+                                }
+                                if_vec.elseBranch();
+                            }
+                            {
+                                inline for (0..2) |grp| self.loadFp4Group16(b, dst, w_ptr, self.s_row, k0, grp);
+                                if_vec.close();
+                            }
+                        } else {
+                            inline for (0..elems_per_thr / 16) |grp| self.loadFp4Group16(b, dst, w_ptr, self.s_row, k0, grp);
+                        }
+                    },
                 }
-                {
-                    inline for (0..elems_per_thr / 4) |j| dst.add(@as(i32, @intCast(j * 4))).to(vec4).store(0, b.constant(vec4, 0.0));
-                    if_valid.close();
-                }
+                if_valid.elseBranch();
+            }
+            {
+                inline for (0..elems_per_thr / 4) |j| dst.add(@as(i32, @intCast(j * 4))).to(vec4).store(0, b.constant(vec4, 0.0));
+                if_valid.close();
             }
         }
     };
 }
 
-const BaseCfg = struct {
+pub const Cfg = struct {
     mode: QuantMode,
     act_scalar: Scalar,
     act: ActCfg,
+    bm: u32,
 };
 
-fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scalar: Scalar, comptime bm: usize) type {
+fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usize) type {
     const bk: usize = if (tier == .nax) 64 else 32;
     const bk_pad: usize = comptime bk + 16 / act_scalar.size();
     const bn: usize = comptime @intCast(bnForBm(tier, @intCast(bm)));
-    const wm: usize = if (tier == .nax) (if (bm == 16) 1 else 2) else (if (bm == 32) 2 else 1);
-    const wn: usize = if (tier == .nax and bm == 16) 4 else 2;
+    const wm: usize = if (tier == .nax or bm == 32) 2 else 1;
+    const wn: usize = 2;
     const tgp_size: usize = wm * wn * 32;
     const frag: usize = if (tier == .nax) 16 else 8;
     const sm: usize = bm / wm;
@@ -320,16 +304,11 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
     const Coord = if (tier == .nax) NaxCoord else void;
     const WsLoader = MoeWsLoader(act_scalar, bk, bn, bk_pad, tgp_size);
 
-    comptime {
-        if (packed_mode and bm * bn * 4 > bn * bk_pad * act_scalar.size())
-            @compileError("Ys_f32 must fit inside Ws without clobbering Xs");
-    }
-
     return struct {
         const Self = @This();
 
         b: *Builder,
-        cfg: BaseCfg,
+        cfg: Cfg,
         x: Value,
         w: Value,
         scale: Value,
@@ -434,14 +413,11 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
         fn emitZeroXs(self: Self, tgp_bm: Value) void {
             const b = self.b;
             const chunks_per_row: i32 = @intCast(bk / 4);
-            const total_chunks = if (packed_mode)
-                b.constant(.int, @as(i32, bm * (bk / 4)))
-            else
-                b.constant(.int, @as(i32, bm)).sub(tgp_bm).mul(chunks_per_row);
+            const total_chunks = b.constant(.int, @as(i32, bm)).sub(tgp_bm).mul(chunks_per_row);
             var ch_loop = b.openFor(self.tid, total_chunks, @as(i32, tgp_size));
             {
                 const ch = ch_loop.iv;
-                const m = if (packed_mode) ch.div(chunks_per_row) else tgp_bm.add(ch.div(chunks_per_row));
+                const m = tgp_bm.add(ch.div(chunks_per_row));
                 const kk = ch.rem(chunks_per_row).mul(4);
                 self.xs.add(m.mul(@as(i32, bk_pad)).add(kk)).to(vec4).store(0, b.constant(vec4, 0.0));
                 ch_loop.close();
@@ -458,7 +434,7 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                         const kk1 = kk1_loop.iv;
                         const a_tile = NaxTile(act_scalar, tm_tiles, 2).initUndefined(b);
                         const b_tile = NaxTile(act_scalar, tn_tiles, 2).initUndefined(b);
-                        const xs_ptr = if (wm == 1) self.xs.add(kk1) else self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(kk1));
+                        const xs_ptr = self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(kk1));
                         if (self.direct_x) |dx| {
                             var if_dx = b.openIfElse(dx, .{});
                             {
@@ -505,18 +481,18 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
             }
         }
 
-        fn emitYsScatter(self: Self, e: Value, offset: Value, offset_next: Value) void {
+        fn emitYsScatter(self: Self, e: Value, rows: Value) void {
             const b = self.b;
             const n_dim = self.p.field("n");
             const scatter = self.p.field("scatter_out_by_order");
             const ys_dst = if (wm == 1) self.ys_f32.add(self.tn) else self.ys_f32.add(self.tm.mul(@as(i32, bn)).add(self.tn));
 
-            if (tier == .nax and wm > 1) {
-                var has_sm = b.openIf(self.sgp_sm.gt(0));
-                self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, .{ .vec4 = true });
-                has_sm.close();
-            } else switch (tier) {
-                .nax => self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, .{ .vec4 = true }),
+            switch (tier) {
+                .nax => {
+                    var has_sm = b.openIf(self.sgp_sm.gt(0));
+                    self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, .{ .vec4 = true });
+                    has_sm.close();
+                },
                 .steel => self.d_tile.store(b, ys_dst, @as(i32, bn), .{}),
             }
             b.threadgroupBarrier(.mem_threadgroup);
@@ -527,7 +503,7 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
             {
                 const dn_gs = common.getDownGScale(b, self.cfg.act, self.dn_gscale, e);
                 const n_u64 = n_dim.to(.ulong);
-                var m_loop = b.openFor(if (packed_mode) offset.add(m_init) else m_init, offset_next, @as(i32, tgp_size / bn));
+                var m_loop = b.openFor(m_init, rows, @as(i32, tgp_size / bn));
                 {
                     const m = m_loop.iv;
                     const sc = if (self.cfg.act.rw_mode == .after_down) dn_gs.mul(self.row_rw.load(m)) else dn_gs;
@@ -538,32 +514,29 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                 }
                 col_valid.close();
             }
-            if (packed_mode) b.threadgroupBarrier(.mem_threadgroup);
         }
 
-        fn emitSegment(self: Self, e: Value, offset: Value, offset_next: Value) void {
+        fn emitSegment(self: Self, e: Value, row_start: Value, rows: Value) void {
             const b = self.b;
             const k_dim = self.p.field("k");
             const n_dim = self.p.field("n");
             const gs_g, const gs_u = common.getGateUpGScales(b, self.cfg.act, self.gu_gscale, e);
             const ws_loader = WsLoader.init(b, self.cfg.mode, self.cfg.act, self.ws, self.w, self.scale, e, self.y_col, k_dim, n_dim, self.tid);
-            if (packed_mode) self.d_tile.clear();
 
-            const seg_rows = if (packed_mode) offset_next.sub(offset) else offset_next;
             var k_loop = b.openFor(0, k_dim, @as(i32, bk));
             {
                 const k_base = k_loop.iv;
                 if (self.direct_x) |dx| {
                     var need_xs = b.openIf(dx.eq(false));
-                    self.loadXsTile(offset, seg_rows, k_base, gs_g, gs_u);
+                    self.loadXsTile(row_start, rows, k_base, gs_g, gs_u);
                     need_xs.close();
                 } else {
-                    self.loadXsTile(offset, seg_rows, k_base, gs_g, gs_u);
+                    self.loadXsTile(row_start, rows, k_base, gs_g, gs_u);
                 }
                 ws_loader.load(b, k_base);
                 b.threadgroupBarrier(.mem_threadgroup);
 
-                if (tier == .nax and wm > 1) {
+                if (tier == .nax) {
                     var has_sm = b.openIf(self.sgp_sm.gt(0));
                     self.emitMma(k_base);
                     has_sm.close();
@@ -578,21 +551,17 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                 if (self.direct_out) |dout| {
                     var if_dout = b.openIfElse(dout, .{});
                     {
-                        var valid_sg = b.openIf(if (wm == 1) self.sgp_sn.gt(0) else self.sgp_sm.gt(0).bitAnd(self.sgp_sn.gt(0)));
+                        var valid_sg = b.openIf(self.sgp_sm.gt(0).bitAnd(self.sgp_sn.gt(0)));
                         {
                             const y_sgp = self.out.add(self.y_row.add(self.tm).to(.ulong).mul(n_dim.to(.ulong)).add(self.y_col.add(self.tn).to(.ulong)));
-                            const fast_store = (if (packed_mode) offset.eq(0).bitAnd(offset_next.eq(@as(i32, sm))) else self.sgp_sm.eq(@as(i32, sm)))
-                                .bitAnd(self.sgp_sn.eq(@as(i32, sn))).bitAnd(n_dim.bitAnd(3).eq(0));
+                            const fast_store = self.sgp_sm.eq(@as(i32, sm)).bitAnd(self.sgp_sn.eq(@as(i32, sn))).bitAnd(n_dim.bitAnd(3).eq(0));
                             var if_fast = b.openIfElse(fast_store, .{});
                             {
                                 self.d_tile.store(b, y_sgp, n_dim, self.coord, .{ .vec4 = true });
                                 if_fast.elseBranch();
                             }
                             {
-                                if (packed_mode)
-                                    self.d_tile.storeSlice(b, y_sgp, n_dim, offset, offset_next, 0, self.sgp_sn, self.coord)
-                                else
-                                    self.d_tile.storeSafe(b, y_sgp, n_dim, self.sgp_sm, self.sgp_sn, self.coord);
+                                self.d_tile.storeSafe(b, y_sgp, n_dim, self.sgp_sm, self.sgp_sn, self.coord);
                                 if_fast.close();
                             }
                             valid_sg.close();
@@ -600,33 +569,18 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                         if_dout.elseBranch();
                     }
                     {
-                        self.emitYsScatter(e, offset, offset_next);
+                        self.emitYsScatter(e, rows);
                         if_dout.close();
                     }
                     return;
                 }
             }
-            self.emitYsScatter(e, offset, offset_next);
+            self.emitYsScatter(e, rows);
         }
 
-        pub fn emit(b: *Builder, cfg: BaseCfg) metal.FinishError!void {
+        pub fn emit(b: *Builder, cfg: Cfg) metal.FinishError!void {
             const out_type: Type = if (cfg.act.output_f32) .float else act_type;
-            const a = if (packed_mode) try b.declareArgs(.{
-                .x = .{ .buffer = .{ .type = act_type, .const_ = true } },
-                .w = .{ .buffer = .{ .type = .uchar, .const_ = true } },
-                .scale = .{ .buffer = .{ .type = .uchar, .const_ = true } },
-                .order = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .sorted_experts = .{ .buffer = .{ .type = .int, .const_ = true } },
-                .route_weights = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .gu_gscale = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .dn_gscale = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .out = .{ .buffer = .{ .type = out_type } },
-                .p = .{ .constant_struct = common.MoeKernelParamsStruct },
-                .shmem = .{ .threadgroup = .uchar },
-                .tgid = .{ .threadgroup_position_in_grid = .uint3 },
-                .sg = .{ .simdgroup_index_in_threadgroup = .uint },
-                .sl = .{ .thread_index_in_simdgroup = .uint },
-            }) else try b.declareArgs(.{
+            const a = try b.declareArgs(.{
                 .x = .{ .buffer = .{ .type = act_type, .const_ = true } },
                 .w = .{ .buffer = .{ .type = .uchar, .const_ = true } },
                 .scale = .{ .buffer = .{ .type = .uchar, .const_ = true } },
@@ -649,24 +603,18 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
             const stride_x_is_token = a.p.field("stride_x_is_token");
             const y_col = a.tgid.x().to(.int).mul(@as(i32, bn));
 
-            const y_row, const tgp_bm, const e_aligned = if (packed_mode) blk: {
-                const yr = a.tgid.y().to(.int).mul(@as(i32, bm));
-                const bm_rows = b.clamp(a.p.field("r").sub(yr), 0, @as(i32, bm));
-                b.returnIf(bm_rows.le(0).bitOr(y_col.ge(n_dim)));
-                break :blk .{ yr, bm_rows, @as(Value, undefined) };
-            } else blk: {
-                const tile = a.tile_table.load(a.tgid.y());
-                b.returnIf(tile.x().lt(0).bitOr(tile.x().ge(e_dim)).bitOr(tile.z().le(0)).bitOr(y_col.ge(n_dim)));
-                break :blk .{ tile.y(), tile.z(), tile.x() };
-            };
+            const tile = a.tile_table.load(a.tgid.y());
+            b.returnIf(tile.x().lt(0).bitOr(tile.x().ge(e_dim)).bitOr(tile.z().le(0)).bitOr(y_col.ge(n_dim)));
+            const y_row = tile.y();
+            const tgp_bm = tile.z();
+            const e = tile.x();
 
             const smem_xw: usize = comptime (bn + bm) * bk_pad * act_scalar.size();
-            const smem_bytes: usize = comptime std.mem.alignForward(usize, if (packed_mode) smem_xw else @max(smem_xw, bm * bn * 4), 16);
+            const smem_bytes: usize = comptime std.mem.alignForward(usize, @max(smem_xw, bm * bn * 4), 16);
             const ws = a.shmem.to(act_type);
             const row_orig = a.shmem.add(@as(i32, smem_bytes)).to(.int);
             const row_x_idx = a.shmem.add(@as(i32, smem_bytes + bm * 4)).to(.int);
             const row_rw = a.shmem.add(@as(i32, smem_bytes + bm * 8)).to(.float);
-            const row_expert: Value = if (packed_mode) a.shmem.add(@as(i32, smem_bytes + bm * 12)).to(.int) else undefined;
 
             const sg = a.sg.to(.int);
             const sl = a.sl.to(.int);
@@ -689,7 +637,6 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                 row_orig.store(tid, orow);
                 row_x_idx.store(tid, b.ternary(stride_x_is_token.ne(0), orow.div(a.p.field("topk")), s));
                 row_rw.store(tid, if (cfg.act.rw_mode != .none) a.route_weights.load(orow) else b.constant(.float, 1.0));
-                if (packed_mode) row_expert.store(tid, a.sorted_experts.load(s));
                 load_meta.close();
             }
 
@@ -720,7 +667,7 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
                 .coord = if (tier == .nax) NaxCoord.compute(b, sl) else {},
                 .direct_x = direct_x,
                 .direct_out = direct_out,
-                .d_tile = if (packed_mode) DTile.initUndefined(b) else DTile.initZero(b),
+                .d_tile = DTile.initZero(b),
             };
 
             if (direct_x) |dx| {
@@ -732,62 +679,21 @@ fn QmmEmitter(comptime tier: Tier, comptime packed_mode: bool, comptime act_scal
             }
             b.threadgroupBarrier(.mem_threadgroup);
 
-            if (packed_mode) {
-                const seg_n = b.local(.int, 0);
-                var seg_loop = b.openLoop(.{});
-                {
-                    seg_loop.body(seg_n.lt(tgp_bm));
-                    const offset = seg_n.rvalue();
-                    const e = row_expert.load(offset);
-                    seg_n.assign(offset.add(1));
-
-                    var scan_same = b.openLoop(.{});
-                    {
-                        var c = b.openAnd();
-                        c.term(seg_n.lt(tgp_bm));
-                        scan_same.body(c.close(row_expert.load(seg_n).eq(e)));
-                        seg_n.assign(seg_n.add(1));
-                        scan_same.next();
-                        scan_same.close();
-                    }
-
-                    const offset_next = seg_n.rvalue();
-                    var valid_e = b.openIf(e.ge(0).bitAnd(e.lt(e_dim)));
-                    {
-                        self.emitSegment(e, offset, offset_next);
-                        valid_e.close();
-                    }
-                    seg_loop.next();
-                    seg_loop.close();
-                }
-            } else {
-                self.emitSegment(e_aligned, b.constant(.int, 0), tgp_bm);
-            }
+            self.emitSegment(e, b.constant(.int, 0), tgp_bm);
         }
     };
 }
 
-pub fn Qmm(comptime tier: Tier, comptime packed_mode: bool) type {
+pub fn Qmm(comptime tier: Tier) type {
     const kernel_name = switch (tier) {
-        .nax => if (packed_mode) "moe_qmm_nax_packed" else "moe_qmm_nax",
-        .steel => if (packed_mode) "moe_qmm_steel_packed" else "moe_qmm_steel",
+        .nax => "moe_qmm_nax",
+        .steel => "moe_qmm_steel",
     };
 
     return struct {
-        pub const Cfg = if (packed_mode) struct {
-            mode: QuantMode,
-            act_scalar: Scalar,
-            act: ActCfg,
-        } else struct {
-            mode: QuantMode,
-            act_scalar: Scalar,
-            act: ActCfg,
-            bm: u32,
-        };
-
         pub const Kernel = metal.Kernel(Cfg, .{
             .name = kernel_name,
-            .inputs = &.{ "x", "w", "scale", "order", if (packed_mode) "sorted_experts" else "tile_table", "route_weights", "gu_gscale", "dn_gscale" },
+            .inputs = &.{ "x", "w", "scale", "order", "tile_table", "route_weights", "gu_gscale", "dn_gscale" },
             .outputs = &.{"out"},
             .constants = &.{"p"},
             .required_threads_per_threadgroup = (tier == .nax),
@@ -795,22 +701,17 @@ pub fn Qmm(comptime tier: Tier, comptime packed_mode: bool) type {
         });
 
         fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-            const base: BaseCfg = .{ .mode = cfg.mode, .act_scalar = cfg.act_scalar, .act = cfg.act };
             switch (tier) {
                 .nax => switch (cfg.act_scalar) {
-                    inline .bfloat, .half => |sc| if (packed_mode)
-                        try QmmEmitter(.nax, true, sc, 16).emit(b, base)
-                    else switch (cfg.bm) {
-                        inline 16, 32, 64 => |bm| try QmmEmitter(.nax, false, sc, bm).emit(b, base),
+                    inline .bfloat, .half => |sc| switch (cfg.bm) {
+                        inline 32, 64 => |bm| try QmmEmitter(.nax, sc, bm).emit(b, cfg),
                         else => std.debug.panic("{s}: unsupported bm {d}", .{ kernel_name, cfg.bm }),
                     },
                     else => std.debug.panic("{s}: unsupported act_scalar {t}", .{ kernel_name, cfg.act_scalar }),
                 },
                 .steel => switch (cfg.act_scalar) {
-                    inline .bfloat, .half, .float => |sc| if (packed_mode)
-                        try QmmEmitter(.steel, true, sc, 16).emit(b, base)
-                    else switch (cfg.bm) {
-                        inline 16, 32 => |bm| try QmmEmitter(.steel, false, sc, bm).emit(b, base),
+                    inline .bfloat, .half, .float => |sc| switch (cfg.bm) {
+                        inline 16, 32 => |bm| try QmmEmitter(.steel, sc, bm).emit(b, cfg),
                         else => std.debug.panic("{s}: unsupported bm {d}", .{ kernel_name, cfg.bm }),
                     },
                     else => std.debug.panic("{s}: unsupported act_scalar {t}", .{ kernel_name, cfg.act_scalar }),
@@ -819,11 +720,6 @@ pub fn Qmm(comptime tier: Tier, comptime packed_mode: bool) type {
         }
     };
 }
-
-pub const QmmNax = Qmm(.nax, false);
-pub const QmmNaxPacked = Qmm(.nax, true);
-pub const QmmSteel = Qmm(.steel, false);
-pub const QmmSteelPacked = Qmm(.steel, true);
 
 test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
     const allocator = std.testing.allocator;
@@ -841,9 +737,9 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
         inline for (.{ Tier.nax, Tier.steel }) |tier| {
             if (tier == .nax and sc == .float) continue;
             const needle = if (tier == .nax) "nax_matrix_16x32x16_multiply_accumulate" else "simdgroup_matrix_8x8_multiply_accumulate";
-            const bms = if (tier == .nax) .{ 16, 32, 64 } else .{ 16, 32 };
+            const bms = if (tier == .nax) .{ 32, 64 } else .{ 16, 32 };
             inline for (bms) |bm| {
-                const ir = try Qmm(tier, false).Kernel.emit(allocator, .{
+                const ir = try Qmm(tier).Kernel.emit(allocator, .{
                     .mode = mode,
                     .act_scalar = sc,
                     .act = .{ .kind = .none, .rw_mode = .after_down, .output_f32 = true },
@@ -852,13 +748,6 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
                 defer allocator.free(ir);
                 try std.testing.expect(std.mem.indexOf(u8, ir, needle) != null);
             }
-            const ir_p = try Qmm(tier, true).Kernel.emit(allocator, .{
-                .mode = mode,
-                .act_scalar = sc,
-                .act = if (tier == .nax) .{ .kind = .swiglu, .has_limit = true } else .{ .kind = .geglu_tanh },
-            });
-            defer allocator.free(ir_p);
-            try std.testing.expect(std.mem.indexOf(u8, ir_p, needle) != null);
         }
     }
 }

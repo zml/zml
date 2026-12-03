@@ -368,29 +368,6 @@ fn runArgsortTiles(
     return .{ .order = out.order, .tile_table = out.tile_table, .max_tiles = max_tiles };
 }
 
-const ArgsortPackedResult = struct {
-    order: Tensor,
-    sorted_experts: Tensor,
-    num_tiles: u32,
-};
-
-fn runArgsortPacked(routes: Tensor, num_routes: i64, num_experts: i64) ArgsortPackedResult {
-    const r_shape = zml.Shape.init(.{ .r = num_routes }, .i32);
-    const out = routing_k.ArgsortPacked.Kernel.call(
-        .{ .expert_ids = routes },
-        .{ .order = r_shape, .sorted_experts = r_shape },
-        .{
-            .cfg = .{},
-            .grid = .{ 1, 1, 1 },
-            .threadgroup = .{ 256, 1, 1 },
-            .threadgroup_memory = routing_k.ArgsortPacked.threadgroup_memory,
-            .constants = .{ .dims = .of([4]i32{ @intCast(num_routes), @intCast(num_experts), 0, 0 }) },
-        },
-    );
-    const num_tiles: u32 = @intCast(@max(@divTrunc(num_routes + 15, 16), 1));
-    return .{ .order = out.order, .sorted_experts = out.sorted_experts, .num_tiles = num_tiles };
-}
-
 fn runReduceTopK(
     down_out_f32: Tensor,
     routes: Tensor,
@@ -514,34 +491,21 @@ fn launchGroupedGemv(plan: ArgsortTilesResult, spec: ProjSpec) Tensor {
     ).out;
 }
 
-fn makeQmmOpts(comptime tier: qmm.Tier, comptime packed_mode: bool, bm: u32, grid_y: u32, spec: ProjSpec) qmm.Qmm(tier, packed_mode).Kernel.CallOpts {
+fn makeQmmOpts(comptime tier: qmm.Tier, bm: u32, grid_y: u32, spec: ProjSpec) qmm.Qmm(tier).Kernel.CallOpts {
     const act_sc = actScalar(spec.act_dtype);
     return .{
-        .cfg = if (packed_mode)
-            .{ .mode = spec.mode, .act_scalar = act_sc, .act = spec.actCfg() }
-        else
-            .{ .mode = spec.mode, .act_scalar = act_sc, .act = spec.actCfg(), .bm = bm },
+        .cfg = .{ .mode = spec.mode, .act_scalar = act_sc, .act = spec.actCfg(), .bm = bm },
         .grid = .{ ceilDivU32(spec.params.n, qmm.bnForBm(tier, bm)), grid_y, 1 },
         .threadgroup = .{ qmm.tgpForBm(tier, bm), 1, 1 },
-        .threadgroup_memory = qmm.threadgroupMemory(tier, bm, act_sc, packed_mode),
+        .threadgroup_memory = qmm.threadgroupMemory(tier, bm, act_sc),
         .constants = .{ .p = metal.Constant.of(spec.params) },
     };
 }
 
-fn launchDualTierQmm(comptime packed_mode: bool, plan: anytype, bm_steel: u32, bm_nax: ?u32, spec: ProjSpec) Tensor {
-    const SteelK = qmm.Qmm(.steel, packed_mode).Kernel;
-    const NaxK = qmm.Qmm(.nax, packed_mode).Kernel;
-    const grid_y = if (packed_mode) plan.num_tiles else plan.max_tiles;
-    const inputs: SteelK.Inputs = if (packed_mode) .{
-        .x = spec.x,
-        .w = spec.w,
-        .scale = spec.scaleTensor(),
-        .order = plan.order,
-        .sorted_experts = plan.sorted_experts,
-        .route_weights = spec.route_weights,
-        .gu_gscale = spec.guGScaleTensor(),
-        .dn_gscale = spec.dnGScaleTensor(),
-    } else .{
+fn launchDualTierQmm(plan: ArgsortTilesResult, bm_steel: u32, bm_nax: ?u32, spec: ProjSpec) Tensor {
+    const SteelK = qmm.Qmm(.steel).Kernel;
+    const NaxK = qmm.Qmm(.nax).Kernel;
+    const inputs: SteelK.Inputs = .{
         .x = spec.x,
         .w = spec.w,
         .scale = spec.scaleTensor(),
@@ -551,33 +515,22 @@ fn launchDualTierQmm(comptime packed_mode: bool, plan: anytype, bm_steel: u32, b
         .gu_gscale = spec.guGScaleTensor(),
         .dn_gscale = spec.dnGScaleTensor(),
     };
-    const steel_opts = makeQmmOpts(.steel, packed_mode, bm_steel, grid_y, spec);
+    const steel_opts = makeQmmOpts(.steel, bm_steel, plan.max_tiles, spec);
     if (bm_nax) |bm_n| {
-        const nax_opts = makeQmmOpts(.nax, packed_mode, bm_n, grid_y, spec);
+        const nax_opts = makeQmmOpts(.nax, bm_n, plan.max_tiles, spec);
         return metal.callDual(SteelK, NaxK, inputs, .{ .out = spec.out_shape }, steel_opts, nax_opts).out;
     }
     return SteelK.call(inputs, .{ .out = spec.out_shape }, steel_opts).out;
 }
 
-const SortedPlan = union(enum) {
-    packed_bm16: struct { plan: ArgsortPackedResult, use_nax: bool },
-    grouped_gemv: ArgsortTilesResult,
-    dual_tier_qmm: struct { plan: ArgsortTilesResult, bm_steel: i32, bm_nax: ?i32 },
-
-    fn order(self: SortedPlan) Tensor {
-        return switch (self) {
-            .packed_bm16 => |p| p.plan.order,
-            .grouped_gemv => |p| p.order,
-            .dual_tier_qmm => |p| p.plan.order,
-        };
-    }
+/// Expert-sorted routes, run by the grouped GEMV or, with tile sizes, by the tiled matmul.
+const SortedPlan = struct {
+    tiles: ArgsortTilesResult,
+    qmm_bm: ?struct { steel: i32, nax: ?i32 },
 
     fn launch(self: SortedPlan, spec: ProjSpec) Tensor {
-        return switch (self) {
-            .packed_bm16 => |p| launchDualTierQmm(true, p.plan, 16, if (p.use_nax) 16 else null, spec),
-            .grouped_gemv => |p| launchGroupedGemv(p, spec),
-            .dual_tier_qmm => |p| launchDualTierQmm(false, p.plan, @intCast(p.bm_steel), if (p.bm_nax) |b| @intCast(b) else null, spec),
-        };
+        const bm = self.qmm_bm orelse return launchGroupedGemv(self.tiles, spec);
+        return launchDualTierQmm(self.tiles, @intCast(bm.steel), if (bm.nax) |b| @intCast(b) else null, spec);
     }
 };
 
@@ -587,30 +540,6 @@ pub fn fusedExperts(
     gate_up_: nn.Linear,
     down_: nn.Linear,
     opts: GlobalOptions,
-) zml.Tensor {
-    return fusedExpertsImpl(hidden_states, routing, gate_up_, down_, opts, false);
-}
-
-/// Multi-expert packed BM=16 segment QMM entry point (both NAX and Steel).
-/// Kept exposed for direct verification & benchmarking alongside the empirically
-/// optimal default routing in `fusedExperts`.
-pub fn fusedExpertsPacked(
-    hidden_states: zml.Tensor,
-    routing: LocalRouting,
-    gate_up_: nn.Linear,
-    down_: nn.Linear,
-    opts: GlobalOptions,
-) zml.Tensor {
-    return fusedExpertsImpl(hidden_states, routing, gate_up_, down_, opts, true);
-}
-
-fn fusedExpertsImpl(
-    hidden_states: zml.Tensor,
-    routing: LocalRouting,
-    gate_up_: nn.Linear,
-    down_: nn.Linear,
-    opts: GlobalOptions,
-    force_packed_bm16: bool,
 ) zml.Tensor {
     stdx.debug.assert(gate_up_.bias == null, "metal backend doesn't support gate_up bias", .{});
     stdx.debug.assert(down_.bias == null, "metal backend doesn't support down bias", .{});
@@ -718,8 +647,7 @@ fn fusedExpertsImpl(
     // =========================================================================
     // Regime 1: BS=1 / Small-R (R<=16) / E>512 Unsorted Decode (ZERO sort!)
     // =========================================================================
-    const use_packed = force_packed_bm16 and num_experts <= 512;
-    if (!use_packed and (num_tokens == 1 or num_routes <= 16 or num_experts > 512)) {
+    if (num_tokens == 1 or num_routes <= 16 or num_experts > 512) {
         const gu_out = launchUnsortedGemv(routes, gu_spec, false);
 
         const use_fused_down_reduce = (num_tokens <= 2 and topk <= 16);
@@ -776,33 +704,26 @@ fn fusedExpertsImpl(
 
     // =========================================================================
     // Sorted Regimes (E <= 512):
-    //   - Optional Multi-Expert Packed BM=16 Segment QMM (NAX + Steel)
     //   - Regime 2 (BS=4..32 Batched Decode & Sparse avg_r < 4): Grouped GEMV
     //   - Regime 3 (Prefill R >= 128 & avg_r >= 4): Dual-Tier NAX/Steel QMM
     // =========================================================================
-    const sorted_plan: SortedPlan = if (use_packed) .{
-        .packed_bm16 = .{
-            .plan = runArgsortPacked(routes, num_routes, num_experts),
-            .use_nax = (act_dtype != .f32),
-        },
-    } else blk: {
+    const sorted_plan: SortedPlan = blk: {
         const avg_r = @divTrunc(num_routes, num_experts);
         if (!(num_routes >= 128 and avg_r >= 4)) {
-            break :blk .{ .grouped_gemv = runArgsortTiles(routes, num_routes, num_experts, 0, null) };
+            break :blk .{ .tiles = runArgsortTiles(routes, num_routes, num_experts, 0, null), .qmm_bm = null };
         }
         // Steel uses bm16 (BM=16, BN=32) up to avg_r < 24; NAX uses high-occupancy
         // bm32 (BN=64, iters=1, <14KB shmem) down to avg_r >= 4 and bm64 for avg_r >= 40.
         const bm_steel: i32 = if (avg_r >= 24) 32 else 16;
         const bm_nax: ?i32 = if (act_dtype == .f32) null else if (avg_r >= 40) 64 else 32;
-        break :blk .{ .dual_tier_qmm = .{
-            .plan = runArgsortTiles(routes, num_routes, num_experts, bm_steel, bm_nax),
-            .bm_steel = bm_steel,
-            .bm_nax = bm_nax,
-        } };
+        break :blk .{
+            .tiles = runArgsortTiles(routes, num_routes, num_experts, bm_steel, bm_nax),
+            .qmm_bm = .{ .steel = bm_steel, .nax = bm_nax },
+        };
     };
 
     const gu_out = sorted_plan.launch(gu_spec);
-    const order = sorted_plan.order();
+    const order = sorted_plan.tiles.order;
 
     const down_input = if (quantize_input) blk: {
         const sorted_ids = routes.gather(.{ .r = order.withTags(.{.sorted}) }, .{}).rename(.{ .sorted = .r });
