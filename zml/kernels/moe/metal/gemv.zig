@@ -14,6 +14,7 @@ const Value = metal.Value;
 
 const common = @import("common.zig");
 const ActCfg = common.ActCfg;
+const Projection = common.Projection;
 const QuantMode = common.QuantMode;
 
 const kCOLS: usize = 4;
@@ -254,7 +255,7 @@ const GemvCtx = struct {
     }
 };
 
-fn emitSimdSumStore(b: *Builder, comptime act_scalar: Scalar, act_cfg: ActCfg, out: Value, dst_row: Value, n0: Value, n_dim: Value, lane: Value, acc_row: [kCOLS]Value, out_scale: ?Value) void {
+fn emitSimdSumStore(b: *Builder, comptime act_scalar: Scalar, f32_out: bool, out: Value, dst_row: Value, n0: Value, n_dim: Value, lane: Value, acc_row: [kCOLS]Value, out_scale: ?Value) void {
     const n_u64 = n_dim.to(.ulong);
     inline for (0..kCOLS) |c| {
         const c_i32: i32 = @intCast(c);
@@ -262,7 +263,7 @@ fn emitSimdSumStore(b: *Builder, comptime act_scalar: Scalar, act_cfg: ActCfg, o
         const val = if (out_scale) |sc| sum.mul(sc) else sum;
         var owner = b.openIf(lane.eq(c_i32).bitAnd(n0.add(c_i32).lt(n_dim)));
         {
-            common.storeOutElem(act_scalar, act_cfg, out, dst_row.mul(n_u64).add(n0.add(c_i32).to(.ulong)), val);
+            common.storeOutElem(act_scalar, f32_out, out, dst_row.mul(n_u64).add(n0.add(c_i32).to(.ulong)), val);
             owner.close();
         }
     }
@@ -305,6 +306,8 @@ fn GemvKernel(comptime kind: GemvKind) type {
             mode: QuantMode,
             act_scalar: Scalar,
             act: ActCfg,
+            /// `moe_gemv_down_reduce` is always `.down`.
+            proj: Projection,
             sg: u32 = default_sg,
         };
 
@@ -326,11 +329,9 @@ fn GemvKernel(comptime kind: GemvKind) type {
             }
         }
 
-        fn emitGroupedRows(comptime act_scalar: Scalar, comptime k_rows: usize, ctx: GemvCtx, a: anytype, e: Value, start: Value, base: Value, x_stride: Value, dn_gs: Value) void {
+        fn emitGroupedRows(comptime act_scalar: Scalar, comptime k_rows: usize, ctx: GemvCtx, proj: Projection, a: anytype, e: Value, start: Value, base: Value, x_stride: Value, dn_gs: Value) void {
             const b = ctx.b;
             const topk = a.p.field("topk");
-            const stride_x_is_token = a.p.field("stride_x_is_token");
-            const scatter = a.p.field("scatter_out_by_order");
 
             var x_off: [k_rows]Value = undefined;
             var orig_r: [k_rows]Value = undefined;
@@ -340,7 +341,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
                 const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, @intCast(r)));
                 const orow = a.order.load(s);
                 orig_r[r] = orow;
-                x_off[r] = b.ternary(stride_x_is_token.ne(0), orow.div(topk), s).to(.ulong).mul(x_stride);
+                x_off[r] = (if (proj == .gate_up) orow.div(topk) else s).to(.ulong).mul(x_stride);
                 rw_b[r] = if (ctx.act_cfg.rw == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
                 rw_a[r] = if (ctx.act_cfg.rw == .after_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
             }
@@ -348,15 +349,16 @@ fn GemvKernel(comptime kind: GemvKind) type {
             const acc = ctx.expertBlock(act_scalar, k_rows, e, x_off, rw_b);
             inline for (0..k_rows) |r| {
                 const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, @intCast(r)));
-                const dst_row = b.ternary(scatter.ne(0), orig_r[r], s).to(.ulong);
+                const dst_row = (if (proj == .down) orig_r[r] else s).to(.ulong);
                 const out_scale = if (ctx.act_cfg.rw == .after_down) dn_gs.mul(rw_a[r]) else dn_gs;
-                emitSimdSumStore(b, act_scalar, ctx.act_cfg, a.out, dst_row, ctx.n0, ctx.n_dim, ctx.lane, acc[r], out_scale);
+                emitSimdSumStore(b, act_scalar, proj == .down, a.out, dst_row, ctx.n0, ctx.n_dim, ctx.lane, acc[r], out_scale);
             }
         }
 
         fn runSpecialized(comptime act_scalar: Scalar, b: *Builder, cfg: Cfg) metal.FinishError!void {
             const act_type: Type = .{ .scalar = act_scalar };
-            const out_type: Type = if (kind != .down_reduce and cfg.act.output_f32) .float else act_type;
+            const f32_out = kind != .down_reduce and cfg.proj == .down;
+            const out_type: Type = if (f32_out) .float else act_type;
             const a = if (kind == .grouped) try b.declareArgs(.{
                 .x = .{ .buffer = .{ .type = act_type, .const_ = true } },
                 .w = .{ .buffer = .{ .type = .uchar, .const_ = true } },
@@ -403,18 +405,18 @@ fn GemvKernel(comptime kind: GemvKind) type {
                     {
                         var in_b = b.openIf(lane.lt(@as(i32, kCOLS)).bitAnd(n0.add(lane).lt(n_dim)));
                         {
-                            common.storeOutElem(act_scalar, cfg.act, a.out, ri.to(.ulong).mul(n_dim.to(.ulong)).add(n0.add(lane).to(.ulong)), b.constant(.float, 0.0));
+                            common.storeOutElem(act_scalar, f32_out, a.out, ri.to(.ulong).mul(n_dim.to(.ulong)).add(n0.add(lane).to(.ulong)), b.constant(.float, 0.0));
                             in_b.close();
                         }
                         b.return_();
                         invalid.close();
                     }
-                    const x_row_idx = b.ternary(a.p.field("stride_x_is_token").ne(0), ri.div(a.p.field("topk")), ri).to(.ulong);
+                    const x_row_idx = (if (cfg.proj == .gate_up) ri.div(a.p.field("topk")) else ri).to(.ulong);
                     const rw_b = if (cfg.act.rw == .before_down) a.route_weights.load(ri) else b.constant(.float, 1.0);
                     const acc = makeCtx(b, cfg.mode, cfg.act, a, e, n0, k_dim, n_dim, lane).expertBlock(act_scalar, 1, e, .{x_row_idx.mul(x_stride)}, .{rw_b});
                     var out_scale = common.getDownGScale(b, cfg.act, a.dn_gscale, e);
                     if (cfg.act.rw == .after_down) out_scale = out_scale.mul(a.route_weights.load(ri));
-                    emitSimdSumStore(b, act_scalar, cfg.act, a.out, ri.to(.ulong), n0, n_dim, lane, acc[0], out_scale);
+                    emitSimdSumStore(b, act_scalar, f32_out, a.out, ri.to(.ulong), n0, n_dim, lane, acc[0], out_scale);
                 },
                 .down_reduce => {
                     const t = a.tgid.y().to(.int);
@@ -439,7 +441,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
                         }
                         ti_loop.close();
                     }
-                    emitSimdSumStore(b, act_scalar, .{ .output_f32 = false }, a.out, t.to(.ulong), n0, n_dim, lane, total_acc, null);
+                    emitSimdSumStore(b, act_scalar, false, a.out, t.to(.ulong), n0, n_dim, lane, total_acc, null);
                 },
                 .grouped => {
                     const span = a.tile_table.load(a.tgid.y());
@@ -454,14 +456,14 @@ fn GemvKernel(comptime kind: GemvKind) type {
                     var pair_loop = b.openLoop(.{});
                     {
                         pair_loop.body(base.add(2).le(count));
-                        emitGroupedRows(act_scalar, 2, ctx, a, e, start, base, x_stride, dn_gs);
+                        emitGroupedRows(act_scalar, 2, ctx, cfg.proj, a, e, start, base, x_stride, dn_gs);
                         pair_loop.next();
                         base.assign(base.add(2));
                         pair_loop.close();
                     }
                     var tail = b.openIf(base.lt(count));
                     {
-                        emitGroupedRows(act_scalar, 1, ctx, a, e, start, base, x_stride, dn_gs);
+                        emitGroupedRows(act_scalar, 1, ctx, cfg.proj, a, e, start, base, x_stride, dn_gs);
                         tail.close();
                     }
                 },
@@ -485,8 +487,8 @@ test "gemv kernels emit verified AIR across all formats" {
         .{ QuantMode.nvfp4, Scalar.bfloat, 4 },
     }) |entry| {
         const mode, const act_scalar, const sg = entry;
-        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .{ .swiglu = .{ .limit = 7 } }, .rw = .after_down, .output_f32 = true }, .sg = sg }));
-        allocator.free(try DownReduceGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .geglu_tanh, .rw = .before_down, .round_act = true } }));
-        allocator.free(try GroupedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .rw = .after_down, .output_f32 = true } }));
+        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .{ .swiglu = .{ .limit = 7 } }, .rw = .after_down }, .proj = .down, .sg = sg }));
+        allocator.free(try DownReduceGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .geglu_tanh, .rw = .before_down }, .proj = .down }));
+        allocator.free(try GroupedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .rw = .after_down }, .proj = .down }));
     }
 }

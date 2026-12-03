@@ -263,6 +263,7 @@ pub const Cfg = struct {
     mode: QuantMode,
     act_scalar: Scalar,
     act: ActCfg,
+    proj: common.Projection,
     bm: u32,
 };
 
@@ -312,7 +313,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
         x_sgp: Value,
         coord: Coord,
         direct_x: ?Value,
-        direct_out: ?Value,
         d_tile: DTile,
 
         fn loadXsTile(self: Self, row_start: Value, row_count: Value, k_base: Value) void {
@@ -447,7 +447,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
         fn emitYsScatter(self: Self, e: Value, rows: Value) void {
             const b = self.b;
             const n_dim = self.p.field("n");
-            const scatter = self.p.field("scatter_out_by_order");
             const ys_dst = if (wm == 1) self.ys_f32.add(self.tn) else self.ys_f32.add(self.tm.mul(@as(i32, bn)).add(self.tn));
 
             switch (tier) {
@@ -471,8 +470,8 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     const m = m_loop.iv;
                     const sc = if (self.cfg.act.rw == .after_down) dn_gs.mul(self.row_rw.load(m)) else dn_gs;
                     const v = self.ys_f32.load(m.mul(@as(i32, bn)).add(col)).mul(sc);
-                    const dst_row = b.ternary(scatter.ne(0), self.row_orig.load(m), self.y_row.add(m)).to(.ulong);
-                    common.storeOutElem(act_scalar, self.cfg.act, self.out, dst_row.mul(n_u64).add(self.y_col.add(col).to(.ulong)), v);
+                    const dst_row = (if (self.cfg.proj == .down) self.row_orig.load(m) else self.y_row.add(m)).to(.ulong);
+                    common.storeOutElem(act_scalar, self.cfg.proj == .down, self.out, dst_row.mul(n_u64).add(self.y_col.add(col).to(.ulong)), v);
                     m_loop.close();
                 }
                 col_valid.close();
@@ -509,39 +508,29 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 k_loop.close();
             }
 
-            if (tier == .nax) {
-                if (self.direct_out) |dout| {
-                    var if_dout = b.openIfElse(dout, .{});
+            if (tier == .nax and self.cfg.proj == .gate_up) {
+                var valid_sg = b.openIf(self.sgp_sm.gt(0).bitAnd(self.sgp_sn.gt(0)));
+                {
+                    const y_sgp = self.out.add(self.y_row.add(self.tm).to(.ulong).mul(n_dim.to(.ulong)).add(self.y_col.add(self.tn).to(.ulong)));
+                    const fast_store = self.sgp_sm.eq(@as(i32, sm)).bitAnd(self.sgp_sn.eq(@as(i32, sn))).bitAnd(n_dim.bitAnd(3).eq(0));
+                    var if_fast = b.openIfElse(fast_store, .{});
                     {
-                        var valid_sg = b.openIf(self.sgp_sm.gt(0).bitAnd(self.sgp_sn.gt(0)));
-                        {
-                            const y_sgp = self.out.add(self.y_row.add(self.tm).to(.ulong).mul(n_dim.to(.ulong)).add(self.y_col.add(self.tn).to(.ulong)));
-                            const fast_store = self.sgp_sm.eq(@as(i32, sm)).bitAnd(self.sgp_sn.eq(@as(i32, sn))).bitAnd(n_dim.bitAnd(3).eq(0));
-                            var if_fast = b.openIfElse(fast_store, .{});
-                            {
-                                self.d_tile.store(b, y_sgp, n_dim, self.coord, .{ .vec4 = true });
-                                if_fast.elseBranch();
-                            }
-                            {
-                                self.d_tile.storeSafe(b, y_sgp, n_dim, self.sgp_sm, self.sgp_sn, self.coord);
-                                if_fast.close();
-                            }
-                            valid_sg.close();
-                        }
-                        if_dout.elseBranch();
+                        self.d_tile.store(b, y_sgp, n_dim, self.coord, .{ .vec4 = true });
+                        if_fast.elseBranch();
                     }
                     {
-                        self.emitYsScatter(e, rows);
-                        if_dout.close();
+                        self.d_tile.storeSafe(b, y_sgp, n_dim, self.sgp_sm, self.sgp_sn, self.coord);
+                        if_fast.close();
                     }
-                    return;
+                    valid_sg.close();
                 }
+                return;
             }
             self.emitYsScatter(e, rows);
         }
 
         pub fn emit(b: *Builder, cfg: Cfg) metal.FinishError!void {
-            const out_type: Type = if (cfg.act.output_f32) .float else act_type;
+            const out_type: Type = if (cfg.proj == .down) .float else act_type;
             const a = try b.declareArgs(.{
                 .x = .{ .buffer = .{ .type = act_type, .const_ = true } },
                 .w = .{ .buffer = .{ .type = .uchar, .const_ = true } },
@@ -561,7 +550,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             const k_dim = a.p.field("k");
             const n_dim = a.p.field("n");
             const e_dim = a.p.field("e");
-            const stride_x_is_token = a.p.field("stride_x_is_token");
             const y_col = a.tgid.x().to(.int).mul(@as(i32, bn));
 
             const tile = a.tile_table.load(a.tgid.y());
@@ -582,12 +570,9 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             const tid = sg.mul(32).add(sl);
             const tm = if (wm == 1) b.constant(.int, 0) else sg.div(@as(i32, wn)).mul(@as(i32, sm));
             const tn = if (wm == 1) sg.mul(@as(i32, sn)) else sg.rem(@as(i32, wn)).mul(@as(i32, sn));
-            const direct_x: ?Value = if (tier == .nax)
-                stride_x_is_token.eq(0).bitAnd(k_dim.ge(@as(i32, bk))).bitAnd(k_dim.bitAnd(7).eq(0))
-            else
-                null;
-            const direct_out: ?Value = if (tier == .nax and !cfg.act.output_f32 and !cfg.act.has_down_gscale and cfg.act.rw == null)
-                a.p.field("scatter_out_by_order").eq(0)
+            // NAX down reads its sorted, contiguous rows straight from `x`.
+            const direct_x: ?Value = if (tier == .nax and cfg.proj == .down)
+                k_dim.ge(@as(i32, bk)).bitAnd(k_dim.bitAnd(7).eq(0))
             else
                 null;
 
@@ -596,7 +581,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 const s = y_row.add(tid);
                 const orow = a.order.load(s);
                 row_orig.store(tid, orow);
-                row_x_idx.store(tid, b.ternary(stride_x_is_token.ne(0), orow.div(a.p.field("topk")), s));
+                row_x_idx.store(tid, if (cfg.proj == .gate_up) orow.div(a.p.field("topk")) else s);
                 row_rw.store(tid, if (cfg.act.rw != null) a.route_weights.load(orow) else b.constant(.float, 1.0));
                 load_meta.close();
             }
@@ -626,7 +611,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .x_sgp = if (direct_x != null) a.x.add(y_row.add(tm).to(.ulong).mul(k_dim.to(.ulong))) else undefined,
                 .coord = if (tier == .nax) NaxCoord.compute(b, sl) else {},
                 .direct_x = direct_x,
-                .direct_out = direct_out,
                 .d_tile = DTile.initZero(b),
             };
 
@@ -698,14 +682,17 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
             const needle = if (tier == .nax) "nax_matrix_16x32x16_multiply_accumulate" else "simdgroup_matrix_8x8_multiply_accumulate";
             const bms = if (tier == .nax) .{ 32, 64 } else .{ 16, 32 };
             inline for (bms) |bm| {
-                const ir = try Qmm(tier).Kernel.emit(allocator, .{
-                    .mode = mode,
-                    .act_scalar = sc,
-                    .act = .{ .rw = .after_down, .output_f32 = true },
-                    .bm = bm,
-                });
-                defer allocator.free(ir);
-                try std.testing.expect(std.mem.indexOf(u8, ir, needle) != null);
+                for ([_]common.Projection{ .gate_up, .down }) |proj| {
+                    const ir = try Qmm(tier).Kernel.emit(allocator, .{
+                        .mode = mode,
+                        .act_scalar = sc,
+                        .act = .{ .rw = if (proj == .down) .after_down else null },
+                        .proj = proj,
+                        .bm = bm,
+                    });
+                    defer allocator.free(ir);
+                    try std.testing.expect(std.mem.indexOf(u8, ir, needle) != null);
+                }
             }
         }
     }

@@ -11,6 +11,10 @@ const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
 
+/// Gate-up kernels read one input row per token; down kernels read one per route, write F32,
+/// and, over sorted routes, write back in route order.
+pub const Projection = enum { gate_up, down };
+
 pub const QuantMode = enum {
     none,
     fp8_block128,
@@ -33,8 +37,6 @@ pub const ActCfg = struct {
     dn_gscale_reciprocal: bool = false,
     /// Where this kernel applies the routing weights, if it does.
     rw: ?api.RoutingWeightPlacement = null,
-    round_act: bool = false,
-    output_f32: bool = false,
     scale_f32: bool = false,
 
     pub fn isGated(self: ActCfg) bool {
@@ -47,22 +49,6 @@ pub const ActCfg = struct {
     }
 };
 
-/// Host-side parameter struct for `moe_activate` (must match `MoeActParamsStruct`).
-pub const MoeActParams = extern struct {
-    r: i32,
-    i: i32,
-    e: i32,
-};
-
-pub const MoeActParamsStruct: metal.Struct = .{
-    .name = "MoeActParams",
-    .fields = &.{
-        .{ .name = "r", .type = .int },
-        .{ .name = "i", .type = .int },
-        .{ .name = "e", .type = .int },
-    },
-};
-
 /// Host-side parameter struct for GEMV and QMM kernels (must match `MoeKernelParamsStruct`).
 pub const MoeKernelParams = extern struct {
     r: i32,
@@ -71,8 +57,6 @@ pub const MoeKernelParams = extern struct {
     e: i32,
     topk: i32,
     num_tokens: i32,
-    stride_x_is_token: i32,
-    scatter_out_by_order: i32,
 };
 
 pub const MoeKernelParamsStruct: metal.Struct = .{
@@ -84,14 +68,10 @@ pub const MoeKernelParamsStruct: metal.Struct = .{
         .{ .name = "e", .type = .int },
         .{ .name = "topk", .type = .int },
         .{ .name = "num_tokens", .type = .int },
-        .{ .name = "stride_x_is_token", .type = .int },
-        .{ .name = "scatter_out_by_order", .type = .int },
     },
 };
 
 comptime {
-    if (@sizeOf(MoeActParams) != MoeActParamsStruct.size())
-        @compileError("MoeActParams size mismatch with MSL struct");
     if (@sizeOf(MoeKernelParams) != MoeKernelParamsStruct.size())
         @compileError("MoeKernelParams size mismatch with MSL struct");
 }
@@ -214,11 +194,6 @@ fn clampToLimit(b: *Builder, g: Value, u: Value, limit: ?f32) struct { Value, Va
     return .{ b.min(g, l), b.clamp(u, -l, l) };
 }
 
-pub fn roundAct4(act_scalar: Scalar, cfg: ActCfg, v: Value) Value {
-    if (!cfg.round_act or act_scalar == .float) return v;
-    return v.to(.vec(act_scalar, 4)).to(.float4);
-}
-
 pub fn getGateUpGScales(b: *Builder, cfg: ActCfg, gu_gscale: Value, e: Value) struct { Value, Value } {
     const one = b.constant(.float, 1.0);
     return switch (cfg.gu_gscale_mode) {
@@ -273,6 +248,8 @@ pub fn storeFloat4AsVec4(act_scalar: Scalar, ptr: Value, off: anytype, val: Valu
     dst.store(0, if (act_scalar == .float) val else val.to(vec4));
 }
 
+/// Loads 4 inputs and applies the input transform, rounded to `act_scalar` like a stored
+/// activation.
 pub fn loadAct4At(
     b: *Builder,
     act_scalar: Scalar,
@@ -290,7 +267,8 @@ pub fn loadAct4At(
         loadVec4AsFloat4(act_scalar, row_base, k_dim.add(k))
     else
         b.constant(.float4, 0.0);
-    return roundAct4(act_scalar, cfg, applyAct4(b, cfg, g, u, gs_g, gs_u, rw_before));
+    const y = applyAct4(b, cfg, g, u, gs_g, gs_u, rw_before);
+    return if (act_scalar == .float) y else y.to(.vec(act_scalar, 4)).to(.float4);
 }
 
 pub fn loadAct1At(
@@ -312,16 +290,13 @@ pub fn loadAct1At(
         break :blk if (act_scalar == .float) u_raw else u_raw.to(.float);
     } else b.constant(.float, 0.0);
     const y = applyAct4(b, cfg, g.to(.float4), u.to(.float4), gs_g, gs_u, rw_before).x();
-    return if (cfg.round_act and act_scalar != .float)
-        y.to(.{ .scalar = act_scalar }).to(.float)
-    else
-        y;
+    return if (act_scalar == .float) y else y.to(.{ .scalar = act_scalar }).to(.float);
 }
 
 /// Stores one output element `val` (float) into `out` at 64-bit element index `idx`,
-/// converting to `act_scalar` unless `cfg.output_f32` is true.
-pub fn storeOutElem(act_scalar: Scalar, cfg: ActCfg, out: Value, idx: Value, val: Value) void {
-    if (cfg.output_f32) {
+/// converting to `act_scalar` unless `f32_out`.
+pub fn storeOutElem(act_scalar: Scalar, f32_out: bool, out: Value, idx: Value, val: Value) void {
+    if (f32_out) {
         out.store(idx, val);
     } else {
         out.store(idx, if (act_scalar == .float) val else val.to(.{ .scalar = act_scalar }));

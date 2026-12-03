@@ -17,7 +17,7 @@ const common = @import("common.zig");
 const ActCfg = common.ActCfg;
 
 /// Single-threadgroup (256 threads) counting sort (`E <= 512`) that builds an expert-aligned
-/// `tile_table`: one span per expert when `tile_bm == 0`, else `ceil(count / tile_bm)` tiles.
+/// `tile_table`: one span per expert when `tile_rows == 0`, else `ceil(count / tile_rows)` tiles.
 pub const ArgsortTiles = struct {
     pub const Cfg = struct {};
 
@@ -27,7 +27,7 @@ pub const ArgsortTiles = struct {
         .name = "moe_argsort_tiles",
         .inputs = &.{"expert_ids"},
         .outputs = &.{ "order", "tile_table" },
-        .constants = &.{"dims"},
+        .constants = &.{ "num_routes", "num_experts", "tile_rows", "max_tiles" },
         .run = run,
     });
 
@@ -36,15 +36,18 @@ pub const ArgsortTiles = struct {
             .expert_ids = .{ .buffer = .{ .type = .int, .const_ = true } },
             .order = .{ .buffer = .{ .type = .int } },
             .tile_table = .{ .buffer = .{ .type = .int4 } },
-            .dims = .{ .constant = .int4 },
+            .num_routes = .{ .constant = .int },
+            .num_experts = .{ .constant = .int },
+            .tile_rows = .{ .constant = .int },
+            .max_tiles = .{ .constant = .int },
             .shmem = .{ .threadgroup = .int },
             .tid = .{ .thread_index_in_threadgroup = .uint },
         });
 
-        const r_dim = b.max(a.dims.x(), 0);
-        const e_dim = a.dims.y();
-        const tile_bm = a.dims.z();
-        const max_tiles = b.max(a.dims.w(), 0);
+        const r_dim = b.max(a.num_routes, 0);
+        const e_dim = a.num_experts.rvalue();
+        const tile_rows = a.tile_rows.rvalue();
+        const max_tiles = b.max(a.max_tiles, 0);
 
         b.returnIf(e_dim.le(0).bitOr(e_dim.gt(512)));
 
@@ -87,9 +90,9 @@ pub const ArgsortTiles = struct {
                 row_acc.assign(row_acc.add(c));
                 var pos = b.openIf(c.gt(0));
                 {
-                    var is_tiled = b.openIfElse(tile_bm.gt(0), .{});
+                    var is_tiled = b.openIfElse(tile_rows.gt(0), .{});
                     {
-                        tile_acc.assign(tile_acc.add(c.add(tile_bm).sub(1).div(tile_bm)));
+                        tile_acc.assign(tile_acc.add(c.add(tile_rows).sub(1).div(tile_rows)));
                         is_tiled.elseBranch();
                     }
                     {
@@ -134,7 +137,7 @@ pub const ArgsortTiles = struct {
             {
                 const row_start = offset.load(e);
                 const t0 = tile_off.load(e);
-                var mode_if = b.openIfElse(tile_bm.le(0), .{});
+                var mode_if = b.openIfElse(tile_rows.le(0), .{});
                 {
                     var in_b = b.openIf(t0.lt(max_tiles));
                     {
@@ -144,15 +147,15 @@ pub const ArgsortTiles = struct {
                     mode_if.elseBranch();
                 }
                 {
-                    const nt = c.add(tile_bm).sub(1).div(tile_bm);
+                    const nt = c.add(tile_rows).sub(1).div(tile_rows);
                     var t_loop = b.openFor(0, nt, 1);
                     {
                         const t = t_loop.iv;
                         const idx = t0.add(t);
                         var in_b = b.openIf(idx.lt(max_tiles));
                         {
-                            const t_off = t.mul(tile_bm);
-                            const rows = b.min(tile_bm, c.sub(t_off));
+                            const t_off = t.mul(tile_rows);
+                            const rows = b.min(tile_rows, c.sub(t_off));
                             a.tile_table.store(idx, b.vec(.int4, .{ e, row_start.add(t_off), rows, 0 }));
                             in_b.close();
                         }
@@ -186,7 +189,7 @@ pub const ReduceTopK = struct {
         .name = "moe_reduce_topk",
         .inputs = &.{ "down_out", "expert_ids" },
         .outputs = &.{"out"},
-        .constants = &.{"dims"},
+        .constants = &.{ "num_tokens", "topk", "width", "num_experts" },
         .run = run,
     });
 
@@ -203,14 +206,17 @@ pub const ReduceTopK = struct {
             .down_out = .{ .buffer = .{ .type = .float, .const_ = true } },
             .expert_ids = .{ .buffer = .{ .type = .int, .const_ = true } },
             .out = .{ .buffer = .{ .type = out_type } },
-            .dims = .{ .constant = .int4 },
+            .num_tokens = .{ .constant = .int },
+            .topk = .{ .constant = .int },
+            .width = .{ .constant = .int },
+            .num_experts = .{ .constant = .int },
             .gid = .{ .thread_position_in_grid = .uint3 },
         });
 
-        const num_tokens = a.dims.x();
-        const topk = a.dims.y();
-        const d_dim = a.dims.z();
-        const e_dim = a.dims.w();
+        const num_tokens = a.num_tokens.rvalue();
+        const topk = a.topk.rvalue();
+        const d_dim = a.width.rvalue();
+        const e_dim = a.num_experts.rvalue();
         const t = a.gid.y().to(.int);
         const d0 = a.gid.x().to(.int).mul(4);
 
@@ -251,7 +257,7 @@ pub const Activate = struct {
         .name = "moe_activate",
         .inputs = &.{ "gu_out", "expert_ids", "order", "route_weights", "gu_gscale" },
         .outputs = &.{"out"},
-        .constants = &.{"p"},
+        .constants = &.{ "num_routes", "width", "num_experts" },
         .run = run,
     });
 
@@ -271,13 +277,15 @@ pub const Activate = struct {
             .route_weights = .{ .buffer = .{ .type = .float, .const_ = true } },
             .gu_gscale = .{ .buffer = .{ .type = .float, .const_ = true } },
             .out = .{ .buffer = .{ .type = act_type } },
-            .p = .{ .constant_struct = common.MoeActParamsStruct },
+            .num_routes = .{ .constant = .int },
+            .width = .{ .constant = .int },
+            .num_experts = .{ .constant = .int },
             .gid = .{ .thread_position_in_grid = .uint3 },
         });
 
-        const r_dim = a.p.field("r");
-        const i_dim = a.p.field("i");
-        const e_dim = a.p.field("e");
+        const r_dim = a.num_routes.rvalue();
+        const i_dim = a.width.rvalue();
+        const e_dim = a.num_experts.rvalue();
 
         const s = a.gid.y().to(.int);
         const col0 = a.gid.x().to(.int).mul(4);

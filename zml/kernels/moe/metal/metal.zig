@@ -23,7 +23,6 @@ const routing_k = @import("routing.zig");
 
 const ActCfg = common.ActCfg;
 const GateUpGScaleMode = common.GateUpGScaleMode;
-const MoeActParams = common.MoeActParams;
 const MoeKernelParams = common.MoeKernelParams;
 const QuantMode = common.QuantMode;
 
@@ -199,8 +198,6 @@ fn makeActCfg(
     gu_gscale: PreparedGlobalScale,
     dn_gscale: PreparedGlobalScale,
     rw: ?RoutingWeightPlacement,
-    round_act: bool,
-    output_f32: bool,
     scale_f32: bool,
 ) ActCfg {
     return .{
@@ -210,8 +207,6 @@ fn makeActCfg(
         .has_down_gscale = dn_gscale.mode != .none,
         .dn_gscale_reciprocal = dn_gscale.reciprocal,
         .rw = rw,
-        .round_act = round_act,
-        .output_f32 = output_f32,
         .scale_f32 = scale_f32,
     };
 }
@@ -229,8 +224,7 @@ const ProjSpec = struct {
     act_dtype: zml.DataType,
     activation: ?Activation,
     rw: ?RoutingWeightPlacement,
-    round_act: bool,
-    output_f32: bool,
+    proj: common.Projection,
     params: MoeKernelParams,
 
     fn scaleTensor(self: ProjSpec) Tensor {
@@ -251,8 +245,6 @@ const ProjSpec = struct {
             self.gu_gscale,
             self.dn_gscale,
             self.rw,
-            self.round_act,
-            self.output_f32,
             self.scale.is_f32,
         );
     }
@@ -270,7 +262,12 @@ fn argsortOpts(num_routes: i64, num_experts: i64, bm: u32, max_tiles: u32) routi
         .grid = .{ 1, 1, 1 },
         .threadgroup = .{ 256, 1, 1 },
         .threadgroup_memory = routing_k.ArgsortTiles.threadgroup_memory,
-        .constants = .{ .dims = .of([4]i32{ @intCast(num_routes), @intCast(num_experts), @intCast(bm), @intCast(max_tiles) }) },
+        .constants = .{
+            .num_routes = .of(@as(i32, @intCast(num_routes))),
+            .num_experts = .of(@as(i32, @intCast(num_experts))),
+            .tile_rows = .of(@as(i32, @intCast(bm))),
+            .max_tiles = .of(@as(i32, @intCast(max_tiles))),
+        },
     };
 }
 
@@ -315,7 +312,12 @@ fn runReduceTopK(
             .cfg = .{ .out_scalar = actScalar(out_dtype) },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_tokens), 1 },
             .threadgroup = .{ tg_x, 1, 1 },
-            .constants = .{ .dims = .of([4]i32{ @intCast(num_tokens), @intCast(topk), @intCast(d), @intCast(num_experts) }) },
+            .constants = .{
+                .num_tokens = .of(@as(i32, @intCast(num_tokens))),
+                .topk = .of(@as(i32, @intCast(topk))),
+                .width = .of(@as(i32, @intCast(d))),
+                .num_experts = .of(@as(i32, @intCast(num_experts))),
+            },
         },
     ).out;
 }
@@ -349,17 +351,15 @@ fn runActivate(
         .{
             .cfg = .{
                 .act_scalar = actScalar(act_dtype),
-                .act = makeActCfg(activation, gu_gscale, .{ .tensor = null, .mode = .none }, rw, false, false, false),
+                .act = makeActCfg(activation, gu_gscale, .{ .tensor = null, .mode = .none }, rw, false),
                 .use_order = use_order,
             },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },
             .threadgroup = .{ tg_x, 1, 1 },
             .constants = .{
-                .p = .of(MoeActParams{
-                    .r = @intCast(num_routes),
-                    .i = @intCast(intermediate),
-                    .e = @intCast(num_experts),
-                }),
+                .num_routes = .of(@as(i32, @intCast(num_routes))),
+                .width = .of(@as(i32, @intCast(intermediate))),
+                .num_experts = .of(@as(i32, @intCast(num_experts))),
             },
         },
     ).out;
@@ -381,7 +381,7 @@ fn launchUnsortedGemv(expert_ids: Tensor, spec: ProjSpec, comptime fused_down_re
         },
         .{ .out = spec.out_shape },
         .{
-            .cfg = .{ .mode = spec.mode, .act_scalar = actScalar(spec.act_dtype), .act = spec.actCfg(), .sg = sg },
+            .cfg = .{ .mode = spec.mode, .act_scalar = actScalar(spec.act_dtype), .act = spec.actCfg(), .proj = spec.proj, .sg = sg },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), grid_y, 1 },
             .threadgroup = .{ sg * 32, 1, 1 },
             .constants = .{ .p = .of(spec.params) },
@@ -408,6 +408,7 @@ fn launchGroupedGemv(plan: ArgsortTilesResult, spec: ProjSpec) Tensor {
                 .mode = spec.mode,
                 .act_scalar = actScalar(spec.act_dtype),
                 .act = spec.actCfg(),
+                .proj = spec.proj,
                 .sg = sg,
             },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), plan.max_tiles, 1 },
@@ -420,7 +421,7 @@ fn launchGroupedGemv(plan: ArgsortTilesResult, spec: ProjSpec) Tensor {
 fn makeQmmOpts(comptime tier: qmm.Tier, bm: u32, grid_y: u32, spec: ProjSpec) qmm.Qmm(tier).Kernel.CallOpts {
     const act_sc = actScalar(spec.act_dtype);
     return .{
-        .cfg = .{ .mode = spec.mode, .act_scalar = act_sc, .act = spec.actCfg(), .bm = bm },
+        .cfg = .{ .mode = spec.mode, .act_scalar = act_sc, .act = spec.actCfg(), .proj = spec.proj, .bm = bm },
         .grid = .{ ceilDivU32(spec.params.n, qmm.bnForBm(tier, bm)), grid_y, 1 },
         .threadgroup = .{ qmm.tgpForBm(tier, bm), 1, 1 },
         .threadgroup_memory = qmm.threadgroupMemory(tier, bm, act_sc),
@@ -550,8 +551,7 @@ pub fn fusedExperts(
         .act_dtype = act_dtype,
         .activation = null,
         .rw = null,
-        .round_act = false,
-        .output_f32 = false,
+        .proj = .gate_up,
         .params = .{
             .r = @intCast(num_routes),
             .k = @intCast(d),
@@ -559,8 +559,6 @@ pub fn fusedExperts(
             .e = @intCast(num_experts),
             .topk = @intCast(topk),
             .num_tokens = @intCast(num_tokens),
-            .stride_x_is_token = 1,
-            .scatter_out_by_order = 0,
         },
     };
 
@@ -594,8 +592,7 @@ pub fn fusedExperts(
             .act_dtype = act_dtype,
             .activation = if (down_pre_done) null else opts.activation,
             .rw = if (down_pre_done and rw == .before_down) null else rw,
-            .round_act = true,
-            .output_f32 = !use_fused_down_reduce,
+            .proj = .down,
             .params = .{
                 .r = @intCast(num_routes),
                 .k = @intCast(intermediate),
@@ -603,8 +600,6 @@ pub fn fusedExperts(
                 .e = @intCast(num_experts),
                 .topk = @intCast(topk),
                 .num_tokens = @intCast(num_tokens),
-                .stride_x_is_token = 0,
-                .scatter_out_by_order = 0,
             },
         };
 
@@ -653,8 +648,7 @@ pub fn fusedExperts(
         .act_dtype = act_dtype,
         .activation = null,
         .rw = if (rw == .before_down) null else rw,
-        .round_act = true,
-        .output_f32 = true,
+        .proj = .down,
         .params = .{
             .r = @intCast(num_routes),
             .k = @intCast(intermediate),
@@ -662,8 +656,6 @@ pub fn fusedExperts(
             .e = @intCast(num_experts),
             .topk = @intCast(topk),
             .num_tokens = @intCast(num_tokens),
-            .stride_x_is_token = 0,
-            .scatter_out_by_order = 1,
         },
     });
     return runReduceTopK(down_f32, routes, num_tokens, topk, out_d, num_experts, act_dtype);
