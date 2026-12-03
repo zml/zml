@@ -225,7 +225,6 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
         };
         const nrows = ctx.total_q_tokens * ctx.num_heads;
         const launch = vecLaunch(nrows, span, core_count);
-        const num_tgs = @divExact(launch.splits, launch.splits_per_threadgroup);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
             .head_dim = ctx.head_dim,
             .block_size = ctx.block_size,
@@ -235,7 +234,7 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
             .sinks = opts.sinks != null,
             .bias_extent = ctx.bias_extent,
         };
-        const dst = if (num_tgs == 1) q.shape() else zml.Shape.init(.{nrows * (ctx.head_dim * launch.splits + 2 * launch.splits)}, .f32);
+        const dst = if (launch.splits == 1) q.shape() else zml.Shape.init(.{nrows * (ctx.head_dim * launch.splits + 2 * launch.splits)}, .f32);
         const out = paged_attn.FaVecPaged.Kernel.call(.{
             .q = q,
             .k_cache = k_cache,
@@ -247,12 +246,11 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
             .rel_bias = ctx.rel_bias,
         }, .{ .dst = dst }, .{
             .cfg = cfg,
-            .grid = .{ @intCast(num_tgs), @intCast(ctx.num_heads), @intCast(ctx.total_q_tokens) },
+            .grid = .{ @intCast(@divExact(launch.splits, launch.splits_per_threadgroup)), @intCast(ctx.num_heads), @intCast(ctx.total_q_tokens) },
             .threadgroup = .{ 32, @intCast(launch.splits_per_threadgroup), 1 },
-            .threadgroup_memory = paged_attn.FaVecPaged.threadgroupMemory(cfg),
             .constants = .{ .args = .of(args) },
         }).dst;
-        if (num_tgs == 1) return out;
+        if (launch.splits == 1) return out;
 
         return paged_attn.FaVecPagedReduce.Kernel.call(.{ .htmp = out, .seq_lens = seq_lens, .cu_seqlens_q = query_start_len, .sinks = ctx.sinks }, .{ .dst = q.shape() }, .{
             .cfg = .{ .splits = launch.splits, .head_dim = ctx.head_dim, .sinks = opts.sinks != null },

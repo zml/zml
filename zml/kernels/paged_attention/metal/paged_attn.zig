@@ -95,19 +95,10 @@ pub fn VecRow(comptime scalar: Scalar) type {
             }.op);
         }
 
-        pub fn accumFloat4(self: Self, b: *Builder, src_f4: Value, o: Value, weight: Value) void {
-            self.forEachSlot(b, .{ .src = src_f4, .o = o, .w = weight }, struct {
-                fn op(_: *Builder, c: anytype, slot: Value, col: Value) void {
-                    c.o.store(slot, c.o.load(slot).add(c.src.load(col).mul(c.w)));
-                }
-            }.op);
-        }
-
-        pub fn storeOutput(self: Self, b: *Builder, dst_ptr: Value, o: Value, scale: ?Value, comptime cast_t4: bool) void {
+        pub fn storeOutput(self: Self, b: *Builder, dst_ptr: Value, o: Value, scale: Value) void {
             self.forEachSlot(b, .{ .dst = dst_ptr, .o = o, .s = scale }, struct {
                 fn op(_: *Builder, c: anytype, slot: Value, col: Value) void {
-                    const v = if (c.s) |sv| c.o.load(slot).mul(sv) else c.o.load(slot);
-                    c.dst.store(col, if (cast_t4) v.to(T4) else v);
+                    c.dst.store(col, c.o.load(slot).mul(c.s).to(T4));
                 }
             }.op);
         }
@@ -147,9 +138,6 @@ pub const FaVecPaged = struct {
         position_stride: i32,
         splits: i32,
         /// Number of splits processed per threadgroup (>= 1, divides `splits`).
-        /// When > 1, splits within the threadgroup are reduced in threadgroup
-        /// memory; when equal to `splits`, the final bf16 output is written
-        /// directly without launching `FaVecPagedReduce`.
         splits_per_tg: i32 = 1,
         /// Reads a sink logit per query token and head, `sinks[tokens, heads]`.
         sinks: bool = false,
@@ -157,16 +145,6 @@ pub const FaVecPaged = struct {
         /// added to the logit of the key that many positions before the query; 0 for none.
         bias_extent: i32 = 0,
     };
-
-    pub fn threadgroupMemory(cfg: Cfg) u64 {
-        // Only reduce inside threadgroup memory when all splits live in 1 TG
-        // (eliminating FaVecPagedReduce). When NTG > 1, skip TG memory & barriers
-        // to preserve full warp occupancy.
-        if (cfg.splits_per_tg <= 1 or cfg.splits_per_tg != cfg.splits) return 0;
-        const slots: u64 = @intCast(cfg.splits_per_tg - 1);
-        const per_slot: u64 = @intCast(cfg.head_dim + 2);
-        return slots * per_slot * @sizeOf(f32);
-    }
 
     pub const Args: metal.Struct = .{ .name = "fa_vec_paged_args", .fields = &.{
         .{ .name = "num_heads", .type = .int },
@@ -204,50 +182,26 @@ pub const FaVecPaged = struct {
             std.debug.panic("fa_vec_paged: splits_per_tg {d} must divide splits {d}", .{ cfg.splits_per_tg, cfg.splits });
         const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } };
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
-        const intra_tg_reduce = cfg.splits_per_tg > 1 and cfg.splits_per_tg == cfg.splits;
-        if (intra_tg_reduce) {
-            const a = try b.declareArgs(.{
-                .args = .{ .constant_struct = Args },
-                .q = char_in,
-                .k_cache = char_in,
-                .v_cache = char_in,
-                .block_tables = int_in,
-                .seq_lens = int_in,
-                .cu_seqlens_q = int_in,
-                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
-                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
-                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
-                .shared = .{ .threadgroup = .float },
-                .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
-                .tgpg = .{ .threadgroups_per_grid = .uint3 },
-                .tiisg = .{ .thread_index_in_simdgroup = .ushort },
-                .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
-                .nsg = .{ .simdgroups_per_threadgroup = .ushort },
-            });
-            impl(b, cfg, a, a.shared);
-        } else {
-            const a = try b.declareArgs(.{
-                .args = .{ .constant_struct = Args },
-                .q = char_in,
-                .k_cache = char_in,
-                .v_cache = char_in,
-                .block_tables = int_in,
-                .seq_lens = int_in,
-                .cu_seqlens_q = int_in,
-                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
-                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
-                .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
-                .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
-                .tgpg = .{ .threadgroups_per_grid = .uint3 },
-                .tiisg = .{ .thread_index_in_simdgroup = .ushort },
-                .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
-                .nsg = .{ .simdgroups_per_threadgroup = .ushort },
-            });
-            impl(b, cfg, a, null);
-        }
+        const a = try b.declareArgs(.{
+            .args = .{ .constant_struct = Args },
+            .q = char_in,
+            .k_cache = char_in,
+            .v_cache = char_in,
+            .block_tables = int_in,
+            .seq_lens = int_in,
+            .cu_seqlens_q = int_in,
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
+            .tgpig = .{ .threadgroup_position_in_grid = .uint3 },
+            .tgpg = .{ .threadgroups_per_grid = .uint3 },
+            .tiisg = .{ .thread_index_in_simdgroup = .ushort },
+            .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
+        });
+        impl(b, cfg, a);
     }
 
-    fn impl(b: *Builder, cfg: Cfg, a: anytype, shared_opt: ?Value) void {
+    fn impl(b: *Builder, cfg: Cfg, a: anytype) void {
         const D = cfg.head_dim;
         const D4 = @divExact(D, 4);
         // A K/V row spans NL lanes of NI float4s; a simdgroup reads R rows per step.
@@ -260,8 +214,6 @@ pub const FaVecPaged = struct {
         const paging: Paging = if (@rem(BS, C) == 0) .one_page else if (BS == 16) .two_pages else .per_row;
         const NWG = cfg.splits;
         const SPT = cfg.splits_per_tg;
-        const NTG = @divExact(NWG, SPT);
-        const intra_tg = SPT > 1 and NTG == 1;
         const full: metal.LoopOpts = .{ .unroll = .full };
 
         const num_heads = a.args.field("num_heads");
@@ -275,18 +227,16 @@ pub const FaVecPaged = struct {
         const rid = r.to(.long).mul(num_heads.to(.uint)).add(iq2);
         const nrows = a.tgpg.at(2).to(.long).mul(num_heads.to(.uint));
 
-        // Padding rows: FaVecPagedReduce zeroes them when there are multiple TGs.
+        // Padding rows: FaVecPagedReduce zeroes them when there are splits.
         var padding = b.openIf(r.ge(a.cu_seqlens_q.load(a.args.field("num_seqs"))));
         {
-            if (NTG == 1) {
-                var zero_owner = if (intra_tg) b.openIf(s_in_tg.eq(0)) else null;
+            if (NWG == 1) {
                 const dst4 = a.dst.to(.bfloat4).add(rid.mul(D4));
                 var loop = b.openFor(a.tiisg.to(.short), D4, simd_width);
                 {
                     dst4.store(loop.iv, b.constant(.float4, 0).to(.bfloat4));
                     loop.close();
                 }
-                if (zero_owner) |*scope| scope.close();
             }
             b.return_();
             padding.close();
@@ -298,26 +248,7 @@ pub const FaVecPaged = struct {
         const ic0_lo = kv_lo.div(C);
         const live = if (NWG > 1) liveSplits(b, seq, NWG) else b.lift(@as(i32, 1));
 
-        // Early exit for idle splits (NTG > 1) or empty sequences (intra_tg).
-        if (!intra_tg and NWG > 1) {
-            b.returnIf(iwg.ge(live));
-        } else if (intra_tg) {
-            var empty = b.openIf(live.le(0));
-            {
-                var zero_owner = b.openIf(s_in_tg.eq(0));
-                {
-                    const dst4 = a.dst.to(.bfloat4).add(rid.mul(D4));
-                    var loop = b.openFor(a.tiisg.to(.short), D4, simd_width);
-                    {
-                        dst4.store(loop.iv, b.constant(.float4, 0).to(.bfloat4));
-                        loop.close();
-                    }
-                    zero_owner.close();
-                }
-                b.return_();
-                empty.close();
-            }
-        }
+        if (NWG > 1) b.returnIf(iwg.ge(live));
 
         const pt = a.block_tables.add(seq.idx.to(.ulong).mul(a.args.field("max_blocks").to(.uint)));
         const k_cache = a.k_cache.add(ikv.to(.ulong).mul(D).mul(2));
@@ -343,175 +274,100 @@ pub const FaVecPaged = struct {
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
         const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
 
-        // When intra_tg is active, idle simdgroups skip KV work but still reach the barrier.
-        var active = if (intra_tg) b.openIf(iwg.lt(live)) else null;
+        const qr = b.array(.float4, @intCast(NI));
+        vec.loadToFloat4(b, a.q.add(rid.mul(D).mul(2)), qr);
+
+        const ic0 = b.local(.int, ic0_lo.add(iwg));
+        var blocks = b.openLoop(.{});
         {
-            const qr = b.array(.float4, @intCast(NI));
-            vec.loadToFloat4(b, a.q.add(rid.mul(D).mul(2)), qr);
-
-            const ic0 = b.local(.int, ic0_lo.add(iwg));
-            var blocks = b.openLoop(.{});
+            const ic = ic0.mul(C);
+            var past = b.openIf(ic.ge(kv_len));
             {
-                const ic = ic0.mul(C);
-                var past = b.openIf(ic.ge(kv_len));
-                {
-                    blocks.breakLoop();
-                    past.close();
-                }
-
-                // Hoist page-table lookups out of the 32-row QK and PV inner loops.
-                const page_bytes: u32 = @intCast(BS * PS * 2);
-                const row_bytes: u32 = @intCast(PS * 2);
-                const p0_off = if (paging != .per_row)
-                    pt.load(ic.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
-                else
-                    b.constant(.ulong, 0);
-                const p1_clamped = if (paging == .two_pages) b.min(ic.add(16), kv_len.sub(1)) else ic;
-                const p1_off = if (paging == .two_pages)
-                    pt.load(p1_clamped.div(16)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
-                else
-                    p0_off;
-
-                const s = b.local(.float, 0.0);
-                var qk = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-                {
-                    const cc = qk.iv;
-                    const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
-                    const p = b.min(ic.add(row), kv_len.sub(1));
-                    const k_row_ptr = cachedRowPtr(b, k_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
-                    const d = vec.dotWithFloat4(b, k_row_ptr, qr);
-                    if (R == 1) {
-                        s.assign(b.ternary(a.tiisg.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
-                    } else {
-                        var x = d;
-                        var mask: i32 = 1;
-                        while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
-                        const t = b.simdShuffle(x, a.tiisg.rem(R).mul(NL));
-                        s.assign(b.ternary(a.tiisg.div(R).to(.short).eq(cc), t, s.rvalue()));
-                    }
-                    qk.close();
-                }
-
-                const pos = ic.add(a.tiisg.to(.int));
-                const in_kv = pos.lt(kv_len).bitAnd(pos.ge(kv_lo));
-                var logit = s.mul(scale_log2);
-                // The query is at kv_len - 1.
-                if (cfg.bias_extent > 0) logit = logit.add(relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
-                const score = b.ternary(in_kv, logit, b.constant(.float, -max_half));
-
-                const m = M.rvalue();
-                M.assign(b.simdMax(b.max(M.rvalue(), score)));
-                const ms = b.fast().exp2(m.sub(M));
-                const vs = b.fast().exp2(score.sub(M));
-                S.assign(S.mul(ms).add(b.simdSum(vs)));
-
-                var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-                {
-                    o.store(rescale.iv, o.load(rescale.iv).mul(ms));
-                    rescale.close();
-                }
-
-                var pv = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-                {
-                    const cc = pv.iv;
-                    const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
-                    const p = b.min(ic.add(row), kv_len.sub(1));
-                    const v_row_ptr = cachedRowPtr(b, v_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
-                    const w = b.vec(.float4, .{if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row)});
-                    vec.accumWeightedRow(b, v_row_ptr, o, w);
-                    pv.close();
-                }
-
-                blocks.next();
-                ic0.assign(ic0.add(live));
-                blocks.close();
+                blocks.breakLoop();
+                past.close();
             }
 
-            var mask: i32 = NL;
-            while (mask < simd_width) : (mask *= 2) {
-                var sum = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-                {
-                    o.store(sum.iv, o.load(sum.iv).add(b.simdShuffleXor(o.load(sum.iv), b.constant(.ushort, mask))));
-                    sum.close();
+            // Hoist page-table lookups out of the 32-row QK and PV inner loops.
+            const page_bytes: u32 = @intCast(BS * PS * 2);
+            const row_bytes: u32 = @intCast(PS * 2);
+            const p0_off = if (paging != .per_row)
+                pt.load(ic.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
+            else
+                b.constant(.ulong, 0);
+            const p1_clamped = if (paging == .two_pages) b.min(ic.add(16), kv_len.sub(1)) else ic;
+            const p1_off = if (paging == .two_pages)
+                pt.load(p1_clamped.div(16)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
+            else
+                p0_off;
+
+            const s = b.local(.float, 0.0);
+            var qk = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
+            {
+                const cc = qk.iv;
+                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
+                const p = b.min(ic.add(row), kv_len.sub(1));
+                const k_row_ptr = cachedRowPtr(b, k_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
+                const d = vec.dotWithFloat4(b, k_row_ptr, qr);
+                if (R == 1) {
+                    s.assign(b.ternary(a.tiisg.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
+                } else {
+                    var x = d;
+                    var mask: i32 = 1;
+                    while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
+                    const t = b.simdShuffle(x, a.tiisg.rem(R).mul(NL));
+                    s.assign(b.ternary(a.tiisg.div(R).to(.short).eq(cc), t, s.rvalue()));
                 }
+                qk.close();
             }
+
+            const pos = ic.add(a.tiisg.to(.int));
+            const in_kv = pos.lt(kv_len).bitAnd(pos.ge(kv_lo));
+            var logit = s.mul(scale_log2);
+            // The query is at kv_len - 1.
+            if (cfg.bias_extent > 0) logit = logit.add(relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
+            const score = b.ternary(in_kv, logit, b.constant(.float, -max_half));
+
+            const m = M.rvalue();
+            M.assign(b.simdMax(b.max(M.rvalue(), score)));
+            const ms = b.fast().exp2(m.sub(M));
+            const vs = b.fast().exp2(score.sub(M));
+            S.assign(S.mul(ms).add(b.simdSum(vs)));
+
+            var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
+            {
+                o.store(rescale.iv, o.load(rescale.iv).mul(ms));
+                rescale.close();
+            }
+
+            var pv = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
+            {
+                const cc = pv.iv;
+                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
+                const p = b.min(ic.add(row), kv_len.sub(1));
+                const v_row_ptr = cachedRowPtr(b, v_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
+                const w = b.vec(.float4, .{if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row)});
+                vec.accumWeightedRow(b, v_row_ptr, o, w);
+                pv.close();
+            }
+
+            blocks.next();
+            ic0.assign(ic0.add(live));
+            blocks.close();
         }
-        if (active) |*scope| scope.close();
 
-        if (intra_tg) {
-            const shared = shared_opt.?;
-            const smem_o4 = shared.to(.float4);
-            const smem_sm = shared.add((SPT - 1) * D);
-
-            // Non-zero splits in the threadgroup stage their (o, S, M) into shared memory.
-            var stage = b.openIf(s_in_tg.gt(0).bitAnd(iwg.lt(live)));
+        var mask: i32 = NL;
+        while (mask < simd_width) : (mask *= 2) {
+            var sum = b.openForOpts(b.constant(.short, 0), NI, 1, full);
             {
-                var first_s = if (R > 1) b.openIf(sub.eq(0)) else null;
-                const slot = s_in_tg.sub(1);
-                vec.storeOutput(b, smem_o4.add(slot.mul(D4)), o, null, false);
-                var lane0 = b.openIf(a.tiisg.eq(0));
-                {
-                    smem_sm.store(slot.mul(2), S);
-                    smem_sm.store(slot.mul(2).add(1), M);
-                    lane0.close();
-                }
-                if (first_s) |*scope| scope.close();
-                stage.close();
+                o.store(sum.iv, o.load(sum.iv).add(b.simdShuffleXor(o.load(sum.iv), b.constant(.ushort, mask))));
+                sum.close();
             }
-
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            // Split 0 of each head in the threadgroup merges all live splits and writes bf16 directly.
-            var reducer = b.openIf(s_in_tg.eq(0));
-            {
-                var first_r = if (R > 1) b.openIf(sub.eq(0)) else null;
-                const m_all = b.local(.float, M.rvalue());
-                const sink_val = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
-                if (sink_val) |sv| m_all.assign(b.max(m_all.rvalue(), sv));
-                var find_max = b.openForOpts(b.constant(.int, 1), SPT, 1, full);
-                {
-                    const k = find_max.iv;
-                    const k_slot = k.sub(1);
-                    const mk = b.ternary(k.lt(live), smem_sm.load(k_slot.mul(2).add(1)), b.constant(.float, masked_score));
-                    m_all.assign(b.max(m_all.rvalue(), mk));
-                    find_max.close();
-                }
-
-                const w0 = b.fast().exp2(M.sub(m_all));
-                const s_all = b.local(.float, S.mul(w0));
-                if (sink_val) |sv| s_all.assign(s_all.add(b.fast().exp2(sv.sub(m_all))));
-                var scale0 = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-                {
-                    o.store(scale0.iv, o.load(scale0.iv).mul(w0));
-                    scale0.close();
-                }
-
-                var merge = b.openForOpts(b.constant(.int, 1), SPT, 1, full);
-                {
-                    const k = merge.iv;
-                    var k_live = b.openIf(k.lt(live));
-                    {
-                        const k_slot = k.sub(1);
-                        const wk = b.fast().exp2(smem_sm.load(k_slot.mul(2).add(1)).sub(m_all));
-                        s_all.assign(s_all.add(smem_sm.load(k_slot.mul(2)).mul(wk)));
-                        vec.accumFloat4(b, smem_o4.add(k_slot.mul(D4)), o, wk);
-                        k_live.close();
-                    }
-                    merge.close();
-                }
-
-                const inv_sum = b.ternary(s_all.eq(0.0), 0.0, b.lift(1.0).div(s_all));
-                vec.storeOutput(b, a.dst.to(.bfloat4).add(rid.mul(D4)), o, inv_sum, true);
-                if (first_r) |*scope| scope.close();
-                reducer.close();
-            }
-            return;
         }
 
         var first = if (R > 1) b.openIf(sub.eq(0)) else null;
         if (NWG == 1) {
             const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
-            vec.storeOutput(b, a.dst.to(.bfloat4).add(rid.mul(D4)), o, inv_sum, true);
+            vec.storeOutput(b, a.dst.to(.bfloat4).add(rid.mul(D4)), o, inv_sum);
         } else {
             // [rows][D4][splits] float4 partials, then [rows][splits] (S, M).
             vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(NWG)), o, NWG, iwg);

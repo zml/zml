@@ -376,7 +376,7 @@ pub const PagedDecodeGqa = struct {
 
         if (cfg.splits == 1) {
             const inv_sum = b.ternary(S.gt(0.0), b.lift(1.0).div(S), 0.0);
-            vec.storeOutput(b, a.dst.to(T4).add(rid.mul(D4)), o, inv_sum, true);
+            vec.storeOutput(b, a.dst.to(T4).add(rid.mul(D4)), o, inv_sum);
         } else {
             const nwg_u = b.constant(.ulong, cfg.splits);
             vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(nwg_u)), o, nwg_u, iwg.to(.ulong));
