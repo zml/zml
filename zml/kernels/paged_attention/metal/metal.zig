@@ -133,7 +133,7 @@ const DispatchOptions = struct {
     /// Below 0 for global attention.
     sliding_window: i32,
     scale: f32,
-    /// Maximum query tokens per sequence (used to pick optimal NAX BQ tile).
+    /// Maximum query tokens per sequence; picks the NAX query tile.
     max_seqlen_q: usize = 64,
     /// `[tokens, heads]` FP32 sink logits.
     sinks: ?zml.Tensor = null,
@@ -161,10 +161,9 @@ const DispatchCtx = struct {
     opts: DispatchOptions,
 };
 
-/// Launches GQA-grouped paged decode (or `fa_vec_paged` for MHA `gqa == 1`)
-/// for causal single-token decode, and dual-tier Apple M5+ NAX / M1-M4 Steel
-/// `paged_attn` tiled kernels for prefill / multi-token batches — all in pure
-/// Zig `dsl/metal`.
+/// Runs paged_decode_gqa, or fa_vec_paged for bf16 with one query head per KV
+/// head, for causal decode of one token per sequence, and the NAX or Steel
+/// tiled kernel otherwise.
 ///
 /// `q` and the result are `[tokens, heads, head_dim]`, the caches
 /// `[pages, block_size, kv_heads, head_dim]`, `block_table`
@@ -208,15 +207,14 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
         const core_count: i32 = @intCast(zml.Compiler.current().platform.coreCountPerDevice() orelse
             std.debug.panic("Metal device has no core_count attribute", .{}));
 
-        // For GQA (group >= 2) or f16 decode, use the TG-staged GQA-grouped
-        // decode kernel which reads K and V from DRAM ONCE across up to 8 query
-        // heads (2x-8x KV bandwidth reduction at BS=1, 4, 16, 32!).
+        // paged_decode_gqa shares each K/V chunk between the query heads of a
+        // KV head in threadgroup memory.
         if (group >= 2 or dtype == .f16) {
             return dispatchDecodeGqa(ctx, span, core_count);
         }
 
-        // MHA (group == 1, bf16): no cross-head KV sharing to gain from TG
-        // staging, so barrier-free register-direct FaVecPaged stays optimal.
+        // With one query head per KV head there is nothing to share:
+        // fa_vec_paged reads K/V straight into registers.
         const args: paged_attn.FaVecPaged.HostArgs = .{
             .num_heads = ctx.num_heads,
             .n_kv = ctx.num_kv_heads,
@@ -438,9 +436,8 @@ const GqaDecodeLaunch = struct {
     splits: i32,
 };
 
-/// Picks `heads` (largest divisor of `group` <= 8 so all GQA heads of a KV head
-/// share ONE DRAM KV read!) and `splits` (power-of-2 <= 64 targeting ~4-6
-/// threadgroups per GPU core, avoiding bloated `htmp` buffers at BS=16/32!).
+/// Picks `heads`, the largest divisor of `group` up to 8, and `splits`, a
+/// power of two up to 64 aiming at four threadgroups per GPU core.
 fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32, cores: i32) GqaDecodeLaunch {
     var heads: i32 = @min(group, 8);
     while (@rem(group, heads) != 0) heads -= 1;

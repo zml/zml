@@ -1,16 +1,6 @@
-//! Apple M5+ NAX (`NaxTile` 16x32x16 cooperative tensor MMA) PagedAttention
-//! tiled kernel in pure Zig `dsl/metal`.
-//!
-//! Features:
-//! - Adaptive query tile `BQ = 16 / 32 / 64` for `hd in {32, 64, 96, 128}`
-//!   (selected from `max_seqlen_q` so small-Q / multi-token decode launches
-//!   zero idle simdgroups while prefill maximizes 4x KV reuse across 4 SGs).
-//! - Zero-spill 2-way D-split (`BQ = 32, BK = 32, WM = 2, WN = 2`, 128 threads)
-//!   for `hd == 256` (Q slice in registers) and `hd == 512` (streamed Q/K/V).
-//! - Cooperative 16-byte (`uint4`) paged KV staging with power-of-2 shift/mask
-//!   fast path and arbitrary `block_size` support.
-//! - Full feature parity: causal & non-causal, sliding_window, sinks,
-//!   rel_bias, fused padding-row zeroing, BF16 & F16.
+//! pa_nax: paged attention over `NaxTile` 16x32x16 MMA (Apple M5 and later),
+//! causal or bidirectional, with sliding windows, sinks and relative biases;
+//! blocks past the last sequence zero the padding rows.
 
 const std = @import("std");
 

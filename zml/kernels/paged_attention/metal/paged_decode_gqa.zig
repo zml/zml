@@ -1,17 +1,7 @@
-//! GQA-grouped paged decode kernel (`PagedDecodeGqa` + `PagedDecodeGqaReduce`)
-//! in pure Zig `dsl/metal`.
-//!
-//! Packs up to `HG = 8` GQA query heads of the same KV head into one
-//! threadgroup (`HG` simdgroups = `HG * 32` threads), staging each K/V chunk
-//! into threadgroup memory via coalesced 16-byte `uint4` loads ONCE across all
-//! `HG` query heads (2x-8x lower KV DRAM bandwidth at BS=1..32).
-//!
-//! Supports:
-//! - BF16 & F16, `head_dim` in `{32, 64, 128, 256, 512}`
-//! - Arbitrary `block_size` with power-of-2 shift/mask fast path
-//! - Single-TG `splits == 1` direct output (zero reduce dispatch) and
-//!   split-K `splits <= 64` with `PagedDecodeGqaReduce`
-//! - `sliding_window`, `sinks`, `rel_bias`, and fused padding-row zeroing.
+//! paged_decode_gqa: single-token decode over paged caches for up to eight
+//! query heads of a KV head per threadgroup, one simdgroup each, staging each
+//! K/V chunk in threadgroup memory once for all of them.
+//! paged_decode_gqa_reduce merges the split partials.
 
 const std = @import("std");
 
@@ -25,6 +15,7 @@ const Type = metal.Type;
 const Value = metal.Value;
 
 const masked_score: f32 = -1.7e38;
+const log2e: f32 = std.math.log2e;
 const simd_width: i32 = 32;
 
 pub const Args: metal.Struct = .{ .name = "paged_decode_gqa_args", .fields = &.{
@@ -274,7 +265,6 @@ pub const PagedDecodeGqa = struct {
             zero_o.close();
         }
 
-        const log2e: f32 = std.math.log2e;
         const scale_log2 = scale.mul(log2e);
         const sinked = cfg.has_sinks and (cfg.splits == 1);
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
@@ -292,7 +282,7 @@ pub const PagedDecodeGqa = struct {
                 past.close();
             }
 
-            // 1. Cooperatively load K chunk ONCE across all `hg` query heads.
+            // 1. Cooperatively load the K chunk once for all `hg` query heads.
             loadPagedChunkToSmem(b, kv_smem, a.k_cache, pt, ic, seq.kv_len, ikv, num_kv_heads, tid, tgp_size, cfg.block_size, BD, BK);
             b.threadgroupBarrier(.mem_threadgroup);
 
@@ -348,7 +338,7 @@ pub const PagedDecodeGqa = struct {
                 rescale.close();
             }
 
-            // 4. Cooperatively load V chunk ONCE across all `hg` query heads.
+            // 4. Cooperatively load the V chunk once for all `hg` query heads.
             b.threadgroupBarrier(.mem_threadgroup);
             loadPagedChunkToSmem(b, kv_smem, a.v_cache, pt, ic, seq.kv_len, ikv, num_kv_heads, tid, tgp_size, cfg.block_size, BD, BK);
             b.threadgroupBarrier(.mem_threadgroup);
@@ -494,7 +484,6 @@ pub const PagedDecodeGqaReduce = struct {
             load.close();
         }
 
-        const log2e: f32 = std.math.log2e;
         const sink_val = if (cfg.has_sinks) a.sinks.load(rid).mul(log2e) else b.constant(.float, masked_score);
         const m = if (cfg.has_sinks) b.max(b.simdMax(mx.rvalue()), sink_val) else b.simdMax(mx.rvalue());
 

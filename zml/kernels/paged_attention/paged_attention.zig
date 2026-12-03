@@ -502,7 +502,7 @@ test pagedAttention {
     }
 }
 
-test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sinks, window, rel_bias, f16" {
+test "metal paged attention: decode and prefill with sinks, window, rel_bias, f16" {
     const platform = zml.testing.env();
     if (platform.target != .metal) return error.SkipZigTest;
 
@@ -643,7 +643,7 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
     };
 
     const cases = [_]Case{
-        // Pure decode BS=1, 4, 16 exercising paged_decode_gqa (splits>1 and splits=1, gqa=1,4,8, hd=128,256,512)
+        // One token per sequence: paged_decode_gqa, and fa_vec_paged for bf16 with one query head per KV head.
         .{ .batch_size = 1, .q_per_seq = 1, .active_seqs = 1, .hkv = 2, .hg = 8, .hd = 128, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 4, .q_per_seq = 1, .active_seqs = 4, .hkv = 2, .hg = 8, .hd = 256, .dt = .bf16, .causal = true, .sliding_window = 48, .with_sinks = true, .with_rel_bias = false },
         .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 14, .hkv = 2, .hg = 8, .hd = 256, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = true, .with_rel_bias = true },
@@ -652,13 +652,13 @@ test "metal paged attention: decode BS=1,4,16 GQA and prefill BQ=64,16 with sink
         .{ .batch_size = 4, .q_per_seq = 1, .active_seqs = 4, .hkv = 4, .hg = 1, .hd = 128, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         // A 32-position chunk that crosses a page boundary.
         .{ .batch_size = 16, .q_per_seq = 1, .active_seqs = 16, .hkv = 2, .hg = 1, .hd = 64, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false, .page_size = 48 },
-        // Prefill BQ=64 (NAX) + Steel fallback across hd=32, 64, 128, 256, 512, causal/non-causal/window/sinks/rel_bias/f16
+        // Prefill across head dims 32 to 512, causal or not, with window, sinks, rel_bias, f16.
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 32, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 64, .dt = .f16, .causal = true, .sliding_window = 32, .with_sinks = true, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 8, .hd = 128, .dt = .bf16, .causal = false, .sliding_window = 32, .with_sinks = true, .with_rel_bias = true },
         .{ .batch_size = 2, .q_per_seq = 70, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 256, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
         .{ .batch_size = 2, .q_per_seq = 40, .active_seqs = 2, .hkv = 2, .hg = 4, .hd = 512, .dt = .bf16, .causal = true, .sliding_window = 48, .with_sinks = true, .with_rel_bias = false },
-        // Multi-token decode BQ=16 (max_seqlen_q <= 16)
+        // A few query tokens per sequence.
         .{ .batch_size = 4, .q_per_seq = 8, .active_seqs = 3, .hkv = 2, .hg = 4, .hd = 128, .dt = .bf16, .causal = true, .sliding_window = null, .with_sinks = false, .with_rel_bias = false },
     };
 

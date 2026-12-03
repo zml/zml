@@ -13,10 +13,10 @@ const SteelTile = metal.SteelTile;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const flt_max = std.math.floatMax(f32);
 /// A masked score: below any real one yet finite, since fast math assumes
 /// no infinities. Halved so subtracting a running maximum cannot overflow.
-const masked_score = -flt_max / 2.0;
+const masked_score = -std.math.floatMax(f32) / 2.0;
+const log2e: f32 = std.math.log2e;
 const max_half = 65504.0;
 const simd_width = 32;
 
@@ -338,11 +338,10 @@ pub const FaVecPaged = struct {
         }
 
         // A sink is one more logit with a zero value. With splits, the reduction adds it.
-        const log2e: f32 = std.math.log2e;
         const scale_log2 = a.args.field("scale").mul(log2e);
         const sinked = cfg.sinks and NWG == 1;
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
-        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, -flt_max / 2.0);
+        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
 
         // When intra_tg is active, idle simdgroups skip KV work but still reach the barrier.
         var active = if (intra_tg) b.openIf(iwg.lt(live)) else null;
@@ -473,7 +472,7 @@ pub const FaVecPaged = struct {
                 {
                     const k = find_max.iv;
                     const k_slot = k.sub(1);
-                    const mk = b.ternary(k.lt(live), smem_sm.load(k_slot.mul(2).add(1)), b.constant(.float, -flt_max / 2.0));
+                    const mk = b.ternary(k.lt(live), smem_sm.load(k_slot.mul(2).add(1)), b.constant(.float, masked_score));
                     m_all.assign(b.max(m_all.rvalue(), mk));
                     find_max.close();
                 }
@@ -663,18 +662,17 @@ pub const FaVecPagedReduce = struct {
         const ss = a.htmp.to(.float).add(a.tgpg.at(0).to(.ulong).mul(DV).mul(NWG)).add(rid.mul(2 * NWG));
         const Mj = b.array(.float, @intCast(NP));
         const Sj = b.array(.float, @intCast(NP));
-        const mx = b.local(.float, -flt_max / 2.0);
+        const mx = b.local(.float, masked_score);
         var load = b.openForOpts(b.constant(.short, 0), NP, 1, full);
         {
             const j = load.iv;
             const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
             const ok = idx.lt(live);
-            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, -flt_max / 2.0)));
+            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
             Sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0)));
             mx.assign(b.max(mx.rvalue(), Mj.load(j)));
             load.close();
         }
-        const log2e: f32 = std.math.log2e;
         const sink = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
         const m = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x) else b.simdMax(mx.rvalue());
         const sum = b.local(.float, 0.0);
@@ -888,7 +886,6 @@ pub const PagedAttentionTiled = struct {
         const K_smem = Q_smem;
         const V_smem = K_smem.add(TILE_KV * LD);
 
-        const log2e: f32 = std.math.log2e;
         const scale_log2 = a.scale.mul(log2e);
 
         const q_base = a.q.add(q_seq_start.add(q_pos_start).to(.long).mul(a.q_stride)).add(head_idx.mul(HEAD_SIZE));
