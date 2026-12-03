@@ -30,7 +30,7 @@ pub const Metadata = struct {
 pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, causal: bool) zml.Tensor {
     const dtype = q.dtype();
     const head_dim = q.dim(.hd);
-    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and supportedHeadDim(head_dim))) {
+    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and flash_attn.FaTiled.tileConfig(head_dim) != null)) {
         const seq_len = k.dim(.k);
         const mask: ?zml.Tensor = if (causal)
             nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, dtype, null)
@@ -53,13 +53,6 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
     else
         prefill(qb, kb, vb, positions, liveQueries(qb, metadata), scale, causal);
     return (if (batched) out else out.squeeze(.b)).transpose(q.shape());
-}
-
-fn supportedHeadDim(head_dim: i64) bool {
-    return switch (head_dim) {
-        32, 64, 96, 128, 256, 512 => true,
-        else => false,
-    };
 }
 
 fn liveQueries(q: zml.Tensor, metadata: Metadata) zml.Tensor {
@@ -113,25 +106,13 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
     const dtype = metal.from(q.dtype());
 
     // M1-M4 Steel tile geometry.
-    const steel_tile = flash_attn.FaTiled.tileConfig(head_dim) orelse unreachable;
-    const steel_cfg: flash_attn.FaTiled.Cfg = .{
-        .dtype = dtype,
-        .head_size = @intCast(head_dim),
-        .bq = steel_tile[0],
-        .tile_kv = steel_tile[1],
-        .num_threads = steel_tile[2],
-        .causal = causal,
-    };
-    const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_cfg.bq - 1, steel_cfg.bq));
+    const steel_tile = flash_attn.FaTiled.tileConfig(head_dim).?;
+    const steel_cfg: flash_attn.FaTiled.Cfg = .{ .dtype = dtype, .head_size = @intCast(head_dim), .causal = causal };
+    const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_tile.bq - 1, steel_tile.bq));
 
     // Apple M5+ NAX tile geometry.
-    const nax_cfg: flash_attn_nax.FaNax.Cfg = .{
-        .dtype = dtype,
-        .head_dim = @intCast(head_dim),
-        .causal = causal,
-    };
-    const nax_bq = flash_attn_nax.FaNax.bq(head_dim);
-    const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_bq - 1, nax_bq));
+    const nax_spec = flash_attn_nax.specFor(head_dim).?;
+    const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_spec.bq - 1, nax_spec.bq));
     const nax_args: flash_attn_nax.FaNax.HostArgs = .{
         .num_heads = @intCast(num_heads),
         .num_kv_heads = num_kv_heads,
@@ -148,7 +129,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
         .{
             .cfg = steel_cfg,
             .grid = .{ num_heads, steel_q_blocks, batch },
-            .threadgroup = .{ @intCast(steel_cfg.num_threads), 1, 1 },
+            .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
             .threadgroup_memory = flash_attn.FaTiled.threadgroupMemory(steel_cfg),
             .constants = .{
                 .num_kv_heads = .of(num_kv_heads),
@@ -158,10 +139,10 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
             },
         },
         .{
-            .cfg = nax_cfg,
+            .cfg = .{ .dtype = dtype, .head_dim = @intCast(head_dim), .causal = causal },
             .grid = .{ num_heads, nax_q_blocks, batch },
-            .threadgroup = .{ flash_attn_nax.FaNax.numThreads(head_dim), 1, 1 },
-            .threadgroup_memory = flash_attn_nax.FaNax.threadgroupMemory(nax_cfg),
+            .threadgroup = .{ @intCast(nax_spec.tgpSize()), 1, 1 },
+            .threadgroup_memory = nax_spec.smemBytes(dtype.size()),
             .constants = .{ .args = .of(nax_args) },
         },
     ).out;

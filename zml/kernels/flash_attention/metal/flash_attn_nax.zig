@@ -18,57 +18,60 @@ const masked_score: f32 = -1.7e38;
 const log2e: f32 = std.math.log2e;
 const kU: i32 = 16;
 
-const NaxAttnSpec = struct {
+pub const NaxAttnSpec = struct {
     bq: i32,
     bk: i32,
     bd: i32,
-    wm: i32,
     wn: i32 = 1,
     d_chunks: i32 = 1,
     side_by_side_kv: bool = false,
 
-    fn tgpSize(comptime s: NaxAttnSpec) i32 {
-        return s.wm * s.wn * 32;
+    fn wm(s: NaxAttnSpec) i32 {
+        return @divExact(s.bq, kU);
     }
-    fn dHalf(comptime s: NaxAttnSpec) i32 {
+    pub fn tgpSize(s: NaxAttnSpec) i32 {
+        return s.wm() * s.wn * 32;
+    }
+    fn dHalf(s: NaxAttnSpec) i32 {
         return @divExact(s.bd, s.wn);
     }
-    fn dChunk(comptime s: NaxAttnSpec) i32 {
+    fn dChunk(s: NaxAttnSpec) i32 {
         return @divExact(s.dHalf(), s.d_chunks);
     }
-    fn tk(comptime s: NaxAttnSpec) usize {
+    fn tk(s: NaxAttnSpec) usize {
         return @intCast(@divExact(s.bk, kU));
     }
-    fn tdHalf(comptime s: NaxAttnSpec) usize {
+    fn tdHalf(s: NaxAttnSpec) usize {
         return @intCast(@divExact(s.dHalf(), kU));
     }
-    fn tdChunk(comptime s: NaxAttnSpec) usize {
+    fn tdChunk(s: NaxAttnSpec) usize {
         return @intCast(@divExact(s.dChunk(), kU));
     }
-    fn ldHalf(comptime s: NaxAttnSpec) i32 {
+    fn ldHalf(s: NaxAttnSpec) i32 {
         return s.dChunk() + 8;
     }
-    fn ld(comptime s: NaxAttnSpec) i32 {
+    fn ld(s: NaxAttnSpec) i32 {
         return if (s.d_chunks > 1) s.wn * s.ldHalf() else s.bd + 8;
     }
-    fn kvSmemBytes(comptime s: NaxAttnSpec, elem_bytes: u64) u64 {
+    fn kvSmemBytes(s: NaxAttnSpec, elem_bytes: u64) u64 {
         return @as(u64, if (s.side_by_side_kv) 2 else 1) * @as(u64, @intCast(s.bk * s.ld())) * elem_bytes;
     }
-    fn smemBytes(comptime s: NaxAttnSpec, elem_bytes: u64) u64 {
-        const s_bytes: u64 = if (s.wn > 1) @as(u64, @intCast(s.wm * s.wn * kU * s.bk)) * @sizeOf(f32) else 0;
+    pub fn smemBytes(s: NaxAttnSpec, elem_bytes: u64) u64 {
+        const s_bytes: u64 = if (s.wn > 1) @as(u64, @intCast(s.wm() * s.wn * kU * s.bk)) * @sizeOf(f32) else 0;
         return s.kvSmemBytes(elem_bytes) + s_bytes;
     }
 };
 
-fn specFor(comptime hd: i32) NaxAttnSpec {
-    return switch (hd) {
-        32 => .{ .bq = 64, .bk = 64, .bd = 32, .wm = 4, .side_by_side_kv = true },
-        64 => .{ .bq = 64, .bk = 64, .bd = 64, .wm = 4, .side_by_side_kv = true },
-        96 => .{ .bq = 64, .bk = 32, .bd = 96, .wm = 4, .side_by_side_kv = true },
-        128 => .{ .bq = 64, .bk = 64, .bd = 128, .wm = 4, .side_by_side_kv = false },
-        256 => .{ .bq = 32, .bk = 32, .bd = 256, .wm = 2, .wn = 2 },
-        512 => .{ .bq = 32, .bk = 32, .bd = 512, .wm = 2, .wn = 2, .d_chunks = 2 },
-        else => @compileError("fa_nax: unsupported head_dim"),
+/// The tiles of a head dimension, null when unsupported.
+pub fn specFor(head_dim: i64) ?NaxAttnSpec {
+    return switch (head_dim) {
+        32 => .{ .bq = 64, .bk = 64, .bd = 32, .side_by_side_kv = true },
+        64 => .{ .bq = 64, .bk = 64, .bd = 64, .side_by_side_kv = true },
+        96 => .{ .bq = 64, .bk = 32, .bd = 96, .side_by_side_kv = true },
+        128 => .{ .bq = 64, .bk = 64, .bd = 128 },
+        256 => .{ .bq = 32, .bk = 32, .bd = 256, .wn = 2 },
+        512 => .{ .bq = 32, .bk = 32, .bd = 512, .wn = 2, .d_chunks = 2 },
+        else => null,
     };
 }
 
@@ -104,28 +107,6 @@ pub const FaNax = struct {
         .run = run,
     });
 
-    pub fn bq(head_dim: i64) i32 {
-        return switch (head_dim) {
-            inline 32, 64, 96, 128, 256, 512 => |hd| comptime specFor(hd).bq,
-            else => std.debug.panic("fa_nax: unsupported head_dim {d}", .{head_dim}),
-        };
-    }
-
-    pub fn numThreads(head_dim: i64) u32 {
-        return switch (head_dim) {
-            inline 32, 64, 96, 128, 256, 512 => |hd| comptime @intCast(specFor(hd).tgpSize()),
-            else => std.debug.panic("fa_nax: unsupported head_dim {d}", .{head_dim}),
-        };
-    }
-
-    pub fn threadgroupMemory(cfg: Cfg) u64 {
-        const elem_bytes: u64 = @intCast(cfg.dtype.size());
-        return switch (cfg.head_dim) {
-            inline 32, 64, 96, 128, 256, 512 => |hd| (comptime specFor(hd)).smemBytes(elem_bytes),
-            else => std.debug.panic("fa_nax: unsupported head_dim {d}", .{cfg.head_dim}),
-        };
-    }
-
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         if (!cfg.dtype.eql(.bfloat) and !cfg.dtype.eql(.half)) {
             std.debug.panic("fa_nax: unsupported dtype {s}", .{cfg.dtype.name()});
@@ -148,7 +129,7 @@ pub const FaNax = struct {
 
         switch (cfg.dtype.scalar) {
             inline .bfloat, .half => |scalar| switch (cfg.head_dim) {
-                inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, comptime specFor(hd), cfg, a),
+                inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, comptime specFor(hd).?, cfg, a),
                 else => std.debug.panic("fa_nax: unsupported head_dim {d}", .{cfg.head_dim}),
             },
             else => unreachable,

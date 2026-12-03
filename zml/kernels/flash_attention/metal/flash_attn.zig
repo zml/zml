@@ -405,9 +405,6 @@ pub const FaTiled = struct {
     pub const Cfg = struct {
         dtype: Type,
         head_size: i32,
-        bq: i32 = 32,
-        tile_kv: i32 = 32,
-        num_threads: i32 = 128,
         causal: bool = true,
     };
 
@@ -419,29 +416,26 @@ pub const FaTiled = struct {
         .run = run,
     });
 
-    fn supported(cfg: Cfg) bool {
-        const tile = tileConfig(cfg.head_size) orelse return false;
-        return (cfg.dtype.eql(.half) or cfg.dtype.eql(.bfloat)) and
-            cfg.bq == tile[0] and cfg.tile_kv == tile[1] and cfg.num_threads == tile[2];
-    }
+    pub const Tile = struct { bq: i32, tile_kv: i32, threads: i32 };
 
-    pub fn tileConfig(head_size: i64) ?[3]i32 {
+    /// The tiles of a head size, null when unsupported.
+    pub fn tileConfig(head_size: i64) ?Tile {
         return switch (head_size) {
-            32, 64, 96, 128 => .{ 32, 32, 128 },
-            256 => .{ 32, 24, 128 },
-            512 => .{ 16, 8, 64 },
+            32, 64, 96, 128 => .{ .bq = 32, .tile_kv = 32, .threads = 128 },
+            256 => .{ .bq = 32, .tile_kv = 24, .threads = 128 },
+            512 => .{ .bq = 16, .tile_kv = 8, .threads = 64 },
             else => null,
         };
     }
 
     pub fn threadgroupMemory(cfg: Cfg) u64 {
+        const tile = tileConfig(cfg.head_size).?;
         const elem_bytes: i32 = @intCast(cfg.dtype.size());
         const ld = cfg.head_size + @divExact(16, elem_bytes);
-        return @intCast(@max(cfg.bq, 2 * cfg.tile_kv) * ld * elem_bytes);
+        return @intCast(@max(tile.bq, 2 * tile.tile_kv) * ld * elem_bytes);
     }
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        if (!supported(cfg)) std.debug.panic("fa_tiled: {s} at head size {d} and tiles {d}, {d}, {d} unsupported", .{ cfg.dtype.name(), cfg.head_size, cfg.bq, cfg.tile_kv, cfg.num_threads });
         const T = cfg.dtype;
         const int_arg: ArgSpec = .{ .constant = .int };
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
@@ -467,18 +461,18 @@ pub const FaTiled = struct {
         switch (cfg.dtype.scalar) {
             inline .bfloat, .half => |scalar| switch (cfg.head_size) {
                 inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, hd, cfg, a),
-                else => unreachable,
+                else => std.debug.panic("fa_tiled: head size {d} unsupported", .{cfg.head_size}),
             },
-            else => unreachable,
+            else => std.debug.panic("fa_tiled: {s} unsupported", .{cfg.dtype.name()}),
         }
     }
 
     fn impl(b: *Builder, comptime scalar: Scalar, comptime HEAD_SIZE: i32, cfg: Cfg, a: anytype) void {
         const T = cfg.dtype;
         const tile = comptime tileConfig(HEAD_SIZE).?;
-        const BQ: i32 = tile[0];
-        const TILE_KV: i32 = tile[1];
-        const NUM_THREADS: i32 = tile[2];
+        const BQ: i32 = tile.bq;
+        const TILE_KV: i32 = tile.tile_kv;
+        const NUM_THREADS: i32 = tile.threads;
         const NUM_SG: i32 = @divExact(NUM_THREADS, simd_width);
         const TD: usize = @intCast(@divExact(HEAD_SIZE, 8));
         const TK: usize = @intCast(@divExact(TILE_KV, 8));
@@ -718,16 +712,8 @@ test "the flash attention kernels emit verified modules" {
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
         for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_size| {
-            const tile = FaTiled.tileConfig(head_size).?;
             for ([_]bool{ true, false }) |causal| {
-                allocator.free(try FaTiled.Kernel.emit(allocator, .{
-                    .dtype = dtype,
-                    .head_size = head_size,
-                    .bq = tile[0],
-                    .tile_kv = tile[1],
-                    .num_threads = tile[2],
-                    .causal = causal,
-                }));
+                allocator.free(try FaTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .causal = causal }));
             }
         }
     }
