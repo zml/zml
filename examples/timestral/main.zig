@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     defer store.deinit();
 
     const forecaster: model.Model = .init(allocator, store.view(), config.value);
+    defer forecaster.deinit(allocator);
 
     // Dummy input
     const input: zml.Tensor = .init(.{ .batch = 1, .variate = 1, .time = 320 }, .f32);
@@ -38,13 +39,7 @@ pub fn main(init: std.process.Init) !void {
     defer executable.deinit();
 
     var weights = try zml.mem.bufferize(allocator, model.Model, &forecaster);
-    defer weights.representation.patch_proj.hidden_layer.weight.deinit();
-    defer if (weights.representation.patch_proj.hidden_layer.bias) |*b| b.deinit();
-    defer weights.representation.patch_proj.output_layer.weight.deinit();
-    defer if (weights.representation.patch_proj.output_layer.bias) |*b| b.deinit();
-    defer weights.representation.patch_proj.residual_layer.weight.deinit();
-    defer if (weights.representation.patch_proj.residual_layer.bias) |*b| b.deinit();
-    defer weights.representation.forecast_query.deinit();
+    defer model.Model.unloadBuffers(&weights, allocator);
 
     var loader: zml.io.Loader = try .init(allocator, platform, .default);
     defer loader.deinit();
