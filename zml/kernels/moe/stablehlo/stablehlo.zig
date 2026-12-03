@@ -146,7 +146,9 @@ pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up:
     var output = project(activated.rename(.{ .out = .in }), down, ids, opts, input.dtype());
     if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
     output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
-    return output.convert(input.dtype()).convert(.f32)
+    // Each route is stored in the activation dtype before the top-k reduction.
+    // Without the barrier, XLA may elide that rounding (excess precision).
+    return output.convert(input.dtype()).optimizationBarrier().convert(.f32)
         .reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
         .sum(.topk).squeeze(.topk).convert(input.dtype());
 }
