@@ -309,51 +309,35 @@ const ArgsortTilesResult = struct {
     max_tiles: u32,
 };
 
-fn runArgsortTiles(
-    routes: Tensor,
-    num_routes: i64,
-    num_experts: i64,
-    bm_steel: i32,
-    bm_nax: ?i32,
-) ArgsortTilesResult {
-    const min_bm: i64 = if (bm_nax) |bn| @min(bm_steel, bn) else bm_steel;
-    const max_tiles_i64: i64 = if (min_bm <= 0)
+fn argsortOpts(num_routes: i64, num_experts: i64, bm: u32, max_tiles: u32) routing_k.ArgsortTiles.Kernel.CallOpts {
+    return .{
+        .cfg = .{},
+        .grid = .{ 1, 1, 1 },
+        .threadgroup = .{ 256, 1, 1 },
+        .threadgroup_memory = routing_k.ArgsortTiles.threadgroup_memory,
+        .constants = .{ .dims = .of([4]i32{ @intCast(num_routes), @intCast(num_experts), @intCast(bm), @intCast(max_tiles) }) },
+    };
+}
+
+fn runArgsortTiles(routes: Tensor, num_experts: i64, bm_steel: u32, bm_nax: ?u32) ArgsortTilesResult {
+    const K = routing_k.ArgsortTiles.Kernel;
+    const num_routes = routes.dim(.r);
+    const min_bm: i64 = @min(bm_steel, bm_nax orelse bm_steel);
+    const max_tiles: u32 = @intCast(@max(1, if (min_bm == 0)
         @min(num_experts, num_routes)
     else
-        @min(num_routes, num_experts + @divTrunc(num_routes + min_bm - 1, min_bm));
-    const max_tiles: u32 = @intCast(@max(max_tiles_i64, 1));
+        @min(num_routes, num_experts + @divTrunc(num_routes + min_bm - 1, min_bm))));
 
-    const order_shape = zml.Shape.init(.{ .r = num_routes }, .i32);
-    const table_shape = zml.Shape.init(.{ .tile = max_tiles, .field = 4 }, .i32);
-
-    const makeOpts = struct {
-        fn build(nr: i64, ne: i64, bm: i32, mt: u32) routing_k.ArgsortTiles.Kernel.CallOpts {
-            return .{
-                .cfg = .{},
-                .grid = .{ 1, 1, 1 },
-                .threadgroup = .{ 256, 1, 1 },
-                .threadgroup_memory = routing_k.ArgsortTiles.threadgroup_memory,
-                .constants = .{ .dims = .of([4]i32{ @intCast(nr), @intCast(ne), bm, @intCast(mt) }) },
-            };
-        }
-    }.build;
-
-    const steel_opts = makeOpts(num_routes, num_experts, bm_steel, max_tiles);
-    const out = if (bm_nax) |bn|
-        if (bn == bm_steel)
-            routing_k.ArgsortTiles.Kernel.call(.{ .expert_ids = routes }, .{ .order = order_shape, .tile_table = table_shape }, steel_opts)
-        else
-            metal.callDual(
-                routing_k.ArgsortTiles.Kernel,
-                routing_k.ArgsortTiles.Kernel,
-                .{ .expert_ids = routes },
-                .{ .order = order_shape, .tile_table = table_shape },
-                steel_opts,
-                makeOpts(num_routes, num_experts, bn, max_tiles),
-            )
-    else
-        routing_k.ArgsortTiles.Kernel.call(.{ .expert_ids = routes }, .{ .order = order_shape, .tile_table = table_shape }, steel_opts);
-
+    const inputs: K.Inputs = .{ .expert_ids = routes };
+    const outputs: K.Outputs = .{
+        .order = zml.Shape.init(.{ .r = num_routes }, .i32),
+        .tile_table = zml.Shape.init(.{ .tile = max_tiles, .field = 4 }, .i32),
+    };
+    const steel_opts = argsortOpts(num_routes, num_experts, bm_steel, max_tiles);
+    const out = blk: {
+        if (bm_nax) |bn| if (bn != bm_steel) break :blk metal.callDual(K, K, inputs, outputs, steel_opts, argsortOpts(num_routes, num_experts, bn, max_tiles));
+        break :blk K.call(inputs, outputs, steel_opts);
+    };
     return .{ .order = out.order, .tile_table = out.tile_table, .max_tiles = max_tiles };
 }
 
@@ -514,11 +498,11 @@ fn launchDualTierQmm(plan: ArgsortTilesResult, bm_steel: u32, bm_nax: ?u32, spec
 /// Expert-sorted routes, run by the grouped GEMV or, with tile sizes, by the tiled matmul.
 const SortedPlan = struct {
     tiles: ArgsortTilesResult,
-    qmm_bm: ?struct { steel: i32, nax: ?i32 },
+    qmm_bm: ?struct { steel: u32, nax: ?u32 },
 
     fn launch(self: SortedPlan, spec: ProjSpec) Tensor {
         const bm = self.qmm_bm orelse return launchGroupedGemv(self.tiles, spec);
-        return launchDualTierQmm(self.tiles, @intCast(bm.steel), if (bm.nax) |b| @intCast(b) else null, spec);
+        return launchDualTierQmm(self.tiles, bm.steel, bm.nax, spec);
     }
 };
 
@@ -690,12 +674,12 @@ pub fn fusedExperts(
     const sorted_plan: SortedPlan = blk: {
         const avg_r = @divTrunc(num_routes, num_experts);
         if (!(num_routes >= 128 and avg_r >= 4)) {
-            break :blk .{ .tiles = runArgsortTiles(routes, num_routes, num_experts, 0, null), .qmm_bm = null };
+            break :blk .{ .tiles = runArgsortTiles(routes, num_experts, 0, null), .qmm_bm = null };
         }
-        const bm_steel: i32 = if (avg_r >= 24) 32 else 16;
-        const bm_nax: ?i32 = if (act_dtype == .f32) null else if (avg_r >= 40) 64 else 32;
+        const bm_steel: u32 = if (avg_r >= 24) 32 else 16;
+        const bm_nax: ?u32 = if (act_dtype == .f32) null else if (avg_r >= 40) 64 else 32;
         break :blk .{
-            .tiles = runArgsortTiles(routes, num_routes, num_experts, bm_steel, bm_nax),
+            .tiles = runArgsortTiles(routes, num_experts, bm_steel, bm_nax),
             .qmm_bm = .{ .steel = bm_steel, .nax = bm_nax },
         };
     };
