@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    const forecaster: model.Model = .init(store.view(), config.value);
+    const forecaster: model.Model = .init(allocator, store.view(), config.value);
 
     // Dummy input
     const input: zml.Tensor = .init(.{ .batch = 1, .variate = 1, .time = 320 }, .f32);
