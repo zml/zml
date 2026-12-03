@@ -2199,6 +2199,7 @@ pub const Tensor = struct {
         }
 
         pub fn absolute(s: Slice, d: i64) Slice {
+            stdx.debug.assert((s.end == to_the_end) or (s.len == to_the_end), "Setting both .len and .end in Slice {f} is ambiguous", .{s});
             const start = if (s.start < 0) d + s.start else s.start;
             const end = if (s.singleton)
                 start + 1
