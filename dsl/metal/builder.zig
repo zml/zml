@@ -1845,7 +1845,7 @@ pub const Builder = struct {
     }
 };
 
-fn testContext() !*mlir.Context {
+pub fn testContext() !*mlir.Context {
     const registry = try mlir.DialectRegistry.init();
     defer registry.deinit();
     registerDialects(registry);
@@ -1854,7 +1854,7 @@ fn testContext() !*mlir.Context {
     return ctx;
 }
 
-fn expectContains(ir: []const u8, needles: []const []const u8) !void {
+pub fn expectContains(ir: []const u8, needles: []const []const u8) !void {
     for (needles) |needle| {
         if (std.mem.find(u8, ir, needle) == null) {
             std.debug.print("missing `{s}` in:\n{s}\n", .{ needle, ir });
@@ -2517,97 +2517,5 @@ test "32-bit integer atomics on device and threadgroup pointers" {
         "air.atomic.xchg",
         "!llvm.ptr<1>",
         "!llvm.ptr<3>",
-    });
-}
-
-test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
-    const ctx = try testContext();
-    defer ctx.deinit();
-    var b = Builder.open(std.testing.allocator, ctx, "k", .{});
-    defer b.deinit();
-    const a = try b.declareArgs(.{
-        .q = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-        .k = .{ .threadgroup = .bfloat },
-        .out = .{ .buffer = .{ .type = .bfloat } },
-        .stride = .{ .constant = .int },
-        .max_rows = .{ .constant = .int },
-        .max_cols = .{ .constant = .int },
-        .lane = .{ .thread_index_in_simdgroup = .ushort },
-    });
-
-    const coord = nax.NaxCoord.compute(&b, a.lane);
-
-    // 16x32x16 MMA (TN = 2, even): C(1x2) += A(1x1) @ B(2x1)^T
-    const q_tile = nax.NaxTile(.bfloat, 1, 1).initUndefined(&b);
-    q_tile.load(&b, a.q, a.stride, coord, .{ .vec4 = true });
-    q_tile.loadRows(&b, a.q, a.stride, a.max_rows, coord);
-    q_tile.loadSafe(&b, a.q, a.stride, a.max_rows, a.max_cols, coord);
-
-    const k_tile = nax.NaxTile(.bfloat, 2, 1).initUndefined(&b);
-    k_tile.load(&b, a.k, 72, coord, .{ .vec4 = false });
-
-    const s_tile = nax.NaxTile(.float, 1, 2).initZero(&b);
-    s_tile.clear();
-    s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
-
-    // Online softmax primitives: scale, rowReduceMax, rowReduceSum, scaleRows
-    s_tile.scale(&b, 0.125);
-    var row_max = [2]Value{ b.constant(.float, -1.0e38), b.constant(.float, -1.0e38) };
-    s_tile.rowReduceMax(&b, &row_max);
-    var row_sum = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
-    s_tile.rowReduceSum(&b, &row_sum);
-    s_tile.scaleRows(&b, &row_sum);
-
-    // Store variants
-    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
-    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
-    s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
-    s_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
-
-    const ir = try b.finish();
-    defer std.testing.allocator.free(ir);
-    try expectContains(ir, &.{
-        "air.nax_matrix_16x32x16_multiply_accumulate",
-        "false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>",
-        "air.simd_shuffle_xor",
-        "air.convert",
-        "vector<4xf32> to vector<4xbf16>",
-        "llvm.shufflevector",
-    });
-}
-
-test "Steel tiles, loads, stores, row reductions, and MMA" {
-    const ctx = try testContext();
-    defer ctx.deinit();
-    var b = Builder.open(std.testing.allocator, ctx, "k_steel", .{});
-    defer b.deinit();
-    const a = try b.declareArgs(.{
-        .q = .{ .threadgroup = .bfloat },
-        .k = .{ .threadgroup = .bfloat },
-        .out = .{ .buffer = .{ .type = .bfloat } },
-        .stride = .{ .constant = .int },
-    });
-
-    const rmax = steel.SteelCoord.rowReduceMax(&b, b.constant(.float, 1.0));
-    const rsum = steel.SteelCoord.rowReduceSum(&b, rmax);
-
-    const q_tile = steel.SteelTile(.bfloat, 2, 4).initUndefined(&b);
-    q_tile.load(&b, a.q, 40, .{});
-    const k_t_tile = steel.SteelTile(.bfloat, 4, 2).initUndefined(&b);
-    k_t_tile.load(&b, a.k, 40, .{ .transpose = true });
-
-    const c_tile = steel.SteelTile(.float, 2, 2).initZero(&b);
-    c_tile.clear();
-    c_tile.matmulAccum(&b, q_tile, k_t_tile);
-    c_tile.scale(&b, rsum);
-    c_tile.store(&b, a.out, a.stride);
-
-    const ir = try b.finish();
-    defer std.testing.allocator.free(ir);
-    try expectContains(ir, &.{
-        "air.simdgroup_matrix_8x8_load",
-        "air.simdgroup_matrix_8x8_multiply_accumulate",
-        "air.simdgroup_matrix_8x8_store",
-        "air.simd_shuffle_xor",
     });
 }

@@ -71,59 +71,15 @@ test "metal kernels run on metal" {
     for (host.items(f32), hx, hy) |out, a, b| try std.testing.expectEqual(a * 0.5 + b, out);
 }
 
-const DualMatmulSteel = struct {
-    const Cfg = struct {};
-    const K = metal.Kernel(Cfg, .{
-        .name = "matmul_steel",
-        .inputs = &.{ "a", "b" },
-        .outputs = &.{"out"},
-        .constants = &.{"k_dim"},
-        .run = run,
-    });
-
-    fn run(b: *metal.Builder, _: Cfg) metal.FinishError!void {
-        const a = try b.declareArgs(.{
-            .a = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .b = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .out = .{ .buffer = .{ .type = .float } },
-            .k_dim = .{ .constant = .int },
-            .tid = .{ .thread_position_in_grid = .uint },
-        });
-        b.returnIf(a.tid.ge(a.k_dim));
-        a.out.store(a.tid, a.a.load(a.tid).to(.float).add(a.b.load(a.tid).to(.float)));
-    }
-};
-
-const DualMatmulNax = struct {
-    const Cfg = struct {};
-    const K = metal.Kernel(Cfg, .{
-        .name = "matmul_nax",
-        .inputs = &.{ "a", "b" },
-        .outputs = &.{"out"},
-        .constants = &.{ "k_dim", "n_dim" },
-        .required_threads_per_threadgroup = true,
-        .run = run,
-    });
-
-    fn run(b: *metal.Builder, _: Cfg) metal.FinishError!void {
-        const a = try b.declareArgs(.{
-            .a = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .b = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .out = .{ .buffer = .{ .type = .float } },
-            .k_dim = .{ .constant = .int },
-            .n_dim = .{ .constant = .int },
-            .lane = .{ .thread_index_in_simdgroup = .ushort },
-        });
-        const coord = metal.nax.NaxCoord.compute(b, a.lane);
-        const a_tile = metal.nax.NaxTile(.bfloat, 1, 1).initUndefined(b);
-        const b_tile = metal.nax.NaxTile(.bfloat, 1, 2).initUndefined(b);
-        const c_tile = metal.nax.NaxTile(.float, 1, 2).initZero(b);
-        a_tile.load(b, a.a, a.k_dim, coord, .{ .vec4 = true });
-        b_tile.load(b, a.b, a.n_dim, coord, .{ .vec4 = true });
-        c_tile.matmulAccum(b, a_tile, b_tile, .{});
-        c_tile.store(b, a.out, a.n_dim, coord, .{ .vec4 = true });
-    }
-};
+/// `MetalAxpy` as the NAX half of a dual-tier call.
+const MetalAxpyNax = metal.Kernel(MetalAxpy.Cfg, .{
+    .name = "axpy_nax",
+    .inputs = &.{ "a", "b" },
+    .outputs = &.{"out"},
+    .constants = &.{ "scale", "n" },
+    .required_threads_per_threadgroup = true,
+    .run = MetalAxpy.run,
+});
 
 test "metal.callDual emits dual-tier AIR custom call with pinned layouts" {
     const allocator = std.testing.allocator;
@@ -138,27 +94,25 @@ test "metal.callDual emits dual-tier AIR custom call with pinned layouts" {
     const scope = comp.pushBlock(block);
     defer scope.pop();
 
-    const a = zml.Tensor.constant(zml.DataType.bf16.constant(0)).broad(zml.Shape.init(.{ 16, 16 }, .bf16));
-    const b = zml.Tensor.constant(zml.DataType.bf16.constant(0)).broad(zml.Shape.init(.{ 16, 32 }, .bf16));
     const out_shape = zml.Shape.init(.{ 16, 32 }, .f32);
-
+    const x = zml.Tensor.constant(zml.DataType.f32.constant(0)).broad(out_shape);
     const res = metal.callDual(
-        DualMatmulSteel.K,
-        DualMatmulNax.K,
-        .{ .a = a, .b = b },
+        MetalAxpy.K,
+        MetalAxpyNax,
+        .{ .a = x, .b = x },
         .{ .out = out_shape },
         .{
             .cfg = .{},
             .grid = .{ 1, 1, 1 },
             .threadgroup = .{ 32, 1, 1 },
-            .constants = .{ .k_dim = .of(@as(i32, 16)) },
+            .constants = .{ .scale = .of(@as(f32, 0.5)), .n = .of(@as(u32, 512)) },
         },
         .{
             .cfg = .{},
             .grid = .{ 1, 1, 1 },
             .threadgroup = .{ 32, 1, 1 },
             .threadgroup_memory = 1024,
-            .constants = .{ .k_dim = .of(@as(i32, 16)), .n_dim = .of(@as(i32, 32)) },
+            .constants = .{ .scale = .of(@as(f32, 0.5)), .n = .of(@as(u32, 512)) },
         },
     ).out;
 
@@ -170,10 +124,9 @@ test "metal.callDual emits dual-tier AIR custom call with pinned layouts" {
     const text = writer.written();
     for ([_][]const u8{
         "__gpu$xla.gpu.air",
-        "name = \"matmul_steel\"",
-        "nax_name = \"matmul_nax\"",
+        "name = \"axpy\"",
+        "nax_name = \"axpy_nax\"",
         "nax_ir = ",
-        "nax_matrix_16x32x16_multiply_accumulate",
         "nax_grid = [1 : i32, 1 : i32, 1 : i32]",
         "nax_threadgroup = [32 : i32, 1 : i32, 1 : i32]",
         "nax_threadgroup_memory = 1024 : i64",

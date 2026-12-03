@@ -198,3 +198,39 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
         }
     };
 }
+
+test "SteelTile loads, MMA, row reductions and stores" {
+    const ctx = try builder.testContext();
+    defer ctx.deinit();
+    var b = Builder.open(std.testing.allocator, ctx, "k_steel", .{});
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .q = .{ .threadgroup = .bfloat },
+        .k = .{ .threadgroup = .bfloat },
+        .out = .{ .buffer = .{ .type = .bfloat } },
+        .stride = .{ .constant = .int },
+    });
+
+    const rmax = SteelCoord.rowReduceMax(&b, b.constant(.float, 1.0));
+    const rsum = SteelCoord.rowReduceSum(&b, rmax);
+
+    const q_tile = SteelTile(.bfloat, 2, 4).initUndefined(&b);
+    q_tile.load(&b, a.q, 40, .{});
+    const k_t_tile = SteelTile(.bfloat, 4, 2).initUndefined(&b);
+    k_t_tile.load(&b, a.k, 40, .{ .transpose = true });
+
+    const c_tile = SteelTile(.float, 2, 2).initZero(&b);
+    c_tile.clear();
+    c_tile.matmulAccum(&b, q_tile, k_t_tile);
+    c_tile.scale(&b, rsum);
+    c_tile.store(&b, a.out, a.stride);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try builder.expectContains(ir, &.{
+        "air.simdgroup_matrix_8x8_load",
+        "air.simdgroup_matrix_8x8_multiply_accumulate",
+        "air.simdgroup_matrix_8x8_store",
+        "air.simd_shuffle_xor",
+    });
+}

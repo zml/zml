@@ -475,3 +475,56 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         }
     };
 }
+
+test "NaxTile loads, MMA, row reductions and stores" {
+    const ctx = try builder.testContext();
+    defer ctx.deinit();
+    var b = Builder.open(std.testing.allocator, ctx, "k", .{});
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .q = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
+        .k = .{ .threadgroup = .bfloat },
+        .out = .{ .buffer = .{ .type = .bfloat } },
+        .stride = .{ .constant = .int },
+        .max_rows = .{ .constant = .int },
+        .max_cols = .{ .constant = .int },
+        .lane = .{ .thread_index_in_simdgroup = .ushort },
+    });
+
+    const coord = NaxCoord.compute(&b, a.lane);
+
+    const q_tile = NaxTile(.bfloat, 1, 1).initUndefined(&b);
+    q_tile.load(&b, a.q, a.stride, coord, .{ .vec4 = true });
+    q_tile.loadRows(&b, a.q, a.stride, a.max_rows, coord);
+    q_tile.loadSafe(&b, a.q, a.stride, a.max_rows, a.max_cols, coord);
+
+    const k_tile = NaxTile(.bfloat, 2, 1).initUndefined(&b);
+    k_tile.load(&b, a.k, 72, coord, .{ .vec4 = false });
+
+    const s_tile = NaxTile(.float, 1, 2).initZero(&b);
+    s_tile.clear();
+    s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
+
+    s_tile.scale(&b, 0.125);
+    var row_max = [2]Value{ b.constant(.float, -1.0e38), b.constant(.float, -1.0e38) };
+    s_tile.rowReduceMax(&b, &row_max);
+    var row_sum = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
+    s_tile.rowReduceSum(&b, &row_sum);
+    s_tile.scaleRows(&b, &row_sum);
+
+    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
+    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
+    s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
+    s_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try builder.expectContains(ir, &.{
+        "air.nax_matrix_16x32x16_multiply_accumulate",
+        "false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>",
+        "air.simd_shuffle_xor",
+        "air.convert",
+        "vector<4xf32> to vector<4xbf16>",
+        "llvm.shufflevector",
+    });
+}
