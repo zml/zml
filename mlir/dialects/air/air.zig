@@ -578,16 +578,11 @@ pub fn nax_matrix_16x32x16_multiply_accumulate(ctx: *mlir.Context, a: *const mli
     var attrs: [3]mlir.NamedAttribute = undefined;
     attrs[0] = .named(ctx, "transpose_a", .boolean(ctx, opts.transpose_a));
     attrs[1] = .named(ctx, "transpose_b", .boolean(ctx, opts.transpose_b));
-    var count: usize = 2;
-    if (opts.fastmath != arith.FastMathFlags.none) {
-        const attr = arith.FastMathAttr.get(ctx, .{ .value = opts.fastmath }) catch unreachable;
-        attrs[count] = .named(ctx, "fastmath", attr.attribute());
-        count += 1;
-    }
+    const fastmath = fastmathAttrs(attrs[2..3], ctx, opts.fastmath);
     return mlir.Operation.make(ctx, "air.nax_matrix_16x32x16_multiply_accumulate", .{
         .operands = .{ .flat = &.{ a, b, c_ } },
         .results = .{ .flat = &.{c_.type_()} },
-        .attributes = attrs[0..count],
+        .attributes = attrs[0 .. 2 + fastmath.len],
         .location = location,
     });
 }
