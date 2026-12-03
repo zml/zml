@@ -14,10 +14,10 @@ const SteelTile = metal.SteelTile;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const flt_max = std.math.floatMax(f32);
 /// A masked score: below any real one yet finite, since fast math assumes
 /// no infinities. Halved so subtracting a running maximum cannot overflow.
-const masked_score = -flt_max / 2.0;
+const masked_score = -std.math.floatMax(f32) / 2.0;
+const log2e: f32 = std.math.log2e;
 const max_half = 65504.0;
 const simd_width = 32;
 
@@ -212,8 +212,9 @@ pub const FaVec = struct {
             zero_o.close();
         }
 
+        const scale_log2 = a.args.field("scale").mul(log2e);
         const S = b.local(.float, 0.0);
-        const M = b.local(.float, -flt_max / 2.0);
+        const M = b.local(.float, masked_score);
 
         const qr = b.array(.float4, @intCast(NI));
         vec.loadToFloat4(b, a.q.add(rid.mul(D).mul(2)), qr);
@@ -247,7 +248,6 @@ pub const FaVec = struct {
             }
 
             const pos = ic.add(a.tiisg.to(.int));
-            const scale_log2 = a.args.field("scale").mul(@as(f32, std.math.log2e));
             const score = b.ternary(pos.lt(kv_len), s.mul(scale_log2), b.constant(.float, -max_half));
 
             const m = M.rvalue();
@@ -353,13 +353,13 @@ pub const FaVecReduce = struct {
         const ss = a.htmp.to(.float).add(a.tgpg.at(0).to(.ulong).mul(DV).mul(NWG)).add(rid.mul(2 * NWG));
         const Mj = b.array(.float, @intCast(NP));
         const Sj = b.array(.float, @intCast(NP));
-        const mx = b.local(.float, -flt_max / 2.0);
+        const mx = b.local(.float, masked_score);
         var load = b.openForOpts(b.constant(.short, 0), NP, 1, full);
         {
             const j = load.iv;
             const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
             const ok = idx.lt(live);
-            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, -flt_max / 2.0)));
+            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
             Sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0)));
             mx.assign(b.max(mx.rvalue(), Mj.load(j)));
             load.close();
@@ -522,7 +522,7 @@ pub const FaTiled = struct {
         const Q_smem = a.shared_mem.to(T);
         const K_smem = Q_smem;
         const V_smem = K_smem.add(TILE_KV * LD);
-        const scale_log2 = a.scale.mul(@as(f32, std.math.log2e));
+        const scale_log2 = a.scale.mul(log2e);
 
         const q_base = a.q.add(batch.mul(a.q_len).add(q_pos_start).to(.long).mul(q_stride).add(head_idx.mul(HEAD_SIZE)));
         const Q_smem_v = Q_smem.to(.uint4);
