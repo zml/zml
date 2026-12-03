@@ -10,8 +10,7 @@ const attention = @import("metal.zig");
 
 const Builder = metal.Builder;
 const Scalar = metal.Scalar;
-const SteelCoord = metal.SteelCoord;
-const SteelTile = metal.SteelTile;
+const steel = metal.steel;
 const Type = metal.Type;
 const Value = metal.Value;
 
@@ -129,11 +128,11 @@ pub fn attend(
     }
     b.threadgroupBarrier(.mem_threadgroup);
 
-    const q_tile = SteelTile(scalar, 1, TD).initUndefined(b);
+    const q_tile = steel.Tile(scalar, 1, TD).initUndefined(b);
     q_tile.load(b, Q_smem.add(th.sg.mul(8).mul(LD)), LD, .{});
     b.threadgroupBarrier(.mem_threadgroup);
 
-    const coord = SteelCoord.compute(b, th.lane);
+    const coord = steel.Coord.compute(b, th.lane);
 
     // This lane's query row, clamped to a valid query.
     const row_head = if (blk.token_heads) |at|
@@ -143,8 +142,8 @@ pub fn attend(
     const max_score = if (blk.sinks) |sinks| b.local(.float, sinks.load(row_head.?).mul(log2e)) else b.local(.float, masked_score);
     const sum_score = b.local(.float, @as(f32, if (blk.sinks != null) 1.0 else 0.0));
 
-    const o_tile = SteelTile(.float, 1, TD).initZero(b);
-    const s_tile = SteelTile(.float, 1, TK).initUndefined(b);
+    const o_tile = steel.Tile(.float, 1, TD).initZero(b);
+    const s_tile = steel.Tile(.float, 1, TK).initUndefined(b);
 
     const bounds: attention.Bounds = .of(blk);
     const kb_start, const kb_end = bounds.tiles(b, TILE_KV);
@@ -229,7 +228,7 @@ pub fn attend(
             const sv = s_tile.getFrag(0, kk);
             local_max = b.max(local_max, b.max(sv.x(), sv.y()));
         }
-        const row_max = SteelCoord.rowReduceMax(b, local_max);
+        const row_max = steel.Coord.rowReduceMax(b, local_max);
 
         const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
 
@@ -241,7 +240,7 @@ pub fn attend(
             s_tile.setFrag(0, kk, b.vec(.float2, .{ p0, p1 }));
             local_sum = local_sum.add(p0).add(p1);
         }
-        sum_score.assign(sum_score.mul(factor).add(SteelCoord.rowReduceSum(b, local_sum)));
+        sum_score.assign(sum_score.mul(factor).add(steel.Coord.rowReduceSum(b, local_sum)));
         o_tile.scale(b, factor);
 
         inline for (0..TK) |kk| {

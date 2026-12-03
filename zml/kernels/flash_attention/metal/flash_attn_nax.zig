@@ -1,4 +1,4 @@
-//! fa_nax: FlashAttention forward over `NaxTile` 16x32x16 MMA (Apple M5 and
+//! fa_nax: FlashAttention forward over `nax.Tile` 16x32x16 MMA (Apple M5 and
 //! later), causal or bidirectional, zeroing queries past `live`. `tileSpec`
 //! gives the tiles of each head dimension.
 

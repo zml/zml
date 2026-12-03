@@ -1,6 +1,6 @@
 //! Apple M1–M4 Steel (`8x8` `simdgroup_matrix`) tile helpers for `dsl/metal`.
 //!
-//! Mirrors `dsl/metal/nax.zig` (`NaxCoord` / `NaxTile`) for `8x8`
+//! Mirrors `dsl/metal/nax.zig` (`nax.Coord` / `nax.Tile`) for `8x8`
 //! `simdgroup_matrix` fragments: each 32-lane simdgroup distributes an `8x8`
 //! fragment across lanes as `elem_cols = 2` contiguous columns at `(row, col)`
 //! (`thread_elements()`). Storing each fragment's 2 lane elements in a
@@ -18,13 +18,13 @@ const Value = builder.Value;
 /// Per-lane coordinates `(row, col)` inside an `8x8` `simdgroup_matrix`
 /// fragment (`elem_rows = 1`, `elem_cols = 2`: `(row, col)` and `(row, col + 1)`),
 /// plus 4-lane row reductions (`simdShuffleXor` by `1` and `8`).
-pub const SteelCoord = struct {
+pub const Coord = struct {
     /// Row in `[0..7]`.
     row: Value,
     /// Base column in `{0, 2, 4, 6}` (always 2-element aligned).
     col: Value,
 
-    pub fn compute(b: *Builder, lane: Value) SteelCoord {
+    pub fn compute(b: *Builder, lane: Value) Coord {
         const l = b.convert(lane, .ushort);
         const qid = l.shr(2);
         const row = qid.bitAnd(4).bitOr(l.shr(1).bitAnd(3)).to(.int);
@@ -49,16 +49,16 @@ pub const SteelCoord = struct {
     }
 };
 
-pub const SteelLoadOpts = struct {
+pub const LoadOpts = struct {
     transpose: bool = false,
 };
 
 /// A simdgroup-resident tile of `tile_rows x tile_cols` `8x8`
 /// `simdgroup_matrix` fragments (`(tile_rows * 8) x (tile_cols * 8)` elements).
-pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_cols: usize) type {
+pub fn Tile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_cols: usize) type {
     comptime {
-        if (!scalar.isFloat()) @compileError("dsl/metal/steel: SteelTile requires a float scalar (.half, .bfloat, or .float)");
-        if (tile_rows == 0 or tile_cols == 0) @compileError("dsl/metal/steel: SteelTile dimensions must be > 0");
+        if (!scalar.isFloat()) @compileError("dsl/metal/steel: Tile requires a float scalar (.half, .bfloat, or .float)");
+        if (tile_rows == 0 or tile_cols == 0) @compileError("dsl/metal/steel: Tile dimensions must be > 0");
     }
 
     return struct {
@@ -109,7 +109,7 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
         /// with row stride `stride_row` via `simdgroup_load`. When `opts.transpose`
         /// is true, loads the transposed `(tile_cols * 8) x (tile_rows * 8)`
         /// source matrix so fragment `(tr, tc)` holds the transposed `8x8` block.
-        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, comptime opts: SteelLoadOpts) void {
+        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, comptime opts: LoadOpts) void {
             const base_ptr = src_ptr.rvalue();
             const src_t = base_ptr.pointer().pointee;
             if (src_t.isVector()) std.debug.panic("dsl/metal/steel: load expects a scalar pointer, got {s}", .{src_t.name()});
@@ -190,7 +190,7 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
     };
 }
 
-test "SteelTile loads, MMA, row reductions and stores" {
+test "Tile loads, MMA, row reductions and stores" {
     const ctx = try builder.testContext();
     defer ctx.deinit();
     var b = Builder.open(std.testing.allocator, ctx, "k_steel", .{});
@@ -202,15 +202,15 @@ test "SteelTile loads, MMA, row reductions and stores" {
         .stride = .{ .constant = .int },
     });
 
-    const rmax = SteelCoord.rowReduceMax(&b, b.constant(.float, 1.0));
-    const rsum = SteelCoord.rowReduceSum(&b, rmax);
+    const rmax = Coord.rowReduceMax(&b, b.constant(.float, 1.0));
+    const rsum = Coord.rowReduceSum(&b, rmax);
 
-    const q_tile = SteelTile(.bfloat, 2, 4).initUndefined(&b);
+    const q_tile = Tile(.bfloat, 2, 4).initUndefined(&b);
     q_tile.load(&b, a.q, 40, .{});
-    const k_t_tile = SteelTile(.bfloat, 4, 2).initUndefined(&b);
+    const k_t_tile = Tile(.bfloat, 4, 2).initUndefined(&b);
     k_t_tile.load(&b, a.k, 40, .{ .transpose = true });
 
-    const c_tile = SteelTile(.float, 2, 2).initZero(&b);
+    const c_tile = Tile(.float, 2, 2).initZero(&b);
     c_tile.clear();
     c_tile.matmulAccum(&b, q_tile, k_t_tile);
     c_tile.scale(&b, rsum);

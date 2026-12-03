@@ -1,16 +1,15 @@
 //! MoE matmul over expert-aligned row tiles:
-//! - `moe_qmm_nax`: NAX `NaxTile`s, `BM` 32 or 64 (`BN = 64, BK = 64`).
-//! - `moe_qmm_steel`: 8x8 simdgroup `SteelTile`s, `BM` 16 or 32 (`BK = 32`).
+//! - `moe_qmm_nax`: NAX `nax.Tile`s, `BM` 32 or 64 (`BN = 64, BK = 64`).
+//! - `moe_qmm_steel`: 8x8 simdgroup `steel.Tile`s, `BM` 16 or 32 (`BK = 32`).
 
 const std = @import("std");
 
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
 const Builder = metal.Builder;
-const NaxCoord = metal.NaxCoord;
-const NaxTile = metal.NaxTile;
+const nax = metal.nax;
 const Scalar = metal.Scalar;
-const SteelTile = metal.SteelTile;
+const steel = metal.steel;
 const Type = metal.Type;
 const Value = metal.Value;
 
@@ -299,8 +298,8 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
     const is_16bit = (act_scalar == .bfloat or act_scalar == .half);
     const act_type: Type = .{ .scalar = act_scalar };
     const vec4: Type = .vec(act_scalar, 4);
-    const DTile = if (tier == .nax) NaxTile(.float, tm_tiles, tn_tiles) else SteelTile(.float, tm_tiles, tn_tiles);
-    const Coord = if (tier == .nax) NaxCoord else void;
+    const DTile = if (tier == .nax) nax.Tile(.float, tm_tiles, tn_tiles) else steel.Tile(.float, tm_tiles, tn_tiles);
+    const Coord = if (tier == .nax) nax.Coord else void;
     const WsLoader = MoeWsLoader(act_scalar, bk, bn, bk_pad, tgp_size);
 
     return struct {
@@ -412,8 +411,8 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     var kk1_loop = b.openFor(0, @as(i32, bk), 32);
                     {
                         const kk1 = kk1_loop.iv;
-                        const a_tile = NaxTile(act_scalar, tm_tiles, 2).initUndefined(b);
-                        const b_tile = NaxTile(act_scalar, tn_tiles, 2).initUndefined(b);
+                        const a_tile = nax.Tile(act_scalar, tm_tiles, 2).initUndefined(b);
+                        const b_tile = nax.Tile(act_scalar, tn_tiles, 2).initUndefined(b);
                         const xs_ptr = self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(kk1));
                         if (self.direct_x) |dx| {
                             var if_dx = b.openIfElse(dx, .{});
@@ -450,8 +449,8 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .steel => {
                     inline for (0..bk / 8) |kk| {
                         const k_off: i32 = kk * 8;
-                        const a_tile = SteelTile(act_scalar, tm_tiles, 1).initUndefined(b);
-                        const b_tile = SteelTile(act_scalar, 1, tn_tiles).initUndefined(b);
+                        const a_tile = steel.Tile(act_scalar, tm_tiles, 1).initUndefined(b);
+                        const b_tile = steel.Tile(act_scalar, 1, tn_tiles).initUndefined(b);
                         const xs_ptr = if (wm == 1) self.xs.add(k_off) else self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(k_off));
                         a_tile.load(b, xs_ptr, @as(i32, bk_pad), .{});
                         b_tile.load(b, self.ws.add(self.tn.mul(@as(i32, bk_pad)).add(k_off)), @as(i32, bk_pad), .{ .transpose = true });
@@ -617,7 +616,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .sgp_sm = if (wm == 1) tgp_bm else b.clamp(tgp_bm.sub(tm), 0, @as(i32, sm)),
                 .sgp_sn = b.clamp(n_dim.sub(y_col.add(tn)), 0, @as(i32, sn)),
                 .x_sgp = if (direct_x != null) a.x.add(y_row.add(tm).to(.ulong).mul(k_dim.to(.ulong))) else undefined,
-                .coord = if (tier == .nax) NaxCoord.compute(b, sl) else {},
+                .coord = if (tier == .nax) nax.Coord.compute(b, sl) else {},
                 .direct_x = direct_x,
                 .d_tile = DTile.initZero(b),
             };

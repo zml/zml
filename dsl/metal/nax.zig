@@ -1,4 +1,4 @@
-//! Apple M5+ NAX (`16x16` fragment / `NaxTile`) helpers for `dsl/metal`.
+//! Apple M5+ NAX (`16x16` fragment / `Tile`) helpers for `dsl/metal`.
 //!
 //! Each 32-lane simdgroup distributes a `16x16` NAX fragment across lanes as
 //! `kElemRows = 2` rows (`row_base`, `row_base + 8`) by `kElemCols = 4`
@@ -15,21 +15,19 @@ const Scalar = builder.Scalar;
 const Type = builder.Type;
 const Value = builder.Value;
 
-pub const NaxMmaOpts = Builder.NaxMmaOpts;
-
 /// Per-lane base coordinates inside a `16x16` NAX fragment.
 ///
 /// Each lane owns 8 elements:
 /// - row `row` at columns `col .. col + 3` (`frag[0]`)
 /// - row `row + 8` at columns `col .. col + 3` (`frag[1]`)
-pub const NaxCoord = struct {
+pub const Coord = struct {
     /// Base row in `[0..7]`.
     row: Value,
     /// Base column in `{0, 4, 8, 12}` (always 4-element aligned).
     col: Value,
 
     /// Computes `(row, col)` from `thread_index_in_simdgroup`.
-    pub fn compute(b: *Builder, lane: Value) NaxCoord {
+    pub fn compute(b: *Builder, lane: Value) Coord {
         const l = b.convert(lane, .int);
         const qid = l.shr(2);
         const row = qid.bitAnd(4).bitOr(l.shr(1).bitAnd(3));
@@ -61,10 +59,10 @@ fn writeRowAcc(slot: *Value, val: Value) void {
 /// accumulated across `openFor` loops, and conditionally updated inside
 /// `openIf` / `openIfElse` without manual memory plumbing; `air-opt -O2`
 /// promotes the locals to registers.
-pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_cols: usize) type {
+pub fn Tile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_cols: usize) type {
     comptime {
-        if (!scalar.isFloat()) @compileError("dsl/metal/nax: NaxTile requires a float scalar (.half, .bfloat, or .float)");
-        if (tile_rows == 0 or tile_cols == 0) @compileError("dsl/metal/nax: NaxTile dimensions must be > 0");
+        if (!scalar.isFloat()) @compileError("dsl/metal/nax: Tile requires a float scalar (.half, .bfloat, or .float)");
+        if (tile_rows == 0 or tile_cols == 0) @compileError("dsl/metal/nax: Tile dimensions must be > 0");
     }
 
     return struct {
@@ -139,7 +137,7 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         /// stride 1), converting to `scalar`. Without `bounds`, each fragment
         /// row is one `vec4` load, so `src_ptr` and `stride_row` must be
         /// 4-element aligned; bounded loads are scalar.
-        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, coord: NaxCoord, bounds: ?Bounds) void {
+        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, coord: Coord, bounds: ?Bounds) void {
             const ptr = src_ptr.rvalue();
             const src_t = ptr.pointer().pointee;
             if (src_t.isVector()) std.debug.panic("dsl/metal/nax: load expects a scalar pointer, got {s}", .{src_t.name()});
@@ -188,7 +186,7 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         /// stride 1), converting from `scalar`. Without `bounds`, each fragment
         /// row is one `vec4` store, so `dst_ptr` and `stride_row` must be
         /// 4-element aligned; bounded stores are scalar.
-        pub fn store(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, coord: NaxCoord, bounds: ?Bounds) void {
+        pub fn store(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, coord: Coord, bounds: ?Bounds) void {
             const ptr = dst_ptr.rvalue();
             const dst_t = ptr.pointer().pointee;
             if (dst_t.isVector()) std.debug.panic("dsl/metal/nax: store expects a scalar pointer, got {s}", .{dst_t.name()});
@@ -300,7 +298,7 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
 
         /// Tile multiply-accumulate: `c_tile += a_tile @ op(b_tile)` in `16x32x16`
         /// NAX MMAs (`tile_cols` must be even). Matches MLX's `tile_matmad_nax`.
-        pub fn matmulAccum(c_tile: Self, b: *Builder, a_tile: anytype, b_tile: anytype, comptime opts: NaxMmaOpts) void {
+        pub fn matmulAccum(c_tile: Self, b: *Builder, a_tile: anytype, b_tile: anytype, comptime opts: Builder.NaxMmaOpts) void {
             const ATile = @TypeOf(a_tile);
             const BTile = @TypeOf(b_tile);
             const TM = tile_rows;
@@ -338,7 +336,7 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
     };
 }
 
-test "NaxTile loads, MMA, row reductions and stores" {
+test "Tile loads, MMA, row reductions and stores" {
     const ctx = try builder.testContext();
     defer ctx.deinit();
     var b = Builder.open(std.testing.allocator, ctx, "k", .{});
@@ -353,17 +351,17 @@ test "NaxTile loads, MMA, row reductions and stores" {
         .lane = .{ .thread_index_in_simdgroup = .ushort },
     });
 
-    const coord = NaxCoord.compute(&b, a.lane);
+    const coord = Coord.compute(&b, a.lane);
 
-    const q_tile = NaxTile(.bfloat, 1, 1).initUndefined(&b);
+    const q_tile = Tile(.bfloat, 1, 1).initUndefined(&b);
     q_tile.load(&b, a.q, a.stride, coord, null);
     q_tile.load(&b, a.q, a.stride, coord, .{ .rows = a.max_rows });
     q_tile.load(&b, a.q, a.stride, coord, .{ .rows = a.max_rows, .cols = a.max_cols });
 
-    const k_tile = NaxTile(.bfloat, 2, 1).initUndefined(&b);
+    const k_tile = Tile(.bfloat, 2, 1).initUndefined(&b);
     k_tile.load(&b, a.k, 72, coord, null);
 
-    const s_tile = NaxTile(.float, 1, 2).initZero(&b);
+    const s_tile = Tile(.float, 1, 2).initZero(&b);
     s_tile.clear();
     s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
 

@@ -1,4 +1,4 @@
-//! pa_nax: paged attention over `NaxTile` 16x32x16 MMA (Apple M5 and later),
+//! pa_nax: paged attention over `nax.Tile` 16x32x16 MMA (Apple M5 and later),
 //! causal or bidirectional, with sliding windows, sinks and relative biases;
 //! blocks past the last sequence zero the padding rows.
 

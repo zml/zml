@@ -1,4 +1,4 @@
-//! The attention body of fa_nax and pa_nax over `NaxTile` 16x32x16 MMA
+//! The attention body of fa_nax and pa_nax over `nax.Tile` 16x32x16 MMA
 //! (Apple M5 and later): Q in registers, K/V tiles staged in threadgroup
 //! memory, an online softmax per KV tile.
 
@@ -7,8 +7,7 @@ const metal = @import("zml/core").kernel.metal;
 const attention = @import("metal.zig");
 
 const Builder = metal.Builder;
-const NaxCoord = metal.NaxCoord;
-const NaxTile = metal.NaxTile;
+const nax = metal.nax;
 const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
@@ -155,11 +154,11 @@ pub fn attend(
     const q_sg = blk.q.add(sg_row_off);
     const out_sg = blk.out.add(sg_row_off);
 
-    const coord = NaxCoord.compute(b, th.lane);
+    const coord = nax.Coord.compute(b, th.lane);
     const scale_log2 = blk.scale.mul(log2e);
 
     const q_reg = if (comptime spec.d_chunks == 1) blk: {
-        const reg = NaxTile(scalar, 1, TD_HALF).initUndefined(b);
+        const reg = nax.Tile(scalar, 1, TD_HALF).initUndefined(b);
         var full_q = b.openIfElse(sg_valid_q.eq(kU), .{});
         {
             reg.load(b, q_sg, q_stride, coord, null);
@@ -178,9 +177,9 @@ pub fn attend(
             full_q.close();
         }
         break :blk reg;
-    } else NaxTile(scalar, 1, 1).initUndefined(b);
+    } else nax.Tile(scalar, 1, 1).initUndefined(b);
 
-    const o_tile = NaxTile(.float, 1, TD_HALF).initZero(b);
+    const o_tile = nax.Tile(.float, 1, TD_HALF).initZero(b);
     var max_score = [2]Value{ b.local(.float, masked_score), b.local(.float, masked_score) };
     var sum_score = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
     // The (token, head) row of this lane's two queries, clamped to a valid query.
@@ -229,11 +228,11 @@ pub fn attend(
         };
     } else null;
 
-    const s_tile = NaxTile(.float, 1, TK).initUndefined(b);
-    const peer_s = if (comptime spec.wn == 2) NaxTile(.float, 1, TK).initUndefined(b) else {};
-    const p_tile = NaxTile(scalar, 1, TK).initUndefined(b);
-    const k_tile = NaxTile(scalar, 2, 1).initUndefined(b);
-    const v_tile = NaxTile(scalar, 1, 2).initUndefined(b);
+    const s_tile = nax.Tile(.float, 1, TK).initUndefined(b);
+    const peer_s = if (comptime spec.wn == 2) nax.Tile(.float, 1, TK).initUndefined(b) else {};
+    const p_tile = nax.Tile(scalar, 1, TK).initUndefined(b);
+    const k_tile = nax.Tile(scalar, 2, 1).initUndefined(b);
+    const v_tile = nax.Tile(scalar, 1, 2).initUndefined(b);
 
     const scores: Scores = .{
         .bounds = bounds,
@@ -393,7 +392,7 @@ const Scores = struct {
     bounds: attention.Bounds,
     /// The position of the simdgroup's first query.
     base_row: Value,
-    coord: NaxCoord,
+    coord: nax.Coord,
     scale_log2: Value,
     max_score: *[2]Value,
     sum_score: *[2]Value,
@@ -409,9 +408,9 @@ fn softmaxAndUpdate(
     comptime spec: Spec,
     blk: Block,
     sc: Scores,
-    s_tile: NaxTile(.float, 1, spec.tk()),
-    p_tile: NaxTile(scalar, 1, spec.tk()),
-    o_tile: NaxTile(.float, 1, spec.tdHalf()),
+    s_tile: nax.Tile(.float, 1, spec.tk()),
+    p_tile: nax.Tile(scalar, 1, spec.tk()),
+    o_tile: nax.Tile(.float, 1, spec.tdHalf()),
     tile_start: Value,
 ) void {
     const BK = spec.bk;

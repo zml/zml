@@ -9,16 +9,10 @@ pub const Type = metal_builder.Type;
 pub const Struct = metal_builder.Struct;
 pub const ArgSpec = metal_builder.ArgSpec;
 pub const LoopOpts = metal_builder.LoopOpts;
-pub const MemFlags = metal_builder.MemFlags;
 pub const FinishError = metal_builder.FinishError;
 pub const IfScope = metal_builder.IfScope;
 pub const nax = metal_builder.nax;
-pub const NaxCoord = nax.NaxCoord;
-pub const NaxTile = nax.NaxTile;
-pub const NaxMmaOpts = nax.NaxMmaOpts;
 pub const steel = metal_builder.steel;
-pub const SteelCoord = steel.SteelCoord;
-pub const SteelTile = steel.SteelTile;
 const mlir = @import("mlir");
 const stablehlo = @import("mlir/dialects/stablehlo");
 
