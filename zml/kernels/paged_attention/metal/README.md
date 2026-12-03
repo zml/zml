@@ -13,13 +13,14 @@ Queries and caches are `bf16` or `f16`; other dtypes panic.
 
 ## Standard masks (`.mask = .standard`)
 
-Causal `bf16` decode with head dimension 32, 64, 128, 256 or 512 runs
-`fa_vec_paged`, which is `bf16` only: a threadgroup holds up to four query heads
-of a KV head, times splits of the KV positions, at most 256 threads. Rows split
-over the positions are merged by `fa_vec_paged_reduce`; the split count follows
-the GPU core count and the number of rows. Everything else, `f16` decode
-included, runs `paged_attention_tiled` (head dimension 32, 64, 96, 128, 256 or
-512, pages of 8, 16, 32 or 64 positions), then `zero_padding_rows`.
+Causal decode of one token per sequence with head dimension 32, 64, 128, 256 or
+512 runs `paged_decode_gqa`, which stages each K/V chunk in threadgroup memory
+once for up to eight query heads of a KV head, or `fa_vec_paged` for `bf16` with
+one query head per KV head. Both split the KV positions over threadgroups as the
+GPU core count and the number of rows allow, and a reduce kernel merges the
+splits. Everything else runs a tiled kernel (head dimension 32, 64, 96, 128, 256
+or 512): `pa_nax` on M5 and later GPUs, `paged_attention_tiled` on earlier ones.
+The tiled kernels zero the output rows past the last real token.
 
 Causal and non-causal standard masks, left sliding windows, custom scale,
 `opts.sink` (`{.h}` or `{.b, .h}`), and `opts.rel_bias` are supported.

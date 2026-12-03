@@ -1,5 +1,5 @@
 //! Metal paged attention kernels: fa_vec_paged and its split-K reduce for
-//! decode, and paged_attention_tiled with zero_padding_rows otherwise.
+//! decode, and paged_attention_tiled otherwise.
 
 const std = @import("std");
 
@@ -724,43 +724,6 @@ pub const FaVecPagedReduce = struct {
     }
 };
 
-/// zero_padding_rows: zeroes the output rows past the last real token.
-pub const ZeroPaddingRows = struct {
-    pub const Cfg = struct { dtype: Type };
-
-    pub const Kernel = metal.Kernel(Cfg, .{
-        .name = "zero_padding_rows",
-        .inputs = &.{ "cu_seqlens_q", "out" },
-        .outputs = &.{"out"},
-        .constants = &.{ "num_seqs", "row_stride" },
-        .run = run,
-    });
-
-    fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        switch (cfg.dtype.scalar) {
-            .bfloat, .half => {},
-            else => std.debug.panic("zero_padding_rows: {s} unsupported (half or bfloat)", .{cfg.dtype.name()}),
-        }
-        const a = try b.declareArgs(.{
-            .out = .{ .buffer = .{ .type = cfg.dtype } },
-            .cu_seqlens_q = .{ .buffer = .{ .type = .int, .const_ = true } },
-            .num_seqs = .{ .constant = .int },
-            .row_stride = .{ .constant = .int },
-            .tgp = .{ .threadgroup_position_in_grid = .uint3 },
-            .tpt = .{ .thread_position_in_threadgroup = .uint3 },
-            .ntg = .{ .threads_per_threadgroup = .uint3 },
-        });
-        const row = a.tgp.x().to(.int);
-        b.returnIf(row.lt(a.cu_seqlens_q.load(a.num_seqs)));
-        const dst = a.out.add(row.to(.ulong).mul(a.row_stride.to(.ulong)));
-        var loop = b.openFor(a.tpt.x().to(.int), a.row_stride, a.ntg.x().to(.int));
-        {
-            dst.store(loop.iv, b.constant(cfg.dtype, 0));
-            loop.close();
-        }
-    }
-};
-
 /// paged_attention_tiled: FlashAttention-2 over 8x8 simdgroup matrices, causal
 /// or bidirectional, one threadgroup per (query head, query block).
 pub const PagedAttentionTiled = struct {
@@ -897,8 +860,7 @@ pub const PagedAttentionTiled = struct {
             }
             search.close();
         }
-        // Blocks past the last active sequence zero trailing padding rows directly,
-        // eliminating a separate ZeroPaddingRows dispatch.
+        // Blocks past the last active sequence zero the trailing padding rows.
         var is_pad = b.openIf(first_seq.ge(a.num_seqs));
         {
             const total_real = a.cu_seqlens_q.load(a.num_seqs);
@@ -1156,7 +1118,6 @@ test "the paged attention kernels emit verified modules" {
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
-        allocator.free(try ZeroPaddingRows.Kernel.emit(allocator, .{ .dtype = dtype }));
         for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_size| {
             const tile = PagedAttentionTiled.tileConfig(head_size).?;
             for ([_]bool{ true, false }) |causal| {
