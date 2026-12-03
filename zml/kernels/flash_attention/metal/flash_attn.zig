@@ -7,6 +7,7 @@ const std = @import("std");
 const metal = @import("zml/core").kernel.metal;
 const attention = @import("zml/kernels/attention/metal");
 const steel = attention.steel;
+const flash_attn_nax = @import("flash_attn_nax.zig");
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
@@ -315,13 +316,12 @@ pub const FaTiled = struct {
         .name = "fa_tiled",
         .inputs = &.{ "q", "k", "v", "token_index", "live" },
         .outputs = &.{"out"},
-        .constants = &.{ "num_kv_heads", "scale", "q_len", "k_len" },
+        .constants = &.{"args"},
         .run = run,
     });
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const T = cfg.dtype;
-        const int_arg: ArgSpec = .{ .constant = .int };
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
             .out = .{ .buffer = .{ .type = T, .restrict = true } },
@@ -330,10 +330,7 @@ pub const FaTiled = struct {
             .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .token_index = int_in,
             .live = int_in,
-            .num_kv_heads = int_arg,
-            .scale = .{ .constant = .float },
-            .q_len = int_arg,
-            .k_len = int_arg,
+            .args = .{ .constant_struct = flash_attn_nax.FaNax.Args },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
             .tgpg = .{ .threadgroups_per_grid = .uint3 },
@@ -371,16 +368,19 @@ pub const FaTiled = struct {
         const q_pos_start = a.tgp.y().to(.int).mul(BQ);
         const batch = a.tgp.z().to(.int);
         const num_heads = a.tgpg.x().to(.int);
-        const kv_head_idx = head_idx.div(num_heads.div(a.num_kv_heads));
+        const num_kv_heads = a.args.field("num_kv_heads");
+        const q_len = a.args.field("q_len");
+        const k_len = a.args.field("k_len");
+        const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
         const q_stride = num_heads.mul(HEAD_SIZE);
-        const kv_token_stride = a.num_kv_heads.mul(HEAD_SIZE);
+        const kv_token_stride = num_kv_heads.mul(HEAD_SIZE);
 
-        const block_rows = b.min(BQ, a.q_len.sub(q_pos_start));
+        const block_rows = b.min(BQ, q_len.sub(q_pos_start));
         b.returnIf(block_rows.le(0));
 
         const live = a.live.load(0);
         const valid_q = b.min(block_rows, b.max(0, live.sub(q_pos_start)));
-        const out_base = a.out.add(batch.mul(a.q_len).add(q_pos_start).to(.long).mul(q_stride).add(head_idx.mul(HEAD_SIZE)));
+        const out_base = a.out.add(batch.mul(q_len).add(q_pos_start).to(.long).mul(q_stride).add(head_idx.mul(HEAD_SIZE)));
 
         var dead = b.openIf(valid_q.le(0));
         {
@@ -391,17 +391,17 @@ pub const FaTiled = struct {
 
         // Query i of the batch row is at position context_len + i.
         const context_len = if (cfg.causal) a.token_index.load(batch) else b.constant(.int, 0);
-        const kv_base = batch.to(.long).mul(a.k_len).mul(kv_token_stride).add(kv_head_idx.mul(HEAD_SIZE));
+        const kv_base = batch.to(.long).mul(k_len).mul(kv_token_stride).add(kv_head_idx.mul(HEAD_SIZE));
         steel.attend(b, scalar, HEAD_SIZE, .{ .tid = thread_idx, .sg = a.sg_idx, .lane = a.lane }, a.shared_mem, .{
-            .q = a.q.add(batch.mul(a.q_len).add(q_pos_start).to(.long).mul(q_stride).add(head_idx.mul(HEAD_SIZE))),
+            .q = a.q.add(batch.mul(q_len).add(q_pos_start).to(.long).mul(q_stride).add(head_idx.mul(HEAD_SIZE))),
             .out = out_base,
             .q_stride = q_stride,
             .valid_q = valid_q,
             .zero_rows_to = block_rows,
-            .seq_len = if (cfg.causal) b.min(a.k_len, context_len.add(live)) else a.k_len,
+            .seq_len = if (cfg.causal) b.min(k_len, context_len.add(live)) else k_len,
             .context_len = context_len,
             .q_pos_start = q_pos_start,
-            .scale = a.scale,
+            .scale = a.args.field("scale"),
             .causal = cfg.causal,
         }, a.k, a.v, Rows{ .base = kv_base, .stride = kv_token_stride });
     }

@@ -116,7 +116,8 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
     // Apple M5+ NAX tile geometry.
     const nax_spec = flash_attn_nax.FaNax.tileSpec(head_dim).?;
     const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_spec.bq - 1, nax_spec.bq));
-    const nax_args: flash_attn_nax.FaNax.HostArgs = .{
+
+    const args: flash_attn_nax.FaNax.HostArgs = .{
         .num_heads = @intCast(num_heads),
         .num_kv_heads = num_kv_heads,
         .q_len = queries,
@@ -134,19 +135,14 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
             .grid = .{ num_heads, steel_q_blocks, batch },
             .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
             .threadgroup_memory = steel.threadgroupMemory(dtype, @intCast(head_dim)),
-            .constants = .{
-                .num_kv_heads = .of(num_kv_heads),
-                .scale = .of(scale),
-                .q_len = .of(queries),
-                .k_len = .of(keys),
-            },
+            .constants = .{ .args = .of(args) },
         },
         .{
             .cfg = .{ .dtype = dtype, .head_dim = @intCast(head_dim), .causal = causal },
             .grid = .{ num_heads, nax_q_blocks, batch },
             .threadgroup = .{ @intCast(nax_spec.tgpSize()), 1, 1 },
             .threadgroup_memory = nax_spec.smemBytes(dtype.size()),
-            .constants = .{ .args = .of(nax_args) },
+            .constants = .{ .args = .of(args) },
         },
     ).out;
 }

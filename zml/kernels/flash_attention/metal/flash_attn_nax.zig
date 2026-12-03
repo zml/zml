@@ -21,6 +21,7 @@ pub const FaNax = struct {
         causal: bool = true,
     };
 
+    /// The runtime arguments of fa_nax and fa_tiled.
     pub const HostArgs = extern struct {
         num_heads: i32,
         num_kv_heads: i32,
