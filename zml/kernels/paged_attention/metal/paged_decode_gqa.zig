@@ -83,7 +83,7 @@ fn findSequence(
     return .{ .idx = idx, .kv_len = kv_len, .kv_lo = kv_lo };
 }
 
-fn computeLiveSplits(b: *Builder, seq: SeqInfo, comptime BK: i32, splits: i32) Value {
+fn computeLiveSplits(b: *Builder, seq: SeqInfo, BK: i32, splits: i32) Value {
     const chunks = seq.kv_len.add(BK - 1).div(BK).sub(seq.kv_lo.div(BK));
     return b.ternary(seq.kv_len.le(seq.kv_lo), b.constant(.int, 0), b.min(splits, b.max(0, chunks)));
 }
@@ -129,8 +129,8 @@ pub const PagedDecodeGqa = struct {
         tid: Value,
         tgp_size: Value,
         block_size: i32,
-        comptime BD: i32,
-        comptime BK: i32,
+        BD: i32,
+        BK: i32,
     ) void {
         const LD = BD + 8;
         const HEAD_VEC = @divExact(BD, 8);
@@ -185,16 +185,19 @@ pub const PagedDecodeGqa = struct {
             .sgid = .{ .simdgroup_index_in_threadgroup = .uint },
         });
 
+        switch (cfg.head_dim) {
+            32, 64, 128, 256, 512 => {},
+            else => std.debug.panic("paged_decode_gqa: unsupported head_dim {d}", .{cfg.head_dim}),
+        }
         switch (cfg.dtype.scalar) {
-            inline .bfloat, .half => |scalar| switch (cfg.head_dim) {
-                inline 32, 64, 128, 256, 512 => |hd| impl(b, scalar, hd, comptime bk(hd), cfg, a),
-                else => std.debug.panic("paged_decode_gqa: unsupported head_dim {d}", .{cfg.head_dim}),
-            },
+            inline .bfloat, .half => |scalar| impl(b, scalar, cfg, a),
             else => std.debug.panic("paged_decode_gqa: unsupported dtype {s}", .{cfg.dtype.name()}),
         }
     }
 
-    fn impl(b: *Builder, comptime scalar: Scalar, comptime BD: i32, comptime BK: i32, cfg: Cfg, a: anytype) void {
+    fn impl(b: *Builder, comptime scalar: Scalar, cfg: Cfg, a: anytype) void {
+        const BD = cfg.head_dim;
+        const BK = bk(BD);
         const T = cfg.dtype;
         const T4: Type = .vec(scalar, 4);
         const D4: i32 = @divExact(BD, 4);
@@ -250,8 +253,8 @@ pub const PagedDecodeGqa = struct {
         }
 
         const pt = a.block_tables.add(seq.idx.to(.ulong).mul(max_blocks.to(.ulong)));
-        const sub_lane = if (R == 1) a.lane.to(.int) else a.lane.rem(@as(u32, @intCast(NL))).to(.int);
-        const sub_row = if (R == 1) b.constant(.int, 0) else a.lane.div(@as(u32, @intCast(NL))).to(.int);
+        const sub_lane = if (R == 1) a.lane.to(.int) else a.lane.rem(NL).to(.int);
+        const sub_row = if (R == 1) b.constant(.int, 0) else a.lane.div(NL).to(.int);
         const vec: paged_attn.VecRow(scalar) = .{ .nl = NL, .ni = NI, .use_vec128 = USE_VEC128, .lane = sub_lane };
 
         // Load this simdgroup's query head once into registers.
@@ -297,12 +300,10 @@ pub const PagedDecodeGqa = struct {
                     s.assign(b.ternary(a.lane.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
                 } else {
                     var x = d;
-                    comptime var mask: i32 = 1;
-                    inline while (mask < NL) : (mask *= 2) {
-                        x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
-                    }
-                    const t = b.simdShuffle(x, a.lane.rem(@as(u32, @intCast(R))).mul(@as(u32, @intCast(NL))).to(.ushort));
-                    s.assign(b.ternary(a.lane.div(@as(u32, @intCast(R))).to(.short).eq(cc), t, s.rvalue()));
+                    var mask: i32 = 1;
+                    while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
+                    const t = b.simdShuffle(x, a.lane.rem(R).mul(NL).to(.ushort));
+                    s.assign(b.ternary(a.lane.div(R).to(.short).eq(cc), t, s.rvalue()));
                 }
                 qk.close();
             }
@@ -361,8 +362,8 @@ pub const PagedDecodeGqa = struct {
         }
 
         // Reduce partial O across R sub-rows within the simdgroup when R > 1.
-        comptime var mask: i32 = NL;
-        inline while (mask < simd_width) : (mask *= 2) {
+        var mask: i32 = NL;
+        while (mask < simd_width) : (mask *= 2) {
             var sum_o = b.openForOpts(b.constant(.short, 0), NI, 1, full);
             {
                 o.store(sum_o.iv, o.load(sum_o.iv).add(b.simdShuffleXor(o.load(sum_o.iv), b.constant(.ushort, mask))));
@@ -449,11 +450,7 @@ pub const PagedDecodeGqaReduce = struct {
         var real = b.openIf(r.lt(a.cu_seqlens_q.load(num_seqs)));
         {
             const seq = findSequence(b, a.cu_seqlens_q, a.seq_lens, num_seqs, sliding_window, r, cfg.has_window);
-            const live_val = switch (PagedDecodeGqa.bk(BD)) {
-                inline 16, 32 => |bk_v| computeLiveSplits(b, seq, bk_v, cfg.splits),
-                else => unreachable,
-            };
-            live.assign(live_val);
+            live.assign(computeLiveSplits(b, seq, PagedDecodeGqa.bk(BD), cfg.splits));
             real.close();
         }
         var empty = b.openIf(live.le(0));
