@@ -2565,7 +2565,7 @@ pub const Tensor = struct {
     ///
     /// * stutter1d([0, 1, 2, 3], -1, 2) = [0, 0, 1, 1, 2, 2, 3, 3]
     /// This is equivalent to repeat(ax+1) unless ax is the last axis.
-    pub fn stutter1d(self: Tensor, axis_: i8, n_rep: u32) Tensor {
+    pub fn stutter1d(self: Tensor, axis_: anytype, n_rep: u32) Tensor {
         stdx.debug.assert(n_rep > 0, "stutter1d expects a positive repeat count, got {}", .{n_rep});
         const a = self.axis(axis_);
         const broadshape = self._shape.insert(a + 1, .{n_rep});
