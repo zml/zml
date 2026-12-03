@@ -84,10 +84,17 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
     const epsilon: f32 = if (scheme == .fp8_block32) 1e-4 else 1e-10;
     const max_value: f32 = if (output_dtype == .f8e4m3fnuz) 224 else 448;
     var scale = grouped.abs().max(.element).maximum(Tensor.scalar(epsilon, .f32)).scale(1 / max_value);
-    if (scheme == .mxfp8 or scheme == .fp8_block32) scale = scale.log().scale(1 / @log(@as(f32, 2))).ceil().scale(@log(@as(f32, 2))).exp();
+    if (scheme == .mxfp8 or scheme == .fp8_block32) scale = ceilPowerOfTwo(scale);
     const broad = scale.broad(grouped.shape());
     return grouped.div(broad).clamp(Tensor.scalar(-max_value, .f32), Tensor.scalar(max_value, .f32))
         .convert(output_dtype).optimizationBarrier().convert(.f32).mul(broad).reshape(x.shape().withDtype(.f32));
+}
+
+/// The smallest power of two not below each positive normal FP32 value.
+/// `exp(ceil(log2(x)) * ln 2)` is not an exact power of two, and moves the
+/// FP8 rounding ties of BF16 activations to one side.
+fn ceilPowerOfTwo(x: Tensor) Tensor {
+    return x.bitCast(.u32).addConstant(0x7fffff).logical(.AND, Tensor.scalar(0x7f800000, .u32)).bitCast(.f32);
 }
 
 fn project(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, dtype: zml.DataType) Tensor {
