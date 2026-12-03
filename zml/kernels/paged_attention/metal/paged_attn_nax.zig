@@ -9,8 +9,8 @@
 //!   for `hd == 256` (Q slice in registers) and `hd == 512` (streamed Q/K/V).
 //! - Cooperative 16-byte (`uint4`) paged KV staging with power-of-2 shift/mask
 //!   fast path and arbitrary `block_size` support.
-//! - Full feature parity: causal & non-causal, sliding_window, NaN-free
-//!   softcapping, sinks, rel_bias, fused padding-row zeroing, BF16 & F16.
+//! - Full feature parity: causal & non-causal, sliding_window, sinks,
+//!   rel_bias, fused padding-row zeroing, BF16 & F16.
 
 const std = @import("std");
 
@@ -93,7 +93,6 @@ pub const PagedAttnNax = struct {
         has_window: bool = false,
         has_sinks: bool = false,
         has_rel_bias: bool = false,
-        has_softcap: bool = false,
     };
 
     pub const Args: metal.Struct = .{ .name = "pa_nax_args", .fields = &.{
@@ -106,7 +105,6 @@ pub const PagedAttnNax = struct {
         .{ .name = "sliding_window", .type = .int },
         .{ .name = "bias_extent", .type = .int },
         .{ .name = "scale", .type = .float },
-        .{ .name = "softcapping", .type = .float },
     } };
 
     pub const HostArgs = extern struct {
@@ -119,7 +117,6 @@ pub const PagedAttnNax = struct {
         sliding_window: i32,
         bias_extent: i32,
         scale: f32,
-        softcapping: f32,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
@@ -353,16 +350,14 @@ pub const PagedAttnNax = struct {
     ) void {
         const BK = spec.bk;
         const TK = comptime spec.tk();
-        const scale = a.args.field("scale");
-        const softcapping = a.args.field("softcapping");
         const sliding_window = a.args.field("sliding_window");
         const bias_extent = a.args.field("bias_extent");
 
-        var tile_no_mask = if (cfg.has_softcap or cfg.has_rel_bias)
+        var tile_no_mask = if (cfg.has_rel_bias)
             b.constant(.bool, false)
         else
             tile_start.add(BK).le(seq_len);
-        if (!cfg.has_softcap and !cfg.has_rel_bias) {
+        if (!cfg.has_rel_bias) {
             if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(BK - 1).le(min_q_pos));
             if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(sliding_window)));
         }
@@ -382,11 +377,7 @@ pub const PagedAttnNax = struct {
                     var elems: [4]Value = undefined;
                     inline for (0..4) |jj| {
                         const kv_pos = tile_start.add(@as(i32, @intCast(ik * 16 + jj))).add(coord.col);
-                        const raw_elem = row_v.at(@as(i32, @intCast(jj)));
-                        var s = if (cfg.has_softcap) blk: {
-                            const raw = raw_elem.mul(scale);
-                            break :blk b.precise().tanh(b.clamp(raw.div(softcapping), @as(f32, -10.0), @as(f32, 10.0))).mul(softcapping).mul(log2e);
-                        } else raw_elem.mul(scale_log2);
+                        var s = row_v.at(@as(i32, @intCast(jj))).mul(scale_log2);
                         if (cfg.has_rel_bias) {
                             s = s.add(paged_attn.loadRelBias(b, a.rel_bias, row_head[ii].rvalue(), q_abs.sub(kv_pos), bias_extent).mul(log2e));
                         }
@@ -730,7 +721,6 @@ test "the NAX paged attention kernels emit verified modules" {
                     .has_window = true,
                     .has_sinks = true,
                     .has_rel_bias = true,
-                    .has_softcap = true,
                 }));
             }
         }

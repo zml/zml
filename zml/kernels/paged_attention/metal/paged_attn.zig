@@ -781,15 +781,13 @@ pub const PagedAttentionTiled = struct {
         /// Distances covered by the relative bias `rel_bias[tokens, heads, extent]`,
         /// added to the logit of the key that many positions before the query; 0 for none.
         bias_extent: i32 = 0,
-        /// Logit softcapping enabled when true.
-        has_softcap: bool = false,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "paged_attention_tiled",
         .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "context_lens", "cu_seqlens_q", "sinks", "rel_bias" },
         .outputs = &.{"out"},
-        .constants = &.{ "num_kv_heads", "scale", "softcapping", "max_num_blocks_per_seq", "q_stride", "kv_block_stride", "kv_head_stride", "num_seqs", "total_q_tokens", "sliding_window" },
+        .constants = &.{ "num_kv_heads", "scale", "max_num_blocks_per_seq", "q_stride", "kv_block_stride", "kv_head_stride", "num_seqs", "total_q_tokens", "sliding_window" },
         .run = run,
     });
 
@@ -829,7 +827,6 @@ pub const PagedAttentionTiled = struct {
             .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .num_kv_heads = int_arg,
             .scale = float_arg,
-            .softcapping = float_arg,
             .block_tables = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
             .context_lens = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
             .max_num_blocks_per_seq = int_arg,
@@ -1054,11 +1051,11 @@ pub const PagedAttentionTiled = struct {
 
             const q_abs_pos = context_len.add(q_pos_start).add(a.sg_idx.mul(8)).add(coord.row).to(.int);
             const row_masked = a.sg_idx.mul(8).add(coord.row).ge(valid_q);
-            var tile_no_mask = if (cfg.has_softcap or cfg.bias_extent > 0)
+            var tile_no_mask = if (cfg.bias_extent > 0)
                 b.constant(.bool, false)
             else
                 tile_start.add(TILE_KV).le(seq_len);
-            if (!cfg.has_softcap and cfg.bias_extent == 0) {
+            if (cfg.bias_extent == 0) {
                 if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(TILE_KV - 1).le(min_q_pos));
                 if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(a.sliding_window)));
             }
@@ -1073,11 +1070,7 @@ pub const PagedAttentionTiled = struct {
                     const sv = s_tile.getFrag(0, k);
                     var elems: [2]Value = undefined;
                     inline for (0..2) |jj| {
-                        const raw_elem = sv.at(@as(i32, @intCast(jj)));
-                        var s = if (cfg.has_softcap) blk: {
-                            const raw = raw_elem.mul(a.scale);
-                            break :blk b.precise().tanh(b.clamp(raw.div(a.softcapping), @as(f32, -10.0), @as(f32, 10.0))).mul(a.softcapping).mul(log2e);
-                        } else raw_elem.mul(scale_log2);
+                        var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
                         const kv_pos = tile_start.add(@as(i32, @intCast(k * 8 + jj))).add(coord.col);
                         if (cfg.bias_extent > 0) s = s.add(relativeBias(b, a.rel_bias, row_head, q_abs_pos.sub(kv_pos), cfg.bias_extent).mul(log2e));
                         var masked = row_masked.bitOr(kv_pos.ge(seq_len));
@@ -1168,7 +1161,7 @@ test "the paged attention kernels emit verified modules" {
             const tile = PagedAttentionTiled.tileConfig(head_size).?;
             for ([_]bool{ true, false }) |causal| {
                 allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .block_size = 16, .bq = tile[0], .tile_kv = tile[1], .num_threads = tile[2], .causal = causal }));
-                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .block_size = 12, .bq = tile[0], .tile_kv = tile[1], .num_threads = tile[2], .causal = causal, .has_window = true, .sinks = true, .bias_extent = 1024, .has_softcap = true }));
+                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .block_size = 12, .bq = tile[0], .tile_kv = tile[1], .num_threads = tile[2], .causal = causal, .has_window = true, .sinks = true, .bias_extent = 1024 }));
             }
         }
     }

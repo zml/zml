@@ -135,8 +135,6 @@ const DispatchOptions = struct {
     scale: f32,
     /// Maximum query tokens per sequence (used to pick optimal NAX BQ tile).
     max_seqlen_q: usize = 64,
-    /// Optional logit softcapping (<= 0 disables).
-    softcapping: f32 = 0,
     /// `[tokens, heads]` FP32 sink logits.
     sinks: ?zml.Tensor = null,
     /// `[tokens, heads, extent]` BF16 logit biases by distance from the query.
@@ -202,7 +200,7 @@ fn dispatch(q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, block_table
         32, 64, 128, 256, 512 => true,
         else => false,
     };
-    const is_single_tok_decode = opts.is_causal and ctx.total_q_tokens == ctx.num_seqs and opts.softcapping <= 0 and decode_head_dim;
+    const is_single_tok_decode = opts.is_causal and ctx.total_q_tokens == ctx.num_seqs and decode_head_dim;
 
     if (is_single_tok_decode) {
         const kv_capacity = ctx.max_blocks * ctx.block_size;
@@ -353,7 +351,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
     const dtype = metal.from(ctx.q.dtype());
     const has_window = ctx.opts.sliding_window >= 0;
     const has_sinks = ctx.opts.sinks != null;
-    const has_softcap = ctx.opts.softcapping > 0;
 
     // M1-M4 Steel tile geometry.
     const steel_cfg: paged_attn.PagedAttentionTiled.Cfg = .{
@@ -367,7 +364,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .has_window = has_window,
         .sinks = has_sinks,
         .bias_extent = ctx.bias_extent,
-        .has_softcap = has_softcap,
     };
     const steel_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + steel_cfg.bq - 1, steel_cfg.bq) + ctx.num_seqs);
 
@@ -382,7 +378,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .has_window = has_window,
         .has_sinks = has_sinks,
         .has_rel_bias = ctx.opts.rel_bias != null,
-        .has_softcap = has_softcap,
     };
     const nax_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + nax_bq - 1, nax_bq) + ctx.num_seqs);
     const nax_args: paged_attn_nax.PagedAttnNax.HostArgs = .{
@@ -395,7 +390,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .sliding_window = ctx.opts.sliding_window,
         .bias_extent = ctx.bias_extent,
         .scale = ctx.opts.scale,
-        .softcapping = ctx.opts.softcapping,
     };
 
     const q_stride = ctx.num_heads * ctx.head_dim;
@@ -424,7 +418,6 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
             .constants = .{
                 .num_kv_heads = .of(ctx.num_kv_heads),
                 .scale = .of(ctx.opts.scale),
-                .softcapping = .of(ctx.opts.softcapping),
                 .max_num_blocks_per_seq = .of(ctx.max_blocks),
                 .q_stride = .of(q_stride),
                 .kv_block_stride = .of(kv_block_stride),
