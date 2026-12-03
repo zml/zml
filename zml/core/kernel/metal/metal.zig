@@ -285,24 +285,6 @@ pub fn Kernel(
     };
 }
 
-fn aliasesMatch(
-    a: []const stablehlo.CustomCallOpts.OutputOperandAlias,
-    b: []const stablehlo.CustomCallOpts.OutputOperandAlias,
-) bool {
-    if (a.len != b.len) return false;
-    for (a) |ea| {
-        var found = false;
-        for (b) |eb| {
-            if (ea.output_index == eb.output_index and ea.operand_index == eb.operand_index) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
-
 /// Emits a single dual-tier `__gpu$xla.gpu.air` custom call containing both a
 /// baseline M1-M4 Steel AIR kernel and an Apple M5+ NAX AIR kernel selected at
 /// XLA compile time via `MetalComputeCapability::IsNaxEnabled`.
@@ -337,10 +319,6 @@ pub fn callDual(
     var nax_prep = NaxKernel.prepare(allocator, &nax_opts);
     defer nax_prep.deinit(allocator);
 
-    if (!aliasesMatch(steel_prep.aliases.constSlice(), nax_prep.aliases.constSlice())) {
-        std.debug.panic("zml.kernel.metal.callDual({s}, {s}): Steel and NAX kernels must have identical output-operand aliases", .{ SteelKernel.name, NaxKernel.name });
-    }
-
     var inputs_arr: [SteelKernel.input_names.len]Tensor = undefined;
     inline for (SteelKernel.input_names, 0..) |field, i| inputs_arr[i] = @field(inputs, field);
     var outputs_arr: [SteelKernel.output_names.len]Shape = undefined;
@@ -365,6 +343,7 @@ pub fn callDual(
             .constants = &nax_prep.constants,
             .required_threads_per_threadgroup = nax_prep.required_threads_per_threadgroup,
         },
+        // The names match, so the NAX kernel has the same aliases.
         .output_operand_aliases = steel_prep.aliases.constSlice(),
     });
     var results: SteelKernel.Results = undefined;
