@@ -115,6 +115,11 @@ pub fn main(init: std.process.Init) !void {
         .{ .inner = loaded.weights.head },
     );
     try ctx.testLayer(QuantileDenormTest{ .inner = loaded.model.patch_builder }, "model.quantile_denorm", {});
+    try ctx.testLayer(
+        QuantileRefinerTest{ .inner = loaded.model.refiner },
+        "quantile_refiner",
+        {},
+    );
 }
 
 /// Arguments shared by every `zml.testing.testLayer` call.
@@ -261,8 +266,8 @@ const PatchRepresentationTest = struct {
 
     pub fn forward(self: PatchRepresentationTest, values: Tensor, mask: Tensor) Tensor {
         return self.inner.forward(.{
-            .values = values.withTags(.{ .row, .token, .h }),
-            .mask = mask.withTags(.{ .row, .token, .h }),
+            .values = values.withTags(.{ .row, .token, .patch_time }),
+            .mask = mask.withTags(.{ .row, .token, .patch_time }),
         });
     }
 };
@@ -272,7 +277,7 @@ const AttentionLocatorTest = struct {
 
     pub fn forward(self: AttentionLocatorTest, observed: Tensor, group: Tensor) model.AttentionLocator.Location {
         return self.inner.forward(
-            observed.withTags(.{ .row, .token, .h }),
+            observed.withTags(.{ .row, .token, .patch_time }),
             group.withTags(.{.row}),
         );
     }
@@ -326,5 +331,33 @@ const QuantileDenormTest = struct {
                 .scales = scales.withTags(.{ .row, .token }),
             },
         );
+    }
+};
+
+const QuantileRefinerTest = struct {
+    inner: model.QuantileRefiner,
+
+    /// Captured with `target_rows = None`, so `loc` / `scale` are `in.3` / `in.4`.
+    /// `loc` / `scale` are already one value per patch `(R, T / patch_size)`.
+    pub fn forward(
+        self: QuantileRefinerTest,
+        quantiles: Tensor,
+        context: Tensor,
+        mask: Tensor,
+        target_rows: Tensor,
+        loc: Tensor,
+        scale: Tensor,
+    ) Tensor {
+        return self.inner.forward(.{
+            .context = context.withTags(.{ .row, .time }),
+            .mask = mask.withTags(.{ .row, .time }),
+            .quantiles = quantiles.withTags(.{ .row, .time, .quantile }),
+            // Every row is a target.
+            .target_rows = target_rows.withTags(.{.row}),
+            .stats = .{
+                .locations = loc.withTags(.{ .row, .token }),
+                .scales = scale.withTags(.{ .row, .token }),
+            },
+        });
     }
 };
