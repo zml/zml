@@ -1663,7 +1663,6 @@ pub const Builder = struct {
     }
 
     pub const NaxMmaOpts = struct {
-        transpose_a: bool = false,
         transpose_b: bool = false,
     };
 
@@ -1705,7 +1704,7 @@ pub const Builder = struct {
     }
 
     /// Apple M5+ NAX `16x32x16` cooperative tensor multiply-accumulate:
-    /// `(c0, c1) += op(a) @ op(b0, b1)` where each fragment is two `vec4` rows.
+    /// `(c0, c1) += a @ op(b0, b1)` where each fragment is two `vec4` rows.
     pub fn naxMultiplyAccumulate16x32x16(
         self: *Builder,
         a: [2]Value,
@@ -1729,40 +1728,6 @@ pub const Builder = struct {
         const b16 = self.packNax16(b0_vals, b1_vals, b0_scalar);
         const c16 = self.packNax16(c0_vals, c1_vals, c0_scalar);
         const op = air.nax_matrix_16x32x16_multiply_accumulate(self.ctx, a8, b16, c16, .{
-            .transpose_a = opts.transpose_a,
-            .transpose_b = opts.transpose_b,
-            .fastmath = self.fastmath().fastmath,
-        }, self.loc());
-        _ = op.appendTo(self.currentBlock());
-        return self.unpackNax16(op.result(0), c0_scalar);
-    }
-
-    /// Apple M5+ NAX `32x16x16` cooperative tensor multiply-accumulate:
-    /// `(c0, c1) += op(a0, a1) @ op(b_)` where each fragment is two `vec4` rows.
-    pub fn naxMultiplyAccumulate32x16x16(
-        self: *Builder,
-        a0: [2]Value,
-        a1: [2]Value,
-        b_: [2]Value,
-        c0: [2]Value,
-        c1: [2]Value,
-        opts: NaxMmaOpts,
-    ) struct { [2]Value, [2]Value } {
-        const a0_vals, const a0_scalar = naxFragScalar(a0, "a0");
-        const a1_vals, const a1_scalar = naxFragScalar(a1, "a1");
-        const b_vals, const b_scalar = naxFragScalar(b_, "b");
-        const c0_vals, const c0_scalar = naxFragScalar(c0, "c0");
-        const c1_vals, const c1_scalar = naxFragScalar(c1, "c1");
-        if (a0_scalar != a1_scalar or a0_scalar != b_scalar)
-            std.debug.panic("dsl/metal: NAX 32x16x16 expects matching A/B scalars, got {t}, {t}, {t}", .{ a0_scalar, a1_scalar, b_scalar });
-        if (c0_scalar != c1_scalar)
-            std.debug.panic("dsl/metal: NAX 32x16x16 expects matching C scalars, got {t}, {t}", .{ c0_scalar, c1_scalar });
-
-        const a16 = self.packNax16(a0_vals, a1_vals, a0_scalar);
-        const b8 = self.packNax8(b_vals, b_scalar);
-        const c16 = self.packNax16(c0_vals, c1_vals, c0_scalar);
-        const op = air.nax_matrix_32x16x16_multiply_accumulate(self.ctx, a16, b8, c16, .{
-            .transpose_a = opts.transpose_a,
             .transpose_b = opts.transpose_b,
             .fastmath = self.fastmath().fastmath,
         }, self.loc());
@@ -2593,22 +2558,17 @@ test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
     s_tile.rowReduceSum(&b, &row_sum);
     s_tile.scaleRows(&b, &row_sum);
 
-    // 32x16x16 MMA (TN = 1, TM = 2 even): D(2x1) += A2(2x1) @ B2(1x1)
-    const d_tile = nax.NaxTile(.float, 2, 1).initZero(&b);
-    d_tile.matmulAccum(&b, k_tile, q_tile, .{ .transpose_a = false, .transpose_b = false });
     // Store variants
     s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
     s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
     s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
-    d_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
+    s_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
     try expectContains(ir, &.{
         "air.nax_matrix_16x32x16_multiply_accumulate",
         "false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>",
-        "air.nax_matrix_32x16x16_multiply_accumulate",
-        "false, false fastmath<fast> : vector<16xbf16>, vector<8xbf16>, vector<16xf32> -> vector<16xf32>",
         "air.simd_shuffle_xor",
         "air.convert",
         "vector<4xf32> to vector<4xbf16>",

@@ -578,29 +578,21 @@ pub const NaxMatrixOpts = struct {
     fastmath: arith.FastMathFlags = .none,
 };
 
-fn naxMatrixMma(comptime name: []const u8) type {
-    return struct {
-        pub fn call(ctx: *mlir.Context, a: *const mlir.Value, b: *const mlir.Value, c_: *const mlir.Value, opts: NaxMatrixOpts, location: *const mlir.Location) *mlir.Operation {
-            var attrs: [3]mlir.NamedAttribute = undefined;
-            attrs[0] = .named(ctx, "transpose_a", .boolean(ctx, opts.transpose_a));
-            attrs[1] = .named(ctx, "transpose_b", .boolean(ctx, opts.transpose_b));
-            var count: usize = 2;
-            if (opts.fastmath != arith.FastMathFlags.none) {
-                const attr = arith.FastMathAttr.get(ctx, .{ .value = opts.fastmath }) catch unreachable;
-                attrs[count] = .named(ctx, "fastmath", attr.attribute());
-                count += 1;
-            }
-            return mlir.Operation.make(ctx, name, .{
-                .operands = .{ .flat = &.{ a, b, c_ } },
-                .results = .{ .flat = &.{c_.type_()} },
-                .attributes = attrs[0..count],
-                .location = location,
-            });
-        }
-    };
-}
-
 /// Apple M5+ NAX `16x32x16` cooperative tensor multiply-accumulate: `op(a) * op(b) + c`.
-pub const nax_matrix_16x32x16_multiply_accumulate = naxMatrixMma("air.nax_matrix_16x32x16_multiply_accumulate").call;
-/// Apple M5+ NAX `32x16x16` cooperative tensor multiply-accumulate: `op(a) * op(b) + c`.
-pub const nax_matrix_32x16x16_multiply_accumulate = naxMatrixMma("air.nax_matrix_32x16x16_multiply_accumulate").call;
+pub fn nax_matrix_16x32x16_multiply_accumulate(ctx: *mlir.Context, a: *const mlir.Value, b: *const mlir.Value, c_: *const mlir.Value, opts: NaxMatrixOpts, location: *const mlir.Location) *mlir.Operation {
+    var attrs: [3]mlir.NamedAttribute = undefined;
+    attrs[0] = .named(ctx, "transpose_a", .boolean(ctx, opts.transpose_a));
+    attrs[1] = .named(ctx, "transpose_b", .boolean(ctx, opts.transpose_b));
+    var count: usize = 2;
+    if (opts.fastmath != arith.FastMathFlags.none) {
+        const attr = arith.FastMathAttr.get(ctx, .{ .value = opts.fastmath }) catch unreachable;
+        attrs[count] = .named(ctx, "fastmath", attr.attribute());
+        count += 1;
+    }
+    return mlir.Operation.make(ctx, "air.nax_matrix_16x32x16_multiply_accumulate", .{
+        .operands = .{ .flat = &.{ a, b, c_ } },
+        .results = .{ .flat = &.{c_.type_()} },
+        .attributes = attrs[0..count],
+        .location = location,
+    });
+}

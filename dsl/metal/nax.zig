@@ -5,7 +5,7 @@
 //! contiguous columns (`col_base .. col_base + 3`), matching MLX's
 //! `BaseNAXFrag` layout. Storing each fragment as two `vec<scalar, 4>` locals
 //! keeps all vector arithmetic, conversions, and loop-carried state ergonomic
-//! while packing cleanly into `air.nax_matrix_{16x32x16,32x16x16}_multiply_accumulate`.
+//! while packing cleanly into `air.nax_matrix_16x32x16_multiply_accumulate`.
 
 const std = @import("std");
 
@@ -436,66 +436,39 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
             }
         }
 
-        /// Tile multiply-accumulate: `c_tile += op(a_tile) @ op(b_tile)`.
-        ///
-        /// Matches MLX's `tile_matmad_nax`:
-        /// - When `tile_cols == 1` and `tile_rows % 2 == 0`, uses `32x16x16` NAX MMA.
-        /// - When `tile_cols % 2 == 0`, uses `16x32x16` NAX MMA.
+        /// Tile multiply-accumulate: `c_tile += a_tile @ op(b_tile)` in `16x32x16`
+        /// NAX MMAs (`tile_cols` must be even). Matches MLX's `tile_matmad_nax`.
         pub fn matmulAccum(c_tile: Self, b: *Builder, a_tile: anytype, b_tile: anytype, comptime opts: NaxMmaOpts) void {
             const ATile = @TypeOf(a_tile);
             const BTile = @TypeOf(b_tile);
             const TM = tile_rows;
             const TN = tile_cols;
-            const TMa = if (opts.transpose_a) ATile.cols_per_tile else ATile.rows_per_tile;
             const TNb = if (opts.transpose_b) BTile.rows_per_tile else BTile.cols_per_tile;
-            const TKa = if (opts.transpose_a) ATile.rows_per_tile else ATile.cols_per_tile;
             const TK = if (opts.transpose_b) BTile.cols_per_tile else BTile.rows_per_tile;
             comptime {
-                if (TMa != TM) @compileError("dsl/metal/nax: matmulAccum M dimensions do not match");
+                if (ATile.rows_per_tile != TM) @compileError("dsl/metal/nax: matmulAccum M dimensions do not match");
                 if (TNb != TN) @compileError("dsl/metal/nax: matmulAccum N dimensions do not match");
-                if (TKa != TK) @compileError("dsl/metal/nax: matmulAccum K dimensions do not match");
-                if (!((TN % 2 == 0) or (TN == 1 and TM % 2 == 0)))
-                    @compileError("dsl/metal/nax: matmulAccum requires even tile_cols or (tile_cols == 1 and even tile_rows)");
+                if (ATile.cols_per_tile != TK) @compileError("dsl/metal/nax: matmulAccum K dimensions do not match");
+                if (TN % 2 != 0) @compileError("dsl/metal/nax: matmulAccum requires even tile_cols");
             }
 
-            if (comptime TN == 1 and TM % 2 == 0) {
-                inline for (0..TM / 2) |m2| {
-                    const mm = m2 * 2;
+            inline for (0..TM) |mm| {
+                inline for (0..TN / 2) |n2| {
+                    const nn = n2 * 2;
                     inline for (0..TK) |kk| {
-                        const a0 = if (opts.transpose_a) a_tile.getFrag(kk, mm) else a_tile.getFrag(mm, kk);
-                        const a1 = if (opts.transpose_a) a_tile.getFrag(kk, mm + 1) else a_tile.getFrag(mm + 1, kk);
-                        const b0 = if (opts.transpose_b) b_tile.getFrag(0, kk) else b_tile.getFrag(kk, 0);
-                        const c0, const c1 = b.naxMultiplyAccumulate32x16x16(
+                        const a0 = a_tile.getFrag(mm, kk);
+                        const b0 = if (opts.transpose_b) b_tile.getFrag(nn, kk) else b_tile.getFrag(kk, nn);
+                        const b1 = if (opts.transpose_b) b_tile.getFrag(nn + 1, kk) else b_tile.getFrag(kk, nn + 1);
+                        const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
                             a0,
-                            a1,
                             b0,
-                            c_tile.getFrag(mm, 0),
-                            c_tile.getFrag(mm + 1, 0),
+                            b1,
+                            c_tile.getFrag(mm, nn),
+                            c_tile.getFrag(mm, nn + 1),
                             opts,
                         );
-                        c_tile.setFrag(mm, 0, c0);
-                        c_tile.setFrag(mm + 1, 0, c1);
-                    }
-                }
-            } else {
-                inline for (0..TM) |mm| {
-                    inline for (0..TN / 2) |n2| {
-                        const nn = n2 * 2;
-                        inline for (0..TK) |kk| {
-                            const a0 = if (opts.transpose_a) a_tile.getFrag(kk, mm) else a_tile.getFrag(mm, kk);
-                            const b0 = if (opts.transpose_b) b_tile.getFrag(nn, kk) else b_tile.getFrag(kk, nn);
-                            const b1 = if (opts.transpose_b) b_tile.getFrag(nn + 1, kk) else b_tile.getFrag(kk, nn + 1);
-                            const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
-                                a0,
-                                b0,
-                                b1,
-                                c_tile.getFrag(mm, nn),
-                                c_tile.getFrag(mm, nn + 1),
-                                opts,
-                            );
-                            c_tile.setFrag(mm, nn, c0);
-                            c_tile.setFrag(mm, nn + 1, c1);
-                        }
+                        c_tile.setFrag(mm, nn, c0);
+                        c_tile.setFrag(mm, nn + 1, c1);
                     }
                 }
             }

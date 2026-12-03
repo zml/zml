@@ -417,24 +417,4 @@ def AIR_NaxMatrix16x32x16MultiplyAccumulateOp
   let hasVerifier = 1;
 }
 
-def AIR_NaxMatrix32x16x16MultiplyAccumulateOp
-    : AIR_Op<"nax_matrix_32x16x16_multiply_accumulate", [
-        DeclareOpInterfaceMethods<ArithFastMathInterface>,
-        AllTypesMatch<["c", "result"]>]> {
-  let summary = "Apple M5+ NAX 32x16x16 cooperative tensor multiply-accumulate";
-  let description = [{
-    Computes `result = op(a) * op(b) + c` across a 32-lane simdgroup for a
-    32x16x16 NAX cooperative tensor tile.
-  }];
-  let arguments = (ins AIR_NaxFrag16:$a,
-                       AIR_NaxFrag8:$b,
-                       AIR_NaxFrag16:$c,
-                       BoolAttr:$transpose_a,
-                       BoolAttr:$transpose_b,
-                       AIR_FastMath:$fastmath);
-  let results = (outs AIR_NaxFrag16:$result);
-  let assemblyFormat = "$a `,` $b `,` $c `,` $transpose_a `,` $transpose_b (`fastmath` `` $fastmath^)? attr-dict `:` type($a) `,` type($b) `,` type($c) `->` type($result)";
-  let hasVerifier = 1;
-}
-
 #endif // MLIR_DIALECTS_AIR_AIROPS_TD

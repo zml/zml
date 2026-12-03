@@ -60,7 +60,6 @@ const operation_names: []const []const u8 = &.{
     "air.min.s",
     "air.min.u",
     "air.nax_matrix_16x32x16_multiply_accumulate",
-    "air.nax_matrix_32x16x16_multiply_accumulate",
     "air.pow",
     "air.round",
     "air.rsqrt",
@@ -327,7 +326,6 @@ test "all AIR operations construct and verify" {
     const nax16 = block.argument(14);
     const nax_acc = block.argument(15);
     try ops.append(std.testing.allocator, air.nax_matrix_16x32x16_multiply_accumulate(ctx, nax8, nax16, nax_acc, .{ .transpose_a = false, .transpose_b = true, .fastmath = .fast }, loc).appendTo(block));
-    try ops.append(std.testing.allocator, air.nax_matrix_32x16x16_multiply_accumulate(ctx, nax16, nax8, nax_acc, .{ .transpose_a = true, .transpose_b = false, .fastmath = .fast }, loc).appendTo(block));
     for (ops.items) |op| try std.testing.expect(op.verify());
 }
 
@@ -361,7 +359,6 @@ test "AIR operations round trip through their custom assembly" {
         \\  %18 = air.atomic.min.u %p, %i : !llvm.ptr<3>, i32 -> i32
         \\  %19 = air.atomic.xchg %g, %13 : !llvm.ptr<1>, i32 -> i32
         \\  %20 = air.nax_matrix_16x32x16_multiply_accumulate %na, %nb, %nc, false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>
-        \\  %21 = air.nax_matrix_32x16x16_multiply_accumulate %nb, %na, %20, true, false : vector<16xbf16>, vector<8xbf16>, vector<16xf32> -> vector<16xf32>
         \\  return
         \\}
     ;
@@ -401,7 +398,6 @@ test "AIR verifier rejects types Apple's compiler has no intrinsic for" {
         "func.func @f(%p: !llvm.ptr<2>, %v: i32) { air.atomic.store %p, %v : !llvm.ptr<2>, i32\n return }",
         "func.func @f(%p: !llvm.ptr<1>, %v: i64) { %0 = air.atomic.add.s %p, %v : !llvm.ptr<1>, i64 -> i64\n return }",
         "func.func @f(%a: vector<8xbf16>, %b: vector<16xf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<8xbf16>, vector<16xf16>, vector<16xf32> -> vector<16xf32>\n return }",
-        "func.func @f(%a: vector<16xf16>, %b: vector<8xf32>, %c: vector<16xf32>) { %0 = air.nax_matrix_32x16x16_multiply_accumulate %a, %b, %c, false, false : vector<16xf16>, vector<8xf32>, vector<16xf32> -> vector<16xf32>\n return }",
         "func.func @f(%a: vector<8xbf16>, %b: vector<16xbf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf16>\n return }",
         "func.func @f(%a: vector<4xbf16>, %b: vector<16xbf16>, %c: vector<16xf32>) { %0 = air.nax_matrix_16x32x16_multiply_accumulate %a, %b, %c, false, false : vector<4xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>\n return }",
     };

@@ -43,8 +43,7 @@ minus the type suffix its operand and result types determine:
   (`!llvm.ptr<3>`) pointers: `atomic.load`, `atomic.store`, `atomic.add.{s,u}`,
   `atomic.max.{s,u}`, `atomic.min.{s,u}`, and `atomic.xchg`.
 - Apple M5+ NAX cooperative tensor multiply-accumulate:
-  `nax_matrix_16x32x16_multiply_accumulate` (`vector<8xT>, vector<16xT>, vector<16xCT>`)
-  and `nax_matrix_32x16x16_multiply_accumulate` (`vector<16xT>, vector<8xT>, vector<16xCT>`),
+  `nax_matrix_16x32x16_multiply_accumulate` (`vector<8xT>, vector<16xT>, vector<16xCT>`),
   with `transpose_a`, `transpose_b`, and `fastmath` attributes.
 
 Float operations carry `fastmath` flags, which become the call's flags (Apple's
