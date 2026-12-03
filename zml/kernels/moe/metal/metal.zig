@@ -383,11 +383,12 @@ fn launchGroupedGemv(layer: Layer, plan: ArgsortTilesResult, spec: ProjSpec) Ten
 
 fn qmmOpts(comptime tier: qmm.Tier, layer: Layer, bm: u32, grid_y: u32, spec: ProjSpec) qmm.Qmm(tier).Kernel.CallOpts {
     const act_sc = actScalar(layer.act_dtype);
+    const geo: qmm.Geometry = .init(tier, act_sc, bm);
     return .{
         .cfg = .{ .mode = layer.mode, .act_scalar = act_sc, .act = spec.act, .proj = spec.proj, .bm = bm },
-        .grid = .{ ceilDivU32(spec.params.n, qmm.bnForBm(tier, bm)), grid_y, 1 },
-        .threadgroup = .{ qmm.tgpForBm(tier, bm), 1, 1 },
-        .threadgroup_memory = qmm.threadgroupMemory(tier, bm, act_sc),
+        .grid = .{ ceilDivU32(spec.params.n, geo.bn), grid_y, 1 },
+        .threadgroup = .{ geo.threads(), 1, 1 },
+        .threadgroup_memory = geo.memory(),
         .constants = .{ .p = .of(spec.params) },
     };
 }

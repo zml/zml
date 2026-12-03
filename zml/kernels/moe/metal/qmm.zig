@@ -20,29 +20,40 @@ const QuantMode = common.QuantMode;
 
 pub const Tier = enum { nax, steel };
 
-pub fn bnForBm(tier: Tier, bm: u32) u32 {
-    return switch (tier) {
-        .nax => 64,
-        .steel => if (bm == 32) 64 else 32,
-    };
-}
+/// Tile sizes of a QMM kernel and its threadgroup memory: the X and W tiles, reused for the F32
+/// output tile, then three `bm`-entry row arrays.
+pub const Geometry = struct {
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    bk_pad: u32,
+    wm: u32,
+    wn: u32 = 2,
+    tile_bytes: u32,
 
-pub fn tgpForBm(tier: Tier, bm: u32) u32 {
-    return switch (tier) {
-        .nax => 128,
-        .steel => if (bm == 32) 128 else 64,
-    };
-}
+    pub fn init(tier: Tier, act_scalar: Scalar, bm: u32) Geometry {
+        const elem: u32 = @intCast(act_scalar.size());
+        const bk: u32 = if (tier == .nax) 64 else 32;
+        const bk_pad = bk + 16 / elem;
+        const bn: u32 = if (tier == .nax or bm == 32) 64 else 32;
+        return .{
+            .bm = bm,
+            .bn = bn,
+            .bk = bk,
+            .bk_pad = bk_pad,
+            .wm = if (tier == .nax or bm == 32) 2 else 1,
+            .tile_bytes = std.mem.alignForward(u32, @max((bn + bm) * bk_pad * elem, bm * bn * @sizeOf(f32)), 16),
+        };
+    }
 
-pub fn threadgroupMemory(tier: Tier, bm: u32, act_scalar: Scalar) u64 {
-    const elem_bytes: u64 = act_scalar.size();
-    const bk_pad: u64 = (if (tier == .nax) @as(u64, 64) else 32) + 16 / elem_bytes;
-    const bn: u64 = bnForBm(tier, bm);
-    const smem_xw: u64 = (bn + bm) * bk_pad * elem_bytes;
-    const smem_y: u64 = @as(u64, bm) * bn * @sizeOf(f32);
-    const smem_bytes: u64 = std.mem.alignForward(u64, @max(smem_xw, smem_y), 16);
-    return std.mem.alignForward(u64, smem_bytes + 3 * @as(u64, bm) * @sizeOf(i32), 16);
-}
+    pub fn threads(self: Geometry) u32 {
+        return self.wm * self.wn * 32;
+    }
+
+    pub fn memory(self: Geometry) u32 {
+        return std.mem.alignForward(u32, self.tile_bytes + 3 * self.bm * @sizeOf(i32), 16);
+    }
+};
 
 /// Coalesced 2-thread-per-row weight loader: one `bn`-row tile per threadgroup of `2 * bn` threads,
 /// `bk / 2` elements per thread (32 on NAX, 16 on Steel).
@@ -268,12 +279,13 @@ pub const Cfg = struct {
 };
 
 fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usize) type {
-    const bk: usize = if (tier == .nax) 64 else 32;
-    const bk_pad: usize = comptime bk + 16 / act_scalar.size();
-    const bn: usize = comptime bnForBm(tier, bm);
-    const wm: usize = if (tier == .nax or bm == 32) 2 else 1;
-    const wn: usize = 2;
-    const tgp_size: usize = wm * wn * 32;
+    const geo: Geometry = comptime .init(tier, act_scalar, bm);
+    const bk: usize = geo.bk;
+    const bk_pad: usize = geo.bk_pad;
+    const bn: usize = geo.bn;
+    const wm: usize = geo.wm;
+    const wn: usize = geo.wn;
+    const tgp_size: usize = geo.threads();
     const frag: usize = if (tier == .nax) 16 else 8;
     const sm: usize = bm / wm;
     const sn: usize = bn / wn;
@@ -558,8 +570,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             const tgp_bm = tile.z();
             const e = tile.x();
 
-            const smem_xw: usize = comptime (bn + bm) * bk_pad * act_scalar.size();
-            const smem_bytes: usize = comptime std.mem.alignForward(usize, @max(smem_xw, bm * bn * 4), 16);
+            const smem_bytes: usize = geo.tile_bytes;
             const ws = a.shmem.to(act_type);
             const row_orig = a.shmem.add(@as(i32, smem_bytes)).to(.int);
             const row_x_idx = a.shmem.add(@as(i32, smem_bytes + bm * 4)).to(.int);
