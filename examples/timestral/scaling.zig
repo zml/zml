@@ -82,6 +82,15 @@ pub fn asinh(x: Tensor) Tensor {
     return .mul(x.sign(), is_large.select(large, small));
 }
 
+/// Element-wise hyperbolic sine (StableHLO has no sinh op).
+///
+/// Uses sinh(x) = (expm1(x) - expm1(-x)) / 2: the two terms have opposite signs, so
+/// unlike (exp(x) - exp(-x)) / 2 there is no cancellation near 0.
+/// Overflows to ±inf for |x| > ln(max float), slightly earlier than the true sinh.
+pub fn sinh(x: Tensor) Tensor {
+    return Tensor.sub(x.exponentialMinusOne(), x.negate().exponentialMinusOne()).scale(0.5);
+}
+
 /// Scaling function we precomputed scales and locations.
 ///
 /// Computes `asinh((data - loc) / scale)` on observed positions, unobserved positions become 0.
@@ -102,4 +111,43 @@ pub fn scaleByAffineAsinh(
         scaled = asinh(scaled);
     }
     return scaled;
+}
+
+/// Inverse of the `asinh` scaling with `sinh(x) * scale + loc`.
+pub fn invertAffineAsinh(x: Tensor, stats: LocationScales, use_asinh: bool) Tensor {
+    const y = if (use_asinh) sinh(x) else x;
+    return .add(.mul(y, stats.scales), stats.locations);
+}
+
+/// Map +/-inf (a sinh overflow) to the nearest finite value along the last axis.
+///
+/// A position whose whole last axis is non-finitegf becomes 0. NaN is left untouched so
+/// that real instability still surfaces downstream.
+pub fn clampNonFiniteAlongAxis(vals: Tensor, axis: anytype) Tensor {
+    const dtype = vals.dtype();
+    const shape = vals.shape();
+    const pos_inf: Tensor = .constant(dtype.maxValue());
+    const neg_inf: Tensor = .constant(dtype.maxValue());
+    const zero: Tensor = .constant(dtype.zero());
+
+    const is_pos_inf: Tensor = .cmp(vals, .EQ, pos_inf);
+    const is_neg_inf: Tensor = .cmp(vals, .EQ, neg_inf);
+    const is_finite = vals.isFinite();
+
+    const max = is_finite.select(vals, neg_inf).max(axis).broad(shape);
+    const min = is_finite.select(vals, pos_inf).min(axis).broad(shape);
+
+    const clamped = is_pos_inf.select(max, is_neg_inf.select(min, vals));
+
+    return clamped.isFinite().select(clamped, zero);
+}
+
+/// Invert the normalization and clamp infinities; monotone quantiles stay in order.
+pub fn denormalizeQuantiles(
+    preds: Tensor,
+    stats: LocationScales,
+    use_asinh: bool,
+    axis: anytype,
+) Tensor {
+    return clampNonFiniteAlongAxis(invertAffineAsinh(preds, stats, use_asinh), axis);
 }

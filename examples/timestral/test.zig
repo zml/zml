@@ -114,6 +114,7 @@ pub fn main(init: std.process.Init) !void {
         "model.head",
         .{ .inner = loaded.weights.head },
     );
+    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.model.patch_builder }, "model.quantile_denorm", {});
 }
 
 /// Arguments shared by every `zml.testing.testLayer` call.
@@ -311,5 +312,19 @@ const QuantileHeadTest = struct {
 
     pub fn forward(self: QuantileHeadTest, x: Tensor) Tensor {
         return self.inner.forward(x.withTags(.{ .row, .token, .hidden }));
+    }
+};
+
+const QuantileDenormTest = struct {
+    inner: model.PatchBuilder,
+
+    pub fn forward(self: QuantileDenormTest, y: Tensor, locations: Tensor, scales: Tensor) Tensor {
+        return self.inner.denormalize(
+            y.withTags(.{ .row, .time, .quantile }),
+            .{
+                .locations = locations.withTags(.{ .row, .token }),
+                .scales = scales.withTags(.{ .row, .token }),
+            },
+        );
     }
 };
