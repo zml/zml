@@ -437,12 +437,7 @@ pub const Transformer = struct {
 
         var h = inputs;
         for (self.layers) |lay| {
-            h = lay.forward(.{
-                .inputs = h,
-                .time_mask = plan.time_mask,
-                .variate_mask = plan.variate_mask,
-                .cos_sin = cos_sin,
-            });
+            h = lay.forward(h, .{ .time = plan.time_mask, .variate = plan.variate_mask }, cos_sin);
         }
         return self.out_norm.forward(h);
     }
