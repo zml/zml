@@ -1,7 +1,7 @@
 //! Apple M5+ NAX (`NaxTile` 16x32x16 cooperative tensor MMA) FlashAttention
 //! forward kernel in pure Zig `dsl/metal`.
 //!
-//! Supports causal & non-causal attention, sliding window, GQA, live query
+//! Supports causal & non-causal attention, GQA, live query
 //! truncation with fused padding-row zeroing, `head_dim` in
 //! `{32, 64, 96, 128, 256, 512}`, BF16 & F16:
 //! - `hd in {32, 64, 96, 128}`: `BQ = 64, WM = 4, WN = 1` (128 threads),
@@ -87,7 +87,6 @@ pub const FaNax = struct {
         dtype: Type,
         head_dim: i32,
         causal: bool = true,
-        has_window: bool = false,
     };
 
     pub const Args: metal.Struct = .{ .name = "fa_nax_args", .fields = &.{
@@ -96,7 +95,6 @@ pub const FaNax = struct {
         .{ .name = "q_len", .type = .int },
         .{ .name = "k_len", .type = .int },
         .{ .name = "scale", .type = .float },
-        .{ .name = "sliding_window", .type = .int },
     } };
 
     pub const HostArgs = extern struct {
@@ -105,7 +103,6 @@ pub const FaNax = struct {
         q_len: i32,
         k_len: i32,
         scale: f32,
-        sliding_window: i32,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
@@ -254,20 +251,17 @@ pub const FaNax = struct {
         tile_start: Value,
         seq_len: Value,
         min_q_pos: Value,
-        max_q_pos: Value,
         context_len: Value,
         q_pos_start: Value,
         tm: Value,
         coord: NaxCoord,
         scale_log2: Value,
-        sliding_window: Value,
     ) void {
         const BK = spec.bk;
         const TK = comptime spec.tk();
 
         var tile_no_mask = tile_start.add(BK).le(seq_len);
         if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(BK - 1).le(min_q_pos));
-        if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(sliding_window)));
 
         var fast_mask = b.openIfElse(tile_no_mask, .{});
         {
@@ -286,7 +280,6 @@ pub const FaNax = struct {
                         const kv_pos = tile_start.add(@as(i32, @intCast(ik * 16 + jj))).add(coord.col);
                         var masked = kv_pos.ge(seq_len);
                         if (cfg.causal) masked = masked.bitOr(kv_pos.gt(q_abs));
-                        if (cfg.has_window) masked = masked.bitOr(kv_pos.lt(q_abs.add(1).sub(sliding_window)));
                         elems[jj] = b.ternary(masked, masked_v, row_v.at(@as(i32, @intCast(jj))).mul(scale_log2));
                     }
                     s_tile.setRow(0, ik, ii, b.vec(.float4, .{ elems[0], elems[1], elems[2], elems[3] }));
@@ -353,7 +346,6 @@ pub const FaNax = struct {
         const q_len = a.args.field("q_len");
         const k_len = a.args.field("k_len");
         const scale = a.args.field("scale");
-        const sliding_window = a.args.field("sliding_window");
         const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
 
         const q_stride = num_heads.to(.long).mul(BD);
@@ -423,10 +415,7 @@ pub const FaNax = struct {
         const max_q_pos = context_len.add(q_pos_start).add(valid_q).sub(1);
         const num_kv_tiles = seq_len.add(BK - 1).div(BK);
 
-        const kb_start = if (cfg.has_window)
-            b.max(0, min_q_pos.add(1).sub(sliding_window)).div(BK)
-        else
-            b.constant(.int, 0);
+        const kb_start = b.constant(.int, 0);
         const kb_end = if (cfg.causal)
             b.ternary(max_q_pos.lt(0), 0, b.min(num_kv_tiles, max_q_pos.add(BK).div(BK)))
         else
@@ -506,7 +495,7 @@ pub const FaNax = struct {
                     }
 
                     if (comptime spec.wn == 1) {
-                        softmaxAndUpdate(b, scalar, spec, cfg, s_tile, p_tile, o_tile, &max_score, &sum_score, tile_start, seq_len, min_q_pos, max_q_pos, context_len, q_pos_start, tm, coord, scale_log2, sliding_window);
+                        softmaxAndUpdate(b, scalar, spec, cfg, s_tile, p_tile, o_tile, &max_score, &sum_score, tile_start, seq_len, min_q_pos, context_len, q_pos_start, tm, coord, scale_log2);
                     } else if (dc == spec.d_chunks - 1) {
                         s_tile.store(b, s_smem_pair.my, BK, coord, .{ .vec4 = true });
                     }
@@ -531,7 +520,7 @@ pub const FaNax = struct {
                             s_tile.setRow(0, ik, ii, s_tile.getRow(0, ik, ii).add(peer_s.getRow(0, ik, ii)));
                         }
                     }
-                    softmaxAndUpdate(b, scalar, spec, cfg, s_tile, p_tile, o_tile, &max_score, &sum_score, tile_start, seq_len, min_q_pos, max_q_pos, context_len, q_pos_start, tm, coord, scale_log2, sliding_window);
+                    softmaxAndUpdate(b, scalar, spec, cfg, s_tile, p_tile, o_tile, &max_score, &sum_score, tile_start, seq_len, min_q_pos, context_len, q_pos_start, tm, coord, scale_log2);
                     active_sm.close();
                 }
                 if (comptime spec.d_chunks == 1) {
@@ -613,14 +602,11 @@ test "the NAX flash attention kernels emit verified modules" {
     for ([_]Type{ .half, .bfloat }) |dtype| {
         for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_dim| {
             for ([_]bool{ true, false }) |causal| {
-                for ([_]bool{ false, true }) |has_window| {
-                    allocator.free(try FaNax.Kernel.emit(allocator, .{
-                        .dtype = dtype,
-                        .head_dim = head_dim,
-                        .causal = causal,
-                        .has_window = has_window,
-                    }));
-                }
+                allocator.free(try FaNax.Kernel.emit(allocator, .{
+                    .dtype = dtype,
+                    .head_dim = head_dim,
+                    .causal = causal,
+                }));
             }
         }
     }

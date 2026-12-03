@@ -24,28 +24,15 @@ pub const Metadata = struct {
     }
 };
 
-pub const AttentionOpts = struct {
-    causal: bool = true,
-    /// Below 0 for global attention.
-    sliding_window: i32 = -1,
-};
-
-/// Causal attention: fa_vec for bf16 decode, dual-tier NAX/Steel prefill
-/// otherwise, sdpa for unsupported dtypes and head sizes.
-pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata) zml.Tensor {
-    return attentionOpts(q, k, v, token_index, metadata, .{});
-}
-
-/// Flash attention on Metal with configurable causal masking and sliding window.
-/// Uses fa_vec for causal global bf16 decode, dual-tier Apple M5+ NAX / M1-M4
-/// Steel pure-Zig Metal DSL kernels for BF16/F16 head_dim in
-/// {32, 64, 96, 128, 256, 512}, and nn.sdpa for unsupported dtypes or head sizes.
-pub fn attentionOpts(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, opts: AttentionOpts) zml.Tensor {
+/// Attention, causal from `token_index` or bidirectional: fa_vec for causal
+/// bf16 decode, the NAX or Steel tiled kernel for other bf16 and f16 queries
+/// with head_dim in {32, 64, 96, 128, 256, 512}, and nn.sdpa otherwise.
+pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, causal: bool) zml.Tensor {
     const dtype = q.dtype();
     const head_dim = q.dim(.hd);
     if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and supportedHeadDim(head_dim))) {
         const seq_len = k.dim(.k);
-        const mask: ?zml.Tensor = if (opts.causal)
+        const mask: ?zml.Tensor = if (causal)
             nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, dtype, null)
                 .gatherSlices(zml.Shape.init(.{ .q = q.dim(.q) }, dtype), token_index.appendAxes(.{.coord}), .{})
         else
@@ -61,10 +48,10 @@ pub fn attentionOpts(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: z
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
 
     const vec_head_dim = head_dim == 32 or head_dim == 64 or head_dim == 128 or head_dim == 256 or head_dim == 512;
-    const out = if (opts.causal and opts.sliding_window < 0 and qb.dim(.q) == 1 and dtype == .bf16 and vec_head_dim)
+    const out = if (causal and qb.dim(.q) == 1 and dtype == .bf16 and vec_head_dim)
         decode(qb, kb, vb, positions, scale)
     else
-        prefillDualTier(qb, kb, vb, positions, liveQueries(qb, metadata), scale, opts);
+        prefillDualTier(qb, kb, vb, positions, liveQueries(qb, metadata), scale, causal);
     return (if (batched) out else out.squeeze(.b)).transpose(q.shape());
 }
 
@@ -125,7 +112,7 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
 /// Dual-tier M5+ NAX (`NaxTile` 64 TFLOPS) + M1-M4 Steel (`simdgroup_matrix`
 /// 8x8) FlashAttention forward kernel, both in pure Zig `dsl/metal`.
 /// `q` is `[b, q, h, hd]`, `k` and `v` `[b, k, kv_h, hd]`.
-fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32, opts: AttentionOpts) zml.Tensor {
+fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32, causal: bool) zml.Tensor {
     const batch: u32 = @intCast(q.dim(.b));
     const queries: i32 = @intCast(q.dim(.q));
     const num_heads: u32 = @intCast(q.dim(.h));
@@ -133,7 +120,6 @@ fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.T
     const keys: i32 = @intCast(k.dim(.k));
     const head_dim = q.dim(.hd);
     const dtype = metal.from(q.dtype());
-    const has_window = opts.sliding_window >= 0;
 
     // M1-M4 Steel tile geometry.
     const steel_tile = flash_attn.FaTiled.tileConfig(head_dim) orelse unreachable;
@@ -143,8 +129,7 @@ fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.T
         .bq = steel_tile[0],
         .tile_kv = steel_tile[1],
         .num_threads = steel_tile[2],
-        .causal = opts.causal,
-        .has_window = has_window,
+        .causal = causal,
     };
     const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_cfg.bq - 1, steel_cfg.bq));
 
@@ -152,8 +137,7 @@ fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.T
     const nax_cfg: flash_attn_nax.FaNax.Cfg = .{
         .dtype = dtype,
         .head_dim = @intCast(head_dim),
-        .causal = opts.causal,
-        .has_window = has_window,
+        .causal = causal,
     };
     const nax_bq = flash_attn_nax.FaNax.bq(head_dim);
     const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_bq - 1, nax_bq));
@@ -163,7 +147,6 @@ fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.T
         .q_len = queries,
         .k_len = keys,
         .scale = scale,
-        .sliding_window = opts.sliding_window,
     };
 
     return metal.callDual(
@@ -181,7 +164,6 @@ fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.T
                 .scale = .of(scale),
                 .q_len = .of(queries),
                 .k_len = .of(keys),
-                .sliding_window = .of(opts.sliding_window),
             },
         },
         .{

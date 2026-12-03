@@ -164,129 +164,84 @@ test "attention: prefill hd=512 and f16 hd=64" {
     );
 }
 
-test "attention: metal sliding window, f16, and live query truncation" {
+test "attention: metal live query truncation" {
     const platform = zml.testing.env();
     if (platform.target != .metal) return error.SkipZigTest;
 
     const io = std.testing.io;
     const allocator = std.testing.allocator;
-    const q_len: i64 = 96;
-    const k_len: i64 = 160;
-    const live_q: u32 = 75;
-    const start_pos: u32 = 40;
-    const window: i32 = 32;
+    const q_len = 96;
+    const k_len = 160;
+    const nh = 8;
+    const nkv = 2;
+    const d = 128;
+    const live_q = 75;
+    const start_pos = 40;
+    const q_shape: zml.Shape = .init(.{ .q = q_len, .h = nh, .hd = d }, .f16);
+    const k_shape: zml.Shape = .init(.{ .k = k_len, .h = nkv, .hd = d }, .f16);
 
-    const Cases = [_]struct { hd: i64, dt: zml.DataType, win: i32 }{
-        .{ .hd = 64, .dt = .bf16, .win = window },
-        .{ .hd = 128, .dt = .bf16, .win = window },
-        .{ .hd = 256, .dt = .bf16, .win = window },
-        .{ .hd = 512, .dt = .bf16, .win = window },
-        .{ .hd = 128, .dt = .f16, .win = -1 },
-        .{ .hd = 256, .dt = .f16, .win = window },
-        .{ .hd = 512, .dt = .f16, .win = -1 },
+    var q = try attentionTestInput(q_shape, 101);
+    defer q.deinit();
+    var k = try attentionTestInput(k_shape, 202);
+    defer k.deinit();
+    var v = try attentionTestInput(k_shape, 303);
+    defer v.deinit();
+    var ti = try zml.Buffer.scalar(io, platform, start_pos, .u32);
+    defer ti.deinit();
+    var meta_d: zml.Bufferized(flash_attention.metal.Metadata) = .{
+        .num_tokens = try zml.Buffer.scalar(io, platform, live_q, .u32),
     };
+    defer flash_attention.metal.Metadata.deinitBuffer(&meta_d);
 
-    for (Cases) |c| {
-        const hd = c.hd;
-        const q_shape: zml.Shape = .init(.{ .q = q_len, .h = 8, .hd = hd }, c.dt);
-        const k_shape: zml.Shape = .init(.{ .k = k_len, .h = 2, .hd = hd }, c.dt);
-        const ti_shape: zml.Shape = .init(.{}, .u32);
+    const exe = try platform.compileFn(allocator, io, flash_attention.metal.attention, .{
+        zml.Tensor.fromShape(q_shape),
+        zml.Tensor.fromShape(k_shape),
+        zml.Tensor.fromShape(k_shape),
+        zml.Tensor.fromShape(.init(.{}, .u32)),
+        flash_attention.metal.Metadata.init(),
+        true,
+    }, .{ .program_name = "fa_metal_live_queries" });
+    defer exe.deinit();
 
-        var q = try attentionTestInput(q_shape, 101 + @as(u64, @intCast(hd)));
-        defer q.deinit();
-        var k = try attentionTestInput(k_shape, 202 + @as(u64, @intCast(hd)));
-        defer k.deinit();
-        var v = try attentionTestInput(k_shape, 303 + @as(u64, @intCast(hd)));
-        defer v.deinit();
-        var ti = try zml.Buffer.scalar(io, platform, start_pos, .u32);
-        defer ti.deinit();
+    var out_d = try exe.eval(allocator, io, .{ q, k, v, ti, meta_d });
+    defer out_d.deinit();
+    const out_h = try out_d.toSliceAlloc(allocator, io);
+    defer out_h.free(allocator);
+    const q_h = try q.toSliceAlloc(allocator, io);
+    defer q_h.free(allocator);
+    const k_h = try k.toSliceAlloc(allocator, io);
+    defer k_h.free(allocator);
+    const v_h = try v.toSliceAlloc(allocator, io);
+    defer v_h.free(allocator);
+    const out = out_h.items(f16);
 
-        const meta: flash_attention.metal.Metadata = .init();
-        var meta_d: zml.Bufferized(flash_attention.metal.Metadata) = .{
-            .num_tokens = try zml.Buffer.scalar(io, platform, live_q, .u32),
-        };
-        defer flash_attention.metal.Metadata.deinitBuffer(&meta_d);
-
-        const KernelCall = struct {
-            fn run(q_: zml.Tensor, k_: zml.Tensor, v_: zml.Tensor, pos_: zml.Tensor, m_: flash_attention.metal.Metadata, w_: i32) zml.Tensor {
-                return flash_attention.metal.attentionOpts(q_, k_, v_, pos_, m_, .{ .causal = true, .sliding_window = w_ });
+    const scale = 1.0 / @sqrt(@as(f64, d));
+    var scores: [k_len]f64 = undefined;
+    for (0..q_len) |qi| {
+        for (0..nh) |h| {
+            if (qi >= live_q) {
+                for (out[(qi * nh + h) * d ..][0..d]) |x| try std.testing.expectEqual(0, x);
+                continue;
             }
-        };
-
-        const exe = try platform.compileFn(allocator, io, KernelCall.run, .{
-            zml.Tensor.fromShape(q_shape),
-            zml.Tensor.fromShape(k_shape),
-            zml.Tensor.fromShape(k_shape),
-            zml.Tensor.fromShape(ti_shape),
-            meta,
-            c.win,
-        }, .{ .program_name = "fa_metal_window" });
-        defer exe.deinit();
-
-        var out_d = try exe.eval(allocator, io, .{ q, k, v, ti, meta_d });
-        defer out_d.deinit();
-        const out_h = try out_d.toSliceAlloc(allocator, io);
-        defer out_h.free(allocator);
-        const q_h = try q.toSliceAlloc(allocator, io);
-        defer q_h.free(allocator);
-        const k_h = try k.toSliceAlloc(allocator, io);
-        defer k_h.free(allocator);
-        const v_h = try v.toSliceAlloc(allocator, io);
-        defer v_h.free(allocator);
-
-        const readEl = struct {
-            fn f(s: zml.Slice, idx: usize) f64 {
-                return switch (s.shape.dtype()) {
-                    .bf16 => s.items(zml.floats.BFloat16)[idx].toF32(),
-                    .f16 => @floatCast(s.items(f16)[idx]),
-                    else => unreachable,
-                };
+            const kvh = h / (nh / nkv);
+            const keys = scores[0 .. start_pos + qi + 1];
+            var max_s: f64 = -std.math.inf(f64);
+            for (keys, 0..) |*s, kj| {
+                var dot: f64 = 0;
+                for (0..d) |di| dot += @as(f64, q_h.items(f16)[(qi * nh + h) * d + di]) * k_h.items(f16)[(kj * nkv + kvh) * d + di];
+                s.* = dot * scale;
+                max_s = @max(max_s, s.*);
             }
-        }.f;
-
-        const nh: usize = 8;
-        const nkv: usize = 2;
-        const d: usize = @intCast(hd);
-        const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(d)));
-        const scores = try allocator.alloc(f64, @intCast(k_len));
-        defer allocator.free(scores);
-
-        for (0..@as(usize, @intCast(q_len))) |qi| {
-            for (0..nh) |h| {
-                const kvh = h / (nh / nkv);
-                if (qi >= live_q) {
-                    for (0..d) |di| {
-                        const actual = readEl(out_h, (qi * nh + h) * d + di);
-                        try std.testing.expectEqual(@as(f64, 0.0), actual);
-                    }
-                    continue;
-                }
-                const q_abs: i64 = @as(i64, start_pos) + @as(i64, @intCast(qi));
-                const kv_lo: usize = if (c.win >= 0) @intCast(@max(@as(i64, 0), q_abs + 1 - c.win)) else 0;
-                const kv_hi: usize = @intCast(@min(k_len, q_abs + 1));
-                var max_s: f64 = -std.math.inf(f64);
-                for (kv_lo..kv_hi) |kj| {
-                    var dot: f64 = 0;
-                    for (0..d) |di| {
-                        dot += readEl(q_h, (qi * nh + h) * d + di) * readEl(k_h, (kj * nkv + kvh) * d + di);
-                    }
-                    scores[kj] = dot * scale;
-                    max_s = @max(max_s, scores[kj]);
-                }
-                var sum_p: f64 = 0;
-                for (kv_lo..kv_hi) |kj| {
-                    scores[kj] = @exp(scores[kj] - max_s);
-                    sum_p += scores[kj];
-                }
-                for (0..d) |di| {
-                    var acc: f64 = 0;
-                    for (kv_lo..kv_hi) |kj| {
-                        acc += scores[kj] * readEl(v_h, (kj * nkv + kvh) * d + di);
-                    }
-                    const expected: f64 = acc / sum_p;
-                    const actual = readEl(out_h, (qi * nh + h) * d + di);
-                    try std.testing.expectApproxEqAbs(expected, actual, 2e-2 + 2e-2 * @abs(expected));
-                }
+            var sum_p: f64 = 0;
+            for (keys) |*s| {
+                s.* = @exp(s.* - max_s);
+                sum_p += s.*;
+            }
+            for (0..d) |di| {
+                var acc: f64 = 0;
+                for (keys, 0..) |s, kj| acc += s * v_h.items(f16)[(kj * nkv + kvh) * d + di];
+                const expected = acc / sum_p;
+                try std.testing.expectApproxEqAbs(expected, out[(qi * nh + h) * d + di], 2e-2 + 2e-2 * @abs(expected));
             }
         }
     }

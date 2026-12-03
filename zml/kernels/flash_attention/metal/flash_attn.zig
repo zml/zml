@@ -522,8 +522,8 @@ pub const FaVecReduce = struct {
 };
 
 /// fa_tiled: FlashAttention-2 over 8x8 simdgroup matrices (Apple M1-M4 Steel).
-/// Supports causal & non-causal, sliding window, GQA, BF16 & F16, and zeroing
-/// queries past `live`.
+/// Supports causal & non-causal, GQA, BF16 & F16, and zeroing queries past
+/// `live`.
 pub const FaTiled = struct {
     pub const Cfg = struct {
         dtype: Type,
@@ -532,14 +532,13 @@ pub const FaTiled = struct {
         tile_kv: i32 = 32,
         num_threads: i32 = 128,
         causal: bool = true,
-        has_window: bool = false,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "fa_tiled",
         .inputs = &.{ "q", "k", "v", "token_index", "live" },
         .outputs = &.{"out"},
-        .constants = &.{ "num_kv_heads", "scale", "q_len", "k_len", "sliding_window" },
+        .constants = &.{ "num_kv_heads", "scale", "q_len", "k_len" },
         .run = run,
     });
 
@@ -580,7 +579,6 @@ pub const FaTiled = struct {
             .scale = .{ .constant = .float },
             .q_len = int_arg,
             .k_len = int_arg,
-            .sliding_window = int_arg,
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
             .tgpg = .{ .threadgroups_per_grid = .uint3 },
@@ -687,10 +685,7 @@ pub const FaTiled = struct {
         const min_q_pos = context_len.add(q_pos_start);
         const max_q_pos = context_len.add(q_pos_start).add(valid_q).sub(1);
         const num_kv_tiles = seq_len.add(TILE_KV - 1).div(TILE_KV);
-        const kb_start = if (cfg.has_window)
-            b.max(0, min_q_pos.add(1).sub(a.sliding_window)).div(TILE_KV)
-        else
-            b.constant(.int, 0);
+        const kb_start = b.constant(.int, 0);
         const kb_end = if (cfg.causal)
             b.ternary(max_q_pos.lt(0), 0, b.min(num_kv_tiles, max_q_pos.add(TILE_KV).div(TILE_KV)))
         else
@@ -753,7 +748,6 @@ pub const FaTiled = struct {
             const row_masked = a.sg_idx.mul(8).add(coord.row).ge(valid_q);
             var tile_no_mask = tile_start.add(TILE_KV).le(seq_len);
             if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(TILE_KV - 1).le(min_q_pos));
-            if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(a.sliding_window)));
 
             var masking = b.openIfElse(tile_no_mask.bitAnd(row_masked.eq(false)), .{});
             {
@@ -769,7 +763,6 @@ pub const FaTiled = struct {
                         const kv_pos = tile_start.add(@as(i32, @intCast(k * 8 + jj))).add(coord.col);
                         var masked = row_masked.bitOr(kv_pos.ge(seq_len));
                         if (cfg.causal) masked = masked.bitOr(kv_pos.gt(q_abs_pos));
-                        if (cfg.has_window) masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(a.sliding_window)));
                         elems[jj] = b.ternary(masked, masked_score, s);
                     }
                     s_tile.setFrag(0, k, b.vec(.float2, .{ elems[0], elems[1] }));
@@ -850,17 +843,14 @@ test "the flash attention kernels emit verified modules" {
         for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_size| {
             const tile = FaTiled.tileConfig(head_size).?;
             for ([_]bool{ true, false }) |causal| {
-                for ([_]bool{ false, true }) |has_window| {
-                    allocator.free(try FaTiled.Kernel.emit(allocator, .{
-                        .dtype = dtype,
-                        .head_size = head_size,
-                        .bq = tile[0],
-                        .tile_kv = tile[1],
-                        .num_threads = tile[2],
-                        .causal = causal,
-                        .has_window = has_window,
-                    }));
-                }
+                allocator.free(try FaTiled.Kernel.emit(allocator, .{
+                    .dtype = dtype,
+                    .head_size = head_size,
+                    .bq = tile[0],
+                    .tile_kv = tile[1],
+                    .num_threads = tile[2],
+                    .causal = causal,
+                }));
             }
         }
     }
