@@ -4,7 +4,7 @@
 //! - `GroupedGemv` (`moe_gemv_grouped`): Regime 2 zero-spill `kROWS = 2, SG = 4` expert-grouped GEMV
 //!   with dedicated `kROWS = 1` tail/single-route fast path
 //!
-//! Supports Dense (BF16/F16/F32), FP8 (block-128 & per-channel), MXFP8, MXFP4, and NVFP4.
+//! Supports Dense (BF16/F16/F32), FP8 block-128, MXFP8, and NVFP4.
 
 const std = @import("std");
 
@@ -90,10 +90,7 @@ const GemvCtx = struct {
                         s[r] = if (wi == 0) d else s[r].add(d);
                     }
                 }
-                const sc = if (self.mode == .nvfp4)
-                    common.decE4m3ScaleX2p22(b, scol[c].load(k.shr(4)))
-                else
-                    common.decE8m0Scale(b, scol[c].load(k.shr(5)), 16384.0);
+                const sc = common.decE4m3ScaleX2p22(b, scol[c].load(k.shr(4)));
                 inline for (0..k_rows) |r| acc[r][c].assign(b.fma(sc, s[r], acc[r][c]));
             }
             k_loop.close();
@@ -163,7 +160,7 @@ const GemvCtx = struct {
                 }
             },
 
-            .fp8_block128, .fp8_per_channel, .mxfp8 => {
+            .fp8_block128, .mxfp8 => {
                 const nb_u64 = self.n_dim.add(127).div(128).to(.ulong);
                 const kb_u64 = self.k_dim.add(127).div(128).to(.ulong);
                 const kg_u64 = self.k_dim.div(32).to(.ulong);
@@ -176,7 +173,6 @@ const GemvCtx = struct {
                     wcol[c] = self.w.add(en.mul(k_u64));
                     scol_off[c] = switch (self.mode) {
                         .fp8_block128 => e_u64.mul(nb_u64).add(n.shr(7).to(.ulong)).mul(kb_u64),
-                        .fp8_per_channel => en,
                         .mxfp8 => en.mul(kg_u64),
                         else => unreachable,
                     };
@@ -198,7 +194,6 @@ const GemvCtx = struct {
                             }
                         }
                         switch (self.mode) {
-                            .fp8_per_channel => inline for (0..k_rows) |r| acc[r][c].assign(acc[r][c].add(s[r])),
                             .fp8_block128 => {
                                 const sc = common.loadF8Scale(self.act_cfg, self.scale, scol_off[c].add(k.shr(7).to(.ulong)));
                                 inline for (0..k_rows) |r| acc[r][c].assign(b.fma(sc, s[r], acc[r][c]));
@@ -223,7 +218,6 @@ const GemvCtx = struct {
                         switch (self.mode) {
                             .fp8_block128 => v = v.mul(common.loadF8Scale(self.act_cfg, self.scale, scol_off[c].add(k.shr(7).to(.ulong)))),
                             .mxfp8 => v = v.mul(common.decE8m0Scale(b, self.scale.load(scol_off[c].add(k.shr(5).to(.ulong))), 1.0)),
-                            .fp8_per_channel => {},
                             else => unreachable,
                         }
                         inline for (0..k_rows) |r| acc[r][c].assign(b.fma(v, xv[r], acc[r][c]));
@@ -232,17 +226,14 @@ const GemvCtx = struct {
                 }
 
                 inline for (0..kCOLS) |c| {
-                    const factor = if (self.mode == .fp8_per_channel)
-                        common.loadF8Scale(self.act_cfg, self.scale, scol_off[c]).mul(256.0)
-                    else
-                        b.constant(.float, 256.0);
+                    const factor = b.constant(.float, 256.0);
                     inline for (0..k_rows) |r| acc[r][c].assign(acc[r][c].mul(factor));
                 }
             },
 
-            .mxfp4, .nvfp4 => {
+            .nvfp4 => {
                 const kw = k_u64.div(@as(u64, 2));
-                const kg = k_u64.div(@as(u64, if (self.mode == .nvfp4) 16 else 32));
+                const kg = k_u64.div(@as(u64, 16));
                 var wcol: [kCOLS]Value = undefined;
                 var scol: [kCOLS]Value = undefined;
                 inline for (0..kCOLS) |c| {
@@ -497,9 +488,7 @@ test "gemv kernels emit verified AIR across all formats" {
         .{ QuantMode.none, Scalar.half, 8 },
         .{ QuantMode.none, Scalar.float, 4 },
         .{ QuantMode.fp8_block128, Scalar.bfloat, 8 },
-        .{ QuantMode.fp8_per_channel, Scalar.bfloat, 8 },
         .{ QuantMode.mxfp8, Scalar.bfloat, 8 },
-        .{ QuantMode.mxfp4, Scalar.bfloat, 4 },
         .{ QuantMode.nvfp4, Scalar.bfloat, 4 },
     }) |entry| {
         const mode, const act_scalar, const sg = entry;

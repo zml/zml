@@ -13,9 +13,7 @@ const Value = metal.Value;
 pub const QuantMode = enum {
     none,
     fp8_block128,
-    fp8_per_channel,
     mxfp8,
-    mxfp4,
     nvfp4,
 };
 
@@ -392,7 +390,7 @@ pub fn storeOutElem(act_scalar: Scalar, cfg: ActCfg, out: Value, idx: Value, val
     }
 }
 
-/// Loads one FP8 block-128 or per-channel scale (`f32` or `bf16`) as `float`.
+/// Loads one FP8 block-128 scale (`f32` or `bf16`) as `float`.
 pub fn loadF8Scale(act_cfg: ActCfg, s_base: Value, idx: Value) Value {
     return if (act_cfg.scale_f32)
         s_base.to(.float).load(idx)

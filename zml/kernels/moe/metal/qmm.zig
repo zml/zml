@@ -69,7 +69,6 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
         dst_ptr: Value,
         w_row: Value,
         s_row: Value,
-        pc_scale: Value,
 
         pub fn init(b: *Builder, mode: QuantMode, act_cfg: ActCfg, ws: Value, w_base: Value, s_base: Value, e: Value, y_col: Value, k_dim: Value, n_dim: Value, tid: Value) Self {
             const kk0 = tid.bitAnd(1).mul(@as(i32, elems_per_thr));
@@ -81,13 +80,13 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const kb_u64 = k_dim.add(127).div(128).to(.ulong);
             const row_w_bytes = switch (mode) {
                 .none => k_u64.mul(@as(u64, act_scalar.size())),
-                .mxfp4, .nvfp4 => k_u64.div(@as(u64, 2)),
-                .fp8_block128, .fp8_per_channel, .mxfp8 => k_u64,
+                .nvfp4 => k_u64.div(@as(u64, 2)),
+                .fp8_block128, .mxfp8 => k_u64,
             };
             const kk0_w_bytes = switch (mode) {
                 .none => kk0.to(.ulong).mul(@as(u64, act_scalar.size())),
-                .mxfp4, .nvfp4 => kk0.shr(1).to(.ulong),
-                .fp8_block128, .fp8_per_channel, .mxfp8 => kk0.to(.ulong),
+                .nvfp4 => kk0.shr(1).to(.ulong),
+                .fp8_block128, .mxfp8 => kk0.to(.ulong),
             };
 
             const k_aligned_vec = switch (mode) {
@@ -100,15 +99,10 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const dst_ptr = ws.add(local_row.mul(@as(i32, bk_pad)).add(kk0));
             const valid_n = n.lt(n_dim);
             const w_row = w_base.add(en.mul(row_w_bytes).add(kk0_w_bytes));
-            var pc_scale = b.constant(.float, 256.0);
             const s_row = switch (mode) {
                 .fp8_block128 => s_base.add(e_u64.mul(nb_u64).add(safe_n.shr(7).to(.ulong)).mul(kb_u64).mul(@as(u64, if (act_cfg.scale_f32) 4 else 2))),
-                .fp8_per_channel => blk: {
-                    pc_scale = common.loadF8Scale(act_cfg, s_base, en).mul(256.0);
-                    break :blk s_base;
-                },
                 .mxfp8 => s_base.add(en.mul(k_u64.div(@as(u64, 32)))),
-                .mxfp4, .nvfp4 => s_base.add(en.mul(k_u64.div(@as(u64, if (mode == .nvfp4) 16 else 32)))),
+                .nvfp4 => s_base.add(en.mul(k_u64.div(@as(u64, 16)))),
                 .none => s_base,
             };
             return .{
@@ -121,16 +115,12 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                 .dst_ptr = dst_ptr,
                 .w_row = w_row,
                 .s_row = s_row,
-                .pc_scale = pc_scale,
             };
         }
 
-        fn emitFp4Group16(self: Self, b: *Builder, dst: Value, w_ptr: Value, s_row: Value, kg: Value, comptime grp: usize) void {
+        fn emitFp4Group16(b: *Builder, dst: Value, w_ptr: Value, s_row: Value, kg: Value, comptime grp: usize) void {
             const off: i32 = @intCast(grp * 16);
-            const sc = if (self.mode == .nvfp4)
-                common.decE4m3ScaleX2p22(b, s_row.load(kg.shr(4)))
-            else
-                common.decE8m0Scale(b, s_row.load(kg.shr(5)), 16384.0);
+            const sc = common.decE4m3ScaleX2p22(b, s_row.load(kg.shr(4)));
             const q2 = w_ptr.add(@as(i32, @intCast(grp * 8))).to(.uint2).load(0);
             inline for (0..2) |wi| {
                 const v0, const v1 = common.dec8E2m1Over16384(b, q2.at(@as(i32, @intCast(wi))));
@@ -143,11 +133,11 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const off: i32 = @intCast(grp * 16);
             const kg = if (grp == 0) k0 else k0.add(off);
             if (grp == 0) {
-                self.emitFp4Group16(b, dst, w_ptr, s_row, kg, grp);
+                emitFp4Group16(b, dst, w_ptr, s_row, kg, grp);
             } else {
                 var if_g = b.openIfElse(kg.lt(self.k_dim), .{});
                 {
-                    self.emitFp4Group16(b, dst, w_ptr, s_row, kg, grp);
+                    emitFp4Group16(b, dst, w_ptr, s_row, kg, grp);
                     if_g.elseBranch();
                 }
                 {
@@ -210,11 +200,10 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                             if_vec.close();
                         }
                     },
-                    .fp8_block128, .fp8_per_channel, .mxfp8 => {
+                    .fp8_block128, .mxfp8 => {
                         const w_ptr = self.w_row.add(k_base.to(.ulong));
                         const sc = switch (self.mode) {
                             .fp8_block128 => common.loadF8Scale(self.act_cfg, self.s_row, k0.shr(7)).mul(256.0),
-                            .fp8_per_channel => self.pc_scale,
                             .mxfp8 => common.decE8m0Scale(b, self.s_row.load(k0.shr(5)), 256.0),
                             else => unreachable,
                         };
@@ -235,22 +224,15 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                             if_vec.close();
                         }
                     },
-                    .mxfp4, .nvfp4 => {
+                    .nvfp4 => {
                         const w_ptr = self.w_row.add(k_base.shr(1).to(.ulong));
                         if (comptime elems_per_thr == 32) {
                             var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_dim.bitAnd(31).eq(0)), .{});
                             {
                                 const q = w_ptr.to(.uint4).load(0);
-                                const sc0, const sc1 = if (self.mode == .nvfp4) blk: {
-                                    const g0 = k0.shr(4);
-                                    break :blk .{
-                                        common.decE4m3ScaleX2p22(b, self.s_row.load(g0)),
-                                        common.decE4m3ScaleX2p22(b, self.s_row.load(g0.add(1))),
-                                    };
-                                } else blk: {
-                                    const sc_both = common.decE8m0Scale(b, self.s_row.load(k0.shr(5)), 16384.0);
-                                    break :blk .{ sc_both, sc_both };
-                                };
+                                const g0 = k0.shr(4);
+                                const sc0 = common.decE4m3ScaleX2p22(b, self.s_row.load(g0));
+                                const sc1 = common.decE4m3ScaleX2p22(b, self.s_row.load(g0.add(1)));
                                 inline for (0..4) |sub| {
                                     const sc = if (sub < 2) sc0 else sc1;
                                     const v0, const v1 = common.dec8E2m1Over16384(b, q.at(@as(i32, @intCast(sub))));
@@ -728,9 +710,7 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
         .{ QuantMode.none, Scalar.half },
         .{ QuantMode.none, Scalar.float },
         .{ QuantMode.fp8_block128, Scalar.bfloat },
-        .{ QuantMode.fp8_per_channel, Scalar.bfloat },
         .{ QuantMode.mxfp8, Scalar.bfloat },
-        .{ QuantMode.mxfp4, Scalar.bfloat },
         .{ QuantMode.nvfp4, Scalar.bfloat },
     }) |entry| {
         const mode, const sc = entry;
