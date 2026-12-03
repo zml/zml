@@ -7,7 +7,6 @@ const std = @import("std");
 
 const metal = @import("zml/core").kernel.metal;
 const attention = @import("zml/kernels/attention/metal");
-const paged_attn = @import("paged_attn.zig");
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
@@ -247,7 +246,7 @@ pub const PagedDecodeGqa = struct {
         const pt = a.block_tables.add(seq.idx.to(.ulong).mul(max_blocks.to(.ulong)));
         const sub_lane = if (R == 1) a.lane.to(.int) else a.lane.rem(NL).to(.int);
         const sub_row = if (R == 1) b.constant(.int, 0) else a.lane.div(NL).to(.int);
-        const vec: paged_attn.VecRow(scalar) = .{ .nl = NL, .ni = NI, .use_vec128 = USE_VEC128, .lane = sub_lane };
+        const vec: attention.VecRow(scalar) = .{ .nl = NL, .ni = NI, .use_vec128 = USE_VEC128, .lane = sub_lane };
 
         // Load this simdgroup's query head once into registers.
         const qr = b.array(.float4, @intCast(NI));

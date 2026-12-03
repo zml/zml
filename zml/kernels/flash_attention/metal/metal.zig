@@ -6,6 +6,8 @@ const nn = @import("zml/nn");
 const flash_attn = @import("flash_attn.zig");
 const flash_attn_nax = @import("flash_attn_nax.zig");
 const steel = @import("zml/kernels/attention/metal").steel;
+const VecLaunch = @import("zml/kernels/attention/metal").VecLaunch;
+const vecLaunch = @import("zml/kernels/attention/metal").vecLaunch;
 
 pub const Metadata = struct {
     /// Live queries of a single-sequence prefill; 0 means all.
@@ -149,26 +151,9 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
     ).out;
 }
 
-const VecLaunch = struct {
-    heads: i32,
-    splits: i32,
-    splits_per_threadgroup: i32,
-};
-
-/// At most 256 threads, which every Apple GPU pipeline accepts. Splits past a
-/// row's length exit early, so `splits` follows the core and row counts.
-fn vecLaunch(rows: i32, group: i32, span: i32, cores: i32) VecLaunch {
-    var heads: i32 = @min(group, 4);
-    while (@rem(group, heads) != 0) heads -= 1;
-    const want: i32 = if (rows <= 2 * cores) 128 else 64;
-    const chunks = @divFloor(span + 31, 32);
-    var splits: i32 = 1;
-    while (splits * 2 <= @min(want, chunks)) splits *= 2;
-    return .{ .heads = heads, .splits = splits, .splits_per_threadgroup = @min(splits, @divFloor(8, heads)) };
-}
-
 test vecLaunch {
     try std.testing.expectEqual(VecLaunch{ .heads = 4, .splits = 128, .splits_per_threadgroup = 2 }, vecLaunch(16, 4, 128000, 40));
+    try std.testing.expectEqual(VecLaunch{ .heads = 1, .splits = 64, .splits_per_threadgroup = 8 }, vecLaunch(256, 1, 128000, 40));
     try std.testing.expectEqual(VecLaunch{ .heads = 1, .splits = 1, .splits_per_threadgroup = 1 }, vecLaunch(8, 1, 20, 40));
 }
 

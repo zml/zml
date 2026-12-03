@@ -9,7 +9,8 @@ const paged_attn = @import("paged_attn.zig");
 const paged_attn_nax = @import("paged_attn_nax.zig");
 const paged_decode_gqa = @import("paged_decode_gqa.zig");
 const sparse_attn = @import("sparse_attn.zig");
-const steel = @import("zml/kernels/attention/metal").steel;
+const attention = @import("zml/kernels/attention/metal");
+const steel = attention.steel;
 
 test {
     _ = paged_attn;
@@ -215,7 +216,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
             .sliding_window = ctx.sliding_window,
         };
         const nrows = ctx.total_q_tokens * ctx.num_heads;
-        const launch = vecLaunch(nrows, span, core_count);
+        const launch = attention.vecLaunch(nrows, 1, span, core_count);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
             .head_dim = ctx.head_dim,
             .block_size = ctx.block_size,
@@ -417,27 +418,6 @@ fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32
     var splits: i32 = 1;
     while (splits < want_raw and splits * 2 <= cap) splits *= 2;
     return .{ .heads = heads, .splits = splits };
-}
-
-const VecLaunch = struct {
-    splits: i32,
-    splits_per_threadgroup: i32,
-};
-
-/// At most 256 threads, which every Apple GPU pipeline accepts. Splits past a
-/// row's length exit early, so `splits` follows the core and row counts.
-fn vecLaunch(rows: i32, span: i32, cores: i32) VecLaunch {
-    const want: i32 = if (rows <= 2 * cores) 128 else 64;
-    const chunks = @divFloor(span + 31, 32);
-    var splits: i32 = 1;
-    while (splits * 2 <= @min(want, chunks)) splits *= 2;
-    return .{ .splits = splits, .splits_per_threadgroup = @min(splits, 8) };
-}
-
-test vecLaunch {
-    try std.testing.expectEqual(VecLaunch{ .splits = 128, .splits_per_threadgroup = 8 }, vecLaunch(16, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .splits = 64, .splits_per_threadgroup = 8 }, vecLaunch(256, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .splits = 1, .splits_per_threadgroup = 1 }, vecLaunch(8, 20, 40));
 }
 
 test gqaDecodeLaunch {

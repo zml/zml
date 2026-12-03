@@ -20,100 +20,6 @@ const log2e: f32 = std.math.log2e;
 const max_half = 65504.0;
 const simd_width = 32;
 
-/// Lane layout for vectorized Q/K/V row access: uses single 128-bit `uint4`
-/// transactions for pairs of `vec<scalar, 4>` when `use_vec128` holds
-/// (`R == 1` and even `NI`), or `vec<scalar, 4>` otherwise.
-pub fn VecRow(comptime scalar: Scalar) type {
-    const T4: Type = .vec(scalar, 4);
-    const full: metal.LoopOpts = .{ .unroll = .full };
-    return struct {
-        const Self = @This();
-        nl: i32,
-        ni: i32,
-        use_vec128: bool,
-        lane: Value,
-
-        fn forEachRow(self: Self, b: *Builder, row_ptr: Value, ctx: anytype, comptime f: anytype) void {
-            if (self.use_vec128) {
-                const p = row_ptr.to(.uint4).add(self.lane);
-                var pi: i32 = 0;
-                while (pi < @divExact(self.ni, 2)) : (pi += 1) {
-                    const v4 = p.load(pi * self.nl);
-                    f(b, ctx, b.constant(.short, pi * 2), b.vec(.uint2, .{ v4.x(), v4.y() }).asType(T4).to(.float4));
-                    f(b, ctx, b.constant(.short, pi * 2 + 1), b.vec(.uint2, .{ v4.z(), v4.w() }).asType(T4).to(.float4));
-                }
-            } else {
-                const p = row_ptr.to(T4).add(self.lane);
-                var loop = b.openForOpts(b.constant(.short, 0), self.ni, 1, full);
-                {
-                    f(b, ctx, loop.iv, p.load(loop.iv.to(.int).mul(self.nl)).to(.float4));
-                    loop.close();
-                }
-            }
-        }
-
-        fn forEachSlot(self: Self, b: *Builder, ctx: anytype, comptime f: anytype) void {
-            if (self.use_vec128) {
-                var pi: i32 = 0;
-                while (pi < @divExact(self.ni, 2)) : (pi += 1) {
-                    const base = self.lane.to(.int).add(pi * self.nl).mul(2);
-                    f(b, ctx, b.constant(.short, pi * 2), base);
-                    f(b, ctx, b.constant(.short, pi * 2 + 1), base.add(1));
-                }
-            } else {
-                var loop = b.openForOpts(b.constant(.short, 0), self.ni, 1, full);
-                {
-                    f(b, ctx, loop.iv, self.lane.to(.int).add(loop.iv.to(.int).mul(self.nl)));
-                    loop.close();
-                }
-            }
-        }
-
-        pub fn loadToFloat4(self: Self, b: *Builder, row_ptr: Value, dst: Value) void {
-            self.forEachRow(b, row_ptr, dst, struct {
-                fn op(_: *Builder, d: Value, slot: Value, val: Value) void {
-                    d.store(slot, val);
-                }
-            }.op);
-        }
-
-        pub fn dotWithFloat4(self: Self, b: *Builder, row_ptr: Value, qr: Value) Value {
-            const d = b.local(.float, 0.0);
-            self.forEachRow(b, row_ptr, .{ .d = d, .qr = qr }, struct {
-                fn op(builder: *Builder, c: anytype, slot: Value, val: Value) void {
-                    c.d.assign(c.d.add(builder.dot(val, c.qr.load(slot))));
-                }
-            }.op);
-            return d.rvalue();
-        }
-
-        pub fn accumWeightedRow(self: Self, b: *Builder, row_ptr: Value, o: Value, w: Value) void {
-            self.forEachRow(b, row_ptr, .{ .o = o, .w = w }, struct {
-                fn op(_: *Builder, c: anytype, slot: Value, val: Value) void {
-                    c.o.store(slot, c.o.load(slot).add(val.mul(c.w)));
-                }
-            }.op);
-        }
-
-        pub fn storeOutput(self: Self, b: *Builder, dst_ptr: Value, o: Value, scale: Value) void {
-            self.forEachSlot(b, .{ .dst = dst_ptr, .o = o, .s = scale }, struct {
-                fn op(_: *Builder, c: anytype, slot: Value, col: Value) void {
-                    c.dst.store(col, c.o.load(slot).mul(c.s).to(T4));
-                }
-            }.op);
-        }
-
-        pub fn storeStrided(self: Self, b: *Builder, dst_f4: Value, o: Value, stride: anytype, offset: Value) void {
-            self.forEachSlot(b, .{ .dst = dst_f4, .o = o, .stride = stride, .off = offset }, struct {
-                fn op(_: *Builder, c: anytype, slot: Value, col: Value) void {
-                    const idx = if (@TypeOf(c.stride) == Value) col.to(.ulong).mul(c.stride).add(c.off) else col.mul(c.stride).add(c.off);
-                    c.dst.store(idx, c.o.load(slot));
-                }
-            }.op);
-        }
-    };
-}
-
 /// fa_vec_paged: bf16 decode over paged caches, one query head per
 /// threadgroup. Simdgroup s takes position split s of the threadgroup.
 pub const FaVecPaged = struct {
@@ -235,7 +141,7 @@ pub const FaVecPaged = struct {
         const k_cache = a.k_cache.add(ikv.to(.ulong).mul(D).mul(2));
         const v_cache = a.v_cache.add(ikv.to(.ulong).mul(D).mul(2));
 
-        const vec: VecRow(.bfloat) = .{
+        const vec: attention.VecRow(.bfloat) = .{
             .nl = NL,
             .ni = NI,
             .use_vec128 = R == 1 and @rem(NI, 2) == 0,
