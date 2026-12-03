@@ -59,9 +59,11 @@ pub fn fusedExperts(
     // HACK(Corentin): only rely on the scheme of gate_up for now.
 
     if (gate_up.quantization) |q| switch (q.scheme) {
-        // The specialized kernels fuse SwiGLU; other activations are graph ops between the general GEMMs.
-        .mxfp4 => if (zml.Compiler.current().platform.target == .cuda and options.activation == .swiglu) {
-            return fusedExpertsMxfp4(input, routing, gate_up, down, options);
+        // The specialized kernels fuse SwiGLU and ReLU²; other activations are graph ops between the general GEMMs.
+        .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
+            if (fusedActivation(options.activation)) |activation| {
+                return fusedExpertsMxfp4(input, routing, gate_up, down, activation, options.routing_weight_placement);
+            }
         },
         else => {},
     };
@@ -1173,11 +1175,19 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     };
 }
 
-pub fn validateOptions(opts: Options) void {
-    stdx.debug.assert(opts.activation == .swiglu, "triton backend only accepts swiglu activation, got {}", .{opts.activation});
-    stdx.debug.assert(opts.activation.swiglu.limit != null, "triton backend requires swiglu limit to be set", .{});
-    stdx.debug.assert(opts.activation.swiglu.bias == null, "triton backend requires swiglu bias to be null", .{});
-    stdx.debug.assert(opts.activation.swiglu.scale == null, "triton backend requires swiglu scale to be null", .{});
+/// The activation computed by the fused MXFP4 kernels, or null for activations they do not fuse.
+/// Panics on SwiGLU parameters they do not support.
+fn fusedActivation(activation: Activation) ?kernels.FusedActivation {
+    return switch (activation) {
+        .swiglu => |swiglu| {
+            stdx.debug.assert(swiglu.limit != null, "triton backend requires swiglu limit to be set", .{});
+            stdx.debug.assert(swiglu.bias == null, "triton backend requires swiglu bias to be null", .{});
+            stdx.debug.assert(swiglu.scale == null, "triton backend requires swiglu scale to be null", .{});
+            return .{ .swiglu = .{ .limit = swiglu.limit.? } };
+        },
+        .relu2 => .relu2,
+        else => null,
+    };
 }
 
 pub const Config = struct {
@@ -1188,9 +1198,8 @@ pub const Config = struct {
     global_experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    // Swiglu clamping. Set to 0 to disable.
-    swiglu_limit: f32,
-    /// Scale SwiGLU before FP8 quantization, or scale the down result before reduction.
+    activation: kernels.FusedActivation,
+    /// Scale the activation before FP8 quantization, or scale the down result before reduction.
     routing_weight_placement: RoutingWeightPlacement = .before_down,
 
     pub fn validate(c: Config) !void {
@@ -1208,8 +1217,9 @@ pub const Config = struct {
             return error.InvalidHiddenShape;
         }
 
-        if (!std.math.isFinite(c.swiglu_limit) or c.swiglu_limit < 0) {
-            return error.InvalidScale;
+        switch (c.activation) {
+            .swiglu => |swiglu| if (!std.math.isFinite(swiglu.limit) or swiglu.limit < 0) return error.InvalidScale,
+            .relu2 => {},
         }
     }
 };
@@ -1230,8 +1240,8 @@ fn validateInputs(
         .input = zml.Shape.init(.{ c.tokens, c.hidden }, .bf16),
         .ids = zml.Shape.init(.{ c.tokens, c.topk }, .i32),
         .expert_weights = zml.Shape.init(.{ c.tokens, c.topk }, .f32),
-        .gate_up = zml.Shape.init(.{ c.experts, 2 * c.intermediate, @divExact(c.hidden, 2) }, .i8),
-        .gate_up_scales = zml.Shape.init(.{ c.experts, 2 * c.intermediate, gate_up_scales.dim(2) }, .f8e8m0),
+        .gate_up = zml.Shape.init(.{ c.experts, c.activation.widthDivisor() * c.intermediate, @divExact(c.hidden, 2) }, .i8),
+        .gate_up_scales = zml.Shape.init(.{ c.experts, c.activation.widthDivisor() * c.intermediate, gate_up_scales.dim(2) }, .f8e8m0),
         .down = zml.Shape.init(.{ c.experts, c.hidden, @divExact(c.intermediate, 2) }, .i8),
         .down_scales = zml.Shape.init(.{ c.experts, c.hidden, down_scales.dim(2) }, .f8e8m0),
     };
@@ -1278,9 +1288,9 @@ pub fn fusedExpertsMxfp4(
     routing: LocalRouting,
     gate_up: nn.Linear,
     down: nn.Linear,
-    options: Options,
+    activation: kernels.FusedActivation,
+    routing_weight_placement: RoutingWeightPlacement,
 ) zml.Tensor {
-    validateOptions(options);
     stdx.debug.assert(input.dtype() == .bf16, "triton backend only supports bf16 inputs, got {}", .{input.dtype()});
     stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend expects gate_up bias and down bias to be null", .{});
 
@@ -1309,8 +1319,8 @@ pub fn fusedExpertsMxfp4(
         .experts = experts,
         .global_experts = routing.global_num_experts,
         .topk = topk,
-        .swiglu_limit = options.activation.swiglu.limit.?,
-        .routing_weight_placement = options.routing_weight_placement,
+        .activation = activation,
+        .routing_weight_placement = routing_weight_placement,
     };
 
     cfg.validate() catch @panic("Invalid MXFP4 MoE configuration");
@@ -1375,8 +1385,7 @@ pub fn fusedExpertsMxfp4(
         sched = s.sched;
     }
 
-    // Each narrow tile produces 64 activations: two complete scale groups.
-    const up_columns: i64 = if (cfg.tokens <= 8) 64 else 128;
+    const up_columns = cfg.activation.upColumns(cfg.tokens);
     const m = kernels.GateUp.Kernel.call(
         .{ .q = q.q, .s = q.s, .w = gate_up.weight.bitCast(.u8), .ws = gq.scales.bitCast(.u8), .ids = ids, .rw = scales, .map = map, .sched = sched },
         .{ .mid = .init(.{ tile_count * bn, cfg.intermediate }, .f8e4m3fn), .ms = .init(.{ tile_count * bn, @divTrunc(cfg.intermediate, 32) }, .u8) },
@@ -1388,7 +1397,7 @@ pub fn fusedExpertsMxfp4(
                 .experts = cfg.experts,
                 .topk = cfg.topk,
                 .expert_offset = cfg.expert_offset,
-                .swiglu_limit = cfg.swiglu_limit,
+                .activation = cfg.activation,
                 .scale_stride = gq.scales.dim(2),
                 .routing_weight_placement = cfg.routing_weight_placement,
                 .bn = bn,
@@ -1412,7 +1421,7 @@ pub fn fusedExpertsMxfp4(
                 .experts = cfg.experts,
                 .topk = cfg.topk,
                 .expert_offset = cfg.expert_offset,
-                .swiglu_limit = cfg.swiglu_limit,
+                .activation = cfg.activation,
                 .scale_stride = dq.scales.dim(2),
                 .routing_weight_placement = cfg.routing_weight_placement,
                 .bn = bn,

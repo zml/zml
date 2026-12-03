@@ -1498,6 +1498,37 @@ pub const Down = struct {
     }
 };
 
+/// The activation fused into the gate/up epilogue, computed in FP32 from the BF16-rounded projection.
+pub const FusedActivation = union(enum) {
+    /// `silu(min(gate, limit)) * clamp(up, -limit, limit)` over row-interleaved gate/up pairs.
+    /// A limit of 0 disables clamping.
+    swiglu: struct { limit: f32 },
+    /// `max(up, 0)²` over a single projection.
+    relu2,
+
+    /// Ratio of the gate/up projection rows to the activated width.
+    pub fn widthDivisor(self: FusedActivation) i64 {
+        return switch (self) {
+            .swiglu => 2,
+            .relu2 => 1,
+        };
+    }
+
+    /// Gate/up weight rows per program; the narrowest tile produces two complete scale groups.
+    pub fn upTileRows(self: FusedActivation, tokens: i64) i64 {
+        return switch (self) {
+            .swiglu => if (tokens > 8) 256 else 128,
+            // 256 would require intermediate % 256 == 0.
+            .relu2 => 128,
+        };
+    }
+
+    /// Activations produced by one gate/up program.
+    pub fn upColumns(self: FusedActivation, tokens: i64) i64 {
+        return @divExact(self.upTileRows(tokens), self.widthDivisor());
+    }
+};
+
 const GemmConfig = struct {
     tokens: i64,
     hidden: i64,
@@ -1505,8 +1536,7 @@ const GemmConfig = struct {
     experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    // Swiglu clamping. Set to 0 to disable.
-    swiglu_limit: f32,
+    activation: FusedActivation,
     scale_stride: i64,
     routing_weight_placement: RoutingWeightPlacement = .before_down,
     bn: i64,
@@ -1528,9 +1558,9 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
     {
         const count = if (c.tokens == 1) ci(b, 1) else b.load(a.sched.addPtr(nt).addPtr(tile));
         const pair = if (c.tokens == 1) b.full(&.{c.bn}, 0, .i32).add(tile) else if (is_up) ld(b, a.map.addPtr(tile.mul(c.bn).add(n)), n.lt(count), .i32, 0) else n;
-        const width: i64 = if (is_up and c.tokens > 8) 256 else 128;
+        const width: i64 = if (is_up) c.activation.upTileRows(c.tokens) else 128;
         const ksize = if (is_up) c.hidden else c.intermediate;
-        const rows = if (is_up) 2 * c.intermediate else c.hidden;
+        const rows = if (is_up) c.activation.widthDivisor() * c.intermediate else c.hidden;
         const m = block.mul(width).add(ar(b, width));
         const k = ar(b, c.bk);
         const ks = ar(b, @divExact(c.bk, 32));
@@ -1567,21 +1597,29 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
             break :live_row b.reshape(v, &.{ 1, width }).to(.bf16);
         } else b.permute(loop.results[0], &.{ 1, 0 }).to(.bf16);
         if (is_up) {
-            const columns = @divExact(width, 2);
-            const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
-            var g = halves[0];
-            var u = halves[1];
-            if (c.swiglu_limit > 0) {
-                g = g.minimum(c.swiglu_limit);
-                u = u.minimum(c.swiglu_limit).maximum(-c.swiglu_limit);
-            }
-            const ex = b.externElementwise(&.{g.mul(-1.0)}, &.{ epilogue_n, columns }, .f32, "libdevice", "", "__nv_expf");
-            var mid = u.mul(b.divRn(g, ex.add(1.0)));
+            const columns = c.activation.upColumns(c.tokens);
+            var mid = switch (c.activation) {
+                .swiglu => |swiglu| swiglu: {
+                    const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
+                    var g = halves[0];
+                    var u = halves[1];
+                    if (swiglu.limit > 0) {
+                        g = g.minimum(swiglu.limit);
+                        u = u.minimum(swiglu.limit).maximum(-swiglu.limit);
+                    }
+                    const ex = b.externElementwise(&.{g.mul(-1.0)}, &.{ epilogue_n, columns }, .f32, "libdevice", "", "__nv_expf");
+                    break :swiglu u.mul(b.divRn(g, ex.add(1.0)));
+                },
+                .relu2 => relu2: {
+                    const r = acc.to(.f32).maximum(0.0);
+                    break :relu2 r.mul(r);
+                },
+            };
             if (c.routing_weight_placement == .before_down) {
                 const rw = if (c.tokens == 1) b.load(a.rw.addPtr(tile)) else ld(b, a.rw.addPtr(pair), n.lt(count), .f32, 0).expandDims(1);
                 mid = mid.mul(rw);
             }
-            // Compute scales and quantize directly from the FP32 SwiGLU result.
+            // Compute scales and quantize directly from the FP32 activation.
             const q = quant32(b, mid);
             const col = block.mul(columns).add(ar(b, columns));
             b.store(a.mid.addPtr(tile.mul(c.bn).add(out_n).expandDims(1).mul(c.intermediate).add(col.expandDims(0))), q.q);

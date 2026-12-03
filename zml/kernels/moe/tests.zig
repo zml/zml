@@ -331,9 +331,10 @@ fn forward(input: Tensor, c: Case) Outputs {
         }, options);
         return .{ .actual = actual, .expected = expected };
     }
-    // The specialized MXFP4 SwiGLU kernels read MXFP8 activations and store each
+    // The specialized MXFP4 SwiGLU and ReLU² kernels read MXFP8 activations and store each
     // route's unweighted down projection in BF16.
-    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and c.activation == .swiglu and zml.Compiler.current().platform.target == .cuda;
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and
+        (c.activation == .swiglu or c.activation == .relu2) and zml.Compiler.current().platform.target == .cuda;
     // Keep the oracle input replicated so token sharding does not change its GEMM rounding.
     const expected = reference.reference(input.replicate(), ids, weights, canonical.gate_up, canonical.down, .{
         .activation = c.activation,
@@ -639,10 +640,10 @@ test "Triton compatibility matrix" {
         .placements = &.{ .before_down, .after_down },
     }, .{});
 
-    // Activations other than SwiGLU keep the general MXFP4 path and its full contract.
+    // Activations other than SwiGLU and ReLU² keep the general MXFP4 path and its full contract.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(gated_activations[4..].* ++ [_]Activation{ .relu, .relu2, .silu, .gelu }),
+        .activations = &(gated_activations[4..].* ++ [_]Activation{ .relu, .silu, .gelu }),
         .quantize_inputs = &.{ false, true },
         .placements = &.{ .before_down, .after_down },
         .biases = &.{ false, true },
@@ -656,18 +657,19 @@ test "Triton MXFP4 compatibility matrix" {
     const pipeline: Pipeline = .{ .platform = platform };
 
     // The merged backend uses the former specialized MXFP4 path: clipped
-    // SwiGLU without projection bias, with unconditional MXFP8 activations.
+    // SwiGLU or ReLU² without projection bias, with unconditional MXFP8 activations.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &clipped_swiglu,
+        .activations = &(clipped_swiglu ++ [_]Activation{.relu2}),
         .quantize_inputs = &.{ false, true },
         .placements = &.{ .before_down, .after_down },
     }, .{});
 
-    // The wide shapes sum enough terms to tell which value of a route is rounded.
+    // The wide shapes sum enough terms to tell which value of a route is rounded,
+    // and their intermediate width differs from the hidden one, as ReLU² has a single up projection.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &clipped_swiglu,
+        .activations = &(clipped_swiglu ++ [_]Activation{.relu2}),
         .placements = &.{ .before_down, .after_down },
         .shapes = &specialized_shapes,
     }, .{});
