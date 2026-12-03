@@ -151,3 +151,150 @@ pub fn denormalizeQuantiles(
 ) Tensor {
     return clampNonFiniteAlongAxis(invertAffineAsinh(preds, stats, use_asinh), axis);
 }
+
+/// Canonical state for Welford
+const WelfordState = struct {
+    w: Tensor,
+    mean: Tensor,
+    m2: Tensor,
+};
+
+/// Merge two Welford states element-wise; `(0, 0, 0)` is the identity.
+fn welfordCombine(s1: WelfordState, s2: WelfordState) WelfordState {
+    const dtype = s1.w.dtype();
+    const tiny: f64 = switch (dtype) {
+        .f32 => std.math.floatMin(f32),
+        .f64 => std.math.floatMin(f64),
+        else => stdx.debug.panic("welfordCombine only supports f32 and f64, got {}", .{dtype}),
+    };
+    const zero: Tensor = .scalar(0, dtype);
+
+    const w: Tensor = .add(s1.w, s2.w);
+    const w_safe = w.clampMin(.scalar(tiny, dtype));
+    const delta: Tensor = .sub(s2.mean, s1.mean);
+    const mean: Tensor = .add(s1.mean, .div(.mul(delta, s2.w), w_safe));
+    const correction: Tensor = .div(.mul(.mul(.mul(delta, delta), s1.w), s2.w), w_safe);
+    const m2: Tensor = .add(.add(s1.m2, s2.m2), correction);
+    const is_zero: Tensor = .cmp(w, .EQ, zero);
+    return .{
+        .w = w,
+        .mean = is_zero.select(zero, mean),
+        .m2 = is_zero.select(zero, m2),
+    };
+}
+
+/// Inclusive prefix scan of Welford states (Hillis-Steele, `log2(N)` merges).
+fn cumulativeWelford(state: WelfordState, axis: anytype) WelfordState {
+    const ax = state.w.axis(axis);
+    const n = state.w.dim(axis);
+
+    var right = state;
+    var d: i64 = 1;
+    // Unrolling the full compute graph
+    while (d < n) : (d *= 2) {
+        var paddings: [zml.constants.MAX_RANK]zml.Tensor.Pad = @splat(.{});
+        paddings[ax] = .{ .low = d };
+        const pad = paddings[0..state.w.rank()];
+
+        const left: WelfordState = .{
+            .w = right.w.slice(ax, .{ .end = n - d }).pad(0, pad),
+            .mean = right.mean.slice(ax, .{ .end = n - d }).pad(0, pad),
+            .m2 = right.m2.slice(ax, .{ .end = n - d }).pad(0, pad),
+        };
+        right = welfordCombine(left, right);
+    }
+    return right;
+}
+
+/// Per-patch `(loc, scale)` of a decoded block in the advancing refine frame, each `{.row, .token}` float64.
+///
+/// Horizon patch `j` is normalized with the statistics of the observed context plus the
+/// block's medians of patches `0..j-1`, each median denormalized in its own frame before
+/// it is folded in. With perfect medians this is causal per-patch normalization of the true
+/// series. The statistics are float64 Welford states, accumulated exactly as in training.
+/// The reduced `.h` axis is kept with dim 1 internally, so `x[:, None]` is plain broadcasting.
+///
+/// Args:
+///     context: `{.row, .time}` block context, `.time` a multiple of the patch size.
+///     observation_mask: `{.row, .time}`.
+///     sinh_median: `{.row, .token, .h}` the block's median in the last context patch's
+///         frame with the asinh undone, `(median - loc) / scale`.
+///     minimum_scale: Scale floor.
+pub fn advancingBlockFrames(
+    context: Tensor,
+    observation_mask: Tensor,
+    sinh_median: Tensor,
+    minimum_scale: f32,
+) LocationScales {
+    const dtype: zml.DataType = .f64;
+    const zero: Tensor = .scalar(0, dtype);
+    const one: Tensor = .scalar(1, dtype);
+
+    // r, n_pred, ps = sinh_median.shape
+    const n_pred = sinh_median.dim(.token);
+    const ps = sinh_median.dim(.h);
+
+    // blank = sinh_median.new_zeros(r, n_pred, ps)
+    const blank: Tensor = .zeroes(sinh_median.shape().withDtype(dtype));
+
+    const ctx = context.convert(dtype).splitAxis(.time, .{ .token = .auto, .h = ps });
+    const mask = observation_mask.convert(dtype).splitAxis(.time, .{ .token = .auto, .h = ps });
+    stdx.debug.assert(
+        ctx.shape().setDim(.token, n_pred).eqlWithTags(blank.shape()),
+        "context split in patches {f} does not match sinh_median {f}",
+        .{ ctx.shape(), sinh_median.shape() },
+    );
+    // Per-patch moments of the context, scanned together with the zero-weight horizon patches.
+    const values: Tensor = .concatenate(&.{ ctx, blank }, .token);
+    const weights: Tensor = .concatenate(&.{ mask, blank }, .token);
+
+    const cnt = weights.sum(.h);
+    const mean: Tensor = .div(Tensor.mul(values, weights).sum(.h), cnt.clampMin(one));
+    const centered: Tensor = .sub(values, mean);
+    const m2 = Tensor.mul(weights, .mul(centered, centered)).sum(.h);
+    const is_zero: Tensor = .cmp(cnt, .EQ, zero);
+    const context_state: WelfordState = .{
+        .w = cnt,
+        .mean = is_zero.select(zero, mean),
+        .m2 = is_zero.select(zero, m2),
+    };
+    const scanned = cumulativeWelford(context_state, .token);
+    const last: Tensor.Slice = .{ .start = values.dim(.token) - n_pred - 1, .len = 1 };
+    var state: WelfordState = .{
+        .w = scanned.w.slice(.token, last),
+        .mean = scanned.mean.slice(.token, last),
+        .m2 = scanned.m2.slice(.token, last),
+    };
+
+    // medians are clamped relative to the context mean, so a large level survives
+    const offset = state.mean;
+    const clip: f64 = @sqrt(@as(f64, std.math.floatMax(f32))) / 1e3;
+    const median = sinh_median.convert(dtype);
+    // 0 dim tensor iteratively stacked
+    var locs: Tensor = .zeroes(state.mean.shape().setDim(.token, 0));
+    var scales: Tensor = .zeroes(state.mean.shape().setDim(.token, 0));
+
+    var h: i64 = 0;
+    while (h < n_pred) : (h += 1) {
+        const variance = Tensor.div(state.m2, Tensor.sub(state.w, one).clampMin(one)).clampMin(zero);
+        const scale = variance.sqrt().clampMin(.scalar(minimum_scale, dtype));
+        locs = .concatenate(&.{ locs, state.mean }, .token);
+        scales = .concatenate(&.{ scales, scale }, .token);
+        const median_h = median.slice(.token, .{ .start = h, .len = 1 });
+        const shifted: Tensor = .sub(.add(.mul(median_h, scale), state.mean), offset);
+        const clipped = shifted.clamp(.scalar(-clip, dtype), .scalar(clip, dtype));
+        const folded: Tensor = .add(clipped, offset);
+        const b_mean = folded.mean(.h);
+        const b_centered: Tensor = .sub(folded, b_mean);
+        const b_m2 = Tensor.mul(b_centered, b_centered).sum(.h);
+        state = welfordCombine(state, .{
+            .w = Tensor.scalar(ps, dtype).broad(state.w.shape()),
+            .mean = b_mean,
+            .m2 = b_m2,
+        });
+    }
+    return .{
+        .locations = locs.squeeze(.h),
+        .scales = scales.squeeze(.h),
+    };
+}
