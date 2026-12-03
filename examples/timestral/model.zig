@@ -360,11 +360,102 @@ pub const Transformer = struct {
     }
 };
 
+/// Map each decoder token to `patch_size` monotone quantile vectors in normalized space.
+pub const QuantileHead = struct {
+    pub const Options = struct {
+        num_quantiles: u32,
+        patch_size: u32,
+        quantile_width_factor: f32,
+        quantile_knots: []const f32,
+    };
+
+    opts: Options,
+    projection: layer.ResidualBlock,
+
+    pub fn init(store: zml.io.TensorStore.View, options: Options) QuantileHead {
+        return .{
+            .opts = options,
+            .projection = .init(store.withPrefix("projection")),
+        };
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(QuantileHead)) void {
+        layer.ResidualBlock.unloadBuffers(&buf.projection);
+    }
+
+    /// `(R, N, D)` to normalized quantiles `(R, N * patch_size, Q)` in at least fp32.
+    pub fn forward(self: QuantileHead, x: Tensor) Tensor {
+        assertTags(x, .{ .row, .token, .hidden });
+        const raw = self.projection.forward(x.renameTag(.hidden, .in)).renameTag(.out, .hidden);
+        //         *leading, n_patches, _ = raw.shape
+        const preds = raw.splitAxis(
+            .hidden,
+            .{ .time = self.opts.patch_size, .quantile = self.opts.num_quantiles },
+        );
+        const qtls = monotoneQuantiles(preds, self.opts.quantile_knots, self.opts.quantile_width_factor);
+        return qtls.merge(.{ .time = .{ .token, .time } });
+    }
+
+    /// Non-crossing quantiles from raw head outputs along the last axis (`monotone_cumsum`).
+    ///
+    /// The median channel is free. The others fan out from it as
+    /// `median -/+ cumsum(width_factor * dp * softplus(raw))`, `dp` being the probability gap
+    /// to the next level inward, so unequal knot spacing is respected.
+    fn monotoneQuantiles(raw: Tensor, levels: []const f32, width_factor: f32) Tensor {
+        const n_levels: i64 = @intCast(levels.len);
+        const m_ = std.mem.findScalar(f32, levels, 0.5) orelse @panic("Median level 0.5 is required");
+        const m: i64 = @intCast(m_);
+
+        // Constant computation depending only on the config, as Tensor computation for simplicity.
+        // XLA should inline it (input is ~20 levels).
+        const lvls: Tensor = .constantTensor(
+            .init(.{ .quantile = n_levels }, .f32),
+            std.mem.sliceAsBytes(levels),
+        );
+        const width_btm = t: {
+            const lo = lvls.slice(.quantile, .{ .end = m });
+            const hi = lvls.slice(.quantile, .{ .start = 1, .end = m + 1 });
+            const diff: Tensor = .sub(hi, lo);
+            const width: Tensor = .mul(diff, .scalar(width_factor, .f32));
+            break :t width;
+        };
+        const width_top = t: {
+            const lo = lvls.slice(.quantile, .{ .start = m, .end = n_levels - 1 });
+            const hi = lvls.slice(.quantile, .{ .start = m + 1 });
+            const diff: Tensor = .sub(hi, lo);
+            const width: Tensor = .mul(diff, .scalar(width_factor, .f32));
+            break :t width;
+        };
+
+        const raw_sfp = zml.nn.softplus(raw, .{});
+
+        const median = raw.slice(.quantile, .{ .start = m, .end = m + 1 });
+        const top: Tensor = t: {
+            const raw_sfp_top = raw_sfp.slice(.quantile, .{ .start = m + 1 });
+            const inc_top: Tensor = .mul(width_top.broad(raw_sfp_top.shape()), raw_sfp_top);
+            const sum = inc_top.cumulativeSum(.quantile);
+            break :t .add(median.broad(sum.shape()), sum);
+        };
+        const btm: Tensor = t: {
+            const raw_sfp_btm = raw_sfp.slice(.quantile, .{ .end = m });
+            const inc_btm: Tensor = .mul(width_btm.broad(raw_sfp_btm.shape()), raw_sfp_btm);
+            const sum = inc_btm.reverse(.{.quantile}).cumulativeSum(.quantile).reverse(.{.quantile});
+            break :t .sub(median.broad(sum.shape()), sum);
+        };
+
+        const h: Tensor = .concatenate(&.{ btm, median, top }, .quantile);
+        // Clamp +- inf
+        const max = std.math.floatMax(f32);
+        return h.clamp(.scalar(-max, .f32), .scalar(max, .f32));
+    }
+};
+
 pub const Model = struct {
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
     attn_locator: AttentionLocator,
     transformer: Transformer,
+    head: QuantileHead,
 
     pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
         return .{
@@ -382,6 +473,12 @@ pub const Model = struct {
                 .norm_eps = config.norm_eps,
                 .block_schedule = config.block_schedule,
             }),
+            .head = .init(store.withPrefix("head"), .{
+                .num_quantiles = config.numQuantiles(),
+                .patch_size = config.patch_size,
+                .quantile_width_factor = config.quantile_width_factor,
+                .quantile_knots = config.quantile_knots,
+            }),
         };
     }
 
@@ -392,6 +489,7 @@ pub const Model = struct {
     pub fn unloadBuffers(buf: *zml.Bufferized(Model), allocator: std.mem.Allocator) void {
         PatchRepresentation.unloadBuffers(&buf.representation);
         Transformer.unloadBuffers(&buf.transformer, allocator);
+        QuantileHead.unloadBuffers(&buf.head);
     }
 
     pub fn forward(self: Model, targets: Tensor) Tensor {
@@ -403,26 +501,29 @@ pub const Model = struct {
         assertTags(x_enc, .{ .row, .token, .hidden });
 
         // Tokens for future/forecast time steps
-        const x_dec = self.representation.forecast_tokens(
-            x_enc.dim(.row),
-            self.attn_locator.horizon_patches,
-        );
+        const horizon_patches = self.attn_locator.horizon_patches;
+        const x_dec = self.representation.forecast_tokens(x_enc.dim(.row), horizon_patches);
         assertTags(x_dec, .{ .row, .token, .hidden });
 
-        // Whole window tokens: past+future
+        // Whole window tokens (past+future) passed through transformer
         const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
-
         const attn_loc = self.attn_locator.forward(
             patches.rows.mask,
             preprocessed.group,
         );
-        const out = self.transformer.forward(.{
+        const h = self.transformer.forward(.{
             .inputs = x,
             // TODO take attention locator Location
             .time_mask = attn_loc.time_mask,
             .variate_mask = attn_loc.variate_mask,
             .positions = attn_loc.positions,
         });
-        return out;
+        assertTags(h, .{ .row, .token, .hidden });
+
+        // Decode heads over forecast horizon
+        const qtls = self.head.forward(h.slice(.token, .{ .start = x_enc.dim(.token) }));
+        assertTags(qtls, .{ .row, .time, .quantile });
+
+        return qtls;
     }
 };

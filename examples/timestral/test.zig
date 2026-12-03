@@ -109,6 +109,11 @@ pub fn main(init: std.process.Init) !void {
         "model.transformer",
         .{ .inner = loaded.weights.transformer },
     );
+    try ctx.testLayer(
+        QuantileHeadTest{ .inner = loaded.model.head },
+        "model.head",
+        .{ .inner = loaded.weights.head },
+    );
 }
 
 /// Arguments shared by every `zml.testing.testLayer` call.
@@ -298,5 +303,13 @@ const TransformerTest = struct {
             .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
             .positions = positions.withTags(.{ .row, .token }),
         });
+    }
+};
+
+const QuantileHeadTest = struct {
+    inner: model.QuantileHead,
+
+    pub fn forward(self: QuantileHeadTest, x: Tensor) Tensor {
+        return self.inner.forward(x.withTags(.{ .row, .token, .hidden }));
     }
 };
