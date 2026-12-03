@@ -545,6 +545,7 @@ pub fn fusedExperts(
     const act = activationSpec(opts.activation);
     const intermediate = if (act.isGated()) @divExact(gate_up_n, 2) else gate_up_n;
     const out_d = down_.weight.dim(1);
+    stdx.debug.assert(@rem(d, 4) == 0 and @rem(intermediate, 4) == 0 and @rem(out_d, 4) == 0, "metal moe expected widths that are multiples of 4, got {}, {} and {}", .{ d, intermediate, out_d });
 
     const num_experts = gate_up_.weight.dim(0);
     const gate_up_w = prepareWeightBytes(gate_up_, mode);

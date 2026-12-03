@@ -220,50 +220,21 @@ pub const ReduceTopK = struct {
         const d_u64 = d_dim.to(.ulong);
         const row_ids = a.expert_ids.add(t_u64.mul(topk_u64));
 
-        const vec_ok = d0.add(4).le(d_dim).bitAnd(d_dim.bitAnd(3).eq(0));
-        var if_vec = b.openIfElse(vec_ok, .{});
+        const acc = b.local(.float4, b.constant(.float4, 0.0));
+        var k_loop = b.openFor(0, topk, 1);
         {
-            const acc = b.local(.float4, b.constant(.float4, 0.0));
-            var k_loop = b.openFor(0, topk, 1);
+            const k = k_loop.iv;
+            const e = row_ids.load(k);
+            var valid = b.openIf(e.ge(0).bitAnd(e.lt(e_dim)));
             {
-                const k = k_loop.iv;
-                const e = row_ids.load(k);
-                var valid = b.openIf(e.ge(0).bitAnd(e.lt(e_dim)));
-                {
-                    const idx = t_u64.mul(topk_u64).add(k.to(.ulong)).mul(d_u64).add(d0.to(.ulong));
-                    acc.assign(acc.add(a.down_out.add(idx).to(.float4).load(0)));
-                    valid.close();
-                }
-                k_loop.close();
+                const idx = t_u64.mul(topk_u64).add(k.to(.ulong)).mul(d_u64).add(d0.to(.ulong));
+                acc.assign(acc.add(a.down_out.add(idx).to(.float4).load(0)));
+                valid.close();
             }
-            const dst_off = t_u64.mul(d_u64).add(d0.to(.ulong));
-            common.storeFloat4AsVec4(out_scalar, a.out, dst_off, acc.rvalue());
-            if_vec.elseBranch();
+            k_loop.close();
         }
-        {
-            const max_c = b.min(4, d_dim.sub(d0));
-            var c_loop = b.openFor(0, max_c, 1);
-            {
-                const c = c_loop.iv;
-                const acc = b.local(.float, 0.0);
-                var k_loop = b.openFor(0, topk, 1);
-                {
-                    const k = k_loop.iv;
-                    const e = row_ids.load(k);
-                    var valid = b.openIf(e.ge(0).bitAnd(e.lt(e_dim)));
-                    {
-                        const idx = t_u64.mul(topk_u64).add(k.to(.ulong)).mul(d_u64).add(d0.add(c).to(.ulong));
-                        acc.assign(acc.add(a.down_out.load(idx)));
-                        valid.close();
-                    }
-                    k_loop.close();
-                }
-                const dst_idx = t_u64.mul(d_u64).add(d0.add(c).to(.ulong));
-                a.out.store(dst_idx, if (out_scalar == .float) acc.rvalue() else acc.rvalue().to(out_type));
-                c_loop.close();
-            }
-            if_vec.close();
-        }
+        const dst_off = t_u64.mul(d_u64).add(d0.to(.ulong));
+        common.storeFloat4AsVec4(out_scalar, a.out, dst_off, acc.rvalue());
     }
 };
 
@@ -315,52 +286,16 @@ pub const Activate = struct {
 
         const orow = if (cfg.use_order) a.order.load(s) else s;
         const e = a.expert_ids.load(orow);
-        const s_u64 = s.to(.ulong);
-        const i_u64 = i_dim.to(.ulong);
-        const dst = a.out.add(s_u64.mul(i_u64).add(col0.to(.ulong)));
-
-        const vec_ok = col0.add(4).le(i_dim).bitAnd(i_dim.bitAnd(3).eq(0));
-
-        var invalid = b.openIf(e.lt(0).bitOr(e.ge(e_dim)));
-        {
-            var if_vec = b.openIfElse(vec_ok, .{});
-            {
-                common.storeFloat4AsVec4(act_scalar, dst, 0, b.constant(.float4, 0.0));
-                if_vec.elseBranch();
-            }
-            {
-                const max_c = b.min(4, i_dim.sub(col0));
-                var c_loop = b.openFor(0, max_c, 1);
-                {
-                    dst.store(c_loop.iv, b.constant(act_type, 0));
-                    c_loop.close();
-                }
-                if_vec.close();
-            }
-            b.return_();
-            invalid.close();
-        }
+        // Rows of routes without an expert are never read.
+        b.returnIf(e.lt(0).bitOr(e.ge(e_dim)));
 
         const gs_g, const gs_u = common.getGateUpGScales(b, cfg.act, a.gu_gscale, e);
         const rw = if (cfg.act.rw_mode == .before_down) a.route_weights.load(orow) else b.constant(.float, 1.0);
+        const s_u64 = s.to(.ulong);
+        const i_u64 = i_dim.to(.ulong);
         const in_stride = if (cfg.act.kind.isGated()) i_u64.mul(@as(u64, 2)) else i_u64;
-        const src = a.gu_out.add(s_u64.mul(in_stride));
-
-        var if_vec = b.openIfElse(vec_ok, .{});
-        {
-            const g = common.loadVec4AsFloat4(act_scalar, src, col0);
-            const u = if (cfg.act.kind.isGated())
-                common.loadVec4AsFloat4(act_scalar, src, i_u64.add(col0.to(.ulong)))
-            else
-                b.constant(.float4, 0.0);
-            const y = common.applyAct4(b, cfg.act, g, u, gs_g, gs_u, rw, p0, p1);
-            common.storeFloat4AsVec4(act_scalar, dst, 0, y);
-            if_vec.elseBranch();
-        }
-        {
-            common.applyAct4Tail(b, act_scalar, cfg.act, src, dst, col0, i_dim, gs_g, gs_u, rw, p0, p1);
-            if_vec.close();
-        }
+        const y = common.loadAct4At(b, act_scalar, cfg.act, a.gu_out.add(s_u64.mul(in_stride)), col0, i_dim, gs_g, gs_u, rw, p0, p1);
+        common.storeFloat4AsVec4(act_scalar, a.out, s_u64.mul(i_u64).add(col0.to(.ulong)), y);
     }
 };
 

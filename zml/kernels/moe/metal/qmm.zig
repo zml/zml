@@ -366,27 +366,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 }
                 {
                     const src = self.x.add(self.row_x_idx.load(m).to(.ulong).mul(x_stride));
-                    const aligned4 = k.add(4).le(k_dim).bitAnd(k_dim.bitAnd(3).eq(0));
-                    var if_a4 = b.openIfElse(aligned4, .{});
-                    {
-                        dst.to(vec4).store(0, src.add(k).to(vec4).load(0));
-                        if_a4.elseBranch();
-                    }
-                    {
-                        inline for (0..4) |i| {
-                            const idx = k.add(@as(i32, i));
-                            var in_b = b.openIfElse(idx.lt(k_dim), .{});
-                            {
-                                dst.store(@as(i32, i), src.load(idx));
-                                in_b.elseBranch();
-                            }
-                            {
-                                dst.store(@as(i32, i), b.constant(act_type, 0.0));
-                                in_b.close();
-                            }
-                        }
-                        if_a4.close();
-                    }
+                    dst.to(vec4).store(0, src.add(k).to(vec4).load(0));
                     if_oob.close();
                 }
                 ch_loop.close();
