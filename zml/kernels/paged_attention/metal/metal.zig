@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const stdx = @import("stdx");
+
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
@@ -7,6 +9,7 @@ const paged_attn = @import("paged_attn.zig");
 const paged_attn_nax = @import("paged_attn_nax.zig");
 const paged_decode_gqa = @import("paged_decode_gqa.zig");
 const sparse_attn = @import("sparse_attn.zig");
+const steel = @import("zml/kernels/attention/metal").steel;
 
 test {
     _ = paged_attn;
@@ -324,7 +327,7 @@ fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
 }
 
 fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
-    const steel_tile = paged_attn.PagedAttentionTiled.tileConfig(ctx.head_dim) orelse
+    const steel_tile = steel.tileConfig(ctx.head_dim) orelse
         std.debug.panic("paged attention: head_dim {d} unsupported", .{ctx.head_dim});
     const dtype = metal.from(ctx.q.dtype());
 
@@ -383,7 +386,7 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
             .cfg = steel_cfg,
             .grid = .{ @intCast(ctx.num_heads), steel_q_blocks, 1 },
             .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
-            .threadgroup_memory = paged_attn.PagedAttentionTiled.threadgroupMemory(steel_cfg),
+            .threadgroup_memory = steel.threadgroupMemory(dtype, ctx.head_dim),
             .constants = .{ .args = .of(args) },
         },
         .{

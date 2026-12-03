@@ -4,12 +4,12 @@
 const std = @import("std");
 
 const metal = @import("zml/core").kernel.metal;
+const attention = @import("zml/kernels/attention/metal");
+const steel = attention.steel;
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
 const Scalar = metal.Scalar;
-const SteelCoord = metal.SteelCoord;
-const SteelTile = metal.SteelTile;
 const Type = metal.Type;
 const Value = metal.Value;
 
@@ -305,7 +305,7 @@ pub const FaVecPaged = struct {
             const in_kv = pos.lt(kv_len).bitAnd(pos.ge(kv_lo));
             var logit = s.mul(scale_log2);
             // The query is at kv_len - 1.
-            if (cfg.bias_extent > 0) logit = logit.add(relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
+            if (cfg.bias_extent > 0) logit = logit.add(attention.relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
             const score = b.ternary(in_kv, logit, b.constant(.float, -max_half));
 
             const m = M.rvalue();
@@ -423,13 +423,6 @@ fn sequenceOf(b: *Builder, a: anytype, r: Value) struct { idx: Value, kv_len: Va
 fn liveSplits(b: *Builder, seq: anytype, splits: i32) Value {
     const chunks = seq.kv_len.add(simd_width - 1).div(simd_width).sub(seq.kv_lo.div(simd_width));
     return b.min(splits, chunks);
-}
-
-/// The bias `rel_bias[row, distance]` of the key `distance` positions before the
-/// query, for distances below `extent`; 0 otherwise.
-fn relativeBias(b: *Builder, rel_bias: Value, row: Value, distance: Value, extent: i32) Value {
-    const bias = rel_bias.load(row.mul(extent).add(b.clamp(distance, 0, extent - 1))).to(.float);
-    return b.ternary(distance.ge(0).bitAnd(distance.lt(extent)), bias, b.constant(.float, 0));
 }
 
 /// fa_vec_paged_reduce: merges the fa_vec_paged split partials.
@@ -588,26 +581,6 @@ pub const PagedAttentionTiled = struct {
         .run = run,
     });
 
-    pub const Tile = struct { bq: i32, tile_kv: i32, threads: i32 };
-
-    /// The tiles of a head size, null when unsupported.
-    pub fn tileConfig(head_size: i64) ?Tile {
-        return switch (head_size) {
-            32, 64, 96, 128 => .{ .bq = 32, .tile_kv = 32, .threads = 128 },
-            256 => .{ .bq = 32, .tile_kv = 24, .threads = 128 },
-            512 => .{ .bq = 16, .tile_kv = 8, .threads = 64 },
-            else => null,
-        };
-    }
-
-    pub fn threadgroupMemory(cfg: Cfg) u64 {
-        const tile = tileConfig(cfg.head_size).?;
-        const elem_bytes: i32 = @intCast(cfg.dtype.size());
-        const ld = cfg.head_size + @divExact(16, elem_bytes);
-        // Q_smem and O_smem (BQ rows of T) alias K_smem + V_smem (2 * TILE_KV rows of T).
-        return @intCast(@max(tile.bq, 2 * tile.tile_kv) * ld * elem_bytes);
-    }
-
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const T = cfg.dtype;
         const a = try b.declareArgs(.{
@@ -638,18 +611,28 @@ pub const PagedAttentionTiled = struct {
         }
     }
 
+    /// K/V rows of a sequence's pages and a KV head.
+    const Rows = struct {
+        block_table: Value,
+        token_stride: Value,
+        head_off: Value,
+        block_size: i32,
+
+        pub fn offset(self: Rows, pos: Value) Value {
+            const block_size = self.block_size;
+            const block_is_pow2 = (block_size & (block_size - 1)) == 0;
+            const block_shift: i32 = if (block_is_pow2) @intCast(@ctz(@as(u32, @intCast(block_size)))) else 0;
+            const blk_idx = if (block_is_pow2) pos.shr(block_shift) else pos.div(block_size);
+            const in_blk = if (block_is_pow2) pos.bitAnd(block_size - 1) else pos.rem(block_size);
+            const pb = self.block_table.load(blk_idx).to(.long);
+            return pb.mul(self.token_stride.mul(block_size)).add(in_blk.to(.long).mul(self.token_stride)).add(self.head_off);
+        }
+    };
+
     fn impl(b: *Builder, comptime scalar: Scalar, comptime HEAD_SIZE: i32, cfg: Cfg, a: anytype) void {
-        const T = cfg.dtype;
-        const BLOCK_SIZE = cfg.block_size;
-        const tile = comptime tileConfig(HEAD_SIZE).?;
-        const BQ: i32 = tile.bq;
-        const TILE_KV: i32 = tile.tile_kv;
-        const NUM_THREADS: i32 = tile.threads;
-        const NUM_SG: i32 = @divExact(NUM_THREADS, simd_width);
-        const TD: usize = @intCast(@divExact(HEAD_SIZE, 8));
-        const TK: usize = @intCast(@divExact(TILE_KV, 8));
-        comptime std.debug.assert(@divExact(BQ, NUM_SG) == 8);
-        const unroll: metal.LoopOpts = .{ .unroll = .enable };
+        const tile = comptime steel.tileConfig(HEAD_SIZE).?;
+        const BQ = tile.bq;
+        const NUM_THREADS = tile.threads;
         const VEC_IO: i32 = 8;
         const HEAD_VEC: i32 = @divExact(HEAD_SIZE, VEC_IO);
 
@@ -660,10 +643,8 @@ pub const PagedAttentionTiled = struct {
         const num_kv_heads = a.args.field("num_kv_heads");
         const num_seqs = a.args.field("num_seqs");
         const total_q_tokens = a.args.field("total_q_tokens");
-        const sliding_window = a.args.field("sliding_window");
         const kv_head_idx = head_idx.div(num_heads.div(num_kv_heads));
         const q_stride = num_heads.mul(HEAD_SIZE);
-        const kv_token_stride = num_kv_heads.mul(HEAD_SIZE);
 
         const first_seq = b.local(.int, 0);
         const last_seq = b.local(.int, num_seqs);
@@ -717,214 +698,29 @@ pub const PagedAttentionTiled = struct {
         b.returnIf(q_pos_start.ge(cur_batch_query_len));
 
         const seq_len = a.context_lens.load(seq_idx).to(.int);
-        const context_len = seq_len.sub(cur_batch_query_len);
-        const valid_q = b.min(BQ, cur_batch_query_len.sub(q_pos_start));
-
-        const LD: i32 = HEAD_SIZE + VEC_IO;
-        const LD_VEC: i32 = @divExact(LD, VEC_IO);
-        const Q_smem = a.shared_mem.to(T);
-        const K_smem = Q_smem;
-        const V_smem = K_smem.add(TILE_KV * LD);
-
-        const scale_log2 = a.args.field("scale").mul(log2e);
-
-        const q_base = a.q.add(q_seq_start.add(q_pos_start).to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
-        const Q_smem_v = Q_smem.to(.uint4);
-        var load_q = b.openFor(thread_idx, BQ * HEAD_VEC, NUM_THREADS);
-        {
-            const i = load_q.iv;
-            const r = i.div(HEAD_VEC);
-            const dv = i.rem(HEAD_VEC);
-            var value = b.openIfElse(r.lt(valid_q), .{.uint4});
-            {
-                value.yieldThen(.{q_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).load(0)});
-            }
-            {
-                value.yieldElse(.{b.constant(.uint4, 0)});
-            }
-            Q_smem_v.store(r.mul(LD_VEC).add(dv), value.results[0]);
-            load_q.close();
-        }
-        b.threadgroupBarrier(.mem_threadgroup);
-
-        const q_tile = SteelTile(scalar, 1, TD).initUndefined(b);
-        q_tile.load(b, Q_smem.add(a.sg_idx.mul(8).mul(LD)), LD, .{});
-        b.threadgroupBarrier(.mem_threadgroup);
-
-        const coord = SteelCoord.compute(b, a.lane);
-
-        // This lane's query row and token, clamped to a real token for padding rows.
-        const row_token = q_seq_start.add(q_pos_start).add(b.min(a.sg_idx.mul(8).add(coord.row).to(.int), valid_q.sub(1)));
-        const row_head = row_token.to(.long).mul(num_heads).add(head_idx);
-        const max_score = if (cfg.sinks) b.local(.float, a.sinks.load(row_head).mul(log2e)) else b.local(.float, masked_score);
-        const sum_score = b.local(.float, @as(f32, if (cfg.sinks) 1.0 else 0.0));
-
-        const o_tile = SteelTile(.float, 1, TD).initZero(b);
-        const s_tile = SteelTile(.float, 1, TK).initUndefined(b);
-
-        const block_table = a.block_tables.add(seq_idx.mul(a.args.field("max_num_blocks_per_seq")));
-        const min_q_pos = context_len.add(q_pos_start);
-        const max_q_pos = context_len.add(q_pos_start).add(valid_q).sub(1);
-        const num_kv_tiles = seq_len.add(TILE_KV - 1).div(TILE_KV);
-        const kb_start = if (cfg.has_window)
-            b.max(0, min_q_pos.add(1).sub(sliding_window)).div(TILE_KV)
-        else
-            b.constant(.int, 0);
-        const kb_end = if (cfg.causal)
-            b.ternary(max_q_pos.lt(0), 0, b.min(num_kv_tiles, max_q_pos.add(TILE_KV).div(TILE_KV)))
-        else
-            num_kv_tiles;
-
-        const block_is_pow2 = BLOCK_SIZE > 0 and (BLOCK_SIZE & (BLOCK_SIZE - 1)) == 0;
-        const block_shift: i32 = if (block_is_pow2) @intCast(@ctz(@as(u32, @intCast(BLOCK_SIZE)))) else 0;
-        const block_mask: i32 = BLOCK_SIZE - 1;
-        const T2: Type = .vec(scalar, 2);
-        const VEC_BYTES: i32 = if (HEAD_SIZE >= 256) 16 else 8;
-        const VEC: i32 = @divExact(VEC_BYTES, 2);
-        const LoadUnit: Type = if (VEC_BYTES == 16) .uint4 else .uint2;
-        comptime std.debug.assert(@rem(LD, VEC) == 0);
-
-        var tiles = b.openFor(kb_start, kb_end, 1);
-        {
-            const tile_start = tiles.iv.mul(TILE_KV);
-
-            var rows = b.openForOpts(0, @divExact(TILE_KV, NUM_SG), 1, unroll);
-            {
-                const t = a.sg_idx.mul(@divExact(TILE_KV, NUM_SG)).add(rows.iv).to(.int);
-                const kv_pos = tile_start.add(t);
-                var present = b.openIfElse(kv_pos.lt(seq_len), .{});
-                {
-                    const blk_idx = if (block_is_pow2) kv_pos.shr(block_shift) else kv_pos.div(BLOCK_SIZE);
-                    const in_blk = if (block_is_pow2) kv_pos.bitAnd(block_mask) else kv_pos.rem(BLOCK_SIZE);
-                    const pb = block_table.load(blk_idx).to(.long);
-                    const off = pb.mul(kv_token_stride.mul(BLOCK_SIZE)).add(in_blk.to(.long).mul(kv_token_stride)).add(kv_head_idx.to(.long).mul(HEAD_SIZE));
-                    const k_ptr = a.k_cache.add(off);
-                    const v_ptr = a.v_cache.add(off);
-                    var loop = b.openForOpts(a.lane.mul(VEC).to(.int), HEAD_SIZE, simd_width * VEC, unroll);
-                    {
-                        const d = loop.iv;
-                        K_smem.add(t.mul(LD).add(d)).to(LoadUnit).store(0, k_ptr.add(d).to(LoadUnit).load(0));
-                        V_smem.add(t.mul(LD).add(d)).to(LoadUnit).store(0, v_ptr.add(d).to(LoadUnit).load(0));
-                        loop.close();
-                    }
-                    present.elseBranch();
-                }
-                {
-                    const zero = b.constant(LoadUnit, 0);
-                    var loop = b.openForOpts(a.lane.mul(VEC).to(.int), HEAD_SIZE, simd_width * VEC, unroll);
-                    {
-                        const d = loop.iv;
-                        K_smem.add(t.mul(LD).add(d)).to(LoadUnit).store(0, zero);
-                        V_smem.add(t.mul(LD).add(d)).to(LoadUnit).store(0, zero);
-                        loop.close();
-                    }
-                    present.close();
-                }
-                rows.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            s_tile.clear();
-            inline for (0..TD) |d| {
-                const q_frag = b.matrix(scalar, q_tile.getFrag(0, d));
-                inline for (0..TK) |k| {
-                    const k_frag = b.simdgroupLoad(K_smem.add(@as(i32, @intCast(k * 8 * LD + d * 8))), LD, .{ .transpose = true });
-                    const s_frag = b.matrix(.float, s_tile.getFrag(0, k));
-                    s_tile.setFrag(0, k, b.simdgroupMultiplyAccumulate(q_frag, k_frag, s_frag).threadElements());
-                }
-            }
-
-            const q_abs_pos = context_len.add(q_pos_start).add(a.sg_idx.mul(8)).add(coord.row).to(.int);
-            const row_masked = a.sg_idx.mul(8).add(coord.row).ge(valid_q);
-            var tile_no_mask = if (cfg.bias_extent > 0)
-                b.constant(.bool, false)
-            else
-                tile_start.add(TILE_KV).le(seq_len);
-            if (cfg.bias_extent == 0) {
-                if (cfg.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(TILE_KV - 1).le(min_q_pos));
-                if (cfg.has_window) tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(sliding_window)));
-            }
-
-            var masking = b.openIfElse(tile_no_mask.bitAnd(row_masked.eq(false)), .{});
-            {
-                s_tile.scale(b, scale_log2);
-                masking.elseBranch();
-            }
-            {
-                inline for (0..TK) |k| {
-                    const sv = s_tile.getFrag(0, k);
-                    var elems: [2]Value = undefined;
-                    inline for (0..2) |jj| {
-                        var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
-                        const kv_pos = tile_start.add(@as(i32, @intCast(k * 8 + jj))).add(coord.col);
-                        if (cfg.bias_extent > 0) s = s.add(relativeBias(b, a.rel_bias, row_head, q_abs_pos.sub(kv_pos), cfg.bias_extent).mul(log2e));
-                        var masked = row_masked.bitOr(kv_pos.ge(seq_len));
-                        if (cfg.causal) masked = masked.bitOr(kv_pos.gt(q_abs_pos));
-                        if (cfg.has_window) masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(sliding_window)));
-                        elems[jj] = b.ternary(masked, masked_score, s);
-                    }
-                    s_tile.setFrag(0, k, b.vec(.float2, .{ elems[0], elems[1] }));
-                }
-                masking.close();
-            }
-
-            var local_max = b.constant(.float, masked_score);
-            inline for (0..TK) |k| {
-                const sv = s_tile.getFrag(0, k);
-                local_max = b.max(local_max, b.max(sv.x(), sv.y()));
-            }
-            const row_max = SteelCoord.rowReduceMax(b, local_max);
-
-            const prev_max = max_score.rvalue();
-            const grown_max = b.max(prev_max, row_max);
-            const grew = grown_max.gt(prev_max);
-            const was_empty = if (cfg.sinks) b.constant(.bool, false) else prev_max.le(masked_score);
-            const factor = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_max.sub(grown_max))), 1.0);
-            const new_max = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_max);
-            max_score.assign(grown_max);
-
-            var local_sum = b.constant(.float, 0.0);
-            inline for (0..TK) |k| {
-                const sv = s_tile.getFrag(0, k);
-                const p0 = b.ternary(sv.x().le(masked_score), 0.0, b.fast().exp2(sv.x().sub(new_max)));
-                const p1 = b.ternary(sv.y().le(masked_score), 0.0, b.fast().exp2(sv.y().sub(new_max)));
-                s_tile.setFrag(0, k, b.vec(.float2, .{ p0, p1 }));
-                local_sum = local_sum.add(p0).add(p1);
-            }
-            sum_score.assign(sum_score.mul(factor).add(SteelCoord.rowReduceSum(b, local_sum)));
-            o_tile.scale(b, factor);
-
-            inline for (0..TK) |k| {
-                const p_frag = b.matrix(scalar, s_tile.getFrag(0, k).to(T2));
-                inline for (0..TD) |d| {
-                    const v_frag = b.simdgroupLoad(V_smem.add(@as(i32, @intCast(k * 8 * LD + d * 8))), LD, .{});
-                    const o_frag = b.matrix(.float, o_tile.getFrag(0, d));
-                    o_tile.setFrag(0, d, b.simdgroupMultiplyAccumulate(p_frag, v_frag, o_frag).threadElements());
-                }
-            }
-
-            b.threadgroupBarrier(.mem_threadgroup);
-            tiles.close();
-        }
-
-        const inv_sum = b.ternary(sum_score.gt(0.0), b.lift(1.0).div(sum_score), 0.0);
-        o_tile.scale(b, inv_sum);
-
-        const O_smem = a.shared_mem.to(T);
-        o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD);
-        b.threadgroupBarrier(.mem_threadgroup);
-
-        const out_base = a.out.add(q_seq_start.add(q_pos_start).to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE));
-        const O_smem_v = O_smem.to(.uint4);
-        var write_out = b.openFor(thread_idx, valid_q.mul(HEAD_VEC), NUM_THREADS);
-        {
-            const i = write_out.iv;
-            const r = i.div(HEAD_VEC);
-            const dv = i.rem(HEAD_VEC);
-            const value = O_smem_v.load(r.mul(LD_VEC).add(dv));
-            out_base.add(r.to(.long).mul(q_stride).add(dv.mul(VEC_IO))).to(.uint4).store(0, value);
-            write_out.close();
-        }
+        const first_token = q_seq_start.add(q_pos_start);
+        const rows: Rows = .{
+            .block_table = a.block_tables.add(seq_idx.mul(a.args.field("max_num_blocks_per_seq"))),
+            .token_stride = num_kv_heads.mul(HEAD_SIZE),
+            .head_off = kv_head_idx.to(.long).mul(HEAD_SIZE),
+            .block_size = cfg.block_size,
+        };
+        steel.attend(b, scalar, HEAD_SIZE, .{ .tid = thread_idx, .sg = a.sg_idx, .lane = a.lane }, a.shared_mem, .{
+            .q = a.q.add(first_token.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE)),
+            .out = a.out.add(first_token.to(.long).mul(q_stride)).add(head_idx.mul(HEAD_SIZE)),
+            .q_stride = q_stride,
+            .valid_q = b.min(BQ, cur_batch_query_len.sub(q_pos_start)),
+            .seq_len = seq_len,
+            .context_len = seq_len.sub(cur_batch_query_len),
+            .q_pos_start = q_pos_start,
+            .scale = a.args.field("scale"),
+            .causal = cfg.causal,
+            .sliding_window = if (cfg.has_window) a.args.field("sliding_window") else null,
+            .sinks = if (cfg.sinks) a.sinks else null,
+            .rel_bias = if (cfg.bias_extent > 0) a.rel_bias else null,
+            .bias_extent = cfg.bias_extent,
+            .token_heads = .{ .first = first_token, .num_heads = num_heads, .head = head_idx },
+        }, a.k_cache, a.v_cache, rows);
     }
 };
 

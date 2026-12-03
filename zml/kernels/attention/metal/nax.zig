@@ -116,21 +116,13 @@ pub const Block = struct {
     sinks: ?Value = null,
     rel_bias: ?RelBias = null,
     /// Where sinks and relative biases are, with either.
-    token_heads: ?TokenHeads = null,
+    token_heads: ?attention.TokenHeads = null,
 };
 
 /// `[tokens, heads, extent]` BF16 logit biases by distance from the query.
 pub const RelBias = struct {
     values: Value,
     extent: Value,
-};
-
-/// Rows of per-token and head inputs: `token * num_heads + head`.
-pub const TokenHeads = struct {
-    /// The token of the block's first query.
-    first: Value,
-    num_heads: Value,
-    head: Value,
 };
 
 /// Attends `blk`, staging K/V rows from `k_rows` and `v_rows`, which give

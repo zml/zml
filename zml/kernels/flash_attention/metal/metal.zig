@@ -5,6 +5,7 @@ const metal = zml.kernel.metal;
 const nn = @import("zml/nn");
 const flash_attn = @import("flash_attn.zig");
 const flash_attn_nax = @import("flash_attn_nax.zig");
+const steel = @import("zml/kernels/attention/metal").steel;
 
 pub const Metadata = struct {
     /// Live queries of a single-sequence prefill; 0 means all.
@@ -30,7 +31,7 @@ pub const Metadata = struct {
 pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, causal: bool) zml.Tensor {
     const dtype = q.dtype();
     const head_dim = q.dim(.hd);
-    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and flash_attn.FaTiled.tileConfig(head_dim) != null)) {
+    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and steel.tileConfig(head_dim) != null)) {
         const seq_len = k.dim(.k);
         const mask: ?zml.Tensor = if (causal)
             nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, dtype, null)
@@ -106,7 +107,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
     const dtype = metal.from(q.dtype());
 
     // M1-M4 Steel tile geometry.
-    const steel_tile = flash_attn.FaTiled.tileConfig(head_dim).?;
+    const steel_tile = steel.tileConfig(head_dim).?;
     const steel_cfg: flash_attn.FaTiled.Cfg = .{ .dtype = dtype, .head_size = @intCast(head_dim), .causal = causal };
     const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_tile.bq - 1, steel_tile.bq));
 
@@ -130,7 +131,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
             .cfg = steel_cfg,
             .grid = .{ num_heads, steel_q_blocks, batch },
             .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
-            .threadgroup_memory = flash_attn.FaTiled.threadgroupMemory(steel_cfg),
+            .threadgroup_memory = steel.threadgroupMemory(dtype, @intCast(head_dim)),
             .constants = .{
                 .num_kv_heads = .of(num_kv_heads),
                 .scale = .of(scale),
