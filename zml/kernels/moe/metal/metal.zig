@@ -142,12 +142,16 @@ const PreparedScale = struct {
     is_f32: bool,
 };
 
-fn prepareScale(linear: nn.Linear, mode: QuantMode) PreparedScale {
+fn prepareScale(linear: nn.Linear, mode: QuantMode, k: i64) PreparedScale {
     const q = linear.quantization orelse return .{ .tensor = null, .is_f32 = false };
     const s = q.scales;
     return switch (mode) {
         .none => .{ .tensor = null, .is_f32 = false },
-        .nvfp4, .mxfp8, .mxfp4 => .{ .tensor = s.bitCast(.u8), .is_f32 = false },
+        .nvfp4, .mxfp8, .mxfp4 => blk: {
+            const group: i64 = if (mode == .nvfp4) 16 else 32;
+            stdx.debug.assert(s.dim(2) * group == k, "metal moe expected one {s} scale per {} of {} columns, got {f}", .{ @tagName(mode), group, k, s.shape() });
+            break :blk .{ .tensor = s.bitCast(.u8), .is_f32 = false };
+        },
         .fp8_block128, .fp8_per_channel => switch (s.dtype()) {
             .bf16 => .{ .tensor = s, .is_f32 = false },
             .f32 => .{ .tensor = s, .is_f32 = true },
@@ -616,11 +620,20 @@ fn fusedExpertsImpl(
     const down_mode = quantMode(down_.quantizationScheme());
     stdx.debug.assert(mode == down_mode, "metal backend expected gate_up and down quantization to match, got {} and {}", .{ mode, down_mode });
 
+    const d = hidden_states.dim(.d);
+    const num_tokens = hidden_states.dim(.t);
+    const topk = routing.ids.dim(.topk);
+    const num_routes = num_tokens * topk;
+    const gate_up_n = gate_up_.weight.dim(1);
+    const act = activationSpec(opts.activation);
+    const intermediate = if (act.isGated()) @divExact(gate_up_n, 2) else gate_up_n;
+    const out_d = down_.weight.dim(1);
+
     const num_experts = gate_up_.weight.dim(0);
     const gate_up_w = prepareWeightBytes(gate_up_, mode);
     const down_w = prepareWeightBytes(down_, mode);
-    const gate_up_scale = prepareScale(gate_up_, mode);
-    const down_scale = prepareScale(down_, mode);
+    const gate_up_scale = prepareScale(gate_up_, mode, d);
+    const down_scale = prepareScale(down_, mode, intermediate);
     const gate_up_gscale = prepareGlobalScale(gate_up_, num_experts);
     const down_gscale = prepareGlobalScale(down_, num_experts);
     stdx.debug.assert(down_gscale.mode != .per_expert_pair, "metal moe expected a scalar or [E] down global_scale", .{});
@@ -647,15 +660,6 @@ fn fusedExpertsImpl(
     };
     stdx.debug.assert(is_topk_weights_valid_dtype, "metal backend expected topk_weights dtype bf16/f16/f32, got {}", .{routing.weights.dtype()});
     stdx.debug.assert(routing.ids.dtype() == .i32, "metal backend expected topk_ids dtype i32, got {}", .{routing.ids.dtype()});
-
-    const d = hidden_states.dim(.d);
-    const num_tokens = hidden_states.dim(.t);
-    const topk = routing.ids.dim(.topk);
-    const num_routes = num_tokens * topk;
-    const gate_up_n = gate_up_.weight.dim(1);
-    const act = activationSpec(opts.activation);
-    const intermediate = if (act.isGated()) @divExact(gate_up_n, 2) else gate_up_n;
-    const out_d = down_.weight.dim(1);
 
     const act_dtype: zml.DataType = switch (mode) {
         .none => hidden_states.dtype(),
