@@ -31,7 +31,6 @@ pub const PagedAttnNax = struct {
         .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "seq_lens", "cu_seqlens_q", "sinks", "rel_bias" },
         .outputs = &.{"out"},
         .constants = &.{"args"},
-        .required_threads_per_threadgroup = true,
         .run = run,
     });
 

@@ -39,15 +39,6 @@ fn quantMode(scheme: ?Quantization.Scheme) QuantMode {
     };
 }
 
-fn actScalar(dt: zml.DataType) metal.Scalar {
-    return switch (dt) {
-        .bf16 => .bfloat,
-        .f16 => .half,
-        .f32 => .float,
-        else => stdx.debug.panic("metal moe unsupported act dtype {}", .{dt}),
-    };
-}
-
 fn unsortedSimdgroups(mode: QuantMode, act_dtype: zml.DataType) u32 {
     return switch (mode) {
         .none => if (act_dtype == .f32) 4 else 8,
@@ -288,7 +279,7 @@ fn runReduceTopK(layer: Layer, down_out_f32: Tensor, d: i64) Tensor {
         .{ .down_out = down_out_f32, .expert_ids = layer.routes },
         .{ .out = out_shape },
         .{
-            .cfg = .{ .out_scalar = actScalar(layer.act_dtype) },
+            .cfg = .{ .out_scalar = metal.from(layer.act_dtype).scalar },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(layer.num_tokens), 1 },
             .threadgroup = .{ tg_x, 1, 1 },
             .constants = .{
@@ -322,7 +313,7 @@ fn runActivate(layer: Layer, gu_out: Tensor, order: ?Tensor, gu_gscale: ?Prepare
         },
         .{ .out = out_shape },
         .{
-            .cfg = .{ .act_scalar = actScalar(layer.act_dtype), .act = act, .use_order = order != null },
+            .cfg = .{ .act_scalar = metal.from(layer.act_dtype).scalar, .act = act, .use_order = order != null },
             .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },
             .threadgroup = .{ tg_x, 1, 1 },
             .constants = .{
@@ -350,7 +341,7 @@ fn launchUnsortedGemv(layer: Layer, spec: ProjSpec, comptime fused_down_reduce: 
         },
         .{ .out = spec.out_shape },
         .{
-            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj },
+            .cfg = .{ .mode = layer.mode, .act_scalar = metal.from(layer.act_dtype).scalar, .act = spec.act, .proj = spec.proj },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), grid_y, 1 },
             .threadgroup = .{ sg * 32, 1, 1 },
             .constants = .{ .p = .of(spec.params) },
@@ -373,7 +364,7 @@ fn launchGroupedGemv(layer: Layer, plan: ArgsortTilesResult, spec: ProjSpec) Ten
         },
         .{ .out = spec.out_shape },
         .{
-            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj },
+            .cfg = .{ .mode = layer.mode, .act_scalar = metal.from(layer.act_dtype).scalar, .act = spec.act, .proj = spec.proj },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), plan.max_tiles, 1 },
             .threadgroup = .{ sg * 32, 1, 1 },
             .constants = .{ .p = .of(spec.params) },
@@ -382,7 +373,7 @@ fn launchGroupedGemv(layer: Layer, plan: ArgsortTilesResult, spec: ProjSpec) Ten
 }
 
 fn qmmOpts(comptime tier: qmm.Tier, layer: Layer, bm: u32, grid_y: u32, spec: ProjSpec) qmm.Qmm(tier).Kernel.CallOpts {
-    const act_sc = actScalar(layer.act_dtype);
+    const act_sc = metal.from(layer.act_dtype).scalar;
     const geo: qmm.Geometry = .init(tier, act_sc, bm);
     return .{
         .cfg = .{ .mode = layer.mode, .act_scalar = act_sc, .act = spec.act, .proj = spec.proj, .bm = bm },

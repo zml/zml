@@ -77,7 +77,6 @@ const MetalAxpyNax = metal.Kernel(MetalAxpy.Cfg, .{
     .inputs = &.{ "a", "b" },
     .outputs = &.{"out"},
     .constants = &.{ "scale", "n" },
-    .required_threads_per_threadgroup = true,
     .run = MetalAxpy.run,
 });
 
@@ -132,7 +131,6 @@ test "metal.callDual emits dual-tier AIR custom call with pinned layouts" {
         "nax_threadgroup_memory = 1024 : i64",
         "nax_arguments = array<i32: 0, 1, 2, -1, -2>",
         "nax_constants = ",
-        "nax_required_threads_per_threadgroup = true",
         "operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>]",
         "result_layouts = [dense<[1, 0]> : tensor<2xindex>]",
     }) |needle| {

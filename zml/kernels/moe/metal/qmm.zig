@@ -644,7 +644,6 @@ pub fn Qmm(comptime tier: Tier) type {
             .inputs = &.{ "x", "w", "scale", "order", "tile_table", "route_weights", "dn_gscale" },
             .outputs = &.{"out"},
             .constants = &.{"p"},
-            .required_threads_per_threadgroup = (tier == .nax),
             .run = run,
         });
 

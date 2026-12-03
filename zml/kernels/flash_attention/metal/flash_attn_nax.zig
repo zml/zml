@@ -42,7 +42,6 @@ pub const FaNax = struct {
         .inputs = &.{ "q", "k", "v", "token_index", "live" },
         .outputs = &.{"out"},
         .constants = &.{"args"},
-        .required_threads_per_threadgroup = true,
         .run = run,
     });
 

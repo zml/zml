@@ -21,7 +21,6 @@ pub const SteelCoord = steel.SteelCoord;
 pub const SteelTile = steel.SteelTile;
 const mlir = @import("mlir");
 const stablehlo = @import("mlir/dialects/stablehlo");
-const stdx = @import("stdx");
 
 const Compiler = @import("../../Compiler.zig");
 const DataType = @import("../../dtype.zig").DataType;
@@ -56,24 +55,6 @@ fn makeKernelContext(comptime registerDialects: fn (*mlir.DialectRegistry) void)
     ctx.loadAllAvailableDialects();
 
     return ctx;
-}
-
-fn resolveOutputOperandAliases(
-    aliases_opt: anytype,
-    operand_offset: i64,
-) stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) {
-    var out: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) = .empty;
-
-    if (aliases_opt) |a| {
-        inline for (@typeInfo(@TypeOf(a)).@"struct".field_names, 0..) |field_name, output_index| {
-            if (@field(a, field_name)) |operand| out.appendAssumeCapacity(.{
-                .output_index = @intCast(output_index),
-                .operand_index = @as(i64, @intCast(@backingInt(operand))) + operand_offset,
-            });
-        }
-    }
-
-    return out;
 }
 
 pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
@@ -128,9 +109,6 @@ fn Spec(comptime Config: type) type {
         constants: []const [:0]const u8 = &.{},
         run: *const fn (*Builder, Config) FinishError!void,
         fast_math: bool = true,
-        /// Pin `MTL4ComputePipelineDescriptor.requiredThreadsPerThreadgroup` to
-        /// `threadgroup` (required for Apple M5+ NAX cooperative tensor kernels).
-        required_threads_per_threadgroup: bool = false,
     };
 }
 
@@ -144,13 +122,20 @@ pub fn Kernel(
         pub const name: [:0]const u8 = spec.name;
         pub const input_names: []const [:0]const u8 = spec.inputs;
         pub const output_names: []const [:0]const u8 = spec.outputs;
-        pub const constant_names: []const [:0]const u8 = spec.constants;
-        pub const default_required_threads_per_threadgroup: bool = spec.required_threads_per_threadgroup;
         pub const Config = ConfigT;
         pub const Inputs = StructOf(spec.inputs, Tensor);
         pub const Outputs = StructOf(spec.outputs, Shape);
         pub const Results = StructOf(spec.outputs, Tensor);
         pub const Constants = StructOf(spec.constants, Constant);
+
+        const aliases = blk: {
+            const Alias = stablehlo.CustomCallOpts.OutputOperandAlias;
+            var list: []const Alias = &.{};
+            for (spec.outputs, 0..) |output, o| {
+                if (indexOf(spec.inputs, output)) |i| list = list ++ &[_]Alias{.{ .output_index = o, .operand_index = i }};
+            }
+            break :blk list;
+        };
 
         pub const CallOpts = struct {
             cfg: ConfigT,
@@ -161,8 +146,6 @@ pub fn Kernel(
             /// Bytes of `[[threadgroup(0)]]` memory.
             threadgroup_memory: u64 = 0,
             constants: Constants = std.mem.zeroes(Constants),
-            /// Optional per-call override for `Spec.required_threads_per_threadgroup`.
-            required_threads_per_threadgroup: ?bool = null,
         };
 
         pub fn emit(allocator: std.mem.Allocator, cfg: ConfigT) ![:0]const u8 {
@@ -188,28 +171,36 @@ pub fn Kernel(
             return null;
         }
 
-        pub const Prepared = struct {
+        const Prepared = struct {
             ir: [:0]const u8,
             bindings: std.ArrayList(i32),
             constants: [spec.constants.len][]const u8,
-            aliases: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, spec.outputs.len),
-            required_threads_per_threadgroup: bool,
 
-            pub fn deinit(self: *Prepared, allocator: std.mem.Allocator) void {
+            fn deinit(self: *Prepared, allocator: std.mem.Allocator) void {
                 allocator.free(self.ir);
                 self.bindings.deinit(allocator);
             }
+
+            fn kernel(self: *const Prepared, opts: *const CallOpts) ops.MetalKernel {
+                return .{
+                    .name = name,
+                    .ir = self.ir,
+                    .grid = opts.grid,
+                    .threadgroup = opts.threadgroup,
+                    .threadgroup_memory = opts.threadgroup_memory,
+                    .arguments = self.bindings.items,
+                    .constants = &self.constants,
+                };
+            }
         };
 
-        /// Builds the AIR module and resolves buffer/constant bindings and
-        /// output-operand aliases. `opts` must outlive the returned `Prepared`
-        /// because `constants` slices reference `opts.constants`.
-        pub fn prepare(allocator: std.mem.Allocator, opts: *const CallOpts) Prepared {
+        /// Builds the AIR module and binds its arguments. `opts` must outlive
+        /// the returned `Prepared`, whose `constants` reference `opts.constants`.
+        fn prepare(allocator: std.mem.Allocator, opts: *const CallOpts) Prepared {
             var arguments: std.ArrayList(metal_builder.Argument) = .empty;
             defer arguments.deinit(allocator);
             const ir = build(allocator, opts.cfg, &arguments) catch |err|
                 std.debug.panic("zml.kernel.metal.Kernel({s}).call: emit failed: {}", .{ name, err });
-            errdefer allocator.free(ir);
 
             var constants: [spec.constants.len][]const u8 = undefined;
             inline for (spec.constants, 0..) |field, i| constants[i] = @field(opts.constants, field).bytes();
@@ -217,9 +208,7 @@ pub fn Kernel(
             var bound: [spec.outputs.len]bool = @splat(false);
             var bound_inputs: [spec.inputs.len]bool = @splat(false);
             var bound_constants: [spec.constants.len]bool = @splat(false);
-            var aliases: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, spec.outputs.len) = .empty;
             var bindings: std.ArrayList(i32) = .empty;
-            errdefer bindings.deinit(allocator);
             for (arguments.items) |arg| {
                 if (arg.kind == .threadgroup) {
                     // `threadgroup_memory` sizes `[[threadgroup(0)]]` alone.
@@ -231,10 +220,9 @@ pub fn Kernel(
                 const output = indexOf(spec.outputs, arg.name);
                 if (input) |i| bound_inputs[i] = true;
                 if (output) |o| bound[o] = true;
-                const binding: i32 = if (input) |i| blk: {
-                    if (output) |o| aliases.appendAssumeCapacity(.{ .output_index = @intCast(o), .operand_index = @intCast(i) });
-                    break :blk @intCast(i);
-                } else if (output) |o|
+                const binding: i32 = if (input) |i|
+                    @intCast(i)
+                else if (output) |o|
                     @intCast(spec.inputs.len + o)
                 else if (indexOf(spec.constants, arg.name)) |k| blk: {
                     if (constants[k].len != arg.size) std.debug.panic("zml.kernel.metal.Kernel({s}): constant {s} has {d} bytes, the argument {d}", .{ name, arg.name, constants[k].len, arg.size });
@@ -247,41 +235,11 @@ pub fn Kernel(
             for (bound_inputs, spec.inputs) |b, input| if (!b) std.debug.panic("zml.kernel.metal.Kernel({s}): input {s} is no argument", .{ name, input });
             for (bound_constants, spec.constants) |b, constant| if (!b) std.debug.panic("zml.kernel.metal.Kernel({s}): constant {s} is no argument", .{ name, constant });
 
-            return .{
-                .ir = ir,
-                .bindings = bindings,
-                .constants = constants,
-                .aliases = aliases,
-                .required_threads_per_threadgroup = opts.required_threads_per_threadgroup orelse spec.required_threads_per_threadgroup,
-            };
+            return .{ .ir = ir, .bindings = bindings, .constants = constants };
         }
 
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
-            const cur = Compiler.current();
-            const allocator = cur.allocator;
-
-            var prepared = prepare(allocator, &opts);
-            defer prepared.deinit(allocator);
-
-            var inputs_arr: [spec.inputs.len]Tensor = undefined;
-            inline for (spec.inputs, 0..) |field, i| inputs_arr[i] = @field(inputs, field);
-            var outputs_arr: [spec.outputs.len]Shape = undefined;
-            inline for (spec.outputs, 0..) |field, i| outputs_arr[i] = @field(outputs, field);
-
-            const tensor_results = ops.metal(inputs_arr, outputs_arr, .{
-                .name = name,
-                .ir = prepared.ir,
-                .grid = opts.grid,
-                .threadgroup = opts.threadgroup,
-                .threadgroup_memory = opts.threadgroup_memory,
-                .arguments = prepared.bindings.items,
-                .constants = &prepared.constants,
-                .required_threads_per_threadgroup = prepared.required_threads_per_threadgroup,
-                .output_operand_aliases = prepared.aliases.constSlice(),
-            });
-            var results: Results = undefined;
-            inline for (spec.outputs, 0..) |field, i| @field(results, field) = tensor_results[i];
-            return results;
+            return launch(@This(), null, inputs, outputs, opts, {});
         }
     };
 }
@@ -312,42 +270,28 @@ pub fn callDual(
         }
     }
 
-    const cur = Compiler.current();
-    const allocator = cur.allocator;
+    return launch(SteelKernel, NaxKernel, inputs, outputs, steel_opts, nax_opts);
+}
 
-    var steel_prep = SteelKernel.prepare(allocator, &steel_opts);
-    defer steel_prep.deinit(allocator);
-    var nax_prep = NaxKernel.prepare(allocator, &nax_opts);
-    defer nax_prep.deinit(allocator);
+fn launch(comptime K: type, comptime NaxK: ?type, inputs: K.Inputs, outputs: K.Outputs, opts: K.CallOpts, nax_opts: if (NaxK) |N| N.CallOpts else void) K.Results {
+    const allocator = Compiler.current().allocator;
+    var prepared = K.prepare(allocator, &opts);
+    defer prepared.deinit(allocator);
+    var nax_prepared = if (NaxK) |N| N.prepare(allocator, &nax_opts) else {};
+    defer if (NaxK != null) nax_prepared.deinit(allocator);
 
-    var inputs_arr: [SteelKernel.input_names.len]Tensor = undefined;
-    inline for (SteelKernel.input_names, 0..) |field, i| inputs_arr[i] = @field(inputs, field);
-    var outputs_arr: [SteelKernel.output_names.len]Shape = undefined;
-    inline for (SteelKernel.output_names, 0..) |field, i| outputs_arr[i] = @field(outputs, field);
+    var inputs_arr: [K.input_names.len]Tensor = undefined;
+    inline for (K.input_names, 0..) |field, i| inputs_arr[i] = @field(inputs, field);
+    var outputs_arr: [K.output_names.len]Shape = undefined;
+    inline for (K.output_names, 0..) |field, i| outputs_arr[i] = @field(outputs, field);
 
     const tensor_results = ops.metal(inputs_arr, outputs_arr, .{
-        .name = SteelKernel.name,
-        .ir = steel_prep.ir,
-        .grid = steel_opts.grid,
-        .threadgroup = steel_opts.threadgroup,
-        .threadgroup_memory = steel_opts.threadgroup_memory,
-        .arguments = steel_prep.bindings.items,
-        .constants = &steel_prep.constants,
-        .required_threads_per_threadgroup = steel_prep.required_threads_per_threadgroup,
-        .nax = .{
-            .name = NaxKernel.name,
-            .ir = nax_prep.ir,
-            .grid = nax_opts.grid,
-            .threadgroup = nax_opts.threadgroup,
-            .threadgroup_memory = nax_opts.threadgroup_memory,
-            .arguments = nax_prep.bindings.items,
-            .constants = &nax_prep.constants,
-            .required_threads_per_threadgroup = nax_prep.required_threads_per_threadgroup,
-        },
-        // The names match, so the NAX kernel has the same aliases.
-        .output_operand_aliases = steel_prep.aliases.constSlice(),
+        .kernel = prepared.kernel(&opts),
+        .nax = if (NaxK != null) nax_prepared.kernel(&nax_opts) else null,
+        // A NAX kernel has the same names, so the same aliases.
+        .output_operand_aliases = K.aliases,
     });
-    var results: SteelKernel.Results = undefined;
-    inline for (SteelKernel.output_names, 0..) |field, i| @field(results, field) = tensor_results[i];
+    var results: K.Results = undefined;
+    inline for (K.output_names, 0..) |field, i| @field(results, field) = tensor_results[i];
     return results;
 }
