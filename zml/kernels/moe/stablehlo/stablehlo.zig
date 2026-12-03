@@ -8,6 +8,7 @@ const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
 const roundE2m1 = @import("zml/quantization").roundE2m1;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
@@ -161,11 +162,26 @@ pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up:
 pub fn fusedExperts(input: Tensor, routing: LocalRouting, gate_up: nn.Linear, down: nn.Linear, opts: GlobalOptions) Tensor {
     stdx.debug.assert(routing.ids.dim(.topk) > 0 and routing.ids.dim(.topk) <= routing.global_num_experts, "MoE top-k must fit the global expert count", .{});
     stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "stablehlo backend scales NVFP4 activation blocks by amax/6", .{});
-    return reference(input, routing.localIds(), routing.weights, gate_up, down, .{
+    const reference_opts: Options = .{
         .activation = opts.activation,
         .quantize_input = opts.quantize_input,
         .routing_weight_placement = opts.routing_weight_placement,
-    });
+    };
+    const norm = opts.normalize.per_route_after_down orelse return reference(input, routing.localIds(), routing.weights, gate_up, down, reference_opts);
+    return sumNormalizedRoutes(referenceRoutes(input, routing.localIds(), gate_up, down, reference_opts), routing, norm);
+}
+
+/// The down projection of every route {.t, .topk, .d} in the dtype of `input`, before its
+/// routing weight: each route is projected as a token of its own. Routes with a negative
+/// expert ID are zero.
+pub fn referenceRoutes(input: Tensor, ids: Tensor, gate_up: nn.Linear, down: nn.Linear, opts: Options) Tensor {
+    const tokens = input.dim(.t);
+    const k = ids.dim(.topk);
+    const route_ids = ids.merge(.{ .route = .{ .t, .topk } }).appendAxes(.{.topk}).rename(.{ .route = .t });
+    const route_inputs = input.insertAxes(.d, .{.topk}).broad(Shape.init(.{ .t = tokens, .topk = k, .d = input.dim(.d) }, input.dtype()))
+        .merge(.{ .route = .{ .t, .topk } }).rename(.{ .route = .t });
+    return reference(route_inputs, route_ids, Tensor.scalar(1, .f32).broad(route_ids.shape().withDtype(.f32)), gate_up, down, opts)
+        .rename(.{ .t = .route }).splitAxis(.route, .{ .t = tokens, .topk = k });
 }
 
 test "MoE compliance: FP4 midpoint rounding" {

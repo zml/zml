@@ -26,6 +26,8 @@ const Case = struct {
     intermediate: i64 = 128,
     experts: i64 = 8,
     unrouted: bool = false,
+    /// Normalize the down projection of every route with an RMS norm of this scale.
+    per_route_norm: ?NormCase = null,
     expert_mesh: *const zml.Mesh,
 
     fn inputShape(c: Case) Shape {
@@ -289,6 +291,11 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
 
 const Outputs = struct { actual: Tensor, expected: Tensor };
 
+const NormCase = struct {
+    scale: enum { unscaled, shared, per_expert },
+    eps: f32,
+};
+
 /// Forward a fixture through the MoE implementation under test, and also through the StableHLO
 /// reference implementation. Return both outputs for comparison.
 fn forward(input: Tensor, c: Case) Outputs {
@@ -303,15 +310,21 @@ fn forward(input: Tensor, c: Case) Outputs {
     const ids = if (c.unrouted) experts.mask(route.remainder(Tensor.scalar(3, .i32)).cmp(.NE, Tensor.scalar(2, .i32)), -1) else experts;
 
     const weights = route.remainder(Tensor.scalar(3, .i32)).convert(.f32).addConstant(1).scale(0.25);
-    const options: GlobalOptions = .{
+    var options: GlobalOptions = .{
         .activation = c.activation,
         .quantize_input = c.quantize_input,
         .routing_weight_placement = c.placement,
     };
 
     const data_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .parse(.{ .t = .data }) else .replicated;
-    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null) .parse(.{ .expert = .experts }) else .replicated;
-    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, .{
+    // The test platform only registers a mesh with a `model` axis: experts shard along it.
+    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null)
+        .parse(.{ .expert = .experts })
+    else if (c.expert_mesh.resolveLogicalAxis("model") != null)
+        .parse(.{ .expert = .model })
+    else
+        .replicated;
+    const partitioning: zml.moe.Partitioning = .{
         .in_specs = .{
             .input = data_spec,
             .ids = data_spec,
@@ -320,7 +333,34 @@ fn forward(input: Tensor, c: Case) Outputs {
             .down = expert_spec,
         },
         .out_specs = data_spec,
-    }, options);
+    };
+    if (c.per_route_norm) |norm| {
+        // Scales below one keep the comparison within the error budget of the projections.
+        const scale: ?Tensor = switch (norm.scale) {
+            .unscaled => null,
+            .shared => generateDeterministicTensor(.init(.{ .d = c.width }, .f32), 3, 64).addConstant(0.375),
+            .per_expert => generateDeterministicTensor(.init(.{ .expert = c.experts, .d = c.width }, .f32), 5, 64).addConstant(0.375),
+        };
+        options.normalize = .{ .per_route_after_down = .{ .rms = .{ .eps = norm.eps, .scale = scale } } };
+        const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options);
+        // The oracle projects every route as a token of its own, then normalizes and mixes them.
+        const rows = reference.referenceRoutes(input.replicate(), ids, canonical.gate_up, canonical.down, .{
+            .activation = c.activation,
+            .quantize_input = c.quantize_input,
+        }).convert(.f32);
+        const route_scale = switch (norm.scale) {
+            .unscaled => Tensor.scalar(1, .f32).broad(rows.shape()),
+            .shared => scale.?.broad(rows.shape()),
+            .per_expert => scale.?.gather(.{ .expert = ids.maximum(Tensor.scalar(0, .i32)) }, .{}),
+        };
+        const normalized = rows.div(rows.mul(rows).mean(.d).addConstant(norm.eps).sqrt().broad(rows.shape())).mul(route_scale);
+        const expected = normalized.convert(input.dtype()).convert(.f32)
+            .mul(weights.broad(rows.shape()))
+            .mask(ids.cmp(.GE, Tensor.scalar(0, .i32)), 0)
+            .sum(.topk).squeeze(.topk).convert(input.dtype());
+        return .{ .actual = actual, .expected = expected };
+    }
+    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options);
     // The StableHLO reference quantizes activations with static scales. Activations quantized
     // row by row are checked against the Triton backend, which quantizes them the same way.
     if (c.backend == .cute and c.scheme == .nvfp4 and c.quantize_input) {
@@ -408,11 +448,13 @@ const Matrix = struct {
     quantize_inputs: []const bool = &.{false},
     placements: []const Placement = &.{.after_down},
     biases: []const bool = &.{false},
+    /// Null runs without a per-route norm.
+    norms: []const ?NormCase = &.{null},
     shapes: []const FixtureShape = &fixture_shapes,
 
     pub fn count(self: Matrix) usize {
         return self.formats.len * self.activations.len * self.quantize_inputs.len *
-            self.placements.len * self.biases.len * self.shapes.len;
+            self.placements.len * self.biases.len * self.norms.len * self.shapes.len;
     }
 
     /// Shapes vary fastest, matching the nested loops in the backend tests.
@@ -421,6 +463,8 @@ const Matrix = struct {
         var remaining = index;
         const shape = self.shapes[remaining % self.shapes.len];
         remaining /= self.shapes.len;
+        const norm = self.norms[remaining % self.norms.len];
+        remaining /= self.norms.len;
         const bias = self.biases[remaining % self.biases.len];
         remaining /= self.biases.len;
         const placement = self.placements[remaining % self.placements.len];
@@ -445,12 +489,15 @@ const Matrix = struct {
             .intermediate = shape.intermediate,
             .experts = shape.experts,
             .unrouted = shape.unrouted,
+            .per_route_norm = norm,
             .expert_mesh = expert_mesh,
         };
     }
 };
 
 const Options = struct {
+    /// Null runs on the platform's replicated mesh.
+    expert_mesh: ?*const zml.Mesh = null,
     producers: usize = 16,
     consumers: usize = 1,
     case_queue_capacity: usize = 16,
@@ -480,13 +527,13 @@ const Result = struct {
 const Pipeline = struct {
     platform: *const zml.Platform,
 
-    fn generateCases(self: *const Pipeline, io: std.Io, backend: zml.moe.Backend, matrix: Matrix, case_queue: *std.Io.Queue(CaseJob), results: []?Result) std.Io.Cancelable!void {
+    fn generateCases(self: *const Pipeline, io: std.Io, backend: zml.moe.Backend, matrix: Matrix, expert_mesh: *const zml.Mesh, case_queue: *std.Io.Queue(CaseJob), results: []?Result) std.Io.Cancelable!void {
         defer case_queue.close(io);
         const available = backend.isAvailable(self.platform);
 
         var index: usize = 0;
         for (0..matrix.count()) |local_index| {
-            const c = matrix.caseAt(backend, self.platform.replicated_mesh, local_index);
+            const c = matrix.caseAt(backend, expert_mesh, local_index);
             if (available) {
                 case_queue.putOne(io, .{ .index = index, .case = c }) catch |err| return switch (err) {
                     error.Closed => {},
@@ -567,7 +614,7 @@ const Pipeline = struct {
 
         for (0..options.consumers) |_| try consumers.concurrent(io, runTestCaseWorker, .{ self, io, allocator, &executable_queue, results });
         for (0..options.producers) |_| try producers.concurrent(io, compileExecutablesWorker, .{ self, io, allocator, &case_queue, &executable_queue, results });
-        try enumerator.concurrent(io, generateCases, .{ self, io, backend, matrix, &case_queue, results });
+        try enumerator.concurrent(io, generateCases, .{ self, io, backend, matrix, options.expert_mesh orelse self.platform.replicated_mesh, &case_queue, results });
 
         try enumerator.await(io);
         try producers.await(io);
@@ -627,6 +674,56 @@ test "Triton compatibility matrix" {
             .placements = &.{ .before_down, .after_down },
             .biases = &.{ false, true },
         }, .{});
+    }
+}
+
+test "per-route RMS norm" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+    const shapes = [_]FixtureShape{ .{}, .{ .tokens = 17, .topk = 2, .unrouted = true }, .{ .tokens = 34, .topk = 3 } };
+    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .relu2 };
+    // eps is comparable to mean(x²) for the SwiGLU fixtures, so that a wrong eps or a routing
+    // weight applied before the norm shows. Don't shrink it.
+    const norms = [_]?NormCase{
+        .{ .scale = .unscaled, .eps = 1e-2 },
+        .{ .scale = .shared, .eps = 1e-2 },
+        .{ .scale = .per_expert, .eps = 1e-2 },
+    };
+    // Without eps, the zero row of a dropped route normalizes to NaN unless it is selected out.
+    const eps_free: ?NormCase = .{ .scale = .per_expert, .eps = 0 };
+    // On several devices, the test mesh shards the experts with their scales.
+    const sharded_mesh: ?*const zml.Mesh = b: {
+        const mesh = zml.testing.tpMesh();
+        const shards = mesh.numPartitionsForLogicalAxis(.model);
+        // On a single device, it would repeat the replicated cases.
+        if (shards == 1) break :b null;
+        const experts = (FixtureShape{}).experts;
+        if (@rem(experts, shards) != 0) {
+            std.log.warn("per-route RMS norm: skipping the sharded cases, {} experts don't split over {} devices", .{ experts, shards });
+            break :b null;
+        }
+        break :b mesh;
+    };
+
+    for ([_]zml.moe.Backend{ .stablehlo, .triton }) |backend| {
+        // Formats that run the general Triton GEMMs.
+        try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .formats = &.{ .{}, .{ .scheme = .mxfp8 } },
+            .activations = &activations,
+            .norms = &norms,
+            .shapes = &shapes,
+        }, .{});
+        try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .activations = &.{.relu2},
+            .norms = &.{eps_free},
+            .shapes = shapes[1..2],
+        }, .{});
+        // Sharding is orthogonal to the activation and the scheme.
+        if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .activations = activations[0..1],
+            .norms = &norms,
+            .shapes = &shapes,
+        }, .{ .expert_mesh = mesh });
     }
 }
 

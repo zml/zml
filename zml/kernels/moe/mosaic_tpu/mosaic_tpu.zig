@@ -20,6 +20,7 @@ var down_transpose: std.atomic.Value(bool) = .init(false);
 fn validateOptions(opts: GlobalOptions) void {
     stdx.debug.assert(!opts.quantize_input, "Optional FP8 input quantization requires the Triton MoE backend", .{});
     stdx.debug.assert(opts.routing_weight_placement == .after_down, "Non-Triton MoE backends require routing weights after the down projection", .{});
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "mosaic_tpu backend does not support normalize.per_route_after_down", .{});
 }
 
 fn validateInputs(hidden: Tensor, gate_up: Tensor, down: Tensor, weights: Tensor, ids: Tensor) !void {

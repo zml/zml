@@ -39,6 +39,7 @@ pub fn fusedExperts(
     if (gate_up_scheme == .mxfp8 and num_tokens * routing_.ids.dim(.topk) > max_gemv_routes) {
         return triton.fusedExperts(hidden_states, routing_, gate_up_, down_, opts);
     }
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "fly backend does not support normalize.per_route_after_down", .{});
 
     const expert_map_ = routing_.expertMap();
     const layout: ProjectionLayout = if (gate_up_scheme == .mxfp4) .row_interleaved_1 else .concatenated;

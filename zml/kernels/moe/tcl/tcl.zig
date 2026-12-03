@@ -19,6 +19,7 @@ pub fn fusedExperts(input: Tensor, routing: api.LocalRouting, gate_up_linear: nn
     const topk_ids = routing.localIds();
     stdx.debug.assert(!opts.quantize_input and opts.routing_weight_placement == .after_down, "TCL MoE requires quantize_input=false and routing_weight_placement=after_down", .{});
     stdx.debug.assert(gate_up_linear.bias == null and down_linear.bias == null, "TCL MoE takes experts without bias", .{});
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "tcl backend does not support normalize.per_route_after_down", .{});
     stdx.debug.assert(input.dtype() == .bf16 and topk_ids.dtype() == .i32, "TCL MoE takes BF16 activations and i32 ids", .{});
     const format = expertFormat(gate_up_linear, down_linear);
     const swiglu = opts.activation == .swiglu and std.meta.eql(opts.activation.swiglu, .{});

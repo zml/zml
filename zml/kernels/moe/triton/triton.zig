@@ -10,6 +10,7 @@ const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
@@ -61,6 +62,7 @@ pub fn fusedExperts(
     if (gate_up.quantization) |q| switch (q.scheme) {
         // The specialized kernels fuse every activation into their gate/up epilogue.
         .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
+            stdx.debug.assert(options.normalize.per_route_after_down == null, "triton backend's fused MXFP4 kernels sum the routes in their Combine kernel: they don't support normalize.per_route_after_down yet", .{});
             return fusedExpertsMxfp4(input, routing, gate_up, down, options.activation, options.routing_weight_placement);
         },
         else => {},
@@ -157,13 +159,16 @@ pub fn fusedExpertsBase(
         },
     });
 
+    // With a norm, its epilogue applies the routing weights after normalizing.
+    const norm = opts.normalize.per_route_after_down;
+    const weights_in_gemm = opts.routing_weight_placement == .after_down and norm == null;
     const down_out = gemm(.{
         .input = down_operand.input,
         .weight = down,
         .bias = down_.bias,
         .input_scale = down_operand.input_scale,
         .weight_scale = down_.quantizationScales(),
-        .routing_weights = product(down_operand.output_scale, if (opts.routing_weight_placement == .after_down) routing_weights else null),
+        .routing_weights = product(down_operand.output_scale, if (weights_in_gemm) routing_weights else null),
         .routing = routing,
         .expert_ids = expert_ids,
         .launch_config = down_launch_config,
@@ -171,6 +176,7 @@ pub fn fusedExpertsBase(
         .top_k = 1,
         .output_shape = Shape.init(.{ .token = num_tokens, .topk = ids.dim(.topk), .out = down.dim(.out) }, .bf16),
     });
+    if (norm) |n| return sumNormalizedRoutes(down_out.rename(.{ .token = .t, .out = .d }), routing_, n);
 
     // Routes without an expert are never written.
     const output = down_out.convert(.f32).mask(ids.cmp(.GE, .scalar(0, .i32)), 0).sum(.topk).squeeze(.topk).convert(.bf16);

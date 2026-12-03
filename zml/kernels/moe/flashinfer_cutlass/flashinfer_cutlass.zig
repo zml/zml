@@ -321,6 +321,7 @@ pub fn fusedExperts(
     if (gate_up.bias != null or down.bias != null) {
         @panic("FlashInfer CUTLASS MoE does not support bias in gate_up or down linear layers");
     }
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "flashinfer_cutlass backend does not support normalize.per_route_after_down", .{});
 
     const topk_ids = routing.localIds();
     // The runner ignores routes whose local expert id is -1.

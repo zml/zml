@@ -161,6 +161,7 @@ pub fn fusedExperts(
 ) zml.Tensor {
     stdx.debug.assert(gate_up_.bias == null, "metal backend doesn't support gate_up bias", .{});
     stdx.debug.assert(down_.bias == null, "metal backend doesn't support down bias", .{});
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "metal backend does not support normalize.per_route_after_down", .{});
 
     const gate_up_scales: ?zml.Tensor = if (gate_up_.quantization) |q| q.scales else null;
     const gate_up_global_scale: ?zml.Tensor = if (gate_up_.quantization) |q| (if (q.global_scale) |scale| scale.asMultiplier() else null) else null;
