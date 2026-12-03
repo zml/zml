@@ -106,7 +106,7 @@ pub fn dec1E4m3Over256(byte: Value) Value {
 pub fn dec8E2m1Over16384(b: *Builder, word: Value) struct { Value, Value } {
     var pairs: [4]Value = undefined;
     inline for (0..4) |i| {
-        const shifted = if (i == 0) word else word.shr(@as(u32, @intCast(4 * i)));
+        const shifted = if (i == 0) word else word.shr(@as(u32, 4 * i));
         const c = shifted.bitAnd(@as(u32, 0x000F000F));
         const bits = c.bitAnd(@as(u32, 0x00070007)).shl(@as(u32, 9))
             .bitOr(c.bitAnd(@as(u32, 0x00080008)).shl(@as(u32, 12)));

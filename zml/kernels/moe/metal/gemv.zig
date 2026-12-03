@@ -48,14 +48,14 @@ const GemvCtx = struct {
             const xrow = self.x.add(x_row_off[r]);
             if (!self.act_cfg.hasInputTransform() and is_16bit and n_vec4 >= 2) {
                 inline for (0..n_vec4 / 2) |p| {
-                    const kp = if (p == 0) k else k.add(@as(i32, @intCast(p * 8)));
+                    const kp = if (p == 0) k else k.add(@as(i32, p * 8));
                     const h0, const h1 = common.splitUint4ToHalf4Pair(b, act_scalar, xrow.add(kp).to(.uint4).load(0));
                     xr[r][p * 2] = if (keep_packed) h0 else h0.to(.float4);
                     xr[r][p * 2 + 1] = if (keep_packed) h1 else h1.to(.float4);
                 }
             } else {
                 inline for (0..n_vec4) |v| {
-                    const kv = if (v == 0) k else k.add(@as(i32, @intCast(v * 4)));
+                    const kv = if (v == 0) k else k.add(@as(i32, v * 4));
                     const xf = if (!self.act_cfg.hasInputTransform())
                         common.loadVec4AsFloat4(act_scalar, xrow, kv)
                     else
@@ -70,7 +70,7 @@ const GemvCtx = struct {
     fn emitFp4Loop(self: GemvCtx, comptime act_scalar: Scalar, comptime k_rows: usize, comptime n_words: usize, x_row_off: [k_rows]Value, wcol: [kCOLS]Value, scol: [kCOLS]Value, rw_before: [k_rows]Value, acc: *[k_rows][kCOLS]Value) void {
         const b = self.b;
         const keep_packed = (k_rows > 1 and (act_scalar == .bfloat or act_scalar == .half));
-        const elems: i32 = @intCast(n_words * 8);
+        const elems: i32 = n_words * 8;
         var k_loop = b.openFor(self.lane.mul(elems), self.k_dim, 32 * elems);
         {
             const k = k_loop.iv;
@@ -79,7 +79,7 @@ const GemvCtx = struct {
                 const q = wcol[c].add(k.shr(1)).to(if (n_words == 1) .uint else .uint2).load(0);
                 var s: [k_rows]Value = undefined;
                 inline for (0..n_words) |wi| {
-                    const word = if (n_words == 1) q else q.at(@as(i32, @intCast(wi)));
+                    const word = if (n_words == 1) q else q.at(@as(i32, wi));
                     const w0, const w1 = common.dec8E2m1Over16384(b, word);
                     inline for (0..k_rows) |r| {
                         const d = b.dot(w0, asFloat4(keep_packed, xr[r][wi * 2])).add(b.dot(w1, asFloat4(keep_packed, xr[r][wi * 2 + 1])));
@@ -114,12 +114,12 @@ const GemvCtx = struct {
                 const w_typed = self.w.to(act_type);
                 var wcol: [kCOLS]Value = undefined;
                 inline for (0..kCOLS) |c| {
-                    const n = b.min(self.n0.add(@as(i32, @intCast(c))), self.n_dim.sub(1));
+                    const n = b.min(self.n0.add(@as(i32, c)), self.n_dim.sub(1));
                     wcol[c] = w_typed.add(e_u64.mul(n_u64).add(n.to(.ulong)).mul(k_u64));
                 }
 
                 const n_vec4: usize = if (is_16bit) 2 else 1;
-                const step: i32 = @intCast(n_vec4 * 4);
+                const step: i32 = n_vec4 * 4;
                 const k_vec_end = b.ternary(self.k_dim.bitAnd(step - 1).eq(0), self.k_dim, 0);
                 var k_loop = b.openFor(self.lane.mul(step), k_vec_end, 32 * step);
                 {
@@ -164,7 +164,7 @@ const GemvCtx = struct {
                 var wcol: [kCOLS]Value = undefined;
                 var scol_off: [kCOLS]Value = undefined;
                 inline for (0..kCOLS) |c| {
-                    const n = b.min(self.n0.add(@as(i32, @intCast(c))), self.n_dim.sub(1));
+                    const n = b.min(self.n0.add(@as(i32, c)), self.n_dim.sub(1));
                     const en = e_u64.mul(n_u64).add(n.to(.ulong));
                     wcol[c] = self.w.add(en.mul(k_u64));
                     scol_off[c] = switch (self.mode) {
@@ -183,7 +183,7 @@ const GemvCtx = struct {
                         const q = wcol[c].add(k).to(.uint4).load(0);
                         var s: [k_rows]Value = undefined;
                         inline for (0..4) |sub| {
-                            const wv = common.dec4E4m3Over256(b, q.at(@as(i32, @intCast(sub))));
+                            const wv = common.dec4E4m3Over256(b, q.at(@as(i32, sub)));
                             inline for (0..k_rows) |r| {
                                 const d = b.dot(wv, asFloat4(keep_packed, xr[r][sub]));
                                 s[r] = if (sub == 0) d else s[r].add(d);
@@ -233,7 +233,7 @@ const GemvCtx = struct {
                 var wcol: [kCOLS]Value = undefined;
                 var scol: [kCOLS]Value = undefined;
                 inline for (0..kCOLS) |c| {
-                    const n = b.min(self.n0.add(@as(i32, @intCast(c))), self.n_dim.sub(1));
+                    const n = b.min(self.n0.add(@as(i32, c)), self.n_dim.sub(1));
                     const en = e_u64.mul(n_u64).add(n.to(.ulong));
                     wcol[c] = self.w.add(en.mul(kw));
                     scol[c] = self.scale.add(en.mul(kg));
@@ -258,7 +258,7 @@ const GemvCtx = struct {
 fn emitSimdSumStore(b: *Builder, comptime act_scalar: Scalar, f32_out: bool, out: Value, dst_row: Value, n0: Value, n_dim: Value, lane: Value, acc_row: [kCOLS]Value, out_scale: ?Value) void {
     const n_u64 = n_dim.to(.ulong);
     inline for (0..kCOLS) |c| {
-        const c_i32: i32 = @intCast(c);
+        const c_i32: i32 = c;
         const sum = b.simdSum(acc_row[c].rvalue());
         const val = if (out_scale) |sc| sum.mul(sc) else sum;
         var owner = b.openIf(lane.eq(c_i32).bitAnd(n0.add(c_i32).lt(n_dim)));
@@ -332,7 +332,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
             var rw_b: [k_rows]Value = undefined;
             var rw_a: [k_rows]Value = undefined;
             inline for (0..k_rows) |r| {
-                const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, @intCast(r)));
+                const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, r));
                 const orow = a.order.load(s);
                 orig_r[r] = orow;
                 x_off[r] = (if (proj == .gate_up) orow.div(topk) else s).to(.ulong).mul(x_stride);
@@ -342,7 +342,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
 
             const acc = ctx.expertBlock(act_scalar, k_rows, e, x_off, rw_b);
             inline for (0..k_rows) |r| {
-                const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, @intCast(r)));
+                const s = if (r == 0) start.add(base) else start.add(base).add(@as(i32, r));
                 const dst_row = (if (proj == .down) orig_r[r] else s).to(.ulong);
                 const out_scale = if (ctx.act_cfg.rw == .after_down) dn_gs.mul(rw_a[r]) else dn_gs;
                 emitSimdSumStore(b, act_scalar, proj == .down, a.out, dst_row, ctx.n0, ctx.n_dim, ctx.lane, acc[r], out_scale);

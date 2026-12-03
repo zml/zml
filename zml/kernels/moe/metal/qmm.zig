@@ -118,18 +118,18 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
         }
 
         fn emitFp4Group16(b: *Builder, dst: Value, w_ptr: Value, s_row: Value, kg: Value, comptime grp: usize) void {
-            const off: i32 = @intCast(grp * 16);
+            const off: i32 = grp * 16;
             const sc = common.decE4m3ScaleX2p22(b, s_row.load(kg.shr(4)));
-            const q2 = w_ptr.add(@as(i32, @intCast(grp * 8))).to(.uint2).load(0);
+            const q2 = w_ptr.add(@as(i32, grp * 8)).to(.uint2).load(0);
             inline for (0..2) |wi| {
-                const v0, const v1 = common.dec8E2m1Over16384(b, q2.at(@as(i32, @intCast(wi))));
-                common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, @intCast(wi * 8)), v0.mul(sc));
-                common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, @intCast(wi * 8 + 4)), v1.mul(sc));
+                const v0, const v1 = common.dec8E2m1Over16384(b, q2.at(@as(i32, wi)));
+                common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, wi * 8), v0.mul(sc));
+                common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, wi * 8 + 4), v1.mul(sc));
             }
         }
 
         fn loadFp4Group16(self: Self, b: *Builder, dst: Value, w_ptr: Value, s_row: Value, k0: Value, comptime grp: usize) void {
-            const off: i32 = @intCast(grp * 16);
+            const off: i32 = grp * 16;
             const kg = if (grp == 0) k0 else k0.add(off);
             if (grp == 0) {
                 emitFp4Group16(b, dst, w_ptr, s_row, kg, grp);
@@ -140,7 +140,7 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                     if_g.elseBranch();
                 }
                 {
-                    inline for (0..4) |z| dst.add(off + @as(i32, @intCast(z * 4))).to(vec4).store(0, b.constant(vec4, 0.0));
+                    inline for (0..4) |z| dst.add(off + @as(i32, z * 4)).to(vec4).store(0, b.constant(vec4, 0.0));
                     if_g.close();
                 }
             }
@@ -181,14 +181,14 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                         {
                             if (is_16bit) {
                                 inline for (0..elems_per_thr / 8) |j| {
-                                    const off: i32 = @intCast(j * 8);
+                                    const off: i32 = j * 8;
                                     const h0, const h1 = common.splitUint4ToHalf4Pair(b, act_scalar, w_ptr.add(off).to(.uint4).load(0));
                                     dst.add(off).to(vec4).store(0, h0);
                                     dst.add(off + 4).to(vec4).store(0, h1);
                                 }
                             } else {
                                 inline for (0..elems_per_thr / 4) |j| {
-                                    const off: i32 = @intCast(j * 4);
+                                    const off: i32 = j * 4;
                                     dst.add(off).to(.float4).store(0, w_ptr.add(off).to(.float4).load(0));
                                 }
                             }
@@ -209,11 +209,11 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                         var if_vec = b.openIfElse(full_chunk.bitAnd(self.k_aligned_vec), .{});
                         {
                             inline for (0..elems_per_thr / 16) |j| {
-                                const off: i32 = @intCast(j * 16);
+                                const off: i32 = j * 16;
                                 const q = w_ptr.add(off).to(.uint4).load(0);
                                 inline for (0..4) |sub| {
-                                    const v = common.dec4E4m3Over256(b, q.at(@as(i32, @intCast(sub)))).mul(sc);
-                                    common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, @intCast(sub * 4)), v);
+                                    const v = common.dec4E4m3Over256(b, q.at(@as(i32, sub))).mul(sc);
+                                    common.storeFloat4AsVec4(act_scalar, dst, off + @as(i32, sub * 4), v);
                                 }
                             }
                             if_vec.elseBranch();
@@ -234,9 +234,9 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                                 const sc1 = common.decE4m3ScaleX2p22(b, self.s_row.load(g0.add(1)));
                                 inline for (0..4) |sub| {
                                     const sc = if (sub < 2) sc0 else sc1;
-                                    const v0, const v1 = common.dec8E2m1Over16384(b, q.at(@as(i32, @intCast(sub))));
-                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8)), v0.mul(sc));
-                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, @intCast(sub * 8 + 4)), v1.mul(sc));
+                                    const v0, const v1 = common.dec8E2m1Over16384(b, q.at(@as(i32, sub)));
+                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, sub * 8), v0.mul(sc));
+                                    common.storeFloat4AsVec4(act_scalar, dst, @as(i32, sub * 8 + 4), v1.mul(sc));
                                 }
                                 if_vec.elseBranch();
                             }
@@ -252,7 +252,7 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                 if_valid.elseBranch();
             }
             {
-                inline for (0..elems_per_thr / 4) |j| dst.add(@as(i32, @intCast(j * 4))).to(vec4).store(0, b.constant(vec4, 0.0));
+                inline for (0..elems_per_thr / 4) |j| dst.add(@as(i32, j * 4)).to(vec4).store(0, b.constant(vec4, 0.0));
                 if_valid.close();
             }
         }
@@ -270,7 +270,7 @@ pub const Cfg = struct {
 fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usize) type {
     const bk: usize = if (tier == .nax) 64 else 32;
     const bk_pad: usize = comptime bk + 16 / act_scalar.size();
-    const bn: usize = comptime @intCast(bnForBm(tier, @intCast(bm)));
+    const bn: usize = comptime bnForBm(tier, bm);
     const wm: usize = if (tier == .nax or bm == 32) 2 else 1;
     const wn: usize = 2;
     const tgp_size: usize = wm * wn * 32;
@@ -324,7 +324,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 const fast_ok = k_base.add(@as(i32, bk)).le(k_dim).bitAnd(k_dim.bitAnd(7).eq(0));
                 var if_fast = b.openIfElse(fast_ok, .{});
                 {
-                    const chunks_per_row: i32 = @intCast(bk / 8);
+                    const chunks_per_row: i32 = bk / 8;
                     var ch_loop = b.openFor(self.tid, row_count.mul(chunks_per_row), @as(i32, tgp_size));
                     {
                         const ch = ch_loop.iv;
@@ -350,7 +350,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
 
         fn loadXsTileGeneral(self: Self, row_start: Value, row_count: Value, k_base: Value, k_dim: Value, x_stride: Value) void {
             const b = self.b;
-            const chunks_per_row: i32 = @intCast(bk / 4);
+            const chunks_per_row: i32 = bk / 4;
             var ch_loop = b.openFor(self.tid, row_count.mul(chunks_per_row), @as(i32, tgp_size));
             {
                 const ch = ch_loop.iv;
@@ -375,7 +375,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
 
         fn emitZeroXs(self: Self, tgp_bm: Value) void {
             const b = self.b;
-            const chunks_per_row: i32 = @intCast(bk / 4);
+            const chunks_per_row: i32 = bk / 4;
             const total_chunks = b.constant(.int, @as(i32, bm)).sub(tgp_bm).mul(chunks_per_row);
             var ch_loop = b.openFor(self.tid, total_chunks, @as(i32, tgp_size));
             {
@@ -432,7 +432,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 },
                 .steel => {
                     inline for (0..bk / 8) |kk| {
-                        const k_off: i32 = @intCast(kk * 8);
+                        const k_off: i32 = kk * 8;
                         const a_tile = SteelTile(act_scalar, tm_tiles, 1).initUndefined(b);
                         const b_tile = SteelTile(act_scalar, 1, tn_tiles).initUndefined(b);
                         const xs_ptr = if (wm == 1) self.xs.add(k_off) else self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(k_off));
