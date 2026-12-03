@@ -11,6 +11,7 @@ const stdx = @import("stdx");
 const triton_kernels = @import("zml/kernels/moe/triton").kernels;
 const zml = @import("zml/core");
 
+const bf16 = @import("bf16.zig");
 pub const mxfp4 = @import("mxfp4.zig");
 pub const mxfp4_persistent = @import("persistent_mxfp4.zig");
 pub const nvfp4 = @import("nvfp4.zig");
@@ -432,7 +433,47 @@ fn forwardNvfp4RowScaled(tokens: i64, hidden: i64, intermediate: i64, experts: i
     });
 }
 
+/// BF16 experts with interleaved gate/up rows and FP32 accumulation.
+pub fn forwardBf16(input: zml.Tensor, ids: zml.Tensor, weights: zml.Tensor, w1: zml.Tensor, w2: zml.Tensor, limit: ?f32, before_down: bool) zml.Tensor {
+    const tokens = input.dim(0);
+    const hidden = input.dim(1);
+    const intermediate = w2.dim(2);
+    const experts = w1.dim(0);
+    const topk = ids.dim(1);
+    const direct = isDirect(tokens);
+    const per_expert = @divTrunc(tokens * topk, experts);
+    const n: i64 = if (direct) 8 else if (per_expert >= 32) 64 else if (per_expert >= 16) 32 else 16;
+    const routing = route(tokens, experts, topk, n, direct, ids);
+    const flat_weights = weights.convert(.f32).reshape(.{tokens * topk});
+    var cfg: bf16.Config = .{
+        .tokens = tokens,
+        .topk = topk,
+        .experts = experts,
+        .groups = routing.groups,
+        .m = 2 * intermediate,
+        .k = hidden,
+        .n = n,
+        .up = true,
+        .direct = direct,
+        .limit = limit,
+        .weighted = before_down,
+    };
+    const activated = bf16.gemm(cfg, input, w1, routing.schedule, routing.route_inverse, flat_weights);
+    cfg.up = false;
+    cfg.m = hidden;
+    cfg.k = intermediate;
+    cfg.weighted = !before_down;
+    const down = bf16.gemm(cfg, activated, w2, routing.schedule, routing.route_inverse, flat_weights);
+    return reduce.topk(down, routing.route_map orelse routing.schedule, .{
+        .tokens = tokens,
+        .hidden = hidden,
+        .topk = topk,
+        .columns_per_cta = reduce.columnsPerCta(tokens, hidden),
+    });
+}
+
 test {
+    _ = bf16;
     _ = mxfp4;
     _ = mxfp4_persistent;
     _ = nvfp4;

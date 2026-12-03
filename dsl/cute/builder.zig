@@ -5,16 +5,23 @@ const cf = @import("mlir/dialects/cf");
 const common = @import("dsl/common/builder");
 const cuda = @import("mlir/dialects/cuda");
 const cute_ir = @import("mlir/dialects/cute_ir");
+pub const MemorySpace = cute_ir.MemorySpace;
 const cute_nvgpu = @import("mlir/dialects/cute_nvgpu");
 const func = @import("mlir/dialects/func");
 const gpu = @import("mlir/dialects/gpu");
 const llvm = @import("mlir/dialects/llvm");
 const math = @import("mlir/dialects/math");
-const nvvm = @import("mlir/dialects/nvvm");
-const scf = @import("mlir/dialects/scf");
-const vector = @import("mlir/dialects/vector");
 const mlir = @import("mlir");
+const nvvm = @import("mlir/dialects/nvvm");
+pub const MBarrierScope = nvvm.MBarrierScope;
+const scf = @import("mlir/dialects/scf");
 const stdx = @import("stdx");
+const vector = @import("mlir/dialects/vector");
+
+const dtypes = @import("dtype.zig");
+pub const DType = dtypes.DType;
+const isFloatDtype = dtypes.isFloatDtype;
+const dtypeBitwidth = dtypes.dtypeBitwidth;
 
 /// `CUtensorMapDataType`.
 pub const TensorMapDataType = enum(u32) {
@@ -59,11 +66,6 @@ pub const TensorMapSpec = struct {
     oob_fill: TensorMapOobFill = .none,
 };
 
-const dtypes = @import("dtype.zig");
-pub const DType = dtypes.DType;
-const isFloatDtype = dtypes.isFloatDtype;
-const dtypeBitwidth = dtypes.dtypeBitwidth;
-
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Builder);
@@ -84,8 +86,6 @@ pub const FinishError = error{InvalidMlir} || std.mem.Allocator.Error || std.Io.
 
 pub const MAX_RANK = 8;
 pub const Dims = stdx.BoundedArray(i64, MAX_RANK);
-
-pub const MemorySpace = cute_ir.MemorySpace;
 
 /// A CuTe algebra expression assembled from Zig values. Kernel authors use
 /// `Builder.expr`, `Builder.basis`, and `Builder.layoutSpec`; the DSL builds
@@ -536,7 +536,6 @@ pub const CtaGroup = enum(u8) {
         };
     }
 };
-pub const MBarrierScope = nvvm.MBarrierScope;
 pub const OperandMajorMode = enum(u1) { k = 0, mn = 1 };
 
 /// Number of CTAs cooperating on one instruction, as in CuTe's CtaGroup.value.
@@ -3026,6 +3025,11 @@ pub const Builder = struct {
     /// Initialize a shared-memory mbarrier expecting `arrivals` per phase.
     pub fn mbarrierInit(self: *Builder, mbar: Value, arrivals: u32) void {
         self.emitVoid(nvvm.mbarrier_init(self.ctx, self.sharedPtr(mbar).inner, self.constant(.i32, arrivals).inner, self.loc()));
+    }
+
+    /// Invalidate a completed barrier before reinitializing its shared storage.
+    pub fn mbarrierInvalidate(self: *Builder, mbar: Value) void {
+        self.emitVoid(nvvm.mbarrier_inval(self.ctx, self.sharedPtr(mbar).inner, self.loc()));
     }
 
     /// Arrive and expect `bytes` of asynchronous transactions (SM90+), as a

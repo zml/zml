@@ -1,13 +1,5 @@
 const std = @import("std");
 
-const platforms = @import("platforms");
-const stdx = @import("stdx");
-
-const nn = @import("zml/nn");
-const Quantization = @import("zml/quantization").Quantization;
-const meta = @import("zml/meta");
-
-const zml = @import("zml/core");
 pub const Activation = @import("zml/kernels/moe/api").Activation;
 pub const ActivationKind = @import("zml/kernels/moe/api").ActivationKind;
 pub const cute = @import("zml/kernels/moe/cute");
@@ -15,14 +7,20 @@ pub const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
 pub const flashinfer_cutlass = @import("zml/kernels/moe/flashinfer_cutlass");
 pub const fly = @import("zml/kernels/moe/fly");
 pub const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
+const meta = @import("zml/meta");
 pub const metal = @import("zml/kernels/moe/metal");
 pub const mosaic_tpu = @import("zml/kernels/moe/mosaic_tpu");
+const nn = @import("zml/nn");
 pub const Options = @import("zml/kernels/moe/api").Options;
+const platforms = @import("platforms");
 pub const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
+const Quantization = @import("zml/quantization").Quantization;
 pub const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 pub const stablehlo = @import("zml/kernels/moe/stablehlo");
+const stdx = @import("stdx");
 pub const tcl = @import("zml/kernels/moe/tcl");
 pub const triton = @import("zml/kernels/moe/triton");
+const zml = @import("zml/core");
 
 const log = std.log.scoped(.@"zml/moe");
 
@@ -43,7 +41,7 @@ pub const Backend = enum {
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
             .cuda => b: {
-                const s = scheme orelse break :b .triton;
+                const s = scheme orelse break :b if (dtype == .bf16 and cute.isAvailable(platform)) .cute else .triton;
                 break :b switch (s) {
                     .mxfp4 => if (cute.isAvailable(platform))
                         .cute
@@ -121,7 +119,7 @@ pub const Backend = enum {
                 .mxfp4 => .{ .gate_up = .row_interleaved_8, .packing = .mxfp4_interleaved8 },
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
-            } else error.UnsupportedQuantization,
+            } else .{ .gate_up = .row_interleaved_1, .packing = .plain },
             .flashinfer_cutlass => if (scheme) |s| switch (s) {
                 .nvfp4 => .{ .gate_up = .concatenated, .packing = .flashinfer_nvfp4 },
                 else => error.UnsupportedQuantization,

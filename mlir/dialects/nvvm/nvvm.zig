@@ -8,15 +8,6 @@ const std = @import("std");
 const mlir = @import("mlir");
 
 pub const ops = @import("ops.zig");
-
-pub fn registerDialect(registry: *mlir.DialectRegistry) void {
-    registry.registerDialect("cute_nvvm");
-}
-
-fn enumAttribute(comptime T: type, ctx: *mlir.Context, value: @FieldType(T.InitArgs, "value")) *const mlir.Attribute {
-    return (T.get(ctx, .{ .value = value }) catch unreachable).attribute();
-}
-
 /// `#nvvm.cta_group<...>`: CTAs cooperating on a tcgen05 operation.
 pub const CtaGroup = ops.CTAGroupKind;
 /// `#nvvm.tcgen05_fence<...>`: `tcgen05.fence::{before,after}_thread_sync`.
@@ -37,6 +28,14 @@ pub const MBarrierScope = ops.MBarrierScopeKind;
 pub const ProxyKind = ops.ProxyKind;
 /// `#nvvm.shared_space<...>`: `shared::cta` or `shared::cluster`.
 pub const SharedSpace = ops.SharedSpace;
+
+pub fn registerDialect(registry: *mlir.DialectRegistry) void {
+    registry.registerDialect("cute_nvvm");
+}
+
+fn enumAttribute(comptime T: type, ctx: *mlir.Context, value: @FieldType(T.InitArgs, "value")) *const mlir.Attribute {
+    return (T.get(ctx, .{ .value = value }) catch unreachable).attribute();
+}
 
 // =============================================================================
 // Kernel attributes
@@ -90,6 +89,10 @@ pub fn elect_sync(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Oper
 /// `count` (i32) arrivals per phase.
 pub fn mbarrier_init(ctx: *mlir.Context, ptr: *const mlir.Value, count: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
     return ops.mbarrier_init(ctx, ptr, count, .{ .layout = enumAttribute(ops.MBarrierLayoutAttr, ctx, .v0) }, location);
+}
+
+pub fn mbarrier_inval(ctx: *mlir.Context, ptr: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
+    return ops.mbarrier_inval(ctx, ptr, location);
 }
 
 /// nvvm.mbarrier.arrive — arrive `count` (i32) times (release semantics).
