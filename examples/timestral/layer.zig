@@ -2,24 +2,34 @@ const std = @import("std");
 const zml = @import("zml");
 const stdx = zml.stdx;
 
+const debug = @import("./debug.zig");
+
+const assertTags = debug.assertTags;
+const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
 
 pub const RmsNorm = struct {
-    /// `{.d}` learned scale.
+    /// `{.hidden}` learned scale.
     scale: Tensor,
     eps: f32,
 
     pub fn init(store: zml.io.TensorStore.View, eps: f32) RmsNorm {
         return .{
-            .scale = store.createTensor("scale", .{.d}, .replicated, .{ .d = .replicated }),
+            .scale = store.createTensor(
+                "scale",
+                .{.hidden},
+                .replicated,
+                .{ .hidden = .replicated },
+            ),
             .eps = eps,
         };
     }
 
-    /// Normalizes over `.d`, in f32, then casts back to the input dtype before scaling.
+    /// Normalizes over `.hidden`, in f32, then casts back to the input dtype before scaling.
     pub fn forward(self: RmsNorm, x: Tensor) Tensor {
-        const out = zml.nn.rmsNorm(x, .d, self.eps);
-        return out.mul(self.scale.convert(out.dtype()).broad(out.shape()));
+        const out = zml.nn.rmsNorm(x, .hidden, self.eps);
+        const scale = self.scale.convert(out.dtype()).broad(out.shape());
+        return .mul(out, scale);
     }
 };
 
@@ -41,8 +51,8 @@ pub const SinCosRope = struct {
         sin: Tensor,
     };
 
-    /// `{axis = dim / 2}` f32 inverse frequencies, zero past `rotary_dim / 2`.
-    fn invFreq(self: SinCosRope, axis: anytype) Tensor {
+    /// `dim / 2` f32 inverse frequencies, zero past `rotary_dim / 2`.
+    fn invFreq(self: SinCosRope) Tensor {
         const idx: Tensor = .arange(.{ .end = self.rotary_dim, .step = 2 }, .f32);
         const exponent = idx.divByConst(@as(f32, @floatFromInt(self.rotary_dim)));
         const base: Tensor = .scalar(self.base, .f32);
@@ -53,12 +63,17 @@ pub const SinCosRope = struct {
             rotating
         else
             Tensor.concatenate(&.{ rotating, .zeroes(.init(.{n_pad}, .f32)) }, 0);
-        return out.withTags(.{axis});
+        return out;
     }
 
     /// `(cos, sin)` tables in `dtype`, each `positions.shape ++ {axis = dim}`, for integer `positions` of any shape.
     pub fn forward(self: SinCosRope, positions: Tensor, axis: anytype) CosSin {
-        const freqs = positions.convert(.f32).outer(self.invFreq(axis));
+        stdx.debug.assert(positions.rank() == 2, "positions must be 2D", .{});
+
+        const inv_freq = self.invFreq().withTags(.{axis}).appendAxes(.{.d});
+        const pos = positions.appendAxes(.{.d}).convert(.f32);
+
+        const freqs: Tensor = .dot(pos, inv_freq, .d);
         const emb: Tensor = .concatenate(&.{ freqs, freqs }, axis);
         return .{
             .cos = emb.cos().convert(self.dtype),
@@ -104,9 +119,9 @@ pub const FusedSwiGlu = struct {
 
     /// `x` has a `.d` axis; the output has the same shape.
     pub fn forward(self: FusedSwiGlu, x: Tensor) Tensor {
-        const gate, const up = self.w12.forward(x.renameTag(.d, .in), x.dtype()).chunkExact(.out, 2);
+        const gate, const up = self.w12.forward(x.renameTag(.hidden, .in), x.dtype()).chunkExact(.out, 2);
         const h = gate.mul(up.silu()).renameTag(.out, .in);
-        return self.w3.forward(h, x.dtype()).renameTag(.out, .d);
+        return self.w3.forward(h, x.dtype()).renameTag(.out, .hidden);
     }
 };
 
@@ -151,18 +166,41 @@ pub const Attention = struct {
     }
 
     pub fn forward(self: Attention, x: Tensor, mask: Tensor, sin_cos: SinCosRope.CosSin) Tensor {
-        var qkv = self.forwardQKV(x);
+        assertTags(x, .{ .row, .token, .hidden });
+        assertTags(sin_cos.cos, .{ .row, .token, .hd });
         if (self.options.is_time) {
-            qkv = applyRotary(qkv, sin_cos, .in);
+            assertTags(mask, .{ .row, .token_q, .token_k });
+        } else {
+            assertTags(mask, .{ .token, .row_q, .row_k });
         }
-        // TODO: apply config.split_context_horizon_attn to reduce size of attention matrix
 
-        var h = sdpa(qkv, mask);
+        var qkv = self.forwardQKV(x);
+
+        var h: Tensor = undefined;
+        // TODO: apply config.split_context_horizon_attn to reduce size of attention matrix
+        if (self.options.is_time) {
+            qkv = applyRotary(qkv, sin_cos, .hd);
+            qkv.q = qkv.q.renameTag(.token, .q);
+            qkv.k = qkv.k.renameTag(.token, .k);
+            qkv.v = qkv.v.renameTag(.token, .k);
+            const msk = mask.renameTag(.token_q, .q).renameTag(.token_k, .k);
+            h = sdpa(qkv, msk);
+            h = h.renameTag(.q, .token);
+        } else {
+            qkv.q = qkv.q.renameTag(.row, .q);
+            qkv.k = qkv.k.renameTag(.row, .k);
+            qkv.v = qkv.v.renameTag(.row, .k);
+            const msk = mask.renameTag(.row_q, .q).renameTag(.row_k, .k);
+            h = sdpa(qkv, msk);
+            h = h.renameTag(.q, .row);
+        }
+
         if (self.gate) |gate| {
-            const g = gate.forward(x, x.dtype());
+            const g = gate.forward(x.renameTag(.hidden, .in), x.dtype());
             h = .mul(h, g.sigmoid());
         }
-        return self.wO.forward(h, h.dtype());
+        const out = self.wO.forward(h, h.dtype()).renameTag(.out, .hidden);
+        return assertedTags(out, .{ .row, .token, .hidden });
     }
 
     const QKV = struct {
@@ -173,20 +211,23 @@ pub const Attention = struct {
 
     /// Project and fused the input into Q, K, V heads.
     fn forwardQKV(self: Attention, x: Tensor) QKV {
-        const qkv = self.wQKV.forward(x, x.dtype()).splitAxis(.h, .{
+        assertTags(x, .{ .row, .token, .hidden });
+        const qkv = self.wQKV.forward(x.renameTag(.hidden, .in), x.dtype());
+        const q, const k, const v = qkv.splitAxis(.hidden, .{
             .qkv = 3,
-            .head_dim = self.headDim(),
-            .head = self.options.num_heads,
+            .hd = self.headDim(),
+            .h = self.options.num_heads,
         }).chunkExact(.qkv, 3);
         return .{
-            .q = qkv[0].squeeze(.qkv),
-            .k = qkv[1].squeeze(.qkv),
-            .v = qkv[2].squeeze(.qkv),
+            .q = assertedTags(q.squeeze(.qkv), .{ .row, .token, .hd, .h }),
+            .k = assertedTags(k.squeeze(.qkv), .{ .row, .token, .hd, .h }),
+            .v = assertedTags(v.squeeze(.qkv), .{ .row, .token, .hd, .h }),
         };
     }
 
     fn rotateHalf(x: Tensor, axis: anytype) Tensor {
-        const midpoint = x.dim(axis) / 2;
+        stdx.debug.assert(x.dim(axis) >= 0, "Must know axis dimension", .{});
+        const midpoint = @divTrunc(x.dim(axis), 2);
         const x1 = x.slice(axis, .{ .end = midpoint });
         const x2 = x.slice(axis, .{ .start = midpoint });
         return .concatenate(&.{ x2.negate(), x1 }, axis);
@@ -204,17 +245,13 @@ pub const Attention = struct {
 
     /// Scaled dot-product attention; `q`, `k`, `v` carry `.head` and `.head_dim` axes.
     ///
-    /// `mask` is boolean, true = attend. Returns `.head` and `.head_dim` merged (head-major) into `.d`.
+    /// `mask` is boolean, true = attend. Returns `.head` and `.head_dim` merged (head-major) into `.hidden`.
     fn sdpa(qkv: QKV, mask: Tensor) Tensor {
         const dtype = qkv.q.dtype();
-        const attn_mask = mask.select(Tensor.scalar(0, dtype), Tensor.scalar(-std.math.inf(f32), dtype));
-        const out = zml.nn.sdpa(
-            qkv.q.renameTag(.head, .h).renameTag(.head_dim, .hd),
-            qkv.k.renameTag(.head, .h).renameTag(.head_dim, .hd),
-            qkv.v.renameTag(.head, .h).renameTag(.head_dim, .hd),
-            .{ .attn_mask = attn_mask },
-        );
-        return out.mergeTranspose(.{ .h, .hd }, .out);
+        const attn_mask = mask.select(.scalar(0, dtype), .scalar(-std.math.inf(f32), dtype));
+
+        const out = zml.nn.sdpa(qkv.q, qkv.k, qkv.v, .{ .attn_mask = attn_mask });
+        return out.mergeTranspose(.{ .h, .hd }, .hidden);
     }
 };
 
@@ -262,13 +299,15 @@ pub const TransformerBlock = struct {
     };
 
     pub fn init(store: zml.io.TensorStore.View, options: Options, kinds: KindList) TransformerBlock {
-        var attns: AttentionBlockList = .init();
-        for (kinds.inner, 0..) |kd, i| {
+        var attns: AttentionBlockList = .empty;
+        const attns_store = store.withPrefix("attns");
+        const attn_norms_store = store.withPrefix("attn_norms");
+        for (kinds.inner.slice(), 0..) |kd, i| {
             const attention: Attention = .init(
-                store.withLayer(i).withPrefix("attns"),
+                attns_store.withLayer(i),
                 .{ .num_heads = options.num_heads, .is_time = kd == .time },
             );
-            const norm: RmsNorm = .init(store.withLayer(i).withPrefix("attn_norms"), options.eps);
+            const norm: RmsNorm = .init(attn_norms_store.withLayer(i), options.eps);
             attns.appendAssumeCapacity(.{ .attention = attention, .norm = norm, .kind = kd });
         }
         return .{
@@ -286,85 +325,18 @@ pub const TransformerBlock = struct {
     };
 
     pub fn forward(self: TransformerBlock, x: Inputs) Tensor {
+        // The residual stream carries `.in`.
         var h = x.inputs;
-        for (self.attns) |an| {
+        for (self.attns.slice()) |an| {
             const mask = switch (an.kind) {
                 .time => x.time_mask,
                 .variate => x.variate_mask,
             };
-            h = .add(h, an.attention(an.norm(h), mask, x.cos_sin));
+            const normed = an.norm.forward(h);
+            h = .add(h, an.attention.forward(normed, mask, x.cos_sin));
         }
-        return .add(h, self.mlp(self.mlp_norm(h)));
-    }
-};
-
-pub const Transformer = struct {
-    pub const Options = struct {
-        dim: u32,
-        rope_theta: f32,
-        rope_dim: u32,
-        embed_dim: u32,
-        num_heads: u32,
-        eps: f32,
-        block_schedule: []TransformerBlock.KindList,
-    };
-
-    layers: []TransformerBlock,
-    rope: SinCosRope,
-    out_norm: RmsNorm,
-
-    pub fn init(
-        self: Transformer,
-        allocator: std.mem.Allocator,
-        store: zml.io.TensorStore.View,
-        options: Options,
-    ) Transformer {
-        const layers = allocator.alloc(TransformerBlock, options.block_schedule.len) catch @panic("OOM");
-        const layer_store = store.withPrefix("layers");
-        for (layers, options.block_schedule, 0..) |*lay, *bs, i| {
-            lay.* = .init(
-                layer_store.withLayer(i),
-                .{ .num_heads = options.num_heads, .eps = options.eps },
-                bs.*,
-            );
-        }
-
-        return .{
-            .layers = layers,
-            .rope = .{
-                .dim = self.options.d_model / self.options.num_heads,
-                .rotary_dim = options.rope_dim,
-                .base = options.rope_theta,
-                .dtype = .f32,
-            },
-            .out_norm = .init(store.withPrefix("out_norm"), options.eps),
-        };
-    }
-
-    pub fn deinit(self: Transformer, allocator: std.mem.Allocator) void {
-        allocator.free(self.layers);
-    }
-
-    pub const Inputs = struct {
-        inputs: Tensor,
-        time_mask: Tensor,
-        variate_mask: Tensor,
-        positions: Tensor,
-    };
-
-    /// Run the stack on `inputs` `(R, N, D)` with integer time `positions` `(R, N)`."""
-    pub fn forward(self: Transformer, x: Inputs) Tensor {
-        const cos_sin = self.rope.forward(x.inputs, x.positions, .todo_axis);
-        var h = x.inputs;
-        for (self.layers) |layer| {
-            h = layer.forward(.{
-                .inputs = h,
-                .time_mask = x.time_mask,
-                .variate_mask = x.variate_mask,
-                .cos_sin = cos_sin,
-            });
-        }
-        return self.out_norm.forward(h);
+        const normed = self.mlp_norm.forward(h);
+        return .add(h, self.mlp.forward(normed));
     }
 };
 
