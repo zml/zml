@@ -2555,7 +2555,7 @@ pub const Tensor = struct {
         var res = self;
         for (n_reps, 0..) |n_rep, a| {
             if (n_rep == 1) continue;
-            res = res.stutter1d(@intCast(a), n_rep);
+            res = res.stutter1d(a, n_rep);
         }
         return res;
     }
