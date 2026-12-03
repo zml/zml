@@ -295,11 +295,6 @@ fn GemvKernel(comptime kind: GemvKind) type {
         .down_reduce => "moe_gemv_down_reduce",
         .grouped => "moe_gemv_grouped",
     };
-    const default_sg: u32 = switch (kind) {
-        .unsorted => 8,
-        .down_reduce => 2,
-        .grouped => 4,
-    };
 
     return struct {
         pub const Cfg = struct {
@@ -308,7 +303,6 @@ fn GemvKernel(comptime kind: GemvKind) type {
             act: ActCfg,
             /// `moe_gemv_down_reduce` is always `.down`.
             proj: Projection,
-            sg: u32 = default_sg,
         };
 
         pub const Kernel = metal.Kernel(Cfg, .{
@@ -373,6 +367,7 @@ fn GemvKernel(comptime kind: GemvKind) type {
                 .tgid = .{ .threadgroup_position_in_grid = .uint3 },
                 .lane = .{ .thread_index_in_simdgroup = .uint },
                 .sgid = .{ .simdgroup_index_in_threadgroup = .uint },
+                .nsg = .{ .simdgroups_per_threadgroup = .uint },
             }) else try b.declareArgs(.{
                 .x = .{ .buffer = .{ .type = act_type, .const_ = true } },
                 .w = .{ .buffer = .{ .type = .uchar, .const_ = true } },
@@ -386,13 +381,14 @@ fn GemvKernel(comptime kind: GemvKind) type {
                 .tgid = .{ .threadgroup_position_in_grid = .uint3 },
                 .lane = .{ .thread_index_in_simdgroup = .uint },
                 .sgid = .{ .simdgroup_index_in_threadgroup = .uint },
+                .nsg = .{ .simdgroups_per_threadgroup = .uint },
             });
 
             const k_dim = a.p.field("k");
             const n_dim = a.p.field("n");
             const e_dim = a.p.field("e");
             const lane = a.lane.to(.int);
-            const n0 = a.tgid.x().to(.int).mul(@as(i32, @intCast(cfg.sg))).add(a.sgid.to(.int)).mul(@as(i32, kCOLS));
+            const n0 = a.tgid.x().to(.int).mul(a.nsg.to(.int)).add(a.sgid.to(.int)).mul(@as(i32, kCOLS));
             const k_u64 = k_dim.to(.ulong);
             const x_stride = if (cfg.act.isGated()) k_u64.mul(@as(u64, 2)) else k_u64;
 
@@ -479,15 +475,15 @@ pub const GroupedGemv = GemvKernel(.grouped);
 test "gemv kernels emit verified AIR across all formats" {
     const allocator = std.testing.allocator;
     inline for (.{
-        .{ QuantMode.none, Scalar.bfloat, 8 },
-        .{ QuantMode.none, Scalar.half, 8 },
-        .{ QuantMode.none, Scalar.float, 4 },
-        .{ QuantMode.fp8_block128, Scalar.bfloat, 8 },
-        .{ QuantMode.mxfp8, Scalar.bfloat, 8 },
-        .{ QuantMode.nvfp4, Scalar.bfloat, 4 },
+        .{ QuantMode.none, Scalar.bfloat },
+        .{ QuantMode.none, Scalar.half },
+        .{ QuantMode.none, Scalar.float },
+        .{ QuantMode.fp8_block128, Scalar.bfloat },
+        .{ QuantMode.mxfp8, Scalar.bfloat },
+        .{ QuantMode.nvfp4, Scalar.bfloat },
     }) |entry| {
-        const mode, const act_scalar, const sg = entry;
-        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .{ .swiglu = .{ .limit = 7 } }, .rw = .after_down }, .proj = .down, .sg = sg }));
+        const mode, const act_scalar = entry;
+        allocator.free(try UnsortedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .{ .swiglu = .{ .limit = 7 } }, .rw = .after_down }, .proj = .down }));
         allocator.free(try DownReduceGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .activation = .geglu_tanh, .rw = .before_down }, .proj = .down }));
         allocator.free(try GroupedGemv.Kernel.emit(allocator, .{ .mode = mode, .act_scalar = act_scalar, .act = .{ .rw = .after_down }, .proj = .down }));
     }

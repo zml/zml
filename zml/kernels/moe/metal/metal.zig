@@ -350,7 +350,7 @@ fn launchUnsortedGemv(layer: Layer, spec: ProjSpec, comptime fused_down_reduce: 
         },
         .{ .out = spec.out_shape },
         .{
-            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj, .sg = sg },
+            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), grid_y, 1 },
             .threadgroup = .{ sg * 32, 1, 1 },
             .constants = .{ .p = .of(spec.params) },
@@ -373,7 +373,7 @@ fn launchGroupedGemv(layer: Layer, plan: ArgsortTilesResult, spec: ProjSpec) Ten
         },
         .{ .out = spec.out_shape },
         .{
-            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj, .sg = sg },
+            .cfg = .{ .mode = layer.mode, .act_scalar = actScalar(layer.act_dtype), .act = spec.act, .proj = spec.proj },
             .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), plan.max_tiles, 1 },
             .threadgroup = .{ sg * 32, 1, 1 },
             .constants = .{ .p = .of(spec.params) },
