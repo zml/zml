@@ -1071,7 +1071,7 @@ pub const PagedAttentionTiled = struct {
         o_tile.scale(b, inv_sum);
 
         const O_smem = a.shared_mem.to(T);
-        o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD, .{});
+        o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD);
         b.threadgroupBarrier(.mem_threadgroup);
 
         const out_base = a.out.add(q_seq_start.add(q_pos_start).to(.long).mul(a.q_stride)).add(head_idx.mul(HEAD_SIZE));

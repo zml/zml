@@ -46,14 +46,6 @@ pub const LoadStoreOpts = struct {
     vec4: bool = true,
 };
 
-pub const RowOp = enum {
-    add,
-    sub,
-    mul,
-    max,
-    min,
-};
-
 fn writeRowAcc(slot: *Value, val: Value) void {
     if (slot.kind == .reference) {
         slot.assign(val);
@@ -88,9 +80,6 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         pub const rows_per_tile: usize = tile_rows;
         pub const cols_per_tile: usize = tile_cols;
         pub const rows_per_thread: usize = tile_rows * elem_rows;
-        pub const cols_per_thread: usize = tile_cols * elem_cols;
-        pub const total_rows: usize = tile_rows * frag_rows;
-        pub const total_cols: usize = tile_cols * frag_cols;
 
         frags: [tile_rows][tile_cols][elem_rows]Value,
 
@@ -108,7 +97,7 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
             return self;
         }
 
-        /// Allocates an uninitialized tile (to be filled by `load` / `convertInto`).
+        /// Allocates an uninitialized tile (to be filled by `load`).
         pub fn initUndefined(b: *Builder) Self {
             var self: Self = undefined;
             inline for (0..tile_rows) |tr| {
@@ -377,57 +366,6 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
             }
         }
 
-        /// Bounds-checked slice store for rows in `[start_row, stop_row)` and
-        /// cols in `[start_col, stop_col)`. Matches `BaseNAXFrag::store_slice`.
-        pub fn storeSlice(
-            self: Self,
-            b: *Builder,
-            dst_ptr: Value,
-            stride_row: anytype,
-            start_row: anytype,
-            stop_row: anytype,
-            start_col: anytype,
-            stop_col: anytype,
-            coord: NaxCoord,
-        ) void {
-            const base_ptr = dst_ptr.rvalue();
-            const dst_t = base_ptr.pointer().pointee;
-            if (dst_t.isVector()) std.debug.panic("dsl/metal/nax: storeSlice expects a scalar pointer, got {s}", .{dst_t.name()});
-            const dst_scalar = dst_t.scalar;
-            const stride = b.lift(stride_row);
-            const r_lo = b.lift(start_row);
-            const r_hi = b.lift(stop_row);
-            const c_lo = b.lift(start_col);
-            const c_hi = b.lift(stop_col);
-
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_idx = if (row_off == 0) coord.row else coord.row.add(row_off);
-                    var if_row = b.openIf(row_idx.ge(r_lo).bitAnd(row_idx.lt(r_hi)));
-                    {
-                        const row_base = base_ptr.add(row_idx.mul(stride));
-                        inline for (0..tile_cols) |tc| {
-                            const col_off: comptime_int = tc * frag_cols;
-                            const col_base = if (col_off == 0) coord.col else coord.col.add(col_off);
-                            const v_src = self.frags[tr][tc][r].rvalue();
-                            const v_dst = if (dst_scalar == scalar) v_src else v_src.to(.vec(dst_scalar, 4));
-                            inline for (0..elem_cols) |j| {
-                                const j_int: comptime_int = j;
-                                const c_idx = if (j_int == 0) col_base else col_base.add(j_int);
-                                var if_col = b.openIf(c_idx.ge(c_lo).bitAnd(c_idx.lt(c_hi)));
-                                {
-                                    row_base.store(c_idx, v_dst.at(j_int));
-                                    if_col.close();
-                                }
-                            }
-                        }
-                        if_row.close();
-                    }
-                }
-            }
-        }
-
         /// Row-wise max reduction across all `tile_cols` fragments and across
         /// the 4 lanes sharing each row (`simdShuffleXor(..., 1)` + `simdShuffleXor(..., 8)`),
         /// accumulating into `row_acc[tr * 2 + r]`. Works for both SSA values
@@ -474,30 +412,16 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
             }
         }
 
-        /// Applies a row-broadcast binary operation `op(tile[r, c], row_vals[r])`
-        /// in place across all columns of every row.
-        pub fn rowBinOp(self: Self, b: *Builder, comptime op: RowOp, row_vals: *const [rows_per_thread]Value) void {
+        /// Multiplies every element of row `r` by `scales[r]` in place.
+        pub fn scaleRows(self: Self, b: *Builder, scales: *const [rows_per_thread]Value) void {
             inline for (0..tile_rows) |tr| {
                 inline for (0..elem_rows) |r| {
-                    const rv = b.convert(row_vals[tr * elem_rows + r].rvalue(), vec4_type);
+                    const s = b.convert(scales[tr * elem_rows + r].rvalue(), vec4_type);
                     inline for (0..tile_cols) |tc| {
-                        const cur = self.frags[tr][tc][r].rvalue();
-                        const res = switch (op) {
-                            .add => cur.add(rv),
-                            .sub => cur.sub(rv),
-                            .mul => cur.mul(rv),
-                            .max => b.max(cur, rv),
-                            .min => b.min(cur, rv),
-                        };
-                        self.frags[tr][tc][r].assign(res);
+                        self.frags[tr][tc][r].assign(self.frags[tr][tc][r].rvalue().mul(s));
                     }
                 }
             }
-        }
-
-        /// Multiplies every element of row `r` by `scales[r]` in place.
-        pub fn scaleRows(self: Self, b: *Builder, scales: *const [rows_per_thread]Value) void {
-            self.rowBinOp(b, .mul, scales);
         }
 
         /// Multiplies every element in the tile by scalar `factor` in place.
@@ -507,43 +431,6 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
                 inline for (0..tile_cols) |tc| {
                     inline for (0..elem_rows) |r| {
                         self.frags[tr][tc][r].assign(self.frags[tr][tc][r].rvalue().mul(f));
-                    }
-                }
-            }
-        }
-
-        /// Replaces every element `x` in row `r` with `exp2(x - row_max[r])`.
-        pub fn subMaxAndExp2(self: Self, b: *Builder, row_max: *const [rows_per_thread]Value) void {
-            comptime {
-                if (scalar == .bfloat) @compileError("dsl/metal/nax: subMaxAndExp2 requires .float or .half");
-            }
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const m = b.convert(row_max[tr * elem_rows + r].rvalue(), vec4_type);
-                    inline for (0..tile_cols) |tc| {
-                        const shifted = self.frags[tr][tc][r].rvalue().sub(m);
-                        const prob = if (scalar == .float) b.fast().exp2(shifted) else b.exp2(shifted);
-                        self.frags[tr][tc][r].assign(prob);
-                    }
-                }
-            }
-        }
-
-        /// Converts all elements of this tile into a newly allocated tile of `dst_scalar`.
-        pub fn convertTo(self: Self, b: *Builder, comptime dst_scalar: Scalar) NaxTile(dst_scalar, tile_rows, tile_cols) {
-            const dst = NaxTile(dst_scalar, tile_rows, tile_cols).initUndefined(b);
-            self.convertInto(dst_scalar, dst);
-            return dst;
-        }
-
-        /// Converts all elements of this tile into an existing `dst` tile of `dst_scalar`.
-        pub fn convertInto(self: Self, comptime dst_scalar: Scalar, dst: NaxTile(dst_scalar, tile_rows, tile_cols)) void {
-            const dst_vec4: Type = .vec(dst_scalar, 4);
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    inline for (0..elem_rows) |r| {
-                        const cur = self.frags[tr][tc][r].rvalue();
-                        dst.frags[tr][tc][r].assign(if (dst_scalar == scalar) cur else cur.to(dst_vec4));
                     }
                 }
             }

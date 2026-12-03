@@ -805,7 +805,7 @@ pub const FaTiled = struct {
         o_tile.scale(b, inv_sum);
 
         const O_smem = a.shared_mem.to(T);
-        o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD, .{});
+        o_tile.store(b, O_smem.add(a.sg_idx.mul(8).mul(LD)), LD);
         b.threadgroupBarrier(.mem_threadgroup);
 
         const O_smem_v = O_smem.to(.uint4);

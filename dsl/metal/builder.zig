@@ -2585,25 +2585,22 @@ test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
     s_tile.clear();
     s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
 
-    // Online softmax primitives: scale, rowReduceMax, subMaxAndExp2, rowReduceSum, scaleRows, convertTo
+    // Online softmax primitives: scale, rowReduceMax, rowReduceSum, scaleRows
     s_tile.scale(&b, 0.125);
     var row_max = [2]Value{ b.constant(.float, -1.0e38), b.constant(.float, -1.0e38) };
     s_tile.rowReduceMax(&b, &row_max);
-    s_tile.subMaxAndExp2(&b, &row_max);
     var row_sum = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
     s_tile.rowReduceSum(&b, &row_sum);
     s_tile.scaleRows(&b, &row_sum);
-    const p_tile = s_tile.convertTo(&b, .bfloat);
 
     // 32x16x16 MMA (TN = 1, TM = 2 even): D(2x1) += A2(2x1) @ B2(1x1)
     const d_tile = nax.NaxTile(.float, 2, 1).initZero(&b);
     d_tile.matmulAccum(&b, k_tile, q_tile, .{ .transpose_a = false, .transpose_b = false });
     // Store variants
-    p_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
+    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
     s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
     s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
     d_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
-    d_tile.storeSlice(&b, a.out, a.stride, 0, a.max_rows, 0, a.max_cols, coord);
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
@@ -2612,7 +2609,6 @@ test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
         "false, true fastmath<fast> : vector<8xbf16>, vector<16xbf16>, vector<16xf32> -> vector<16xf32>",
         "air.nax_matrix_32x16x16_multiply_accumulate",
         "false, false fastmath<fast> : vector<16xbf16>, vector<8xbf16>, vector<16xf32> -> vector<16xf32>",
-        "air.fast_exp2",
         "air.simd_shuffle_xor",
         "air.convert",
         "vector<4xf32> to vector<4xbf16>",
@@ -2620,7 +2616,7 @@ test "NAX coord, tiles, loads, stores, row reductions, and MMA" {
     });
 }
 
-test "Steel coord, tiles, loads, stores, row reductions, and MMA" {
+test "Steel tiles, loads, stores, row reductions, and MMA" {
     const ctx = try testContext();
     defer ctx.deinit();
     var b = Builder.open(std.testing.allocator, ctx, "k_steel", .{});
@@ -2630,12 +2626,8 @@ test "Steel coord, tiles, loads, stores, row reductions, and MMA" {
         .k = .{ .threadgroup = .bfloat },
         .out = .{ .buffer = .{ .type = .bfloat } },
         .stride = .{ .constant = .int },
-        .max_rows = .{ .constant = .int },
-        .max_cols = .{ .constant = .int },
-        .lane = .{ .thread_index_in_simdgroup = .ushort },
     });
 
-    const coord = steel.SteelCoord.compute(&b, a.lane);
     const rmax = steel.SteelCoord.rowReduceMax(&b, b.constant(.float, 1.0));
     const rsum = steel.SteelCoord.rowReduceSum(&b, rmax);
 
@@ -2646,11 +2638,9 @@ test "Steel coord, tiles, loads, stores, row reductions, and MMA" {
 
     const c_tile = steel.SteelTile(.float, 2, 2).initZero(&b);
     c_tile.clear();
-    c_tile.matmulAccum(&b, q_tile, k_t_tile, .{});
+    c_tile.matmulAccum(&b, q_tile, k_t_tile);
     c_tile.scale(&b, rsum);
-    const p_tile = c_tile.convertTo(&b, .bfloat);
-    p_tile.store(&b, a.out, a.stride, .{});
-    c_tile.storeSlice(&b, a.out, a.stride, 0, a.max_rows, 0, a.max_cols, coord);
+    c_tile.store(&b, a.out, a.stride);
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);

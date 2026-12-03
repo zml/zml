@@ -18,7 +18,6 @@ pub const NaxMmaOpts = nax.NaxMmaOpts;
 pub const steel = metal_builder.steel;
 pub const SteelCoord = steel.SteelCoord;
 pub const SteelTile = steel.SteelTile;
-pub const SteelMmaOpts = steel.SteelMmaOpts;
 const mlir = @import("mlir");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");

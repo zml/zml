@@ -458,7 +458,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                         const xs_ptr = if (wm == 1) self.xs.add(k_off) else self.xs.add(self.tm.mul(@as(i32, bk_pad)).add(k_off));
                         a_tile.load(b, xs_ptr, @as(i32, bk_pad), .{});
                         b_tile.load(b, self.ws.add(self.tn.mul(@as(i32, bk_pad)).add(k_off)), @as(i32, bk_pad), .{ .transpose = true });
-                        self.d_tile.matmulAccum(b, a_tile, b_tile, .{});
+                        self.d_tile.matmulAccum(b, a_tile, b_tile);
                     }
                 },
             }
@@ -476,7 +476,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, .{ .vec4 = true });
                     has_sm.close();
                 },
-                .steel => self.d_tile.store(b, ys_dst, @as(i32, bn), .{}),
+                .steel => self.d_tile.store(b, ys_dst, @as(i32, bn)),
             }
             b.threadgroupBarrier(.mem_threadgroup);
 
