@@ -156,10 +156,7 @@ const ExpertFixture = struct {
 
 /// Canonical weights use logical dimensions, concatenated gate/up, and plain scales.
 fn makeExpertFixture(c: Case) ExpertFixture {
-    const projection_width: i64 = switch (c.activation) {
-        .silu, .gelu, .relu => c.intermediate,
-        else => 2 * c.intermediate,
-    };
+    const projection_width = c.intermediate * c.activation.widthDivisor();
     var fixture: ExpertFixture = .{
         .gate_up = linear(.init(.{ .expert = c.experts, .dout = projection_width, .d = c.width }, c.activation_dtype), c.scheme, c.bias, 7),
         .down = linear(.init(.{ .expert = c.experts, .d = c.width, .dout = c.intermediate }, c.activation_dtype), c.scheme, c.bias, 11),
@@ -343,7 +340,8 @@ fn forward(input: Tensor, c: Case) Outputs {
             // Metal quantizes activations only when asked.
             .metal => if (c.quantize_input) .automatic else .none,
             .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
-            .triton => if (c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda) .mxfp8 else .automatic,
+            // The specialized MXFP4 SwiGLU kernels read MXFP8 activations.
+            .triton => if (c.scheme == .mxfp4 and c.activation == .swiglu and zml.Compiler.current().platform.target == .cuda) .mxfp8 else .automatic,
             else => .automatic,
         },
     });
@@ -636,6 +634,15 @@ test "Triton compatibility matrix" {
         .activations = &.{gated_activations[1]},
         .quantize_inputs = &.{ false, true },
         .placements = &.{ .before_down, .after_down },
+    }, .{});
+
+    // Activations other than SwiGLU keep the general MXFP4 path and its full contract.
+    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &(gated_activations[4..].* ++ [_]Activation{ .relu, .relu2, .silu, .gelu }),
+        .quantize_inputs = &.{ false, true },
+        .placements = &.{ .before_down, .after_down },
+        .biases = &.{ false, true },
     }, .{});
 }
 
