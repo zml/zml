@@ -74,22 +74,17 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
         frags: [tile_rows][tile_cols]Value,
 
         pub fn initZero(b: *Builder) Self {
-            const zero = b.constant(vec2_type, 0);
-            var self: Self = undefined;
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    self.frags[tr][tc] = b.local(vec2_type, zero);
-                }
-            }
-            return self;
+            return init(b, b.constant(vec2_type, 0));
         }
 
         pub fn initUndefined(b: *Builder) Self {
+            return init(b, null);
+        }
+
+        fn init(b: *Builder, value: anytype) Self {
             var self: Self = undefined;
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    self.frags[tr][tc] = b.local(vec2_type, null);
-                }
+            for (&self.frags) |*row| {
+                for (row) |*slot| slot.* = b.local(vec2_type, value);
             }
             return self;
         }
@@ -97,10 +92,8 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
         pub fn clear(self: Self) void {
             const b = self.frags[0][0].kernel orelse @panic("dsl/metal/steel: tile has no builder");
             const zero = b.constant(vec2_type, 0);
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    self.frags[tr][tc].assign(zero);
-                }
+            for (self.frags) |row| {
+                for (row) |slot| slot.assign(zero);
             }
         }
 
@@ -161,10 +154,8 @@ pub fn SteelTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime ti
 
         pub fn scale(self: Self, b: *Builder, factor: anytype) void {
             const f = b.convert(b.lift(factor), vec2_type);
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    self.frags[tr][tc].assign(self.frags[tr][tc].rvalue().mul(f));
-                }
+            for (self.frags) |row| {
+                for (row) |slot| slot.assign(slot.rvalue().mul(f));
             }
         }
 

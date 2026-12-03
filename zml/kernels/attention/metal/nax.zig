@@ -162,13 +162,13 @@ pub fn attend(
         const reg = NaxTile(scalar, 1, TD_HALF).initUndefined(b);
         var full_q = b.openIfElse(sg_valid_q.eq(kU), .{});
         {
-            reg.load(b, q_sg, q_stride, coord, .{ .vec4 = true });
+            reg.load(b, q_sg, q_stride, coord, null);
             full_q.elseBranch();
         }
         {
             var part_q = b.openIfElse(sg_valid_q.gt(0), .{});
             {
-                reg.loadRows(b, q_sg, q_stride, sg_valid_q, coord);
+                reg.load(b, q_sg, q_stride, coord, .{ .rows = sg_valid_q });
                 part_q.elseBranch();
             }
             {
@@ -266,18 +266,18 @@ pub fn attend(
                         const q_ptr = q_sg.add(@as(i32, @intCast(d_chunk * spec.dChunk() + @as(i32, @intCast(id)) * kU)));
                         var full_q = b.openIfElse(sg_valid_q.eq(kU), .{});
                         {
-                            q_reg.load(b, q_ptr, q_stride, coord, .{ .vec4 = true });
+                            q_reg.load(b, q_ptr, q_stride, coord, null);
                             full_q.elseBranch();
                         }
                         {
-                            q_reg.loadRows(b, q_ptr, q_stride, sg_valid_q, coord);
+                            q_reg.load(b, q_ptr, q_stride, coord, .{ .rows = sg_valid_q });
                             full_q.close();
                         }
                         break :blk q_reg.getFrag(0, 0);
                     };
                     inline for (0..TK / 2) |ik2| {
                         const ik = ik2 * 2;
-                        k_tile.load(b, k_half.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, .{ .vec4 = true });
+                        k_tile.load(b, k_half.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
                         const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
                             q_frag,
                             k_tile.getFrag(0, 0),
@@ -294,7 +294,7 @@ pub fn attend(
                 if (comptime spec.wn == 1) {
                     softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
                 } else if (dc == spec.d_chunks - 1) {
-                    s_tile.store(b, s_smem_pair.my, BK, coord, .{ .vec4 = true });
+                    s_tile.store(b, s_smem_pair.my, BK, coord, null);
                 }
                 active_qk.close();
             }
@@ -311,7 +311,7 @@ pub fn attend(
             }
             var active_sm = b.openIf(sg_valid_q.gt(0));
             {
-                peer_s.load(b, s_smem_pair.peer, BK, coord, .{ .vec4 = true });
+                peer_s.load(b, s_smem_pair.peer, BK, coord, null);
                 inline for (0..TK) |ik| {
                     inline for (0..2) |ii| {
                         s_tile.setRow(0, ik, ii, s_tile.getRow(0, ik, ii).add(peer_s.getRow(0, ik, ii)));
@@ -343,7 +343,7 @@ pub fn attend(
                     const p_frag = p_tile.getFrag(0, ik);
                     inline for (0..TD_CHUNK / 2) |id2| {
                         const id = id2 * 2;
-                        v_tile.load(b, v_half.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, .{ .vec4 = true });
+                        v_tile.load(b, v_half.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
                         const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
                             p_frag,
                             v_tile.getFrag(0, 0),
@@ -376,11 +376,11 @@ pub fn attend(
         o_tile.scaleRows(b, &rcp);
         var full_o = b.openIfElse(sg_valid_q.eq(kU), .{});
         {
-            o_tile.store(b, out_sg, q_stride, coord, .{ .vec4 = true });
+            o_tile.store(b, out_sg, q_stride, coord, null);
             full_o.elseBranch();
         }
         {
-            o_tile.storeRows(b, out_sg, q_stride, sg_valid_q, coord);
+            o_tile.store(b, out_sg, q_stride, coord, .{ .rows = sg_valid_q });
             full_o.close();
         }
         has_q.close();

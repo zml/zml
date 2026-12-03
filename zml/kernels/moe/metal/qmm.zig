@@ -426,23 +426,23 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                                 }
                                 var if_full = b.openIfElse(self.sgp_sm.eq(@as(i32, sm)).bitAnd(rem_k.ge(32)), .{});
                                 {
-                                    a_tile.load(b, self.x_sgp.add(k_base.add(kk1)), k_dim, self.coord, .{ .vec4 = true });
+                                    a_tile.load(b, self.x_sgp.add(k_base.add(kk1)), k_dim, self.coord, null);
                                     if_full.elseBranch();
                                 }
                                 {
-                                    a_tile.loadSafe(b, self.x_sgp.add(k_base.add(kk1)), k_dim, self.sgp_sm, b.min(32, rem_k), self.coord);
+                                    a_tile.load(b, self.x_sgp.add(k_base.add(kk1)), k_dim, self.coord, .{ .rows = self.sgp_sm, .cols = b.min(32, rem_k) });
                                     if_full.close();
                                 }
                                 if_dx.elseBranch();
                             }
                             {
-                                a_tile.load(b, xs_ptr, @as(i32, bk_pad), self.coord, .{ .vec4 = true });
+                                a_tile.load(b, xs_ptr, @as(i32, bk_pad), self.coord, null);
                                 if_dx.close();
                             }
                         } else {
-                            a_tile.load(b, xs_ptr, @as(i32, bk_pad), self.coord, .{ .vec4 = true });
+                            a_tile.load(b, xs_ptr, @as(i32, bk_pad), self.coord, null);
                         }
-                        b_tile.load(b, self.ws.add(self.tn.mul(@as(i32, bk_pad)).add(kk1)), @as(i32, bk_pad), self.coord, .{ .vec4 = true });
+                        b_tile.load(b, self.ws.add(self.tn.mul(@as(i32, bk_pad)).add(kk1)), @as(i32, bk_pad), self.coord, null);
                         self.d_tile.matmulAccum(b, a_tile, b_tile, .{ .transpose_b = true });
                         kk1_loop.close();
                     }
@@ -469,7 +469,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             switch (tier) {
                 .nax => {
                     var has_sm = b.openIf(self.sgp_sm.gt(0));
-                    self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, .{ .vec4 = true });
+                    self.d_tile.store(b, ys_dst, @as(i32, bn), self.coord, null);
                     has_sm.close();
                 },
                 .steel => self.d_tile.store(b, ys_dst, @as(i32, bn)),
@@ -524,11 +524,11 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     const fast_store = self.sgp_sm.eq(@as(i32, sm)).bitAnd(self.sgp_sn.eq(@as(i32, sn))).bitAnd(n_dim.bitAnd(3).eq(0));
                     var if_fast = b.openIfElse(fast_store, .{});
                     {
-                        self.d_tile.store(b, y_sgp, n_dim, self.coord, .{ .vec4 = true });
+                        self.d_tile.store(b, y_sgp, n_dim, self.coord, null);
                         if_fast.elseBranch();
                     }
                     {
-                        self.d_tile.storeSafe(b, y_sgp, n_dim, self.sgp_sm, self.sgp_sn, self.coord);
+                        self.d_tile.store(b, y_sgp, n_dim, self.coord, .{ .rows = self.sgp_sm, .cols = self.sgp_sn });
                         if_fast.close();
                     }
                     valid_sg.close();

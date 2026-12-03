@@ -38,13 +38,13 @@ pub const NaxCoord = struct {
     }
 };
 
-pub const LoadStoreOpts = struct {
-    /// When true (default), emit a single `vec<pointee, 4>` load/store per
-    /// fragment row (2 vector accesses per 16x16 fragment instead of 8 scalar
-    /// accesses). Requires the base pointer and `stride_row` to be 4-element
-    /// aligned.
-    vec4: bool = true,
-};
+/// Bounds of a tile access: elements of rows `>= rows`, or of columns
+/// `>= cols` when set, load as zero and are not stored.
+pub const Bounds = struct { rows: Value, cols: ?Value = null };
+
+fn offset(x: Value, comptime n: comptime_int) Value {
+    return if (n == 0) x else x.add(n);
+}
 
 fn writeRowAcc(slot: *Value, val: Value) void {
     if (slot.kind == .reference) {
@@ -85,26 +85,19 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
 
         /// Allocates a tile initialized to zero.
         pub fn initZero(b: *Builder) Self {
-            const zero = b.constant(vec4_type, 0);
-            var self: Self = undefined;
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    inline for (0..elem_rows) |r| {
-                        self.frags[tr][tc][r] = b.local(vec4_type, zero);
-                    }
-                }
-            }
-            return self;
+            return init(b, b.constant(vec4_type, 0));
         }
 
         /// Allocates an uninitialized tile (to be filled by `load`).
         pub fn initUndefined(b: *Builder) Self {
+            return init(b, null);
+        }
+
+        fn init(b: *Builder, value: anytype) Self {
             var self: Self = undefined;
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    inline for (0..elem_rows) |r| {
-                        self.frags[tr][tc][r] = b.local(vec4_type, null);
-                    }
+            for (&self.frags) |*row| {
+                for (row) |*frag| {
+                    for (frag) |*slot| slot.* = b.local(vec4_type, value);
                 }
             }
             return self;
@@ -114,11 +107,9 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         pub fn clear(self: Self) void {
             const b = self.frags[0][0][0].kernel orelse @panic("dsl/metal/nax: tile has no builder");
             const zero = b.constant(vec4_type, 0);
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    inline for (0..elem_rows) |r| {
-                        self.frags[tr][tc][r].assign(zero);
-                    }
+            for (self.frags) |row| {
+                for (row) |frag| {
+                    for (frag) |slot| slot.assign(zero);
                 }
             }
         }
@@ -144,224 +135,97 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
             self.frags[tr][tc][r].assign(val);
         }
 
-        /// Loads the full tile from `src_ptr` with row stride `stride_row` and
-        /// column stride 1 (converting element type to `scalar` if needed).
-        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, coord: NaxCoord, opts: LoadStoreOpts) void {
-            const base_ptr = src_ptr.rvalue();
-            const src_t = base_ptr.pointer().pointee;
+        /// Loads the tile from `src_ptr` (row stride `stride_row`, column
+        /// stride 1), converting to `scalar`. Without `bounds`, each fragment
+        /// row is one `vec4` load, so `src_ptr` and `stride_row` must be
+        /// 4-element aligned; bounded loads are scalar.
+        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, coord: NaxCoord, bounds: ?Bounds) void {
+            const ptr = src_ptr.rvalue();
+            const src_t = ptr.pointer().pointee;
             if (src_t.isVector()) std.debug.panic("dsl/metal/nax: load expects a scalar pointer, got {s}", .{src_t.name()});
-            const src_scalar = src_t.scalar;
+            const src_vec: Type = .vec(src_t.scalar, 4);
             const stride = b.lift(stride_row);
-            const base = base_ptr.add(coord.row.mul(stride).add(coord.col));
-
+            const bnd = bounds orelse {
+                const base = ptr.add(coord.row.mul(stride).add(coord.col));
+                inline for (0..tile_rows) |tr| {
+                    inline for (0..elem_rows) |r| {
+                        const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
+                        const row_base = if (row_off == 0) base else base.add(stride.mul(row_off));
+                        inline for (0..tile_cols) |tc| {
+                            self.frags[tr][tc][r].assign(offset(row_base, tc * frag_cols).to(src_vec).load(0));
+                        }
+                    }
+                }
+                return;
+            };
+            const src_zero = if (bnd.cols != null) b.constant(src_t, 0) else undefined;
+            const zero = b.constant(vec4_type, 0);
             inline for (0..tile_rows) |tr| {
                 inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_base = if (row_off == 0) base else base.add(stride.mul(row_off));
+                    const row = offset(coord.row, tr * frag_rows + r * elem_rows_jump);
+                    var in_rows = b.openIfElse(row.lt(bnd.rows), .{});
+                    const row_base = ptr.add(if (bnd.cols == null) row.mul(stride).add(coord.col) else row.mul(stride));
                     inline for (0..tile_cols) |tc| {
-                        const col_off: comptime_int = tc * frag_cols;
-                        const p = if (col_off == 0) row_base else row_base.add(col_off);
-                        const v_raw = if (opts.vec4)
-                            p.to(.vec(src_scalar, 4)).load(0)
-                        else
-                            b.vec(.vec(src_scalar, 4), .{ p.load(0), p.load(1), p.load(2), p.load(3) });
-                        const v = if (src_scalar == scalar) v_raw else v_raw.to(vec4_type);
-                        self.frags[tr][tc][r].assign(v);
+                        const col0 = offset(if (bnd.cols == null) row_base else coord.col, tc * frag_cols);
+                        var elems: [4]Value = undefined;
+                        inline for (.{ 0, 1, 2, 3 }) |j| elems[j] = if (bnd.cols) |cols| blk: {
+                            const col = offset(col0, j);
+                            var in_cols = b.openIfElse(col.lt(cols), .{src_t});
+                            in_cols.yieldThen(.{row_base.load(col)});
+                            in_cols.yieldElse(.{src_zero});
+                            break :blk in_cols.results[0];
+                        } else col0.load(j);
+                        self.frags[tr][tc][r].assign(b.vec(src_vec, .{ elems[0], elems[1], elems[2], elems[3] }));
                     }
+                    in_rows.elseBranch();
+                    inline for (0..tile_cols) |tc| self.frags[tr][tc][r].assign(zero);
+                    in_rows.close();
                 }
             }
         }
 
-        /// Loads rows `< max_rows` from `src_ptr` (all columns assumed in-bounds),
-        /// zero-padding out-of-bounds rows. Matches `BaseNAXFrag::load_rows`.
-        pub fn loadRows(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, max_rows: anytype, coord: NaxCoord) void {
-            const base_ptr = src_ptr.rvalue();
-            const src_t = base_ptr.pointer().pointee;
-            if (src_t.isVector()) std.debug.panic("dsl/metal/nax: loadRows expects a scalar pointer, got {s}", .{src_t.name()});
-            const src_scalar = src_t.scalar;
-            const stride = b.lift(stride_row);
-            const max_r = b.lift(max_rows);
-            const zero = b.constant(vec4_type, 0);
-
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_idx = if (row_off == 0) coord.row else coord.row.add(row_off);
-                    var if_row = b.openIfElse(row_idx.lt(max_r), .{});
-                    {
-                        const row_base = base_ptr.add(row_idx.mul(stride).add(coord.col));
-                        inline for (0..tile_cols) |tc| {
-                            const col_off: comptime_int = tc * frag_cols;
-                            const p = if (col_off == 0) row_base else row_base.add(col_off);
-                            const v_raw = b.vec(.vec(src_scalar, 4), .{ p.load(0), p.load(1), p.load(2), p.load(3) });
-                            const v = if (src_scalar == scalar) v_raw else v_raw.to(vec4_type);
-                            self.frags[tr][tc][r].assign(v);
-                        }
-                        if_row.elseBranch();
-                    }
-                    {
-                        inline for (0..tile_cols) |tc| {
-                            self.frags[tr][tc][r].assign(zero);
-                        }
-                        if_row.close();
-                    }
-                }
-            }
-        }
-
-        /// Bounds-checked load for rows `< max_rows` and cols `< max_cols`,
-        /// zero-padding out-of-bounds elements without reading past bounds.
-        /// Matches `BaseNAXFrag::load_safe`.
-        pub fn loadSafe(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, max_rows: anytype, max_cols: anytype, coord: NaxCoord) void {
-            const base_ptr = src_ptr.rvalue();
-            const src_t = base_ptr.pointer().pointee;
-            if (src_t.isVector()) std.debug.panic("dsl/metal/nax: loadSafe expects a scalar pointer, got {s}", .{src_t.name()});
-            const src_scalar = src_t.scalar;
-            const src_zero = b.constant(src_t, 0);
-            const zero = b.constant(vec4_type, 0);
-            const stride = b.lift(stride_row);
-            const max_r = b.lift(max_rows);
-            const max_c = b.lift(max_cols);
-
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_idx = if (row_off == 0) coord.row else coord.row.add(row_off);
-                    var if_row = b.openIfElse(row_idx.lt(max_r), .{});
-                    {
-                        const row_base = base_ptr.add(row_idx.mul(stride));
-                        inline for (0..tile_cols) |tc| {
-                            const col_off: comptime_int = tc * frag_cols;
-                            const col_base = if (col_off == 0) coord.col else coord.col.add(col_off);
-                            var elems: [elem_cols]Value = undefined;
-                            inline for (0..elem_cols) |j| {
-                                const j_int: comptime_int = j;
-                                const c_idx = if (j_int == 0) col_base else col_base.add(j_int);
-                                var t = b.openIfElse(c_idx.lt(max_c), .{src_t});
-                                {
-                                    t.yieldThen(.{row_base.load(c_idx)});
-                                }
-                                {
-                                    t.yieldElse(.{src_zero});
-                                }
-                                elems[j] = t.results[0];
-                            }
-                            const v_raw = b.vec(.vec(src_scalar, 4), .{ elems[0], elems[1], elems[2], elems[3] });
-                            const v = if (src_scalar == scalar) v_raw else v_raw.to(vec4_type);
-                            self.frags[tr][tc][r].assign(v);
-                        }
-                        if_row.elseBranch();
-                    }
-                    {
-                        inline for (0..tile_cols) |tc| {
-                            self.frags[tr][tc][r].assign(zero);
-                        }
-                        if_row.close();
-                    }
-                }
-            }
-        }
-
-        /// Stores the full tile to `dst_ptr` with row stride `stride_row` and
-        /// column stride 1 (converting element type from `scalar` if needed).
-        pub fn store(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, coord: NaxCoord, opts: LoadStoreOpts) void {
-            const base_ptr = dst_ptr.rvalue();
-            const dst_t = base_ptr.pointer().pointee;
+        /// Stores the tile to `dst_ptr` (row stride `stride_row`, column
+        /// stride 1), converting from `scalar`. Without `bounds`, each fragment
+        /// row is one `vec4` store, so `dst_ptr` and `stride_row` must be
+        /// 4-element aligned; bounded stores are scalar.
+        pub fn store(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, coord: NaxCoord, bounds: ?Bounds) void {
+            const ptr = dst_ptr.rvalue();
+            const dst_t = ptr.pointer().pointee;
             if (dst_t.isVector()) std.debug.panic("dsl/metal/nax: store expects a scalar pointer, got {s}", .{dst_t.name()});
-            const dst_scalar = dst_t.scalar;
+            const dst_vec: Type = .vec(dst_t.scalar, 4);
             const stride = b.lift(stride_row);
-            const base = base_ptr.add(coord.row.mul(stride).add(coord.col));
-
+            const bnd = bounds orelse {
+                const base = ptr.add(coord.row.mul(stride).add(coord.col));
+                inline for (0..tile_rows) |tr| {
+                    inline for (0..elem_rows) |r| {
+                        const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
+                        const row_base = if (row_off == 0) base else base.add(stride.mul(row_off));
+                        inline for (0..tile_cols) |tc| {
+                            const p = offset(row_base, tc * frag_cols);
+                            p.to(dst_vec).store(0, self.frags[tr][tc][r].rvalue().to(dst_vec));
+                        }
+                    }
+                }
+                return;
+            };
             inline for (0..tile_rows) |tr| {
                 inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_base = if (row_off == 0) base else base.add(stride.mul(row_off));
+                    const row = offset(coord.row, tr * frag_rows + r * elem_rows_jump);
+                    var in_rows = b.openIf(row.lt(bnd.rows));
+                    const row_base = ptr.add(if (bnd.cols == null) row.mul(stride).add(coord.col) else row.mul(stride));
                     inline for (0..tile_cols) |tc| {
-                        const col_off: comptime_int = tc * frag_cols;
-                        const p = if (col_off == 0) row_base else row_base.add(col_off);
-                        const v_src = self.frags[tr][tc][r].rvalue();
-                        const v_dst = if (dst_scalar == scalar) v_src else v_src.to(.vec(dst_scalar, 4));
-                        if (opts.vec4) {
-                            p.to(.vec(dst_scalar, 4)).store(0, v_dst);
-                        } else {
-                            inline for (0..elem_cols) |j| {
-                                const j_int: comptime_int = j;
-                                p.store(j_int, v_dst.at(j_int));
-                            }
+                        const col0 = offset(if (bnd.cols == null) row_base else coord.col, tc * frag_cols);
+                        const v = self.frags[tr][tc][r].rvalue().to(dst_vec);
+                        inline for (.{ 0, 1, 2, 3 }) |j| {
+                            if (bnd.cols) |cols| {
+                                const col = offset(col0, j);
+                                var in_cols = b.openIf(col.lt(cols));
+                                row_base.store(col, v.at(j));
+                                in_cols.close();
+                            } else col0.store(j, v.at(j));
                         }
                     }
-                }
-            }
-        }
-
-        /// Stores rows `< max_rows` to `dst_ptr` (all columns assumed in-bounds).
-        /// Matches `BaseNAXFrag::store_rows`.
-        pub fn storeRows(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, max_rows: anytype, coord: NaxCoord) void {
-            const base_ptr = dst_ptr.rvalue();
-            const dst_t = base_ptr.pointer().pointee;
-            if (dst_t.isVector()) std.debug.panic("dsl/metal/nax: storeRows expects a scalar pointer, got {s}", .{dst_t.name()});
-            const dst_scalar = dst_t.scalar;
-            const stride = b.lift(stride_row);
-            const max_r = b.lift(max_rows);
-
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_idx = if (row_off == 0) coord.row else coord.row.add(row_off);
-                    var if_row = b.openIf(row_idx.lt(max_r));
-                    {
-                        const row_base = base_ptr.add(row_idx.mul(stride).add(coord.col));
-                        inline for (0..tile_cols) |tc| {
-                            const col_off: comptime_int = tc * frag_cols;
-                            const p = if (col_off == 0) row_base else row_base.add(col_off);
-                            const v_src = self.frags[tr][tc][r].rvalue();
-                            const v_dst = if (dst_scalar == scalar) v_src else v_src.to(.vec(dst_scalar, 4));
-                            inline for (0..elem_cols) |j| {
-                                const j_int: comptime_int = j;
-                                p.store(j_int, v_dst.at(j_int));
-                            }
-                        }
-                        if_row.close();
-                    }
-                }
-            }
-        }
-
-        /// Bounds-checked store for rows `< max_rows` and cols `< max_cols`.
-        /// Matches `BaseNAXFrag::store_safe`.
-        pub fn storeSafe(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype, max_rows: anytype, max_cols: anytype, coord: NaxCoord) void {
-            const base_ptr = dst_ptr.rvalue();
-            const dst_t = base_ptr.pointer().pointee;
-            if (dst_t.isVector()) std.debug.panic("dsl/metal/nax: storeSafe expects a scalar pointer, got {s}", .{dst_t.name()});
-            const dst_scalar = dst_t.scalar;
-            const stride = b.lift(stride_row);
-            const max_r = b.lift(max_rows);
-            const max_c = b.lift(max_cols);
-
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    const row_off: comptime_int = tr * frag_rows + r * elem_rows_jump;
-                    const row_idx = if (row_off == 0) coord.row else coord.row.add(row_off);
-                    var if_row = b.openIf(row_idx.lt(max_r));
-                    {
-                        const row_base = base_ptr.add(row_idx.mul(stride));
-                        inline for (0..tile_cols) |tc| {
-                            const col_off: comptime_int = tc * frag_cols;
-                            const col_base = if (col_off == 0) coord.col else coord.col.add(col_off);
-                            const v_src = self.frags[tr][tc][r].rvalue();
-                            const v_dst = if (dst_scalar == scalar) v_src else v_src.to(.vec(dst_scalar, 4));
-                            inline for (0..elem_cols) |j| {
-                                const j_int: comptime_int = j;
-                                const c_idx = if (j_int == 0) col_base else col_base.add(j_int);
-                                var if_col = b.openIf(c_idx.lt(max_c));
-                                {
-                                    row_base.store(c_idx, v_dst.at(j_int));
-                                    if_col.close();
-                                }
-                            }
-                        }
-                        if_row.close();
-                    }
+                    in_rows.close();
                 }
             }
         }
@@ -427,11 +291,9 @@ pub fn NaxTile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile
         /// Multiplies every element in the tile by scalar `factor` in place.
         pub fn scale(self: Self, b: *Builder, factor: anytype) void {
             const f = b.convert(b.lift(factor), vec4_type);
-            inline for (0..tile_rows) |tr| {
-                inline for (0..tile_cols) |tc| {
-                    inline for (0..elem_rows) |r| {
-                        self.frags[tr][tc][r].assign(self.frags[tr][tc][r].rvalue().mul(f));
-                    }
+            for (self.frags) |row| {
+                for (row) |frag| {
+                    for (frag) |slot| slot.assign(slot.rvalue().mul(f));
                 }
             }
         }
@@ -494,12 +356,12 @@ test "NaxTile loads, MMA, row reductions and stores" {
     const coord = NaxCoord.compute(&b, a.lane);
 
     const q_tile = NaxTile(.bfloat, 1, 1).initUndefined(&b);
-    q_tile.load(&b, a.q, a.stride, coord, .{ .vec4 = true });
-    q_tile.loadRows(&b, a.q, a.stride, a.max_rows, coord);
-    q_tile.loadSafe(&b, a.q, a.stride, a.max_rows, a.max_cols, coord);
+    q_tile.load(&b, a.q, a.stride, coord, null);
+    q_tile.load(&b, a.q, a.stride, coord, .{ .rows = a.max_rows });
+    q_tile.load(&b, a.q, a.stride, coord, .{ .rows = a.max_rows, .cols = a.max_cols });
 
     const k_tile = NaxTile(.bfloat, 2, 1).initUndefined(&b);
-    k_tile.load(&b, a.k, 72, coord, .{ .vec4 = false });
+    k_tile.load(&b, a.k, 72, coord, null);
 
     const s_tile = NaxTile(.float, 1, 2).initZero(&b);
     s_tile.clear();
@@ -512,10 +374,9 @@ test "NaxTile loads, MMA, row reductions and stores" {
     s_tile.rowReduceSum(&b, &row_sum);
     s_tile.scaleRows(&b, &row_sum);
 
-    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = true });
-    s_tile.store(&b, a.out, a.stride, coord, .{ .vec4 = false });
-    s_tile.storeRows(&b, a.out, a.stride, a.max_rows, coord);
-    s_tile.storeSafe(&b, a.out, a.stride, a.max_rows, a.max_cols, coord);
+    s_tile.store(&b, a.out, a.stride, coord, null);
+    s_tile.store(&b, a.out, a.stride, coord, .{ .rows = a.max_rows });
+    s_tile.store(&b, a.out, a.stride, coord, .{ .rows = a.max_rows, .cols = a.max_cols });
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
