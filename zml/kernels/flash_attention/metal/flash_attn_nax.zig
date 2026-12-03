@@ -1,16 +1,6 @@
-//! Apple M5+ NAX (`NaxTile` 16x32x16 cooperative tensor MMA) FlashAttention
-//! forward kernel in pure Zig `dsl/metal`.
-//!
-//! Supports causal & non-causal attention, GQA, live query
-//! truncation with fused padding-row zeroing, `head_dim` in
-//! `{32, 64, 96, 128, 256, 512}`, BF16 & F16:
-//! - `hd in {32, 64, 96, 128}`: `BQ = 64, WM = 4, WN = 1` (128 threads),
-//!   Q resident in registers (`BK = 64` for 32/64/128, `BK = 32` for 96;
-//!   side-by-side K/V for 32/64/96, aliased K/V for 128).
-//! - `hd == 256`: zero-spill 2-way D-split (`BQ = 32, BK = 32, WM = 2, WN = 2`,
-//!   128 threads, `TD_HALF = 8`, Q slice resident in registers).
-//! - `hd == 512`: zero-spill 2-way D-split (`BQ = 32, BK = 32, WM = 2, WN = 2`,
-//!   128 threads, `TD_HALF = 16`, Q/K/V streamed in 2 chunks of 128 dims).
+//! fa_nax: FlashAttention forward over `NaxTile` 16x32x16 MMA (Apple M5 and
+//! later), causal or bidirectional, zeroing queries past `live`. `specFor`
+//! gives the tiles of each head dimension.
 
 const std = @import("std");
 

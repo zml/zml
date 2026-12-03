@@ -151,7 +151,6 @@ test "attention: non-causal decode ignores token_index, q=1,k=1000,qh=64,kh=8" {
 }
 
 test "attention: prefill hd=512 and f16 hd=64" {
-    // Exercises M5 NAX (BQ=64 for hd<=256, BQ=32 2x2 D-split for hd=512) and M1-M4 Steel fallback.
     try testAttention(
         .init(.{ .q = 130, .h = 16, .hd = 64 }, .f16),
         .init(.{ .k = 130, .h = 2, .hd = 64 }, .f16),

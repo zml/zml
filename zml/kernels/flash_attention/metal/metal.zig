@@ -51,7 +51,7 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
     const out = if (causal and qb.dim(.q) == 1 and dtype == .bf16 and vec_head_dim)
         decode(qb, kb, vb, positions, scale)
     else
-        prefillDualTier(qb, kb, vb, positions, liveQueries(qb, metadata), scale, causal);
+        prefill(qb, kb, vb, positions, liveQueries(qb, metadata), scale, causal);
     return (if (batched) out else out.squeeze(.b)).transpose(q.shape());
 }
 
@@ -109,10 +109,9 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
     }).dst;
 }
 
-/// Dual-tier M5+ NAX (`NaxTile` 64 TFLOPS) + M1-M4 Steel (`simdgroup_matrix`
-/// 8x8) FlashAttention forward kernel, both in pure Zig `dsl/metal`.
+/// fa_nax on M5 and later GPUs, fa_tiled on earlier ones.
 /// `q` is `[b, q, h, hd]`, `k` and `v` `[b, k, kv_h, hd]`.
-fn prefillDualTier(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32, causal: bool) zml.Tensor {
+fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32, causal: bool) zml.Tensor {
     const batch: u32 = @intCast(q.dim(.b));
     const queries: i32 = @intCast(q.dim(.q));
     const num_heads: u32 = @intCast(q.dim(.h));
