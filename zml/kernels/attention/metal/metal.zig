@@ -28,6 +28,73 @@ pub const TokenHeads = struct {
     head: Value,
 };
 
+/// The keys a block of queries at positions [min_q_pos, max_q_pos] attends:
+/// those before `seq_len`, causal and within the sliding window when set.
+pub const Bounds = struct {
+    seq_len: Value,
+    min_q_pos: Value,
+    max_q_pos: Value,
+    causal: bool,
+    sliding_window: ?Value,
+
+    /// The bounds of a `nax.Block` or `steel.Block`.
+    pub fn of(blk: anytype) Bounds {
+        return .{
+            .seq_len = blk.seq_len,
+            .min_q_pos = blk.context_len.add(blk.q_pos_start),
+            .max_q_pos = blk.context_len.add(blk.q_pos_start).add(blk.valid_q).sub(1),
+            .causal = blk.causal,
+            .sliding_window = blk.sliding_window,
+        };
+    }
+
+    /// The first and past-the-last tiles of `bk` keys to attend.
+    pub fn tiles(self: Bounds, b: *Builder, comptime bk: i32) [2]Value {
+        const num_kv_tiles = self.seq_len.add(bk - 1).div(bk);
+        const start = if (self.sliding_window) |window|
+            b.max(0, self.min_q_pos.add(1).sub(window)).div(bk)
+        else
+            b.constant(.int, 0);
+        const end = if (self.causal)
+            b.ternary(self.max_q_pos.lt(0), 0, b.min(num_kv_tiles, self.max_q_pos.add(bk).div(bk)))
+        else
+            num_kv_tiles;
+        return .{ start, end };
+    }
+
+    /// Whether every query of the block attends every key of the tile of
+    /// `bk` keys at `tile_start`.
+    pub fn tileUnmasked(self: Bounds, tile_start: Value, comptime bk: i32) Value {
+        var unmasked = tile_start.add(bk).le(self.seq_len);
+        if (self.causal) unmasked = unmasked.bitAnd(tile_start.add(bk - 1).le(self.min_q_pos));
+        if (self.sliding_window) |window| unmasked = unmasked.bitAnd(tile_start.ge(self.max_q_pos.add(1).sub(window)));
+        return unmasked;
+    }
+
+    /// Whether the query at `q_pos` does not attend the key at `kv_pos`.
+    pub fn masked(self: Bounds, kv_pos: Value, q_pos: Value) Value {
+        var m = kv_pos.ge(self.seq_len);
+        if (self.causal) m = m.bitOr(kv_pos.gt(q_pos));
+        if (self.sliding_window) |window| m = m.bitOr(kv_pos.lt(q_pos.add(1).sub(window)));
+        return m;
+    }
+};
+
+/// Raises the running maximum `max_score`, a local, to `tile_max`. Returns the
+/// factor rescaling the running sum and output, and the maximum to subtract
+/// from the tile's scores: both 0 while every score so far is masked, unless
+/// a sink started the maximum.
+pub fn onlineMax(b: *Builder, max_score: Value, tile_max: Value, sinked: bool) struct { Value, Value } {
+    const prev_max = max_score.rvalue();
+    const grown_max = b.max(prev_max, tile_max.rvalue());
+    const grew = grown_max.gt(prev_max);
+    const was_empty = if (sinked) b.constant(.bool, false) else prev_max.le(masked_score);
+    const factor = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_max.sub(grown_max))), 1.0);
+    const max = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_max);
+    max_score.assign(grown_max);
+    return .{ factor, max };
+}
+
 /// Bounds-checked BF16 relative position bias lookup (0 when out of range).
 pub fn loadRelBias(b: *Builder, rel_bias: Value, row_head: Value, distance: Value, extent: Value) Value {
     var in_range = b.openIfElse(distance.ge(0).bitAnd(distance.lt(extent)), .{.float});

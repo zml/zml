@@ -313,13 +313,7 @@ pub const PagedDecodeGqa = struct {
             }
             const score = b.ternary(in_kv, logit.rvalue(), b.constant(.float, masked_score));
 
-            const prev_m = M.rvalue();
-            const grown_m = b.max(prev_m, b.simdMax(score));
-            const grew = grown_m.gt(prev_m);
-            const was_empty = if (sinked) b.constant(.bool, false) else prev_m.le(masked_score);
-            const ms = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_m.sub(grown_m))), 1.0);
-            const eff_m = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_m);
-            M.assign(grown_m);
+            const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score), sinked);
 
             const vs = b.ternary(in_kv, b.fast().exp2(score.sub(eff_m)), 0.0);
             S.assign(S.mul(ms).add(b.simdSum(vs)));

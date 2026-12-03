@@ -146,17 +146,8 @@ pub fn attend(
     const o_tile = SteelTile(.float, 1, TD).initZero(b);
     const s_tile = SteelTile(.float, 1, TK).initUndefined(b);
 
-    const min_q_pos = blk.context_len.add(blk.q_pos_start);
-    const max_q_pos = blk.context_len.add(blk.q_pos_start).add(valid_q).sub(1);
-    const num_kv_tiles = seq_len.add(TILE_KV - 1).div(TILE_KV);
-    const kb_start = if (blk.sliding_window) |window|
-        b.max(0, min_q_pos.add(1).sub(window)).div(TILE_KV)
-    else
-        b.constant(.int, 0);
-    const kb_end = if (blk.causal)
-        b.ternary(max_q_pos.lt(0), 0, b.min(num_kv_tiles, max_q_pos.add(TILE_KV).div(TILE_KV)))
-    else
-        num_kv_tiles;
+    const bounds: attention.Bounds = .of(blk);
+    const kb_start, const kb_end = bounds.tiles(b, TILE_KV);
 
     const T2: Type = .vec(scalar, 2);
     const VEC_BYTES: i32 = if (HEAD_SIZE >= 256) 16 else 8;
@@ -212,15 +203,7 @@ pub fn attend(
         }
 
         const q_abs_pos = blk.context_len.add(blk.q_pos_start).add(th.sg.mul(8)).add(coord.row).to(.int);
-        var tile_no_mask = if (blk.rel_bias != null)
-            b.constant(.bool, false)
-        else
-            tile_start.add(TILE_KV).le(seq_len);
-        if (blk.rel_bias == null) {
-            if (blk.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(TILE_KV - 1).le(min_q_pos));
-            if (blk.sliding_window) |window| tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(max_q_pos.add(1).sub(window)));
-        }
-
+        const tile_no_mask = if (blk.rel_bias != null) b.constant(.bool, false) else bounds.tileUnmasked(tile_start, TILE_KV);
         var masking = b.openIfElse(tile_no_mask, .{});
         {
             s_tile.scale(b, scale_log2);
@@ -234,10 +217,7 @@ pub fn attend(
                     var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
                     const kv_pos = tile_start.add(@as(i32, @intCast(kk * 8 + jj))).add(coord.col);
                     if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent).mul(log2e));
-                    var masked = kv_pos.ge(seq_len);
-                    if (blk.causal) masked = masked.bitOr(kv_pos.gt(q_abs_pos));
-                    if (blk.sliding_window) |window| masked = masked.bitOr(kv_pos.lt(q_abs_pos.add(1).sub(window)));
-                    elems[jj] = b.ternary(masked, masked_score, s);
+                    elems[jj] = b.ternary(bounds.masked(kv_pos, q_abs_pos), masked_score, s);
                 }
                 s_tile.setFrag(0, kk, b.vec(.float2, .{ elems[0], elems[1] }));
             }
@@ -251,13 +231,7 @@ pub fn attend(
         }
         const row_max = SteelCoord.rowReduceMax(b, local_max);
 
-        const prev_max = max_score.rvalue();
-        const grown_max = b.max(prev_max, row_max);
-        const grew = grown_max.gt(prev_max);
-        const was_empty = if (blk.sinks != null) b.constant(.bool, false) else prev_max.le(masked_score);
-        const factor = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_max.sub(grown_max))), 1.0);
-        const new_max = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_max);
-        max_score.assign(grown_max);
+        const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
 
         var local_sum = b.constant(.float, 0.0);
         inline for (0..TK) |kk| {

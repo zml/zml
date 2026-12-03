@@ -205,18 +205,8 @@ pub fn attend(
         break :rows heads;
     } else null;
 
-    const min_q_pos = blk.context_len.add(blk.q_pos_start);
-    const max_q_pos = blk.context_len.add(blk.q_pos_start).add(valid_q).sub(1);
-    const num_kv_tiles = seq_len.add(BK - 1).div(BK);
-
-    const kb_start = if (blk.sliding_window) |window|
-        b.max(0, min_q_pos.add(1).sub(window)).div(BK)
-    else
-        b.constant(.int, 0);
-    const kb_end = if (blk.causal)
-        b.ternary(max_q_pos.lt(0), 0, b.min(num_kv_tiles, max_q_pos.add(BK).div(BK)))
-    else
-        num_kv_tiles;
+    const bounds: attention.Bounds = .of(blk);
+    const kb_start, const kb_end = bounds.tiles(b, BK);
 
     const kv_smem = shared_mem.to(T);
     const k_smem = kv_smem;
@@ -246,10 +236,8 @@ pub fn attend(
     const v_tile = NaxTile(scalar, 1, 2).initUndefined(b);
 
     const scores: Scores = .{
-        .seq_len = seq_len,
-        .min_q_pos = min_q_pos,
-        .max_q_pos = max_q_pos,
-        .base_row = min_q_pos.add(tm),
+        .bounds = bounds,
+        .base_row = bounds.min_q_pos.add(tm),
         .coord = coord,
         .scale_log2 = scale_log2,
         .max_score = &max_score,
@@ -402,9 +390,7 @@ pub fn attend(
 /// The loop-invariant state of the per-tile softmax update of a simdgroup's
 /// 16 queries; this lane holds rows `coord.row` and `coord.row + 8`.
 const Scores = struct {
-    seq_len: Value,
-    min_q_pos: Value,
-    max_q_pos: Value,
+    bounds: attention.Bounds,
     /// The position of the simdgroup's first query.
     base_row: Value,
     coord: NaxCoord,
@@ -432,15 +418,7 @@ fn softmaxAndUpdate(
     const TK = comptime spec.tk();
     const coord = sc.coord;
 
-    var tile_no_mask = if (blk.rel_bias != null)
-        b.constant(.bool, false)
-    else
-        tile_start.add(BK).le(sc.seq_len);
-    if (blk.rel_bias == null) {
-        if (blk.causal) tile_no_mask = tile_no_mask.bitAnd(tile_start.add(BK - 1).le(sc.min_q_pos));
-        if (blk.sliding_window) |window| tile_no_mask = tile_no_mask.bitAnd(tile_start.ge(sc.max_q_pos.add(1).sub(window)));
-    }
-
+    const tile_no_mask = if (blk.rel_bias != null) b.constant(.bool, false) else sc.bounds.tileUnmasked(tile_start, BK);
     var fast_mask = b.openIfElse(tile_no_mask, .{});
     {
         s_tile.scale(b, sc.scale_log2);
@@ -459,10 +437,7 @@ fn softmaxAndUpdate(
                     if (blk.rel_bias) |bias| {
                         s = s.add(attention.loadRelBias(b, bias.values, sc.row_head.?[ii].rvalue(), q_abs.sub(kv_pos), bias.extent).mul(log2e));
                     }
-                    var masked = kv_pos.ge(sc.seq_len);
-                    if (blk.causal) masked = masked.bitOr(kv_pos.gt(q_abs));
-                    if (blk.sliding_window) |window| masked = masked.bitOr(kv_pos.lt(q_abs.add(1).sub(window)));
-                    elems[jj] = b.ternary(masked, masked_v, s);
+                    elems[jj] = b.ternary(sc.bounds.masked(kv_pos, q_abs), masked_v, s);
                 }
                 s_tile.setRow(0, ik, ii, b.vec(.float4, .{ elems[0], elems[1], elems[2], elems[3] }));
             }
@@ -476,13 +451,7 @@ fn softmaxAndUpdate(
     var factor: [2]Value = undefined;
     var eff_max: [2]Value = undefined;
     inline for (0..2) |r| {
-        const prev_max = sc.max_score[r].rvalue();
-        const grown_max = b.max(prev_max, tile_max[r].rvalue());
-        const grew = grown_max.gt(prev_max);
-        const was_empty = if (blk.sinks != null) b.constant(.bool, false) else prev_max.le(masked_score);
-        factor[r] = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_max.sub(grown_max))), 1.0);
-        eff_max[r] = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_max);
-        sc.max_score[r].assign(grown_max);
+        factor[r], eff_max[r] = attention.onlineMax(b, sc.max_score[r], tile_max[r], blk.sinks != null);
     }
 
     const zero4 = b.constant(.float4, 0.0);
