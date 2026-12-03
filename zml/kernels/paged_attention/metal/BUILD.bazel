@@ -23,3 +23,13 @@ zig_test(
     name = "test",
     deps = [":metal"],
 )
+
+zig_test(
+    name = "correctness_test",
+    main = "correctness_test.zig",
+    deps = [
+        ":metal",
+        "//zml/core",
+        "//zml/kernels/paged_attention/options",
+    ],
+)
