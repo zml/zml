@@ -93,7 +93,11 @@ pub fn main(init: std.process.Init) !void {
         "model.patch_representation",
         .{ .inner = loaded.weights.representation },
     );
-    try ctx.testLayer(AttentionLocatorTest{ .inner = loaded.model.attn_locator }, "model.attn_locator", {});
+    try ctx.testLayer(
+        AttentionPlannerTest{ .inner = loaded.model.attn_planner },
+        "model.attn_planner",
+        {},
+    );
     try ctx.testLayer(
         TransformerBlockTest{ .inner = loaded.model.transformer.layers[0] },
         "model.transformer.layers.0",
@@ -116,8 +120,8 @@ pub fn main(init: std.process.Init) !void {
     );
     try ctx.testLayer(QuantileDenormTest{ .inner = loaded.model.patch_builder }, "model.quantile_denorm", {});
     try ctx.testLayer(
-        QuantileRefinerTest{ .inner = loaded.model.refiner },
-        "quantile_refiner",
+        HorizonReframerTest{ .inner = loaded.model.reframer },
+        "quantile_reframer",
         {},
     );
 }
@@ -200,7 +204,7 @@ const SinCosRopeTest = struct {
 const RmsNormTest = struct {
     inner: layer.RmsNorm,
 
-    pub fn forward(self: RmsNormTest , x: Tensor) Tensor {
+    pub fn forward(self: RmsNormTest, x: Tensor) Tensor {
         return self.inner.forward(x.withPartialTags(.{.hidden}));
     }
 };
@@ -272,10 +276,10 @@ const PatchRepresentationTest = struct {
     }
 };
 
-const AttentionLocatorTest = struct {
-    inner: model.AttentionLocator,
+const AttentionPlannerTest = struct {
+    inner: model.AttentionPlanner,
 
-    pub fn forward(self: AttentionLocatorTest, observed: Tensor, group: Tensor) model.AttentionLocator.Location {
+    pub fn forward(self: AttentionPlannerTest, observed: Tensor, group: Tensor) model.AttentionPlanner.Plan {
         return self.inner.forward(
             observed.withTags(.{ .row, .token, .patch_time }),
             group.withTags(.{.row}),
@@ -303,8 +307,7 @@ const TransformerTest = struct {
     inner: model.Transformer,
 
     pub fn forward(self: TransformerTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, positions: Tensor) Tensor {
-        return self.inner.forward(.{
-            .inputs = x.withTags(.{ .row, .token, .hidden }),
+        return self.inner.forward(x.withTags(.{ .row, .token, .hidden }), .{
             .time_mask = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
             .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
             .positions = positions.withTags(.{ .row, .token }),
@@ -334,13 +337,13 @@ const QuantileDenormTest = struct {
     }
 };
 
-const QuantileRefinerTest = struct {
-    inner: model.QuantileRefiner,
+const HorizonReframerTest = struct {
+    inner: model.HorizonReframer,
 
     /// Captured with `target_rows = None`, so `loc` / `scale` are `in.3` / `in.4`.
     /// `loc` / `scale` are already one value per patch `(R, T / patch_size)`.
     pub fn forward(
-        self: QuantileRefinerTest,
+        self: HorizonReframerTest,
         quantiles: Tensor,
         context: Tensor,
         mask: Tensor,
@@ -348,16 +351,25 @@ const QuantileRefinerTest = struct {
         loc: Tensor,
         scale: Tensor,
     ) Tensor {
-        return self.inner.forward(.{
-            .context = context.withTags(.{ .row, .time }),
-            .mask = mask.withTags(.{ .row, .time }),
-            .quantiles = quantiles.withTags(.{ .row, .time, .quantile }),
-            // Every row is a target.
-            .target_rows = target_rows.withTags(.{.row}),
-            .stats = .{
+        // Turn the boolean target mask back into roles.
+        const is_target = target_rows.withTags(.{.row});
+        const roles = is_target.select(
+            model.Role.target.intoTensor().broad(is_target.shape()),
+            model.Role.past_covariate.intoTensor().broad(is_target.shape()),
+        );
+        return self.inner.forward(
+            quantiles.withTags(.{ .row, .time, .quantile }),
+            .{
+                .values = context.withTags(.{ .row, .time }),
+                .mask = mask.withTags(.{ .row, .time }),
+                .roles = roles,
+                // Unused by the reframer.
+                .group = .zeroes(roles.shape()),
+            },
+            .{
                 .locations = loc.withTags(.{ .row, .token }),
                 .scales = scale.withTags(.{ .row, .token }),
             },
-        });
+        );
     }
 };

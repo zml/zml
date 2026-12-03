@@ -62,13 +62,15 @@ pub fn computeCausalStatistics(
     };
 }
 
+/// In the given dimension, repeat the last value over the whole axis.
+pub fn broadcastLast(x: Tensor, axis: anytype) Tensor {
+    const n = x.dim(axis);
+    const last = x.slice(axis, .{ .start = n - 1 });
+    return last.broad(x.shape());
+}
+
 /// Conceptually split a Tensor in equal patches and repeat the last value in in every patch.
 pub fn patchwiseBroadcastLast(x: Tensor, axis: anytype, patch_size: u31) Tensor {
-    stdx.debug.assert(
-        @rem(x.dim(axis), patch_size) == 0,
-        "length {} is not a multiple of patch_size {}",
-        .{ x.dim(axis), patch_size },
-    );
     const last = x.slice(axis, .{ .start = patch_size - 1, .step = patch_size });
     return last.stutter1d(last.axis(axis), patch_size);
 }
@@ -147,16 +149,6 @@ pub fn clampNonFiniteAlongAxis(vals: Tensor, axis: anytype) Tensor {
     const clamped = is_pos_inf.select(max, is_neg_inf.select(min, vals));
 
     return clamped.isFinite().select(clamped, zero);
-}
-
-/// Invert the normalization and clamp infinities; monotone quantiles stay in order.
-pub fn denormalizeQuantiles(
-    preds: Tensor,
-    stats: LocationScales,
-    use_asinh: bool,
-    axis: anytype,
-) Tensor {
-    return clampNonFiniteAlongAxis(invertAffineAsinh(preds, stats, use_asinh), axis);
 }
 
 /// Canonical state for Welford
