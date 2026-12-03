@@ -14,14 +14,14 @@ const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
 
 pub const Config = struct {
-    pub const LayerKind = enum { time, variate, time_variate, variate_time };
+    pub const KindList = layer.TransformerBlock.KindList;
     pub const AttentionGate = layer.Attention.AttentionGate;
 
     patch_size: u32,
     d_model: u32,
     num_heads: u32,
     mlp_hidden_dim: u32,
-    block_schedule: []const LayerKind,
+    block_schedule: []const KindList,
     quantile_knots: []const f32,
     block_size: u32,
     context_length: u32,
@@ -273,7 +273,7 @@ pub const AttentionLocator = struct {
 
 pub const Transformer = struct {
     pub const Options = struct {
-        block_schedule: []const Config.LayerKind,
+        block_schedule: []const Config.KindList,
         d_model: u32,
         num_heads: u32,
         mlp_hidden_dim: u32,
