@@ -1435,19 +1435,59 @@ pub const Combine = struct {
         experts: i64,
         routing_weight_placement: RoutingWeightPlacement = .before_down,
         bn: i64,
+        /// Normalizes each route's row before its after_down routing weight.
+        norm: ?Norm = null,
     };
-    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
 
-    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
-        return combineWithBn(b, c);
+    /// y = x * rsqrt(sum(x²) / hidden + eps) * scale in FP32, rounded to BF16.
+    pub const Norm = struct {
+        eps: f32,
+        /// FP32 `scale` input: null for none, {hidden} when shared, {experts, hidden} per local expert.
+        scale: ?enum { shared, per_expert },
+    };
+
+    /// Combine without a norm scale.
+    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
+    /// Combine with a norm scale.
+    pub const ScaledKernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine_scaled", .inputs = &.{ "d", "ids", "perm", "rw", "scale" }, .outputs = &.{"y"}, .run = runScaled });
+
+    /// Columns per program: a norm needs whole rows.
+    pub fn block(c: Cfg) i64 {
+        if (c.norm == null) return combineBlock(c.tokens, c.hidden);
+        // Beyond 16384 columns, the row no longer fits the registers of 8 warps.
+        if (c.hidden > 16384) std.debug.panic("mxfp4_triton_combine: a norm supports at most 16384 hidden columns, got {}", .{c.hidden});
+        return pow2(c.hidden);
     }
 
-    fn combineWithBn(b: *Builder, c: Cfg) tri.FinishError!void {
-        const a = try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
+    pub fn grid(c: Cfg) [3]i32 {
+        return .{ @intCast(c.tokens), @intCast(@divTrunc(c.hidden + block(c) - 1, block(c))), 1 };
+    }
+
+    pub fn numWarps(c: Cfg) i32 {
+        return if (c.norm != null and block(c) >= 4096) 8 else 4;
+    }
+
+    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm) |norm| if (norm.scale != null) @panic("mxfp4_triton_combine: a norm scale requires Combine.ScaledKernel");
+        return combineWithBn(b, c, false);
+    }
+
+    fn runScaled(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm == null or c.norm.?.scale == null) @panic("mxfp4_triton_combine_scaled: requires a norm scale");
+        return combineWithBn(b, c, true);
+    }
+
+    fn combineWithBn(b: *Builder, c: Cfg, comptime scaled: bool) tri.FinishError!void {
+        if (c.norm != null and c.routing_weight_placement != .after_down) @panic("mxfp4_triton_combine: a norm requires routing weights after the down projection");
+        const a = if (scaled)
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .scale = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } })
+        else
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
         const t = b.programId(.x);
-        const block = combineBlock(c.tokens, c.hidden);
-        const h = b.programId(.y).mul(block).add(ar(b, block));
-        var acc = b.zeros(&.{block}, .f32);
+        const columns = block(c);
+        const h = b.programId(.y).mul(columns).add(ar(b, columns));
+        const shared_scale = if (scaled and c.norm.?.scale.? == .shared) ld(b, a.scale.addPtr(h), h.lt(c.hidden), .f32, 0) else null;
+        var acc = b.zeros(&.{columns}, .f32);
         for (0..@intCast(c.topk)) |s| {
             const pair = t.mul(c.topk).add(@as(i64, @intCast(s)));
             const row = if (c.tokens == 1) pair.mul(c.bn) else b.load(a.perm.addPtr(pair));
@@ -1456,6 +1496,16 @@ pub const Combine = struct {
                 break :v e.ge(0).bitAnd(e.lt(c.experts));
             } else row.ge(0);
             var value = ld(b, a.d.addPtr(row.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .bf16, 0).to(.f32);
+            if (c.norm) |norm| {
+                // Masked columns and routes without a local expert load zeros: they add nothing to the sum.
+                value = value.mul(b.rsqrt(value.mul(value).sum().div(@as(f32, @floatFromInt(c.hidden))).add(norm.eps)));
+                if (scaled) value = value.mul(shared_scale orelse per_expert: {
+                    const e = b.load(a.ids.addPtr(pair)).sub(ci(b, c.expert_offset));
+                    break :per_expert ld(b, a.scale.addPtr(e.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .f32, 0);
+                });
+                // Select dropped routes out: their zero rows normalize to NaN when eps is 0.
+                value = b.select(valid.splatTo(&.{columns}), value.to(.bf16).to(.f32), b.zeros(&.{columns}, .f32));
+            }
             if (c.routing_weight_placement == .after_down) {
                 value = value.mul(ld(b, a.rw.addPtr(pair), valid, .f32, 0));
             }

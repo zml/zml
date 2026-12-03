@@ -299,6 +299,16 @@ const NormCase = struct {
 /// Forward a fixture through the MoE implementation under test, and also through the StableHLO
 /// reference implementation. Return both outputs for comparison.
 fn forward(input: Tensor, c: Case) Outputs {
+    // The specialized MXFP4 kernels read MXFP8 activations and store each route's
+    // unweighted down projection in BF16.
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
+    const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
+        // Metal quantizes activations only when asked.
+        .metal => if (c.quantize_input) .automatic else .none,
+        .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
+        .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
+        else => .automatic,
+    };
     const canonical = makeExpertFixture(c);
     const prepared = prepareForBackend(canonical, c.backend, c.quantize_input);
 
@@ -347,6 +357,7 @@ fn forward(input: Tensor, c: Case) Outputs {
         const rows = reference.referenceRoutes(input.replicate(), ids, canonical.gate_up, canonical.down, .{
             .activation = c.activation,
             .quantize_input = c.quantize_input,
+            .input_quantization = input_quantization,
         }).convert(.f32);
         const route_scale = switch (norm.scale) {
             .unscaled => Tensor.scalar(1, .f32).broad(rows.shape()),
@@ -371,21 +382,12 @@ fn forward(input: Tensor, c: Case) Outputs {
         }, options);
         return .{ .actual = actual, .expected = expected };
     }
-    // The specialized MXFP4 kernels read MXFP8 activations and store each route's
-    // unweighted down projection in BF16.
-    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
     // Keep the oracle input replicated so token sharding does not change its GEMM rounding.
     const expected = reference.reference(input.replicate(), ids, weights, canonical.gate_up, canonical.down, .{
         .activation = c.activation,
         .quantize_input = c.quantize_input,
         .routing_weight_placement = c.placement,
-        .input_quantization = switch (c.backend) {
-            // Metal quantizes activations only when asked.
-            .metal => if (c.quantize_input) .automatic else .none,
-            .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
-            .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
-            else => .automatic,
-        },
+        .input_quantization = input_quantization,
         .route_rounding = if (specialized_mxfp4) .unweighted else .weighted,
     });
 
@@ -723,6 +725,35 @@ test "per-route RMS norm" {
             .activations = activations[0..1],
             .norms = &norms,
             .shapes = &shapes,
+        }, .{ .expert_mesh = mesh });
+    }
+
+    if (platform.target == .cuda) {
+        // MXFP4 experts run the fused Triton kernels. Their Combine reads a single token's routes
+        // directly, takes whole rows (one not a power of two, on 8 warps) and an Ergo-like top-8.
+        const fused_shapes = [_]FixtureShape{
+            .{ .tokens = 1, .topk = 3, .unrouted = true },
+            specialized_shapes[1],
+            .{ .width = 2048, .intermediate = 1024, .tokens = 17, .topk = 8 },
+        };
+        try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &activations,
+            .norms = &norms,
+            .shapes = &(shapes ++ fused_shapes),
+        }, .{});
+        try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.relu2},
+            .norms = &.{eps_free},
+            .shapes = &.{ shapes[1], fused_shapes[0] },
+        }, .{});
+        // The fused Combine reads per-expert scales by local expert id.
+        if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.relu2},
+            .norms = norms[2..3],
+            .shapes = &(shapes ++ [_]FixtureShape{ fused_shapes[0], fused_shapes[2] }),
         }, .{ .expert_mesh = mesh });
     }
 }
