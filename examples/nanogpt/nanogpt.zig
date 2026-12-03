@@ -62,16 +62,30 @@ fn expectCloseRel(
         const scale = @max(@abs(l), @abs(r));
         if (err <= opts.absolute_tolerance + opts.relative_tolerance * scale) count_close += 1;
     }
-    log.info("debug - ref Torch: {}, ZML: {}", .{ max_ref, max_log });
+    // log.info("debug - ref Torch: {}, ZML: {}", .{ max_ref, max_log });
     const n: f32 = @floatFromInt(a.shape.count());
     const close_fraction = @as(f32, @floatFromInt(count_close)) / n;
     const ok = !nan_or_inf and close_fraction >= opts.minimum_close_fraction;
     if (ok) {
-        log.info("{s:<40} max_err={e:<8.4}  OK", .{ name, max_err });
+        log.info("{s:<40} max_err={e:<11.4}  OK", .{ name, max_err });
     } else {
-        log.err("{s:<40} max_err={e:<8.4}  FAIL ({d:.1}% close)", .{ name, max_err, close_fraction * 100 });
+        log.err("{s:<40} max_err={e:<11.4}  FAIL ({d:.1}% close)", .{ name, max_err, close_fraction * 100 });
     }
     if (!ok) return error.TestUnexpectedResult;
+}
+
+fn expectGrad(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    key: []const u8,
+    got: zml.Buffer,
+    opts: zml.testing.CompareOpts,
+) !void {
+    var expected = try loadBufferFromStore(allocator, io, platform, store, key);
+    defer expected.deinit();
+    try expectCloseRel(allocator, io, key, got, expected, opts);
 }
 
 fn testBackward(
@@ -238,6 +252,66 @@ fn testAttnBackward(
     try expectCloseRel(allocator, io, prefix ++ " dx", out.dx, expected_dx, opts);
     try expectCloseRel(allocator, io, prefix ++ ".c_attn dw", out.grad.c_attn.weight, expected_dw_attn, opts);
     try expectCloseRel(allocator, io, prefix ++ ".c_proj dw", out.grad.c_proj.weight, expected_dw_proj, opts);
+}
+
+fn testBlockBackward(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    layer: model.Block,
+    layer_weights: zml.Bufferized(model.Block),
+    opts: zml.testing.CompareOpts,
+) !void {
+    const prefix = "transformer.h.5";
+
+    // X
+    const x_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".in.0").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".in.0");
+    defer x_buffer.deinit();
+
+    // dY
+    const dy_tensor = zml.Tensor.fromShape(store.getShape(prefix ++ ".grad_out.0").?);
+    var dy_buffer = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_out.0");
+    defer dy_buffer.deinit();
+
+    // PyTorch results
+    var expected_dx = try loadBufferFromStore(allocator, io, platform, store, prefix ++ ".grad_in.0");
+    defer expected_dx.deinit();
+
+    const exe = try platform.compileFn(
+        allocator,
+        io,
+        backward.blockBackward,
+        .{ layer, x_tensor, dy_tensor },
+        .{ .meshes = &.{} },
+    );
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ layer_weights, x_buffer, dy_buffer });
+
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+    var out = res.get(zml.Bufferized(backward.Backward(model.Block)));
+    defer out.dx.deinit();
+    defer out.grad.ln_1.weight.deinit();
+    defer out.grad.attn.c_attn.weight.deinit();
+    defer out.grad.attn.c_proj.weight.deinit();
+    defer out.grad.ln_2.weight.deinit();
+    defer out.grad.mlp.c_fc.weight.deinit();
+    defer out.grad.mlp.c_proj.weight.deinit();
+
+    try expectCloseRel(allocator, io, prefix ++ " dx", out.dx, expected_dx, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".ln_1.weight.grad", out.grad.ln_1.weight, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".attn.c_attn.weight.grad", out.grad.attn.c_attn.weight, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".attn.c_proj.weight.grad", out.grad.attn.c_proj.weight, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".ln_2.weight.grad", out.grad.ln_2.weight, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".mlp.c_fc.weight.grad", out.grad.mlp.c_fc.weight, opts);
+    try expectGrad(allocator, io, platform, store, prefix ++ ".mlp.c_proj.weight.grad", out.grad.mlp.c_proj.weight, opts);
 }
 
 // Make sure a ZML function yields the same result as PyTorch
@@ -516,4 +590,7 @@ pub fn main(init: std.process.Init) !void {
 
     log.info("{s:_^64}", .{" attention backward "});
     try testAttnBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].attn, gpt_weights.transformer.h[5].attn, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" block backward "});
+    try testBlockBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5], gpt_weights.transformer.h[5], .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 }

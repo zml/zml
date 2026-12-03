@@ -83,7 +83,7 @@ pub const Attn = struct {
     }
 };
 
-const Block = struct {
+pub const Block = struct {
     ln_1: zml.nn.LayerNorm,
     attn: Attn,
     ln_2: zml.nn.LayerNorm,
