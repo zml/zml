@@ -233,7 +233,7 @@ pub const FaVec = struct {
         const rid = r.to(.long).mul(num_heads.to(.uint)).add(iq2);
         const nrows = a.tgpg.at(2).to(.long).mul(num_heads.to(.uint));
 
-        const kv_len = a.token_index.load(r).add(1);
+        const kv_len = b.min(a.token_index.load(r).add(1), a.args.field("k_len"));
         const live = if (NWG > 1) liveSplits(b, kv_len, NWG) else b.lift(@as(i32, 1));
 
         if (!intra_tg and NWG > 1) {
@@ -467,7 +467,7 @@ pub const FaVecReduce = struct {
         const r = a.tgpig.at(0).div(a.args.field("num_heads").to(.uint)).to(.int);
         const i = a.tgpig.at(1).to(.int).mul(simdgroups).add(a.sgitg.to(.int));
         const dst4 = a.dst.to(.bfloat4).add(rid.mul(DV4));
-        const raw_live = liveSplits(b, a.token_index.load(r).add(1), NWG * SPT);
+        const raw_live = liveSplits(b, b.min(a.token_index.load(r).add(1), a.args.field("k_len")), NWG * SPT);
         const live = if (SPT > 1)
             b.ternary(raw_live.gt(0), raw_live.add(SPT - 1).div(SPT), b.constant(.int, 0))
         else
