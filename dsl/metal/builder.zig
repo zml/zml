@@ -1026,11 +1026,13 @@ pub const Builder = struct {
                 .bool => @intFromBool(value),
                 .int, .comptime_int => if (@TypeOf(value) == u64 or @TypeOf(value) == usize) @bitCast(@as(u64, value)) else value,
                 .float, .comptime_float => blk2: {
+                    // Float constants compile this branch too: an out-of-range
+                    // literal must not reach a comptime @intFromFloat.
                     const f: f64 = @floatCast(value);
                     if (!(f >= -9223372036854775808.0 and f < 9223372036854775808.0)) unreachable;
                     break :blk2 @intFromFloat(f);
                 },
-                else => unreachable,
+                else => @compileError("dsl/metal: no integer constant from " ++ @typeName(@TypeOf(value))),
             };
             if (t.isVector()) break :blk arith.constant_dense_splat_i(ctx, v, ty, self.loc());
             break :blk arith.constant_int(ctx, v, ty, self.loc());
