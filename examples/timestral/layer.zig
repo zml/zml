@@ -274,6 +274,76 @@ pub const TransformerBlock = struct {
     }
 };
 
+pub const Transformer = struct {
+    pub const Options = struct {
+        dim: u32,
+        rope_theta: f32,
+        rope_dim: u32,
+        embed_dim: u32,
+        num_heads: u32,
+        eps: f32,
+        block_schedule: []TransformerBlock.KindList,
+    };
+
+    layers: []TransformerBlock,
+    rope: SinCosRope,
+    out_norm: RmsNorm,
+
+    pub fn init(
+        self: Transformer,
+        allocator: std.mem.Allocator,
+        store: zml.io.TensorStore.View,
+        options: Options,
+    ) Transformer {
+        const layers = allocator.alloc(TransformerBlock, options.block_schedule.len) catch @panic("OOM");
+        const layer_store = store.withPrefix("layers");
+        for (layers, options.block_schedule, 0..) |*lay, *bs, i| {
+            lay.* = .init(
+                layer_store.withLayer(i),
+                .{ .num_heads = options.num_heads, .eps = options.eps },
+                bs.*,
+            );
+        }
+
+        return .{
+            .layers = layers,
+            .rope = .{
+                .dim = self.options.d_model / self.options.num_heads,
+                .rotary_dim = options.rope_dim,
+                .base = options.rope_theta,
+                .dtype = .f32,
+            },
+            .out_norm = .init(store.withPrefix("out_norm"), options.eps),
+        };
+    }
+
+    pub fn deinit(self: Transformer, allocator: std.mem.Allocator) void {
+        allocator.free(self.layers);
+    }
+
+    pub const Inputs = struct {
+        inputs: Tensor,
+        time_mask: Tensor,
+        variate_mask: Tensor,
+        positions: Tensor,
+    };
+
+    /// Run the stack on `inputs` `(R, N, D)` with integer time `positions` `(R, N)`."""
+    pub fn forward(self: Transformer, x: Inputs) Tensor {
+        const cos_sin = self.rope.forward(x.inputs, x.positions, .todo_axis);
+        var h = x.inputs;
+        for (self.layers) |layer| {
+            h = layer.forward(.{
+                .inputs = h,
+                .time_mask = x.time_mask,
+                .variate_mask = x.variate_mask,
+                .cos_sin = cos_sin,
+            });
+        }
+        return self.out_norm.forward(h);
+    }
+};
+
 /// Load a replicated linear layer with `weight` tagged `{out, in}` and `bias` tagged `{out}`.
 fn loadLinear(store: zml.io.TensorStore.View, tags: anytype) zml.nn.Linear {
     const out, const in = tags;
