@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
 
     var loaded: LoadedModel = undefined;
     try loaded.init(allocator, io, platform, args.model);
-    defer loaded.deinit();
+    defer loaded.deinit(allocator);
 
     var activation_registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.activations);
     defer activation_registry.deinit();
@@ -112,10 +112,10 @@ const LoadedModel = struct {
         errdefer self.store.deinit();
 
         // Keeps slices into `config`, which must outlive it.
-        self.model = .init(self.store.view(), self.config.value);
+        self.model = .init(allocator, self.store.view(), self.config.value);
 
         self.weights = try zml.mem.bufferize(allocator, model.Model, &self.model);
-        errdefer deinitBuffers(&self.weights);
+        errdefer model.Model.unloadBuffers(&self.weights, allocator);
 
         var loader: zml.io.Loader = try .init(allocator, platform, .default);
         defer loader.deinit();
@@ -124,19 +124,12 @@ const LoadedModel = struct {
         try loader.await(io);
     }
 
-    fn deinit(self: *LoadedModel) void {
-        deinitBuffers(&self.weights);
+    fn deinit(self: *LoadedModel, allocator: std.mem.Allocator) void {
+        model.Model.unloadBuffers(&self.weights, allocator);
+        self.model.deinit(allocator);
         self.store.deinit();
         self.registry.deinit();
         self.config.deinit();
-    }
-
-    fn deinitBuffers(weights: *zml.Bufferized(model.Model)) void {
-        zml.meta.visit(struct {
-            fn cb(_: void, b: *zml.Buffer) void {
-                b.deinit();
-            }
-        }.cb, {}, weights);
     }
 };
 

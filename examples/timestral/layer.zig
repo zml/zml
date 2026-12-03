@@ -25,6 +25,10 @@ pub const RmsNorm = struct {
         };
     }
 
+    pub fn unloadBuffers(buf: *zml.Bufferized(RmsNorm)) void {
+        buf.scale.deinit();
+    }
+
     /// Normalizes over `.hidden`, in f32, then casts back to the input dtype before scaling.
     pub fn forward(self: RmsNorm, x: Tensor) Tensor {
         const out = zml.nn.rmsNorm(x, .hidden, self.eps);
@@ -95,6 +99,12 @@ pub const ResidualBlock = struct {
         };
     }
 
+    pub fn unloadBuffers(buf: *zml.Bufferized(ResidualBlock)) void {
+        zml.nn.Linear.unloadBuffers(&buf.hidden_layer);
+        zml.nn.Linear.unloadBuffers(&buf.output_layer);
+        zml.nn.Linear.unloadBuffers(&buf.residual_layer);
+    }
+
     /// `x` has an `.in` axis; the output has it replaced by `.out`.
     pub fn forward(self: ResidualBlock, x: Tensor) Tensor {
         const h = self.hidden_layer.forward(x, x.dtype()).silu();
@@ -115,6 +125,11 @@ pub const FusedSwiGlu = struct {
             .w12 = loadLinear(store.withPrefix("w12"), .{ .out, .in }),
             .w3 = loadLinear(store.withPrefix("w3"), .{ .out, .in }),
         };
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(FusedSwiGlu)) void {
+        zml.nn.Linear.unloadBuffers(&buf.w12);
+        zml.nn.Linear.unloadBuffers(&buf.w3);
     }
 
     /// `x` has a `.d` axis; the output has the same shape.
@@ -163,6 +178,12 @@ pub const Attention = struct {
             .wO = loadLinear(store.withPrefix("wO"), .{ .out, .hidden }),
             .gate = gate,
         };
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(Attention)) void {
+        zml.nn.Linear.unloadBuffers(&buf.wQKV);
+        zml.nn.Linear.unloadBuffers(&buf.wO);
+        if (buf.gate) |*g| zml.nn.Linear.unloadBuffers(g);
     }
 
     pub fn forward(self: Attention, x: Tensor, mask: Tensor, sin_cos: SinCosRope.CosSin) Tensor {
@@ -315,6 +336,15 @@ pub const TransformerBlock = struct {
             .mlp_norm = .init(store.withPrefix("mlp_norm"), options.eps),
             .mlp = .init(store.withPrefix("mlp")),
         };
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(TransformerBlock)) void {
+        for (buf.attns.slice()) |*an| {
+            Attention.unloadBuffers(&an.attention);
+            RmsNorm.unloadBuffers(&an.norm);
+        }
+        RmsNorm.unloadBuffers(&buf.mlp_norm);
+        FusedSwiGlu.unloadBuffers(&buf.mlp);
     }
 
     pub const Inputs = struct {
