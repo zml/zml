@@ -1157,7 +1157,7 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
 }
 
 /// NVFP4 uses a BF16 dot on oneAPI, native block-scaled MMA on SM120,
-/// and Triton's decomposition of that MMA on SM10x and ROCm.
+/// and Triton's decomposition of that MMA on SM89, SM10x and ROCm.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     if (requiresBf16Dot(platform, .nvfp4)) return true;
     return switch (platform.target) {
@@ -1165,6 +1165,7 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
         .cuda => {
             const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
             return switch (cc.major) {
+                8 => cc.minor >= 9,
                 10, 12 => true,
                 else => false,
             };
