@@ -222,11 +222,35 @@ pub const Attention = struct {
 pub const TransformerBlock = struct {
     pub const Kind = enum { time, variate };
 
-    pub const max_blocks = 2;
     /// Ordered attention axes each layer kind runs before its shared MLP.
-    pub const KindList = stdx.BoundedArray(Kind, max_blocks);
+    pub const KindList = struct {
+        pub const max_size = 2;
+        inner: stdx.BoundedArray(Kind, max_size),
+
+        pub fn fromString(s: []const u8) ?KindList {
+            if (std.ascii.eqlIgnoreCase(s, "time")) {
+                return .{ .inner = .init(&.{.time}) };
+            } else if (std.ascii.eqlIgnoreCase(s, "time_variate")) {
+                return .{ .inner = .init(&.{ .time, .variate }) };
+            } else if (std.ascii.eqlIgnoreCase(s, "variate")) {
+                return .{ .inner = .init(&.{.variate}) };
+            } else if (std.ascii.eqlIgnoreCase(s, "variate_time")) {
+                return .{ .inner = .init(&.{ .variate, .time }) };
+            }
+            return null;
+        }
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) !KindList {
+            const s = try std.json.innerParse([]const u8, allocator, source, options);
+            return fromString(s) orelse error.InvalidCharacter;
+        }
+    };
     const AttentionBlock = struct { attention: Attention, norm: RmsNorm, kind: Kind };
-    const AttentionBlockList = stdx.BoundedArray(AttentionBlock, max_blocks);
+    const AttentionBlockList = stdx.BoundedArray(AttentionBlock, KindList.max_size);
 
     attns: AttentionBlockList,
     mlp_norm: RmsNorm,
@@ -239,7 +263,7 @@ pub const TransformerBlock = struct {
 
     pub fn init(store: zml.io.TensorStore.View, options: Options, kinds: KindList) TransformerBlock {
         var attns: AttentionBlockList = .init();
-        for (kinds, 0..) |kd, i| {
+        for (kinds.inner, 0..) |kd, i| {
             const attention: Attention = .init(
                 store.withLayer(i).withPrefix("attns"),
                 .{ .num_heads = options.num_heads, .is_time = kd == .time },
