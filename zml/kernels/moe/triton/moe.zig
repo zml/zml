@@ -9,7 +9,6 @@ const std = @import("std");
 
 const Activation = @import("zml/kernels/moe/api").Activation;
 const quantization = @import("zml/quantization");
-const Nvfp4QuantizationStrategy = quantization.Nvfp4QuantizationStrategy;
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const zml = @import("zml/core");
@@ -256,7 +255,7 @@ fn nvfp4TileAsBf16(b: *Builder, tile: ScaledTile) Value {
     return applyBlockScalesAsBf16(b, .{
         .values = decodePackedE2m1(b, tile.values),
         .scales = decodeE4m3(b, tile.scales),
-    }, quantization.nvfp4_block_size);
+    }, quantization.nvfp4.block_size);
 }
 
 /// The row and expert scales are applied in the epilogue.
@@ -587,7 +586,7 @@ pub const FusedMoe = struct {
                 .mxfp4, .mxfp8, .nvfp4 => scaled: {
                     // NVFP4 has one E4M3 scale per 16 values, MX formats one E8M0 scale per 32.
                     const nvfp4 = scheme == .nvfp4;
-                    const group: i64 = if (nvfp4) quantization.nvfp4_block_size else quantization.mx_block_size;
+                    const group: i64 = if (nvfp4) quantization.nvfp4.block_size else quantization.mx_block_size;
                     const scale_k = @divExact(block_size_k, group);
                     const groups = k_iter.mul(scale_k).add(b.arange(0, scale_k, .i64));
                     const stride_bse = Dims.value(b, cfg.dims, "stride_bse", a.stride_bse_ptr);
@@ -1133,10 +1132,9 @@ pub fn tiles(tokens: i64, topk: i64, experts: i64, bn: i64) i64 {
 // nvfp4_quantize_rows
 // =============================================================================
 
-/// NVFP4 quantization of activation rows, as `quantization.quantizeNvfp4Rows`, in one
-/// program per row: the row's power-of-two scale, then the E4M3 scale and the E2M1 values
-/// of every block of 16. Rows of gate and up projections are activated first, and rows
-/// can take a weight, so a projection's GEMM reads what the previous one wrote.
+/// One program per row computes the power-of-two row scale followed by the E4M3 scale
+/// and E2M1 values of each 16-value block. The program can first apply the gate and up
+/// activation and a per-row weight so a projection's GEMM reads what the previous one wrote.
 pub const QuantizeNvfp4Rows = struct {
     pub const Cfg = struct {
         /// Values per quantized row.
@@ -1144,7 +1142,7 @@ pub const QuantizeNvfp4Rows = struct {
         input_dtype: DType,
         /// E4M3FN block scales, optionally stored as I8 bytes.
         scale_dtype: DType,
-        strategy: Nvfp4QuantizationStrategy,
+        block_scale_strategy: quantization.nvfp4.QuantizationStrategy.BlockScale,
         /// Applied to input rows holding the gate values then the up values.
         activation: ?Activation,
         /// The dtype of each row's weight, applied after the activation.
@@ -1212,7 +1210,7 @@ pub const QuantizeNvfp4Rows = struct {
         const even = b.reshape(parts[0].div(row_scale), &.{ @divExact(half, 8), 8 });
         const odd = b.reshape(parts[1].div(row_scale), &.{ @divExact(half, 8), 8 });
         const six = candidate(b, even, odd, 6);
-        const chosen: Candidate = switch (c.strategy) {
+        const chosen: Candidate = switch (c.block_scale_strategy) {
             .largest_maps_to_six => six,
             .best_of_four_or_six => blk: {
                 // The finer steps of amax/4 give up the largest value; ties keep amax/6.
@@ -1291,7 +1289,7 @@ test "NVFP4 row quantization emits native E4M3FN or byte scales" {
             .width = 80,
             .input_dtype = .bf16,
             .scale_dtype = scale_dtype,
-            .strategy = .best_of_four_or_six,
+            .block_scale_strategy = .best_of_four_or_six,
             .activation = null,
             .weight_dtype = null,
         });
