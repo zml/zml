@@ -3,7 +3,6 @@ const std = @import("std");
 const zml = @import("zml");
 const stdx = zml.stdx;
 
-const main_ = @import("main.zig");
 const masking = @import("masking.zig");
 const model = @import("model.zig");
 const layer = @import("layer.zig");
@@ -39,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     const platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
 
-    var loaded: LoadedModel = undefined;
+    var loaded: TestModel = undefined;
     try loaded.init(allocator, io, platform, args.model);
     defer loaded.deinit(allocator);
 
@@ -58,28 +57,28 @@ pub fn main(init: std.process.Init) !void {
 
     // Individual layers.
     try ctx.testLayer(
-        SinCosRopeTest{ .inner = loaded.model.transformer.rope },
+        SinCosRopeTest{ .inner = loaded.loaded.inner.transformer.rope },
         "model.transformer.rope",
         {},
     );
     try ctx.testLayer(
-        RmsNormTest{ .inner = loaded.model.transformer.out_norm },
+        RmsNormTest{ .inner = loaded.loaded.inner.transformer.out_norm },
         "model.transformer.out_norm",
         .{ .inner = loaded.weights.transformer.out_norm },
     );
     try ctx.testLayer(
-        FusedSwiGluTest{ .inner = loaded.model.transformer.layers[0].mlp },
+        FusedSwiGluTest{ .inner = loaded.loaded.inner.transformer.layers[0].mlp },
         "model.transformer.layers.0.mlp",
         .{ .inner = loaded.weights.transformer.layers[0].mlp },
     );
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.model.transformer.layers[0].attns.get(0).attention, .is_time = true },
+        AttentionTest{ .inner = loaded.loaded.inner.transformer.layers[0].attns.get(0).attention, .is_time = true },
         "model.transformer.layers.0.attns.0",
         .{ .inner = loaded.weights.transformer.layers[0].attns.get(0).attention },
     );
     // Layer 3 is `time_variate`: attention 1 is the variate one.
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.model.transformer.layers[3].attns.get(1).attention, .is_time = false },
+        AttentionTest{ .inner = loaded.loaded.inner.transformer.layers[3].attns.get(1).attention, .is_time = false },
         "model.transformer.layers.3.attns.1",
         .{ .inner = loaded.weights.transformer.layers[3].attns.get(1).attention },
     );
@@ -87,40 +86,40 @@ pub fn main(init: std.process.Init) !void {
     // Bigger blocks from `model`.
     try ctx.testLayer(PreprocessorTargetsSeriesTest{}, "preprocessor_targets", {});
     try ctx.testLayer(PreprocessorRowsTest{}, "preprocessor_rows", {});
-    try ctx.testLayer(PatchBuilderTest{ .inner = loaded.model.patch_builder }, "model.patch_builder", {});
+    try ctx.testLayer(PatchBuilderTest{ .inner = loaded.loaded.inner.patch_builder }, "model.patch_builder", {});
     try ctx.testLayer(
-        PatchRepresentationTest{ .inner = loaded.model.representation },
+        PatchRepresentationTest{ .inner = loaded.loaded.inner.representation },
         "model.patch_representation",
         .{ .inner = loaded.weights.representation },
     );
     try ctx.testLayer(
-        AttentionPlannerTest{ .inner = loaded.model.attn_planner },
+        AttentionPlannerTest{ .inner = loaded.loaded.inner.attn_planner },
         "model.attn_planner",
         {},
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.model.transformer.layers[0] },
+        TransformerBlockTest{ .inner = loaded.loaded.inner.transformer.layers[0] },
         "model.transformer.layers.0",
         .{ .inner = loaded.weights.transformer.layers[0] },
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.model.transformer.layers[3] },
+        TransformerBlockTest{ .inner = loaded.loaded.inner.transformer.layers[3] },
         "model.transformer.layers.3",
         .{ .inner = loaded.weights.transformer.layers[3] },
     );
     try ctx.testLayer(
-        TransformerTest{ .inner = loaded.model.transformer },
+        TransformerTest{ .inner = loaded.loaded.inner.transformer },
         "model.transformer",
         .{ .inner = loaded.weights.transformer },
     );
     try ctx.testLayer(
-        QuantileHeadTest{ .inner = loaded.model.head },
+        QuantileHeadTest{ .inner = loaded.loaded.inner.head },
         "model.head",
         .{ .inner = loaded.weights.head },
     );
-    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.model.patch_builder }, "model.quantile_denorm", {});
+    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.loaded.inner.patch_builder }, "model.quantile_denorm", {});
     try ctx.testLayer(
-        HorizonReframerTest{ .inner = loaded.model.reframer },
+        HorizonReframerTest{ .inner = loaded.loaded.inner.reframer },
         "quantile_reframer",
         {},
     );
@@ -150,20 +149,16 @@ const TestContext = struct {
 };
 
 /// Symbolic model with its weights loaded on the platform.
-const LoadedModel = struct {
-    config: std.json.Parsed(model.Config),
+const TestModel = struct {
     registry: zml.safetensors.TensorRegistry,
     store: zml.io.TensorStore,
-    model: model.Model,
-    weights: zml.Bufferized(model.Model),
+    loaded: model.LoadedModel,
+    weights: model.Buffers,
 
     /// Initialized in place because `store` keeps a pointer to `registry`.
-    fn init(self: *LoadedModel, allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !void {
+    fn init(self: *TestModel, allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !void {
         var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
         defer dir.close(io);
-
-        self.config = try main_.parseConfig(model.Config, allocator, io, dir);
-        errdefer self.config.deinit();
 
         self.registry = try .fromPath(allocator, io, path);
         errdefer self.registry.deinit();
@@ -171,25 +166,17 @@ const LoadedModel = struct {
         self.store = .fromRegistry(allocator, &self.registry, &.{platform.replicated_mesh});
         errdefer self.store.deinit();
 
-        // Keeps slices into `config`, which must outlive it.
-        self.model = .init(allocator, self.store.view(), self.config.value);
+        self.loaded = try .init(allocator, io, dir, self.store.view());
+        errdefer self.loaded.deinit(allocator);
 
-        self.weights = try zml.mem.bufferize(allocator, model.Model, &self.model);
-        errdefer model.Model.unloadBuffers(&self.weights, allocator);
-
-        var loader: zml.io.Loader = try .init(allocator, platform, .default);
-        defer loader.deinit();
-
-        try loader.load(io, model.Model, &self.model, &self.weights, &self.store, .{});
-        try loader.await(io);
+        self.weights = try self.loaded.loadBuffers(allocator, io, platform, &self.store);
     }
 
-    fn deinit(self: *LoadedModel, allocator: std.mem.Allocator) void {
-        model.Model.unloadBuffers(&self.weights, allocator);
-        self.model.deinit(allocator);
+    fn deinit(self: *TestModel, allocator: std.mem.Allocator) void {
+        self.loaded.unloadBuffers(&self.weights, allocator);
+        self.loaded.deinit(allocator);
         self.store.deinit();
         self.registry.deinit();
-        self.config.deinit();
     }
 };
 

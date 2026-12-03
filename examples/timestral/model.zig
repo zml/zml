@@ -696,3 +696,66 @@ pub const Model = struct {
         return quantiles;
     }
 };
+
+pub const Buffers = zml.Bufferized(Model);
+
+pub const LoadedModel = struct {
+    inner: Model,
+    parsed_config: std.json.Parsed(Config),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        repo: std.Io.Dir,
+        store: zml.io.TensorStore.View,
+    ) !LoadedModel {
+        const parsed_config = try parseConfig(Config, allocator, io, repo);
+        errdefer parsed_config.deinit();
+
+        return .{
+            .inner = .init(allocator, store, parsed_config.value),
+            .parsed_config = parsed_config,
+        };
+    }
+
+    pub fn deinit(self: *LoadedModel, allocator: std.mem.Allocator) void {
+        self.inner.deinit(allocator);
+        self.parsed_config.deinit();
+    }
+
+    pub fn loadBuffers(
+        self: *const LoadedModel,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        platform: *const zml.Platform,
+        store: *zml.io.TensorStore,
+    ) !Buffers {
+        var buffers = try zml.mem.bufferize(allocator, Model, &self.inner);
+        errdefer self.unloadBuffers(&buffers, allocator);
+
+        var loader: zml.io.Loader = try .init(allocator, platform, .default);
+        defer loader.deinit();
+
+        try loader.load(io, Model, &self.inner, &buffers, store, .{});
+        try loader.await(io);
+
+        return buffers;
+    }
+
+    pub fn unloadBuffers(self: *const LoadedModel, buffers: *Buffers, allocator: std.mem.Allocator) void {
+        _ = self;
+        Model.unloadBuffers(buffers, allocator);
+    }
+
+    fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
+        const file = try dir.openFile(io, "config.json", .{});
+        defer file.close(io);
+
+        var buffer: [256]u8 = undefined;
+        var file_reader = file.reader(io, &buffer);
+        var reader: std.json.Reader = .init(allocator, &file_reader.interface);
+        defer reader.deinit();
+
+        return try std.json.parseFromTokenSource(T, allocator, &reader, .{ .ignore_unknown_fields = true });
+    }
+};

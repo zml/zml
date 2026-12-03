@@ -32,34 +32,25 @@ pub fn main(init: std.process.Init) !void {
     const platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
 
-    const config = try parseConfig(model.Config, allocator, io, model_dir);
-    defer config.deinit();
-
     var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.model);
     defer registry.deinit();
 
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    const forecaster: model.Model = .init(allocator, store.view(), config.value);
+    const forecaster: model.LoadedModel = try .init(allocator, io, model_dir, store);
     defer forecaster.deinit(allocator);
+
+    const buffers = forecaster.loadBuffers(allocator, io, &platform, &store);
+    defer forecaster.unloadBuffers(&buffers, allocator);
 
     const input_shape: zml.Shape, const input_bytes: []u8 = try readInput(allocator, io, platform, args.input);
     defer allocator.free(input_bytes);
 
     const input: zml.Tensor = .fromShape(input_shape);
 
-    var executable = try platform.compile(allocator, io, forecaster, .forward, .{input}, .{});
+    var executable = try platform.compile(allocator, io, forecaster.inner, .forward, .{input}, .{});
     defer executable.deinit();
-
-    var weights = try zml.mem.bufferize(allocator, model.Model, &forecaster);
-    defer model.Model.unloadBuffers(&weights, allocator);
-
-    var loader: zml.io.Loader = try .init(allocator, platform, .default);
-    defer loader.deinit();
-
-    try loader.load(io, model.Model, &forecaster, &weights, &store, .{});
-    try loader.await(io);
 
     var input_buffer: zml.Buffer = try .fromBytes(io, platform, input_shape, input_bytes);
     defer input_buffer.deinit();
@@ -70,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     var results = try executable.results(allocator);
     defer results.deinit(allocator);
 
-    exe_args.set(.{ weights, input_buffer });
+    exe_args.set(.{ buffers, input_buffer });
 
     executable.call(io, exe_args, &results, .{});
     var result = results.get(zml.Buffer);
@@ -105,16 +96,4 @@ fn readInput(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Plat
     _ = try reader.interface.readSliceAll(bytes);
 
     return .{ shape.withTags(.{ .batch, .variate, .time }), bytes };
-}
-
-pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
-    const file = try dir.openFile(io, "config.json", .{});
-    defer file.close(io);
-
-    var buffer: [256]u8 = undefined;
-    var file_reader = file.reader(io, &buffer);
-    var reader: std.json.Reader = .init(allocator, &file_reader.interface);
-    defer reader.deinit();
-
-    return try std.json.parseFromTokenSource(T, allocator, &reader, .{ .ignore_unknown_fields = true });
 }
