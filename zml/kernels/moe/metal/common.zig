@@ -402,7 +402,6 @@ pub fn loadF8Scale(act_cfg: ActCfg, s_base: Value, idx: Value) Value {
 
 /// Bounds-checked 4-element scalar fallback for loading `src[col0..col0+4]` (and
 /// `src[dim + col0..]` if gated), applying `applyAct4`, and storing into `dst[0..4]`.
-/// When `zero_oob` is true, out-of-bounds lanes are explicitly zeroed in `dst`.
 pub fn applyAct4Tail(
     b: *Builder,
     comptime act_scalar: Scalar,
@@ -416,7 +415,6 @@ pub fn applyAct4Tail(
     rw: Value,
     p0: Value,
     p1: Value,
-    comptime zero_oob: bool,
 ) void {
     const act_type: Type = .{ .scalar = act_scalar };
     const g_loc = b.local(.float4, b.constant(.float4, 0.0));
@@ -440,14 +438,10 @@ pub fn applyAct4Tail(
         const i_i32: i32 = @intCast(i);
         const yv = y.at(i_i32);
         const y_conv = if (act_scalar == .float) yv else yv.to(act_type);
-        if (zero_oob) {
-            dst.store(i_i32, b.ternary(col0.add(i_i32).lt(dim), y_conv, b.constant(act_type, 0.0)));
-        } else {
-            var in_b = b.openIf(col0.add(i_i32).lt(dim));
-            {
-                dst.store(i_i32, y_conv);
-                in_b.close();
-            }
+        var in_b = b.openIf(col0.add(i_i32).lt(dim));
+        {
+            dst.store(i_i32, y_conv);
+            in_b.close();
         }
     }
 }

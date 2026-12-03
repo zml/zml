@@ -512,7 +512,6 @@ fn launchDualTierQmm(plan: ArgsortTilesResult, bm_steel: u32, bm_nax: ?u32, spec
         .order = plan.order,
         .tile_table = plan.tile_table,
         .route_weights = spec.route_weights,
-        .gu_gscale = spec.guGScaleTensor(),
         .dn_gscale = spec.dnGScaleTensor(),
     };
     const steel_opts = makeQmmOpts(.steel, bm_steel, plan.max_tiles, spec);

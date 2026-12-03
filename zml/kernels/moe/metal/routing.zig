@@ -358,7 +358,7 @@ pub const Activate = struct {
             if_vec.elseBranch();
         }
         {
-            common.applyAct4Tail(b, act_scalar, cfg.act, src, dst, col0, i_dim, gs_g, gs_u, rw, p0, p1, false);
+            common.applyAct4Tail(b, act_scalar, cfg.act, src, dst, col0, i_dim, gs_g, gs_u, rw, p0, p1);
             if_vec.close();
         }
     }

@@ -312,7 +312,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
         x: Value,
         w: Value,
         scale: Value,
-        gu_gscale: Value,
         dn_gscale: Value,
         out: Value,
         p: Value,
@@ -335,13 +334,12 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
         direct_out: ?Value,
         d_tile: DTile,
 
-        fn loadXsTile(self: Self, row_start: Value, row_count: Value, k_base: Value, gs_g: Value, gs_u: Value) void {
+        fn loadXsTile(self: Self, row_start: Value, row_count: Value, k_base: Value) void {
             const b = self.b;
             const k_dim = self.p.field("k");
-            const k_u64 = k_dim.to(.ulong);
-            const x_stride = if (self.cfg.act.kind.isGated()) k_u64.mul(@as(u64, 2)) else k_u64;
+            const x_stride = k_dim.to(.ulong);
 
-            if (is_16bit and !self.cfg.act.hasInputTransform()) {
+            if (is_16bit) {
                 const fast_ok = k_base.add(@as(i32, bk)).le(k_dim).bitAnd(k_dim.bitAnd(7).eq(0));
                 var if_fast = b.openIfElse(fast_ok, .{});
                 {
@@ -361,15 +359,15 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     if_fast.elseBranch();
                 }
                 {
-                    self.loadXsTileGeneral(row_start, row_count, k_base, k_dim, x_stride, gs_g, gs_u);
+                    self.loadXsTileGeneral(row_start, row_count, k_base, k_dim, x_stride);
                     if_fast.close();
                 }
             } else {
-                self.loadXsTileGeneral(row_start, row_count, k_base, k_dim, x_stride, gs_g, gs_u);
+                self.loadXsTileGeneral(row_start, row_count, k_base, k_dim, x_stride);
             }
         }
 
-        fn loadXsTileGeneral(self: Self, row_start: Value, row_count: Value, k_base: Value, k_dim: Value, x_stride: Value, gs_g: Value, gs_u: Value) void {
+        fn loadXsTileGeneral(self: Self, row_start: Value, row_count: Value, k_base: Value, k_dim: Value, x_stride: Value) void {
             const b = self.b;
             const chunks_per_row: i32 = @intCast(bk / 4);
             var ch_loop = b.openFor(self.tid, row_count.mul(chunks_per_row), @as(i32, tgp_size));
@@ -390,18 +388,22 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                     const aligned4 = k.add(4).le(k_dim).bitAnd(k_dim.bitAnd(3).eq(0));
                     var if_a4 = b.openIfElse(aligned4, .{});
                     {
-                        if (!self.cfg.act.hasInputTransform()) {
-                            dst.to(vec4).store(0, src.add(k).to(vec4).load(0));
-                        } else {
-                            const g = common.loadVec4AsFloat4(act_scalar, src, k);
-                            const u = if (self.cfg.act.kind.isGated()) common.loadVec4AsFloat4(act_scalar, src, k_dim.add(k)) else b.constant(.float4, 0.0);
-                            const y = common.applyAct4(b, self.cfg.act, g, u, gs_g, gs_u, self.row_rw.load(m), self.p.field("act_param0"), self.p.field("act_param1"));
-                            common.storeFloat4AsVec4(act_scalar, dst, 0, y);
-                        }
+                        dst.to(vec4).store(0, src.add(k).to(vec4).load(0));
                         if_a4.elseBranch();
                     }
                     {
-                        common.applyAct4Tail(b, act_scalar, self.cfg.act, src, dst, k, k_dim, gs_g, gs_u, self.row_rw.load(m), self.p.field("act_param0"), self.p.field("act_param1"), true);
+                        inline for (0..4) |i| {
+                            const idx = k.add(@as(i32, i));
+                            var in_b = b.openIfElse(idx.lt(k_dim), .{});
+                            {
+                                dst.store(@as(i32, i), src.load(idx));
+                                in_b.elseBranch();
+                            }
+                            {
+                                dst.store(@as(i32, i), b.constant(act_type, 0.0));
+                                in_b.close();
+                            }
+                        }
                         if_a4.close();
                     }
                     if_oob.close();
@@ -520,7 +522,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             const b = self.b;
             const k_dim = self.p.field("k");
             const n_dim = self.p.field("n");
-            const gs_g, const gs_u = common.getGateUpGScales(b, self.cfg.act, self.gu_gscale, e);
             const ws_loader = WsLoader.init(b, self.cfg.mode, self.cfg.act, self.ws, self.w, self.scale, e, self.y_col, k_dim, n_dim, self.tid);
 
             var k_loop = b.openFor(0, k_dim, @as(i32, bk));
@@ -528,10 +529,10 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 const k_base = k_loop.iv;
                 if (self.direct_x) |dx| {
                     var need_xs = b.openIf(dx.eq(false));
-                    self.loadXsTile(row_start, rows, k_base, gs_g, gs_u);
+                    self.loadXsTile(row_start, rows, k_base);
                     need_xs.close();
                 } else {
-                    self.loadXsTile(row_start, rows, k_base, gs_g, gs_u);
+                    self.loadXsTile(row_start, rows, k_base);
                 }
                 ws_loader.load(b, k_base);
                 b.threadgroupBarrier(.mem_threadgroup);
@@ -587,7 +588,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .order = .{ .buffer = .{ .type = .int, .const_ = true } },
                 .tile_table = .{ .buffer = .{ .type = .int4, .const_ = true } },
                 .route_weights = .{ .buffer = .{ .type = .float, .const_ = true } },
-                .gu_gscale = .{ .buffer = .{ .type = .float, .const_ = true } },
                 .dn_gscale = .{ .buffer = .{ .type = .float, .const_ = true } },
                 .out = .{ .buffer = .{ .type = out_type } },
                 .p = .{ .constant_struct = common.MoeKernelParamsStruct },
@@ -621,7 +621,7 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             const tid = sg.mul(32).add(sl);
             const tm = if (wm == 1) b.constant(.int, 0) else sg.div(@as(i32, wn)).mul(@as(i32, sm));
             const tn = if (wm == 1) sg.mul(@as(i32, sn)) else sg.rem(@as(i32, wn)).mul(@as(i32, sn));
-            const direct_x: ?Value = if (tier == .nax and !cfg.act.hasInputTransform())
+            const direct_x: ?Value = if (tier == .nax)
                 stride_x_is_token.eq(0).bitAnd(k_dim.ge(@as(i32, bk))).bitAnd(k_dim.bitAnd(7).eq(0))
             else
                 null;
@@ -646,7 +646,6 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .x = a.x,
                 .w = a.w,
                 .scale = a.scale,
-                .gu_gscale = a.gu_gscale,
                 .dn_gscale = a.dn_gscale,
                 .out = a.out,
                 .p = a.p,
@@ -693,7 +692,7 @@ pub fn Qmm(comptime tier: Tier) type {
     return struct {
         pub const Kernel = metal.Kernel(Cfg, .{
             .name = kernel_name,
-            .inputs = &.{ "x", "w", "scale", "order", "tile_table", "route_weights", "gu_gscale", "dn_gscale" },
+            .inputs = &.{ "x", "w", "scale", "order", "tile_table", "route_weights", "dn_gscale" },
             .outputs = &.{"out"},
             .constants = &.{"p"},
             .required_threads_per_threadgroup = (tier == .nax),
@@ -701,6 +700,7 @@ pub fn Qmm(comptime tier: Tier) type {
         });
 
         fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
+            std.debug.assert(!cfg.act.hasInputTransform());
             switch (tier) {
                 .nax => switch (cfg.act_scalar) {
                     inline .bfloat, .half => |sc| switch (cfg.bm) {
