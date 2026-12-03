@@ -331,6 +331,9 @@ fn forward(input: Tensor, c: Case) Outputs {
         }, options);
         return .{ .actual = actual, .expected = expected };
     }
+    // The specialized MXFP4 SwiGLU kernels read MXFP8 activations and store each
+    // route's unweighted down projection in BF16.
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and c.activation == .swiglu and zml.Compiler.current().platform.target == .cuda;
     // Keep the oracle input replicated so token sharding does not change its GEMM rounding.
     const expected = reference.reference(input.replicate(), ids, weights, canonical.gate_up, canonical.down, .{
         .activation = c.activation,
@@ -340,10 +343,10 @@ fn forward(input: Tensor, c: Case) Outputs {
             // Metal quantizes activations only when asked.
             .metal => if (c.quantize_input) .automatic else .none,
             .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
-            // The specialized MXFP4 SwiGLU kernels read MXFP8 activations.
-            .triton => if (c.scheme == .mxfp4 and c.activation == .swiglu and zml.Compiler.current().platform.target == .cuda) .mxfp8 else .automatic,
+            .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
             else => .automatic,
         },
+        .route_rounding = if (specialized_mxfp4) .unweighted else .weighted,
     });
 
     return .{ .actual = actual, .expected = expected };
@@ -659,6 +662,14 @@ test "Triton MXFP4 compatibility matrix" {
         .activations = &clipped_swiglu,
         .quantize_inputs = &.{ false, true },
         .placements = &.{ .before_down, .after_down },
+    }, .{});
+
+    // The wide shapes sum enough terms to tell which value of a route is rounded.
+    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &clipped_swiglu,
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &specialized_shapes,
     }, .{});
 }
 
