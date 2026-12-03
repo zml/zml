@@ -224,6 +224,11 @@ const PatchRepresentation = struct {
         };
     }
 
+    pub fn unloadBuffers(buf: *zml.Bufferized(PatchRepresentation)) void {
+        layer.ResidualBlock.unloadBuffers(&buf.patch_proj);
+        buf.forecast_query.deinit();
+    }
+
     /// Embed `{.row, .time}` rows into `{.row, .token, .hidden}` patch tokens.
     pub fn forward(self: *const PatchRepresentation, rows: PatchBuilder.PatchRows) Tensor {
         assertTags(rows.values, .{ .row, .token, .h });
@@ -317,6 +322,14 @@ pub const Transformer = struct {
         allocator.free(self.layers);
     }
 
+    pub fn unloadBuffers(buf: *zml.Bufferized(Transformer), allocator: std.mem.Allocator) void {
+        for (buf.layers) |*tb| {
+            layer.TransformerBlock.unloadBuffers(tb);
+        }
+        allocator.free(buf.layers);
+        layer.RmsNorm.unloadBuffers(&buf.out_norm);
+    }
+
     pub const Inputs = struct {
         inputs: Tensor,
         time_mask: Tensor,
@@ -370,6 +383,15 @@ pub const Model = struct {
                 .block_schedule = config.block_schedule,
             }),
         };
+    }
+
+    pub fn deinit(self: Model, allocator: std.mem.Allocator) void {
+        self.transformer.deinit(allocator);
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(Model), allocator: std.mem.Allocator) void {
+        PatchRepresentation.unloadBuffers(&buf.representation);
+        Transformer.unloadBuffers(&buf.transformer, allocator);
     }
 
     pub fn forward(self: Model, targets: Tensor) Tensor {
