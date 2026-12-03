@@ -10,5 +10,8 @@ zig_binary(
     data = [],
     main = "main.zig",
     visibility = ["//visibility:public"],
-    deps = ["//zml"],
+    deps = [
+        "//zml",
+        "@libvaxis//:vaxis",
+    ],
 )

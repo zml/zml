@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
 
             try stdout_writer.interface.print("{s}\n", .{real_path_buf[0..len]});
         },
-        .safetensors => |args| try safetensors.call(allocator, io, args),
+        .safetensors => |args| try safetensors.run(allocator, io, init.io, args, init.environ_map),
         .load => |args| {
             const platform: *zml.Platform = try .auto(allocator, io, .{});
             defer platform.deinit(allocator, io);
