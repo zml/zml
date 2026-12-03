@@ -1015,8 +1015,6 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
             },
             .metal => {
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLAS,CUBLASLT,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
             },
             .oneapi => {
                 // More efficient for the allgather/broadcast implementation of the collective permute.
