@@ -4592,7 +4592,7 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing boolean indicating if there is a non-zero value over the given axis.
     pub fn any(self: Tensor, axis_: anytype) Tensor {
-        const pred = self.cmp(.NE, Tensor.constant(self.dtype().zero()).broad(self.shape()));
+        const pred = self.cmp(.NE, .scalar(0, self.dtype()));
         return ops.reduce(
             .{pred},
             .{Tensor.scalar(false, .bool)},
