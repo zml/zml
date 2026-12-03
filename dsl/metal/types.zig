@@ -237,6 +237,34 @@ pub const Struct = struct {
     name: []const u8,
     fields: []const StructField,
 
+    /// The struct laid out like the `extern struct` `T` of i32, u32 and f32
+    /// fields or arrays of them, named `name` in the kernel.
+    pub fn of(comptime name: []const u8, comptime T: type) Struct {
+        comptime {
+            const info = @typeInfo(T).@"struct";
+            var fields: [info.field_names.len]StructField = undefined;
+            for (info.field_names, info.field_types, &fields) |field_name, Field, *field| {
+                field.* = switch (@typeInfo(Field)) {
+                    .array => |array| .{ .name = field_name, .type = scalarType(array.child), .count = array.len },
+                    else => .{ .name = field_name, .type = scalarType(Field) },
+                };
+            }
+            const frozen = fields;
+            const s: Struct = .{ .name = name, .fields = &frozen };
+            if (s.size() != @sizeOf(T)) @compileError("dsl/metal: " ++ @typeName(T) ++ " is not laid out like " ++ name);
+            return s;
+        }
+    }
+
+    fn scalarType(comptime T: type) Type {
+        return switch (T) {
+            i32 => .int,
+            u32 => .uint,
+            f32 => .float,
+            else => @compileError("dsl/metal: no struct field type for " ++ @typeName(T)),
+        };
+    }
+
     pub fn offset(self: Struct, index: usize) u64 {
         var end: u64 = 0;
         for (self.fields[0..index]) |field| {

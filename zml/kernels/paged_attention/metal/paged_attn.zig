@@ -146,15 +146,6 @@ pub const FaVecPaged = struct {
         bias_extent: i32 = 0,
     };
 
-    pub const Args: metal.Struct = .{ .name = "fa_vec_paged_args", .fields = &.{
-        .{ .name = "num_heads", .type = .int },
-        .{ .name = "n_kv", .type = .int },
-        .{ .name = "max_blocks", .type = .int },
-        .{ .name = "num_seqs", .type = .int },
-        .{ .name = "scale", .type = .float },
-        .{ .name = "sliding_window", .type = .int },
-    } };
-
     pub const HostArgs = extern struct {
         num_heads: i32,
         n_kv: i32,
@@ -164,6 +155,8 @@ pub const FaVecPaged = struct {
         /// Below 0 for global attention.
         sliding_window: i32,
     };
+
+    pub const Args: metal.Struct = .of("fa_vec_paged_args", HostArgs);
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "fa_vec_paged",
@@ -565,17 +558,6 @@ pub const FaVecPagedReduce = struct {
 };
 
 /// The runtime arguments of the tiled kernels, paged_attention_tiled and pa_nax.
-pub const TiledArgs: metal.Struct = .{ .name = "paged_attention_args", .fields = &.{
-    .{ .name = "num_heads", .type = .int },
-    .{ .name = "num_kv_heads", .type = .int },
-    .{ .name = "max_num_blocks_per_seq", .type = .int },
-    .{ .name = "num_seqs", .type = .int },
-    .{ .name = "total_q_tokens", .type = .int },
-    .{ .name = "sliding_window", .type = .int },
-    .{ .name = "bias_extent", .type = .int },
-    .{ .name = "scale", .type = .float },
-} };
-
 pub const TiledHostArgs = extern struct {
     num_heads: i32,
     num_kv_heads: i32,
@@ -588,6 +570,8 @@ pub const TiledHostArgs = extern struct {
     bias_extent: i32,
     scale: f32,
 };
+
+pub const TiledArgs: metal.Struct = .of("paged_attention_args", TiledHostArgs);
 
 /// paged_attention_tiled: FlashAttention-2 over 8x8 simdgroup matrices, causal
 /// or bidirectional, one threadgroup per (query head, query block).

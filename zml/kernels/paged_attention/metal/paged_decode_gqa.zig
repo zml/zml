@@ -18,17 +18,6 @@ const masked_score: f32 = -1.7e38;
 const log2e: f32 = std.math.log2e;
 const simd_width: i32 = 32;
 
-pub const Args: metal.Struct = .{ .name = "paged_decode_gqa_args", .fields = &.{
-    .{ .name = "num_heads", .type = .int },
-    .{ .name = "num_kv_heads", .type = .int },
-    .{ .name = "max_blocks", .type = .int },
-    .{ .name = "num_seqs", .type = .int },
-    .{ .name = "sliding_window", .type = .int },
-    .{ .name = "bias_extent", .type = .int },
-    .{ .name = "heads_per_tg", .type = .int },
-    .{ .name = "scale", .type = .float },
-} };
-
 pub const HostArgs = extern struct {
     num_heads: i32,
     num_kv_heads: i32,
@@ -39,6 +28,8 @@ pub const HostArgs = extern struct {
     heads_per_tg: i32,
     scale: f32,
 };
+
+pub const Args: metal.Struct = .of("paged_decode_gqa_args", HostArgs);
 
 const SeqInfo = struct {
     idx: Value,

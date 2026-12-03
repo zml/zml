@@ -48,7 +48,7 @@ pub const ActCfg = struct {
     }
 };
 
-/// Host-side parameter struct for GEMV and QMM kernels (must match `MoeKernelParamsStruct`).
+/// Host-side parameter struct for GEMV and QMM kernels.
 pub const MoeKernelParams = extern struct {
     r: i32,
     k: i32,
@@ -58,22 +58,7 @@ pub const MoeKernelParams = extern struct {
     num_tokens: i32,
 };
 
-pub const MoeKernelParamsStruct: metal.Struct = .{
-    .name = "MoeKernelParams",
-    .fields = &.{
-        .{ .name = "r", .type = .int },
-        .{ .name = "k", .type = .int },
-        .{ .name = "n", .type = .int },
-        .{ .name = "e", .type = .int },
-        .{ .name = "topk", .type = .int },
-        .{ .name = "num_tokens", .type = .int },
-    },
-};
-
-comptime {
-    if (@sizeOf(MoeKernelParams) != MoeKernelParamsStruct.size())
-        @compileError("MoeKernelParams size mismatch with MSL struct");
-}
+pub const MoeKernelParamsStruct: metal.Struct = .of("MoeKernelParams", MoeKernelParams);
 
 // =============================================================================
 // Fast bit-shift quantization decoders (exact, branch-free)

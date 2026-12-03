@@ -120,19 +120,14 @@ pub const FaVec = struct {
         splits: i32,
     };
 
-    pub const Args: metal.Struct = .{ .name = "fa_vec_args", .fields = &.{
-        .{ .name = "num_heads", .type = .int },
-        .{ .name = "n_kv", .type = .int },
-        .{ .name = "k_len", .type = .int },
-        .{ .name = "scale", .type = .float },
-    } };
-
     pub const HostArgs = extern struct {
         num_heads: i32,
         n_kv: i32,
         k_len: i32,
         scale: f32,
     };
+
+    pub const Args: metal.Struct = .of("fa_vec_args", HostArgs);
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "fa_vec",

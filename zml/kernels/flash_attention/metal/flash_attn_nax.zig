@@ -82,14 +82,6 @@ pub const FaNax = struct {
         causal: bool = true,
     };
 
-    pub const Args: metal.Struct = .{ .name = "fa_nax_args", .fields = &.{
-        .{ .name = "num_heads", .type = .int },
-        .{ .name = "num_kv_heads", .type = .int },
-        .{ .name = "q_len", .type = .int },
-        .{ .name = "k_len", .type = .int },
-        .{ .name = "scale", .type = .float },
-    } };
-
     pub const HostArgs = extern struct {
         num_heads: i32,
         num_kv_heads: i32,
@@ -97,6 +89,8 @@ pub const FaNax = struct {
         k_len: i32,
         scale: f32,
     };
+
+    pub const Args: metal.Struct = .of("fa_nax_args", HostArgs);
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "fa_nax",
