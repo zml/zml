@@ -54,6 +54,12 @@ pub const Config = struct {
         return @intCast(self.quantile_knots.len);
     }
 
+    pub fn medianIndex(self: Config) u32 {
+        const m = std.mem.findScalar(f32, self.levels, 0.5);
+        if (!m) @panic("Median level 0.5 is required");
+        return @intCast(m);
+    }
+
     pub fn pick(self: Config, comptime SubConf: type) SubConf {
         return meta.shallowPick(self, SubConf);
     }
@@ -392,6 +398,7 @@ pub const QuantileHead = struct {
         patch_size: u32,
         quantile_width_factor: f32,
         quantile_knots: []const f32,
+        median_index: u32,
     };
 
     opts: Options,
@@ -417,7 +424,12 @@ pub const QuantileHead = struct {
             .hidden,
             .{ .time = self.opts.patch_size, .quantile = self.opts.num_quantiles },
         );
-        const qtls = monotoneQuantiles(preds, self.opts.quantile_knots, self.opts.quantile_width_factor);
+        const qtls = monotoneQuantiles(
+            preds,
+            self.opts.quantile_knots,
+            self.opts.median_index,
+            self.opts.quantile_width_factor,
+        );
         return qtls.merge(.{ .time = .{ .token, .time } });
     }
 
@@ -426,10 +438,8 @@ pub const QuantileHead = struct {
     /// The median channel is free. The others fan out from it as
     /// `median -/+ cumsum(width_factor * dp * softplus(raw))`, `dp` being the probability gap
     /// to the next level inward, so unequal knot spacing is respected.
-    fn monotoneQuantiles(raw: Tensor, levels: []const f32, width_factor: f32) Tensor {
+    fn monotoneQuantiles(raw: Tensor, levels: []const f32, median_index: u32, width_factor: f32) Tensor {
         const n_levels: i64 = @intCast(levels.len);
-        const m_ = std.mem.findScalar(f32, levels, 0.5) orelse @panic("Median level 0.5 is required");
-        const m: i64 = @intCast(m_);
 
         // Constant computation depending only on the config, as Tensor computation for simplicity.
         // XLA should inline it (input is ~20 levels).
@@ -438,15 +448,15 @@ pub const QuantileHead = struct {
             std.mem.sliceAsBytes(levels),
         );
         const width_btm = t: {
-            const lo = lvls.slice(.quantile, .{ .end = m });
-            const hi = lvls.slice(.quantile, .{ .start = 1, .end = m + 1 });
+            const lo = lvls.slice(.quantile, .{ .end = median_index });
+            const hi = lvls.slice(.quantile, .{ .start = 1, .end = median_index + 1 });
             const diff: Tensor = .sub(hi, lo);
             const width: Tensor = .mul(diff, .scalar(width_factor, .f32));
             break :t width;
         };
         const width_top = t: {
-            const lo = lvls.slice(.quantile, .{ .start = m, .end = n_levels - 1 });
-            const hi = lvls.slice(.quantile, .{ .start = m + 1 });
+            const lo = lvls.slice(.quantile, .{ .start = median_index, .end = n_levels - 1 });
+            const hi = lvls.slice(.quantile, .{ .start = median_index + 1 });
             const diff: Tensor = .sub(hi, lo);
             const width: Tensor = .mul(diff, .scalar(width_factor, .f32));
             break :t width;
@@ -454,15 +464,15 @@ pub const QuantileHead = struct {
 
         const raw_sfp = zml.nn.softplus(raw, .{});
 
-        const median = raw.slice(.quantile, .{ .start = m, .end = m + 1 });
+        const median = raw.slice(.quantile, .{ .start = median_index, .end = median_index + 1 });
         const top: Tensor = t: {
-            const raw_sfp_top = raw_sfp.slice(.quantile, .{ .start = m + 1 });
+            const raw_sfp_top = raw_sfp.slice(.quantile, .{ .start = median_index + 1 });
             const inc_top: Tensor = .mul(width_top.broad(raw_sfp_top.shape()), raw_sfp_top);
             const sum = inc_top.cumulativeSum(.quantile);
             break :t .add(median.broad(sum.shape()), sum);
         };
         const btm: Tensor = t: {
-            const raw_sfp_btm = raw_sfp.slice(.quantile, .{ .end = m });
+            const raw_sfp_btm = raw_sfp.slice(.quantile, .{ .end = median_index });
             const inc_btm: Tensor = .mul(width_btm.broad(raw_sfp_btm.shape()), raw_sfp_btm);
             const sum = inc_btm.reverse(.{.quantile}).cumulativeSum(.quantile).reverse(.{.quantile});
             break :t .sub(median.broad(sum.shape()), sum);
@@ -503,6 +513,7 @@ pub const Model = struct {
                 .patch_size = config.patch_size,
                 .quantile_width_factor = config.quantile_width_factor,
                 .quantile_knots = config.quantile_knots,
+                .median_index = config.medianIndex(),
             }),
         };
     }
