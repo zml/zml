@@ -55,9 +55,9 @@ pub const Config = struct {
     }
 
     pub fn medianIndex(self: Config) u32 {
-        const m = std.mem.findScalar(f32, self.levels, 0.5);
-        if (!m) @panic("Median level 0.5 is required");
-        return @intCast(m);
+        const m = std.mem.findScalar(f32, self.quantile_knots, 0.5);
+        if (m == null) @panic("Median level 0.5 is required");
+        return @intCast(m.?);
     }
 
     pub fn pick(self: Config, comptime SubConf: type) SubConf {
@@ -202,13 +202,13 @@ pub const PatchBuilder = struct {
         const scaled = scaling.scaleByAffineAsinh(rows.values, rows.mask, time_stats, self.options.use_asinh);
 
         // Preserve only one value per patch in the stats (the broadcased one)
-        const locations = self.toPatches(time_stats.locations).slice(.h, .single(0));
-        const scales = self.toPatches(time_stats.scales).slice(.h, .single(0));
+        const locations = self.toPatches(time_stats.locations).slice(.patch_time, .single(0));
+        const scales = self.toPatches(time_stats.scales).slice(.patch_time, .single(0));
 
         return .{
             .rows = .{
-                .values = assertedTags(self.toPatches(scaled), .{ .row, .token, .h }),
-                .mask = assertedTags(self.toPatches(rows.mask), .{ .row, .token, .h }),
+                .values = assertedTags(self.toPatches(scaled), .{ .row, .token, .patch_time }),
+                .mask = assertedTags(self.toPatches(rows.mask), .{ .row, .token, .patch_time }),
             },
             .stats = .{
                 .locations = assertedTags(locations, .{ .row, .token }),
@@ -235,9 +235,9 @@ pub const PatchBuilder = struct {
         return assertedTags(out, .{ .row, .time, .quantile });
     }
 
-    /// Split the `.time` axis into a `.token` sequence axis and a `.h` patch dimension.
+    /// Split the `.time` axis into a `.token` sequence axis and a `.patch_time` patch dimension.
     pub fn toPatches(self: PatchBuilder, x: Tensor) Tensor {
-        return x.splitAxis(.time, .{ .token = .auto, .h = self.options.patch_size });
+        return x.splitAxis(.time, .{ .token = .auto, .patch_time = self.options.patch_size });
     }
 };
 
@@ -262,11 +262,11 @@ pub const PatchRepresentation = struct {
 
     /// Embed `{.row, .time}` rows into `{.row, .token, .hidden}` patch tokens.
     pub fn forward(self: *const PatchRepresentation, rows: PatchBuilder.PatchRows) Tensor {
-        assertTags(rows.values, .{ .row, .token, .h });
-        assertTags(rows.mask, .{ .row, .token, .h });
+        assertTags(rows.values, .{ .row, .token, .patch_time });
+        assertTags(rows.mask, .{ .row, .token, .patch_time });
         const dtype = rows.values.dtype();
-        const x: Tensor = .concatenate(&[_]Tensor{ rows.values, rows.mask.not().convert(dtype) }, .h);
-        const out = self.patch_proj.forward(x.renameTag(.h, .in)).renameTag(.out, .hidden);
+        const x: Tensor = .concatenate(&[_]Tensor{ rows.values, rows.mask.not().convert(dtype) }, .patch_time);
+        const out = self.patch_proj.forward(x.renameTag(.patch_time, .in)).renameTag(.out, .hidden);
         return assertedTags(out, .{ .row, .token, .hidden });
     }
 
@@ -292,8 +292,8 @@ pub const AttentionLocator = struct {
     };
 
     pub fn forward(self: *const AttentionLocator, observed: Tensor, group: Tensor) Location {
-        assertTags(observed, .{ .row, .token, .h });
-        const observed_patches = observed.any(.h).squeeze(.h);
+        assertTags(observed, .{ .row, .token, .patch_time });
+        const observed_patches = observed.any(.patch_time).squeeze(.patch_time);
 
         const context_masks = masking.Context.forward(observed_patches, self.options.attend_missing_patches);
         const time_mask = masking.Window.forward(context_masks.attended, self.horizon_patches);
@@ -485,12 +485,97 @@ pub const QuantileHead = struct {
     }
 };
 
+pub const QuantileRefiner = struct {
+    pub const Options = struct {
+        patch_size: u32,
+        median_index: u32,
+        minimum_scale: f32,
+    };
+
+    pub const Inputs = struct {
+        context: Tensor,
+        quantiles: Tensor,
+        mask: Tensor,
+        target_rows: Tensor,
+        stats: scaling.LocationScales,
+    };
+
+    options: Options,
+
+    pub fn init(options: Options) QuantileRefiner {
+        return .{ .options = options };
+    }
+
+    /// Move one decoded block from the anchor frame to the advancing refine frame it was trained in.
+    ///
+    /// The model denormalizes the whole block `(R, H * patch_size, Q)` with the frame of the
+    /// last context patch. The first horizon patch keeps that frame; each later one is
+    /// re-denormalized with :func:`timestral.scaler.advancing_block_frames`. Covariate rows
+    /// keep their quantiles.
+    pub fn forward(self: QuantileRefiner, in: Inputs) Tensor {
+        assertTags(in.context, .{ .row, .time });
+        assertTags(in.mask, .{ .row, .time });
+        assertTags(in.quantiles, .{ .row, .time, .quantile });
+        assertTags(in.target_rows, .{.row});
+        assertTags(in.stats.locations, .{ .row, .token });
+        assertTags(in.stats.scales, .{ .row, .token });
+
+        const loc0 = in.stats.locations.slice(.token, .single(-1));
+        const scale0 = in.stats.scales.slice(.token, .single(-1));
+        // assertTags(loc0, .{.row});
+        // assertTags(scale0, .{.row});
+        const median = in.quantiles.slice(.quantile, .single(self.options.median_index))
+            .splitAxis(.time, .{ .token = .auto, .patch_time = self.options.patch_size })
+            .convert(.f64);
+        // assertTags(median, .{ .row, .token, .patch_time });
+
+        const sinh_median: Tensor = t: {
+            const shape = median.shape();
+            const dtype = median.dtype();
+            const diff: Tensor = .sub(median, loc0.broad(shape).convert(dtype));
+            break :t .div(diff, scale0.broad(shape).convert(dtype));
+        };
+        // assertTags(sinh_median, .{ .row, .token, .patch_time });
+        const stats_j = scaling.advancingBlockFrames(in.context, in.mask, sinh_median, self.options.minimum_scale)
+            .convert(in.quantiles.dtype());
+        // assertTags(stats_j.locations, .{ .row, .token });
+        // assertTags(stats_j.scales, .{ .row, .token });
+        const first: Tensor = .cmp(.iota(stats_j.locations.shape(), .token), .EQ, .scalar(0, .i32));
+        // assertTags(first, .{ .row, .token }); // bool
+
+        const loc_j = first.select(loc0.broad(first.shape()), stats_j.locations)
+            .stutter1d(.token, self.options.patch_size)
+            .renameTag(.token, .time);
+        const scale_j = first.select(scale0.broad(first.shape()), stats_j.scales)
+            .stutter1d(.token, self.options.patch_size)
+            .renameTag(.token, .time);
+        // assertTags(loc_j, .{ .row, .time });
+        // assertTags(scale_j, .{ .row, .time });
+
+        const sinh_norm: Tensor = t: {
+            const s = in.quantiles.shape();
+            break :t .div(.sub(in.quantiles, loc0.broad(s)), scale0.broad(s));
+        };
+        // assertTags(sinh_norm, .{ .row, .time, .quantile });
+        const refined: Tensor = t: {
+            const s = sinh_norm.shape();
+            const r: Tensor = .add(.mul(sinh_norm, scale_j.broad(s)), loc_j.broad(s));
+            break :t scaling.clampNonFiniteAlongAxis(r, .quantile);
+        };
+        // assertTags(refined, .{ .row, .time, .quantile });
+
+        // assertTags(out, .{ .row, .time, .quantile });
+        return in.target_rows.broad(in.quantiles.shape()).select(refined, in.quantiles);
+    }
+};
+
 pub const Model = struct {
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
     attn_locator: AttentionLocator,
     transformer: Transformer,
     head: QuantileHead,
+    refiner: QuantileRefiner,
 
     pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
         return .{
@@ -514,6 +599,11 @@ pub const Model = struct {
                 .quantile_width_factor = config.quantile_width_factor,
                 .quantile_knots = config.quantile_knots,
                 .median_index = config.medianIndex(),
+            }),
+            .refiner = .init(.{
+                .patch_size = config.patch_size,
+                .median_index = config.medianIndex(),
+                .minimum_scale = config.minimum_scale,
             }),
         };
     }
@@ -561,7 +651,20 @@ pub const Model = struct {
         assertTags(qtls, .{ .row, .time, .quantile });
 
         // Denormalized quantiles
-        const out = self.patch_builder.denormalize(qtls, patches.stats);
+        const denorm = self.patch_builder.denormalize(qtls, patches.stats);
+        assertTags(denorm, .{ .row, .time, .quantile });
+
+        // WIP
+        // TODO take preprocessed as input
+        const out = self.refiner.forward(.{
+            .context = preprocessed.values,
+            .mask = preprocessed.mask,
+            .quantiles = denorm,
+            // TODO smart role utilities (as tensor, select from enum...)
+            .target_rows = .cmp(preprocessed.roles, .EQ, .scalar(@backingInt(Roles.target), preprocessed.roles.dtype())),
+            .stats = patches.stats,
+        });
+
         return out;
     }
 };
