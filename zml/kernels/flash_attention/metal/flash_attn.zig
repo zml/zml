@@ -182,7 +182,6 @@ pub const FaVec = struct {
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
                 .tiisg = .{ .thread_index_in_simdgroup = .ushort },
                 .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
-                .nsg = .{ .simdgroups_per_threadgroup = .ushort },
             });
             impl(b, cfg, a, a.shared);
         } else {
@@ -197,7 +196,6 @@ pub const FaVec = struct {
                 .tgpg = .{ .threadgroups_per_grid = .uint3 },
                 .tiisg = .{ .thread_index_in_simdgroup = .ushort },
                 .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
-                .nsg = .{ .simdgroups_per_threadgroup = .ushort },
             });
             impl(b, cfg, a, null);
         }
@@ -430,7 +428,6 @@ fn liveSplits(b: *Builder, kv_len: Value, splits: i32) Value {
 pub const FaVecReduce = struct {
     pub const Cfg = struct {
         splits: i32,
-        splits_per_tg: i32 = 1,
         head_dim: i32,
     };
 
@@ -456,7 +453,6 @@ pub const FaVecReduce = struct {
             .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
         });
         const NWG = cfg.splits;
-        const SPT = cfg.splits_per_tg;
         if (NWG > 4 * simd_width) std.debug.panic("fa_vec_reduce: {d} splits, at most {d}", .{ NWG, 4 * simd_width });
         const NP = @divFloor(NWG + simd_width - 1, simd_width);
         const DV = cfg.head_dim;
@@ -467,11 +463,7 @@ pub const FaVecReduce = struct {
         const r = a.tgpig.at(0).div(a.args.field("num_heads").to(.uint)).to(.int);
         const i = a.tgpig.at(1).to(.int).mul(simdgroups).add(a.sgitg.to(.int));
         const dst4 = a.dst.to(.bfloat4).add(rid.mul(DV4));
-        const raw_live = liveSplits(b, b.min(a.token_index.load(r).add(1), a.args.field("k_len")), NWG * SPT);
-        const live = if (SPT > 1)
-            b.ternary(raw_live.gt(0), raw_live.add(SPT - 1).div(SPT), b.constant(.int, 0))
-        else
-            raw_live;
+        const live = liveSplits(b, b.min(a.token_index.load(r).add(1), a.args.field("k_len")), NWG);
 
         const ss = a.htmp.to(.float).add(a.tgpg.at(0).to(.ulong).mul(DV).mul(NWG)).add(rid.mul(2 * NWG));
         const Mj = b.array(.float, @intCast(NP));
@@ -835,8 +827,8 @@ test "the flash attention kernels emit verified modules" {
         for ([_][3]i32{ .{ 1, 1, 1 }, .{ 4, 1, 1 }, .{ 2, 4, 4 }, .{ 2, 8, 4 }, .{ 4, 128, 2 } }) |launch| {
             allocator.free(try FaVec.Kernel.emit(allocator, .{ .head_dim = head_dim, .heads = launch[0], .splits = launch[1], .splits_per_tg = launch[2] }));
         }
-        for ([_][2]i32{ .{ 8, 4 }, .{ 64, 2 } }) |red| {
-            allocator.free(try FaVecReduce.Kernel.emit(allocator, .{ .splits = red[0], .splits_per_tg = red[1], .head_dim = head_dim }));
+        for ([_]i32{ 8, 128 }) |splits| {
+            allocator.free(try FaVecReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim }));
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
