@@ -350,15 +350,12 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .dtype = dtype,
         .head_size = ctx.head_dim,
         .block_size = ctx.block_size,
-        .bq = steel_tile[0],
-        .tile_kv = steel_tile[1],
-        .num_threads = steel_tile[2],
         .causal = ctx.opts.is_causal,
         .has_window = has_window,
         .sinks = has_sinks,
         .bias_extent = ctx.bias_extent,
     };
-    const steel_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + steel_cfg.bq - 1, steel_cfg.bq) + ctx.num_seqs);
+    const steel_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + steel_tile.bq - 1, steel_tile.bq) + ctx.num_seqs);
 
     // Apple M5+ NAX adaptive tile geometry.
     const nax_bq = paged_attn_nax.PagedAttnNax.selectBq(ctx.head_dim, ctx.opts.max_seqlen_q);
@@ -372,6 +369,7 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .has_sinks = has_sinks,
         .has_rel_bias = ctx.opts.rel_bias != null,
     };
+    const nax_spec = paged_attn_nax.PagedAttnNax.tileSpec(nax_cfg);
     const nax_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + nax_bq - 1, nax_bq) + ctx.num_seqs);
     const nax_args: paged_attn_nax.PagedAttnNax.HostArgs = .{
         .num_heads = ctx.num_heads,
@@ -405,7 +403,7 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .{
             .cfg = steel_cfg,
             .grid = .{ @intCast(ctx.num_heads), steel_q_blocks, 1 },
-            .threadgroup = .{ @intCast(steel_cfg.num_threads), 1, 1 },
+            .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
             .threadgroup_memory = paged_attn.PagedAttentionTiled.threadgroupMemory(steel_cfg),
             .constants = .{
                 .num_kv_heads = .of(ctx.num_kv_heads),
@@ -422,8 +420,8 @@ fn dispatchTiledDualTier(ctx: DispatchCtx) zml.Tensor {
         .{
             .cfg = nax_cfg,
             .grid = .{ @intCast(ctx.num_heads), nax_q_blocks, 1 },
-            .threadgroup = .{ paged_attn_nax.PagedAttnNax.numThreads(ctx.head_dim, nax_bq), 1, 1 },
-            .threadgroup_memory = paged_attn_nax.PagedAttnNax.threadgroupMemory(nax_cfg),
+            .threadgroup = .{ @intCast(nax_spec.tgpSize()), 1, 1 },
+            .threadgroup_memory = nax_spec.smemBytes(dtype.size()),
             .constants = .{ .args = .of(nax_args) },
         },
     ).out;
