@@ -4,8 +4,6 @@
 //! a grouped GEMV, or for a tiled matmul (NAX on M5 and later, Steel before) from 128 routes
 //! once each expert averages 4.
 
-const std = @import("std");
-
 const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
