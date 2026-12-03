@@ -20,6 +20,11 @@ const QuantMode = common.QuantMode;
 
 pub const Tier = enum { nax, steel };
 
+/// `if (cond)` when there is a condition, so the body is written once.
+fn openIfSome(b: *Builder, cond: ?Value) ?metal.IfScope {
+    return if (cond) |c| b.openIf(c) else null;
+}
+
 /// Tile sizes of a QMM kernel and its threadgroup memory: the X and W tiles, reused for the F32
 /// output tile, then three `bm`-entry row arrays.
 pub const Geometry = struct {
@@ -499,23 +504,15 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
             var k_loop = b.openFor(0, k_dim, @as(i32, bk));
             {
                 const k_base = k_loop.iv;
-                if (self.direct_x) |dx| {
-                    var need_xs = b.openIf(dx.eq(false));
-                    self.loadXsTile(row_start, rows, k_base);
-                    need_xs.close();
-                } else {
-                    self.loadXsTile(row_start, rows, k_base);
-                }
+                var need_xs = openIfSome(b, if (self.direct_x) |dx| dx.eq(false) else null);
+                self.loadXsTile(row_start, rows, k_base);
+                if (need_xs) |*s| s.close();
                 ws_loader.load(b, k_base);
                 b.threadgroupBarrier(.mem_threadgroup);
 
-                if (tier == .nax) {
-                    var has_sm = b.openIf(self.sgp_sm.gt(0));
-                    self.emitMma(k_base);
-                    has_sm.close();
-                } else {
-                    self.emitMma(k_base);
-                }
+                var has_sm = openIfSome(b, if (tier == .nax) self.sgp_sm.gt(0) else null);
+                self.emitMma(k_base);
+                if (has_sm) |*s| s.close();
                 b.threadgroupBarrier(.mem_threadgroup);
                 k_loop.close();
             }
@@ -625,13 +622,9 @@ fn QmmEmitter(comptime tier: Tier, comptime act_scalar: Scalar, comptime bm: usi
                 .d_tile = DTile.initZero(b),
             };
 
-            if (direct_x) |dx| {
-                var zero_xs = b.openIf(dx.eq(false));
-                self.emitZeroXs(tgp_bm);
-                zero_xs.close();
-            } else {
-                self.emitZeroXs(tgp_bm);
-            }
+            var zero_xs = openIfSome(b, if (direct_x) |dx| dx.eq(false) else null);
+            self.emitZeroXs(tgp_bm);
+            if (zero_xs) |*s| s.close();
             b.threadgroupBarrier(.mem_threadgroup);
 
             self.emitSegment(e, b.constant(.int, 0), tgp_bm);
