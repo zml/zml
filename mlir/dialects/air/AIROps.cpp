@@ -66,6 +66,6 @@ LogicalResult SimdgroupMatrixMultiplyAccumulateOp::verify() {
 LogicalResult NaxMatrix16x32x16MultiplyAccumulateOp::verify() {
   if (getElementTypeOrSelf(getA().getType()) !=
       getElementTypeOrSelf(getB().getType()))
-    return emitOpError("expects operands a and b to have the same element type");
+    return emitOpError("expects operands a and b to have matching element types");
   return success();
 }

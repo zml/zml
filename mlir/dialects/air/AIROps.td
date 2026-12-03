@@ -24,7 +24,11 @@ def AIR_Matrix : FixedVectorOfRankAndLengthAndType<[1], [64], [F16, BF16, F32]>;
 def AIR_MatrixVector : FixedVectorOfShapeAndType<[2], I64>;
 def AIR_MatrixPointer : AnyTypeOf<[LLVM_PointerInAddressSpace<1>,
                                    LLVM_PointerInAddressSpace<3>]>;
-def AIR_AtomicPointer : ConfinedType<LLVM_AnyPointer, [CPred<"::llvm::cast<::mlir::LLVM::LLVMPointerType>($_self).getAddressSpace() == 1 || ::llvm::cast<::mlir::LLVM::LLVMPointerType>($_self).getAddressSpace() == 3">], "device or threadgroup pointer">;
+def AIR_AtomicPointer : ConfinedType<
+    LLVM_AnyPointer,
+    [CPred<"::llvm::cast<::mlir::LLVM::LLVMPointerType>($_self).getAddressSpace() == 1 || "
+           "::llvm::cast<::mlir::LLVM::LLVMPointerType>($_self).getAddressSpace() == 3">],
+    "device or threadgroup pointer">;
 def AIR_NaxFrag8 : FixedVectorOfRankAndLengthAndType<[1], [8], [F16, BF16, F32]>;
 def AIR_NaxFrag16 : FixedVectorOfRankAndLengthAndType<[1], [16], [F16, BF16, F32]>;
 
@@ -353,62 +357,63 @@ def AIR_SimdgroupMatrixMultiplyAccumulateOp
 }
 
 //===----------------------------------------------------------------------===//
-// Atomics
+// Atomics (32-bit integer, device & threadgroup)
 //===----------------------------------------------------------------------===//
 
 def AIR_AtomicLoadOp : AIR_Op<"atomic.load"> {
   let summary = "32-bit relaxed atomic load";
-  let description = [{
-    Calls `@air.atomic.global.load.explicit.i32` or
-    `@air.atomic.local.load.explicit.i32` depending on pointer address space.
-  }];
+  let description = "Calls `@air.atomic.{local,global}.load.i32`.";
   let arguments = (ins AIR_AtomicPointer:$pointer);
   let results = (outs I32:$result);
-  let assemblyFormat = "$pointer attr-dict `:` qualified(type($pointer)) `->` type($result)";
+  let assemblyFormat =
+      "$pointer attr-dict `:` qualified(type($pointer)) `->` type($result)";
 }
 
 def AIR_AtomicStoreOp : AIR_Op<"atomic.store"> {
   let summary = "32-bit relaxed atomic store";
-  let description = [{
-    Calls `@air.atomic.global.store.explicit.i32` or
-    `@air.atomic.local.store.explicit.i32` depending on pointer address space.
-  }];
+  let description = "Calls `@air.atomic.{local,global}.store.i32`.";
   let arguments = (ins AIR_AtomicPointer:$pointer, I32:$value);
-  let assemblyFormat = "$pointer `,` $value attr-dict `:` qualified(type($pointer)) `,` type($value)";
+  let assemblyFormat =
+      "$pointer `,` $value attr-dict `:` qualified(type($pointer)) `,` type($value)";
 }
 
-class AIR_AtomicRmwOp<string mnemonic> : AIR_Op<mnemonic> {
-  let summary = "32-bit relaxed `" # mnemonic # "`";
-  let description = "Calls `@air.atomic.{global,local}.*` for `" # mnemonic # "`.";
+class AIR_AtomicRmwOp<string mnemonic>
+    : AIR_Op<mnemonic> {
+  defvar airSuffix = !subst("atomic.", "", mnemonic);
+  let summary = "32-bit relaxed atomic `" # airSuffix # "`";
+  let description =
+      "Calls `@air.atomic.{local,global}." # airSuffix # ".i32`.";
   let arguments = (ins AIR_AtomicPointer:$pointer, I32:$value);
   let results = (outs I32:$result);
-  let assemblyFormat = "$pointer `,` $value attr-dict `:` qualified(type($pointer)) `,` type($value) `->` type($result)";
+  let assemblyFormat =
+      "$pointer `,` $value attr-dict `:` qualified(type($pointer)) `,` "
+      "type($value) `->` type($result)";
 }
 
 def AIR_AtomicAddSOp : AIR_AtomicRmwOp<"atomic.add.s">;
 def AIR_AtomicAddUOp : AIR_AtomicRmwOp<"atomic.add.u">;
 
 //===----------------------------------------------------------------------===//
-// Apple M5+ NAX cooperative tensor multiply-accumulate
+// Apple M5+ NAX Cooperative Tensor Multiply-Accumulate
 //===----------------------------------------------------------------------===//
 
 def AIR_NaxMatrix16x32x16MultiplyAccumulateOp
     : AIR_Op<"nax_matrix_16x32x16_multiply_accumulate", [
         DeclareOpInterfaceMethods<ArithFastMathInterface>,
         AllTypesMatch<["c", "result"]>]> {
-  let summary = "Apple M5+ NAX 16x32x16 cooperative tensor multiply-accumulate";
+  let summary = "M5+ NAX 16x32x16 cooperative tensor multiply-accumulate";
   let description = [{
-    Computes `result = op(a) * op(b) + c` across a 32-lane simdgroup for a
-    16x32x16 NAX cooperative tensor tile.
+    Calls `@__air_nax_mma_16x32x16_<D>_<A>_<B>_<C>_<ta><tb>`, linked against
+    an Apple MPP `matmul2d` NAX bitcode shim during metallib compilation.
   }];
-  let arguments = (ins AIR_NaxFrag8:$a,
-                       AIR_NaxFrag16:$b,
-                       AIR_NaxFrag16:$c,
-                       BoolAttr:$transpose_a,
-                       BoolAttr:$transpose_b,
+  let arguments = (ins AIR_NaxFrag8:$a, AIR_NaxFrag16:$b, AIR_NaxFrag16:$c,
+                       BoolAttr:$transpose_a, BoolAttr:$transpose_b,
                        AIR_FastMath:$fastmath);
   let results = (outs AIR_NaxFrag16:$result);
-  let assemblyFormat = "$a `,` $b `,` $c `,` $transpose_a `,` $transpose_b (`fastmath` `` $fastmath^)? attr-dict `:` type($a) `,` type($b) `,` type($c) `->` type($result)";
+  let assemblyFormat = [{
+    $a `,` $b `,` $c `,` $transpose_a `,` $transpose_b (`fastmath` `` $fastmath^)?
+    attr-dict `:` type($a) `,` type($b) `,` type($c) `->` type($result)
+  }];
   let hasVerifier = 1;
 }
 
