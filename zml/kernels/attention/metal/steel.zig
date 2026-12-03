@@ -21,9 +21,9 @@ const simd_width = attention.simd_width;
 
 pub const Tile = struct { bq: i32, tile_kv: i32, threads: i32 };
 
-/// The tiles of a head size, null when unsupported.
-pub fn tileConfig(head_size: i64) ?Tile {
-    return switch (head_size) {
+/// The tiles of a head dimension, null when unsupported.
+pub fn tileConfig(head_dim: i64) ?Tile {
+    return switch (head_dim) {
         32, 64, 96, 128 => .{ .bq = 32, .tile_kv = 32, .threads = 128 },
         256 => .{ .bq = 32, .tile_kv = 24, .threads = 128 },
         512 => .{ .bq = 16, .tile_kv = 8, .threads = 64 },
@@ -31,10 +31,10 @@ pub fn tileConfig(head_size: i64) ?Tile {
     };
 }
 
-pub fn threadgroupMemory(dtype: Type, head_size: i32) u64 {
-    const tile = tileConfig(head_size).?;
+pub fn threadgroupMemory(dtype: Type, head_dim: i32) u64 {
+    const tile = tileConfig(head_dim).?;
     const elem_bytes: i32 = @intCast(dtype.size());
-    const ld = head_size + @divExact(16, elem_bytes);
+    const ld = head_dim + @divExact(16, elem_bytes);
     // Q and O (bq rows) alias K + V (2 * tile_kv rows).
     return @intCast(@max(tile.bq, 2 * tile.tile_kv) * ld * elem_bytes);
 }

@@ -110,7 +110,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
 
     // M1-M4 Steel tile geometry.
     const steel_tile = steel.tileConfig(head_dim).?;
-    const steel_cfg: flash_attn.FaTiled.Cfg = .{ .dtype = dtype, .head_size = @intCast(head_dim), .causal = causal };
+    const steel_cfg: flash_attn.FaTiled.Cfg = .{ .dtype = dtype, .head_dim = @intCast(head_dim), .causal = causal };
     const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_tile.bq - 1, steel_tile.bq));
 
     // Apple M5+ NAX tile geometry.

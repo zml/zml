@@ -223,7 +223,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
             .position_stride = ctx.num_kv_heads * ctx.head_dim,
             .splits = launch.splits,
             .splits_per_tg = launch.splits_per_threadgroup,
-            .sinks = ctx.has_sinks,
+            .has_sinks = ctx.has_sinks,
             .bias_extent = ctx.bias_extent,
         };
         const dst = if (launch.splits == 1) ctx.q.shape() else zml.Shape.init(.{nrows * (ctx.head_dim * launch.splits + 2 * launch.splits)}, .f32);
@@ -245,7 +245,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
         if (launch.splits == 1) return out;
 
         return paged_attn.FaVecPagedReduce.Kernel.call(.{ .htmp = out, .seq_lens = ctx.seq_lens, .cu_seqlens_q = ctx.query_start_len, .sinks = ctx.sinks }, .{ .dst = ctx.q.shape() }, .{
-            .cfg = .{ .splits = launch.splits, .head_dim = ctx.head_dim, .sinks = ctx.has_sinks },
+            .cfg = .{ .splits = launch.splits, .head_dim = ctx.head_dim, .has_sinks = ctx.has_sinks },
             .grid = .{ @intCast(nrows), @intCast(@divExact(ctx.head_dim, 4 * paged_attn.FaVecPagedReduce.simdgroups)), 1 },
             .threadgroup = .{ 32, paged_attn.FaVecPagedReduce.simdgroups, 1 },
             .constants = .{ .args = .of(args) },
@@ -335,11 +335,11 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
     // M1-M4 Steel tile geometry.
     const steel_cfg: paged_attn.PagedAttentionTiled.Cfg = .{
         .dtype = dtype,
-        .head_size = ctx.head_dim,
+        .head_dim = ctx.head_dim,
         .block_size = ctx.block_size,
         .causal = ctx.causal,
         .has_window = ctx.has_window,
-        .sinks = ctx.has_sinks,
+        .has_sinks = ctx.has_sinks,
         .bias_extent = ctx.bias_extent,
     };
     const steel_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + steel_tile.bq - 1, steel_tile.bq) + ctx.num_seqs);
@@ -377,7 +377,7 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
             .k_cache = ctx.k_cache,
             .v_cache = ctx.v_cache,
             .block_tables = ctx.block_table,
-            .context_lens = ctx.seq_lens,
+            .seq_lens = ctx.seq_lens,
             .cu_seqlens_q = ctx.query_start_len,
             .sinks = ctx.sinks,
             .rel_bias = ctx.rel_bias,

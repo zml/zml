@@ -28,7 +28,7 @@ pub const PagedAttnNax = struct {
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "pa_nax",
-        .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "context_lens", "cu_seqlens_q", "sinks", "rel_bias" },
+        .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "seq_lens", "cu_seqlens_q", "sinks", "rel_bias" },
         .outputs = &.{"out"},
         .constants = &.{"args"},
         .required_threads_per_threadgroup = true,
@@ -60,7 +60,7 @@ pub const PagedAttnNax = struct {
             .k_cache = .{ .buffer = .{ .type = T, .const_ = true } },
             .v_cache = .{ .buffer = .{ .type = T, .const_ = true } },
             .block_tables = int_in,
-            .context_lens = int_in,
+            .seq_lens = int_in,
             .cu_seqlens_q = int_in,
             .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
             .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
@@ -127,7 +127,7 @@ pub const PagedAttnNax = struct {
 
         const q_stride = num_heads.to(.long).mul(BD);
         const loc = paged_attn.locateQueryBlock(b, a, BQ, BD, q_block_global_idx, head_idx, q_stride, th.tid, comptime spec.tgpSize());
-        const seq_len = a.context_lens.load(loc.seq_idx);
+        const seq_len = a.seq_lens.load(loc.seq_idx);
         const first_token = loc.q_seq_start.add(loc.q_pos_start);
         const q_block_off = first_token.to(.long).mul(q_stride).add(head_idx.to(.long).mul(BD));
         const block_table = a.block_tables.add(loc.seq_idx.to(.long).mul(max_blocks));

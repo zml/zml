@@ -307,7 +307,7 @@ pub const FaVecReduce = struct {
 pub const FaTiled = struct {
     pub const Cfg = struct {
         dtype: Type,
-        head_size: i32,
+        head_dim: i32,
         causal: bool = true,
     };
 
@@ -343,9 +343,9 @@ pub const FaTiled = struct {
         });
 
         switch (cfg.dtype.scalar) {
-            inline .bfloat, .half => |scalar| switch (cfg.head_size) {
+            inline .bfloat, .half => |scalar| switch (cfg.head_dim) {
                 inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, hd, cfg, a),
-                else => std.debug.panic("fa_tiled: head size {d} unsupported", .{cfg.head_size}),
+                else => std.debug.panic("fa_tiled: head_dim {d} unsupported", .{cfg.head_dim}),
             },
             else => std.debug.panic("fa_tiled: {s} unsupported", .{cfg.dtype.name()}),
         }
@@ -418,9 +418,9 @@ test "the flash attention kernels emit verified modules" {
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
-        for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_size| {
+        for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_dim| {
             for ([_]bool{ true, false }) |causal| {
-                allocator.free(try FaTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .causal = causal }));
+                allocator.free(try FaTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_dim = head_dim, .causal = causal }));
             }
         }
     }

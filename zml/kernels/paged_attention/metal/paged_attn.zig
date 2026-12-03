@@ -32,7 +32,7 @@ pub const FaVecPaged = struct {
         /// Number of splits processed per threadgroup (>= 1, divides `splits`).
         splits_per_tg: i32 = 1,
         /// Reads a sink logit per query token and head, `sinks[tokens, heads]`.
-        sinks: bool = false,
+        has_sinks: bool = false,
         /// Distances covered by the relative bias `rel_bias[tokens, heads, extent]`,
         /// added to the logit of the key that many positions before the query; 0 for none.
         bias_extent: i32 = 0,
@@ -155,7 +155,7 @@ pub const FaVecPaged = struct {
 
         // A sink is one more logit with a zero value. With splits, the reduction adds it.
         const scale_log2 = a.args.field("scale").mul(log2e);
-        const sinked = cfg.sinks and NWG == 1;
+        const sinked = cfg.has_sinks and NWG == 1;
         const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
         const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
 
@@ -337,7 +337,7 @@ pub const FaVecPagedReduce = struct {
         /// The head dimension.
         head_dim: i32,
         /// Adds a sink logit per query token and head, `sinks[tokens, heads]`.
-        sinks: bool = false,
+        has_sinks: bool = false,
     };
 
     pub const simdgroups = 8;
@@ -407,7 +407,7 @@ pub const FaVecPagedReduce = struct {
             mx.assign(b.max(mx.rvalue(), Mj.load(j)));
             load.close();
         }
-        const sink = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
+        const sink = if (cfg.has_sinks) a.sinks.load(rid).mul(log2e) else null;
         const m = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x) else b.simdMax(mx.rvalue());
         const sum = b.local(.float, 0.0);
         var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
@@ -550,14 +550,14 @@ pub const PagedAttentionTiled = struct {
     pub const Cfg = struct {
         /// half or bfloat.
         dtype: Type,
-        head_size: i32,
+        head_dim: i32,
         block_size: i32,
         /// Bidirectional when false.
         causal: bool = true,
         /// Sliding window enabled when true.
         has_window: bool = false,
         /// Reads a sink logit per query token and head, `sinks[tokens, heads]`.
-        sinks: bool = false,
+        has_sinks: bool = false,
         /// Distances covered by the relative bias `rel_bias[tokens, heads, extent]`,
         /// added to the logit of the key that many positions before the query; 0 for none.
         bias_extent: i32 = 0,
@@ -565,7 +565,7 @@ pub const PagedAttentionTiled = struct {
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "paged_attention_tiled",
-        .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "context_lens", "cu_seqlens_q", "sinks", "rel_bias" },
+        .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "seq_lens", "cu_seqlens_q", "sinks", "rel_bias" },
         .outputs = &.{"out"},
         .constants = &.{"args"},
         .run = run,
@@ -580,7 +580,7 @@ pub const PagedAttentionTiled = struct {
             .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .args = .{ .constant_struct = TiledArgs },
             .block_tables = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
-            .context_lens = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
+            .seq_lens = .{ .buffer = .{ .type = .uint, .const_ = true, .restrict = true } },
             .cu_seqlens_q = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } },
             .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
             .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
@@ -593,9 +593,9 @@ pub const PagedAttentionTiled = struct {
         });
 
         switch (cfg.dtype.scalar) {
-            inline .bfloat, .half => |scalar| switch (cfg.head_size) {
+            inline .bfloat, .half => |scalar| switch (cfg.head_dim) {
                 inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, hd, cfg, a),
-                else => std.debug.panic("paged_attention_tiled: head size {d} unsupported", .{cfg.head_size}),
+                else => std.debug.panic("paged_attention_tiled: head_dim {d} unsupported", .{cfg.head_dim}),
             },
             else => std.debug.panic("paged_attention_tiled: {s} unsupported", .{cfg.dtype.name()}),
         }
@@ -628,7 +628,7 @@ pub const PagedAttentionTiled = struct {
         const q_stride = num_heads.mul(HEAD_SIZE);
 
         const loc = locateQueryBlock(b, a, BQ, HEAD_SIZE, q_block_global_idx, head_idx, q_stride, thread_idx, NUM_THREADS);
-        const seq_len = a.context_lens.load(loc.seq_idx).to(.int);
+        const seq_len = a.seq_lens.load(loc.seq_idx).to(.int);
         const first_token = loc.q_seq_start.add(loc.q_pos_start);
         const token_stride = num_kv_heads.to(.ulong).mul(HEAD_SIZE);
         const rows: Rows = .{
@@ -649,7 +649,7 @@ pub const PagedAttentionTiled = struct {
             .scale = a.args.field("scale"),
             .causal = cfg.causal,
             .sliding_window = if (cfg.has_window) a.args.field("sliding_window") else null,
-            .sinks = if (cfg.sinks) a.sinks else null,
+            .sinks = if (cfg.has_sinks) a.sinks else null,
             .rel_bias = if (cfg.bias_extent > 0) a.rel_bias else null,
             .bias_extent = cfg.bias_extent,
             .token_heads = .{ .first = first_token, .num_heads = num_heads, .head = head_idx },
@@ -662,18 +662,18 @@ test "the paged attention kernels emit verified modules" {
     for ([_]i32{ 32, 64, 128, 256, 512 }) |head_dim| {
         for ([_][2]i32{ .{ 1, 1 }, .{ 8, 8 }, .{ 128, 8 } }) |launch| {
             allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 16, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1] }));
-            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1], .sinks = true, .bias_extent = 1024 }));
+            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1], .has_sinks = true, .bias_extent = 1024 }));
         }
         for ([_]i32{ 16, 128 }) |splits| {
             allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim }));
-            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim, .sinks = true }));
+            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim, .has_sinks = true }));
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {
-        for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_size| {
+        for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_dim| {
             for ([_]bool{ true, false }) |causal| {
-                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .block_size = 16, .causal = causal }));
-                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_size = head_size, .block_size = 12, .causal = causal, .has_window = true, .sinks = true, .bias_extent = 1024 }));
+                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_dim = head_dim, .block_size = 16, .causal = causal }));
+                allocator.free(try PagedAttentionTiled.Kernel.emit(allocator, .{ .dtype = dtype, .head_dim = head_dim, .block_size = 12, .causal = causal, .has_window = true, .has_sinks = true, .bias_extent = 1024 }));
             }
         }
     }
