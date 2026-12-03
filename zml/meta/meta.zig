@@ -5,6 +5,18 @@ const stdx = @import("stdx");
 const FnParam = stdx.meta.FnParam;
 const asSlice = stdx.meta.asSlice;
 
+/// Returns true if `T` looks like a `stdx.BoundedArray`.
+/// Such types are mapped and visited through their `slice()`, ignoring unused capacity.
+pub fn isBoundedArray(T: type) bool {
+    return @typeInfo(T) == .@"struct" and
+        @hasDecl(T, "slice") and @hasDecl(T, "constSlice") and @hasDecl(T, "max_len") and
+        @hasField(T, "buffer") and @hasField(T, "len");
+}
+
+fn BoundedArrayChild(T: type) type {
+    return @typeInfo(@FieldType(T, "buffer")).array.child;
+}
+
 /// Visit a given type `T` and replace all fields containing `From` by fields containing `To`.
 pub fn MapType(From: type, To: type) type {
     return struct {
@@ -16,6 +28,12 @@ pub fn MapType(From: type, To: type) type {
                 *From => return *To,
                 ?From => return ?To,
                 else => {},
+            }
+
+            if (comptime isBoundedArray(T)) {
+                const Child = BoundedArrayChild(T);
+                const R = map(Child);
+                return if (R == Child) T else stdx.BoundedArray(R, T.max_len);
             }
 
             return switch (@typeInfo(T)) {
@@ -346,6 +364,10 @@ pub fn MapRestrict(From: type, To: type) type {
 
             if (!Contains(T, From)) return void;
 
+            if (comptime isBoundedArray(T)) {
+                return stdx.BoundedArray(map(BoundedArrayChild(T)), T.max_len);
+            }
+
             return switch (@typeInfo(T)) {
                 .@"struct" => |struct_infos| {
                     // We know that at least one of the struct field contains a From.
@@ -455,6 +477,21 @@ test MapRestrict {
         .{ .other = {} },
     };
     _ = union_b;
+}
+
+test "MapRestrict BoundedArray" {
+    const A = struct { a: u32 };
+    const B = struct { b: u32 };
+
+    const StructA = struct { arr: stdx.BoundedArray(A, 4), other: u32 };
+    const StructB = MapRestrict(A, B).map(StructA);
+    try testing.expect(isBoundedArray(@FieldType(StructB, "arr")));
+
+    var struct_b: StructB = .{ .arr = .empty };
+    struct_b.arr.appendAssumeCapacity(.{ .b = 1 });
+    struct_b.arr.appendAssumeCapacity(.{ .b = 2 });
+    // Only the used part of the bounded array is visited.
+    try testing.expectEqual(2, count(B, &struct_b));
 }
 
 /// Recursively visit the given struct and calls the callback for each K found.
