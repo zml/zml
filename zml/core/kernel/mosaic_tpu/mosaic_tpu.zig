@@ -66,17 +66,52 @@ pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
 pub fn from(dt: DataType) DType {
     return switch (dt) {
         .bool => .i1,
+        .i2, .u2 => .i2,
+        .i4, .u4 => .i4,
         .i8, .u8 => .i8,
         .i16, .u16 => .i16,
         .i32, .u32 => .i32,
         .i64, .u64 => .i64,
+        .f4e2m1 => .f4e2m1,
+        .f8e4m3fn => .f8e4m3fn,
+        .f8e5m2 => .f8e5m2,
+        .f8e8m0 => .f8e8m0,
         .f16 => .f16,
         .bf16 => .bf16,
         .f32 => .f32,
         .f64 => .f64,
+        else => std.debug.panic("zml.kernel.mosaic_tpu.from: dtype {s} has no Mosaic-TPU equivalent", .{@tagName(dt)}),
+    };
+}
+
+pub fn toDataType(dt: DType) DataType {
+    return switch (dt) {
+        .i1 => .bool,
+        .i2 => .i2,
+        .i4 => .i4,
+        .i8 => .i8,
+        .i16 => .i16,
+        .i32 => .i32,
+        .i64 => .i64,
+        .f4e2m1 => .f4e2m1,
         .f8e4m3fn => .f8e4m3fn,
         .f8e5m2 => .f8e5m2,
-        else => std.debug.panic("zml.kernel.mosaic_tpu.from: dtype {s} has no Mosaic-TPU equivalent", .{@tagName(dt)}),
+        .f8e8m0 => .f8e8m0,
+        .f16 => .f16,
+        .bf16 => .bf16,
+        .f32 => .f32,
+        .f64 => .f64,
+    };
+}
+
+/// Maps a TPU `ComputeCapability` to the plain TensorCore geometry expected by `dsl/mosaic_tpu.Builder`.
+pub fn targetGeometry(capability: platform_.tpu.ComputeCapability) mosaic_tpu_builder.Target {
+    return .{
+        .num_lanes = capability.numLanes(),
+        .num_sublanes = capability.numSublanes(),
+        .mxu_column_size = capability.mxuColumnSize(),
+        .num_mxus = capability.numMxus(),
+        .num_accumulators = if (capability.numAccumulators()) |n| @intCast(n) else null,
     };
 }
 
@@ -109,14 +144,40 @@ test "compact VMEM padding follows TensorCore vector layout" {
     try std.testing.expectEqual(2 * 128 * 4, vmemBufferBytes(.v3, 1, 1, .f32));
 }
 
+pub const serde_version = mosaic_tpu_dialect.SERDE_VERSION;
+
 fn Spec(comptime Config: type) type {
     return struct {
         name: [:0]const u8,
+        target_serde_version: ?i32 = null,
         inputs: []const [:0]const u8,
         outputs: []const [:0]const u8,
         run: *const fn (*Builder, Config) FinishError!void,
     };
 }
+
+pub const DeviceType = enum {
+    tc,
+    sparsecore,
+};
+
+pub const Tiling = enum {
+    compact,
+    sparse_core,
+
+    fn asWireString(self: Tiling) []const u8 {
+        return switch (self) {
+            .compact => "TILING_COMPACT",
+            .sparse_core => "TILING_SPARSE_CORE",
+        };
+    }
+};
+
+pub const MemorySpace = enum(i64) {
+    hbm = 0,
+    vmem = 1,
+    smem = 4,
+};
 
 pub fn Kernel(
     comptime ConfigT: type,
@@ -134,6 +195,15 @@ pub fn Kernel(
             disable_bounds_checks: ?bool = null,
             disable_semaphore_checks: ?bool = null,
             has_communication: ?bool = null,
+            device_type: ?DeviceType = null,
+            /// SparseCore operand tiling, `.compact` when unset; requires `device_type = .sparsecore`.
+            tiling: ?Tiling = null,
+            /// Empty, or one entry per input; `null` leaves that input unannotated.
+            input_memory_spaces: []const ?MemorySpace = &.{},
+            /// Empty, or one entry per output.
+            output_memory_spaces: []const ?MemorySpace = &.{},
+            /// Empty, or one entry per input. Not combinable with `dynamic_grid_bounds`.
+            allow_input_fusion: []const bool = &.{},
             additional_attributes: []const mlir.NamedAttribute = &.{},
             output_operand_aliases: ?ops.CustomCallOutputOperandAliases(Inputs, Outputs) = null,
             dynamic_grid_bounds: []const Tensor = &.{},
@@ -145,10 +215,14 @@ pub fn Kernel(
         };
 
         pub fn emit(allocator: std.mem.Allocator, cfg: ConfigT) ![:0]const u8 {
+            return emitForTarget(allocator, cfg, .{});
+        }
+
+        pub fn emitForTarget(allocator: std.mem.Allocator, cfg: ConfigT, target: mosaic_tpu_builder.Target) ![:0]const u8 {
             const ctx = try newContext();
             defer ctx.deinit();
 
-            var b = try mosaic_tpu_builder.Builder.open(allocator, ctx, name);
+            var b = try mosaic_tpu_builder.Builder.openForTarget(allocator, ctx, name, target);
             defer b.deinit();
 
             try spec.run(&b, cfg);
@@ -169,17 +243,33 @@ pub fn Kernel(
 
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
             const cur = Compiler.current();
+            const extras = opts.extras;
+            checkOperandCount(name, "input_memory_spaces", extras.input_memory_spaces.len, spec.inputs.len);
+            checkOperandCount(name, "output_memory_spaces", extras.output_memory_spaces.len, spec.outputs.len);
+            checkOperandCount(name, "allow_input_fusion", extras.allow_input_fusion.len, spec.inputs.len);
+            stdx.debug.assert(extras.allow_input_fusion.len == 0 or extras.dynamic_grid_bounds.len == 0, "zml.kernel.mosaic_tpu.Kernel({s}).call: allow_input_fusion does not cover dynamic_grid_bounds", .{name});
+            stdx.debug.assert(extras.tiling == null or extras.device_type == .sparsecore, "zml.kernel.mosaic_tpu.Kernel({s}).call: tiling needs device_type = .sparsecore", .{name});
 
-            const ir = emit(cur.allocator, opts.cfg) catch |err|
+            const target: mosaic_tpu_builder.Target = if (cur.platform.target == .tpu) blk: {
+                const cap = platform_.tpu.computeCapability(cur.platform);
+                if (extras.vmem_limit_bytes) |limit| {
+                    stdx.debug.assert(
+                        limit <= @as(i64, @intCast(cap.vmemCapacityBytes())),
+                        "zml.kernel.mosaic_tpu.Kernel({s}).call: vmem_limit_bytes {} exceeds {s} VMEM capacity {}",
+                        .{ name, limit, @tagName(cap), cap.vmemCapacityBytes() },
+                    );
+                }
+                break :blk targetGeometry(cap);
+            } else .{};
+            const ir = emitForTarget(cur.allocator, opts.cfg, target) catch |err|
                 std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: emit failed: {}", .{ name, err });
             defer cur.allocator.free(ir);
 
-            const backend_config = buildBackendConfig(cur.allocator, ir, .{
-                .vmem_limit_bytes = opts.extras.vmem_limit_bytes,
-                .disable_bounds_checks = opts.extras.disable_bounds_checks,
-                .disable_semaphore_checks = opts.extras.disable_semaphore_checks,
-                .has_communication = opts.extras.has_communication,
-            }) catch |err|
+            const serde_pipeline: [:0]const u8 = if (spec.target_serde_version) |version|
+                std.fmt.comptimePrint("mosaic-serde{{serialize=true target-version={d}}}", .{version})
+            else
+                default_serde_pipeline;
+            const backend_config = buildBackendConfig(cur.allocator, ir, serde_pipeline, spec.outputs.len > 1, extras) catch |err|
                 std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: backend_config build failed: {}", .{ name, err });
             defer cur.allocator.free(backend_config);
 
@@ -191,15 +281,15 @@ pub fn Kernel(
                 r.* = mlirx.Type.rankedTensor(cur.mlir_ctx, @field(outputs, fname));
             }
 
-            const aliases = resolveOutputOperandAliases(opts.extras.output_operand_aliases, @intCast(opts.extras.dynamic_grid_bounds.len));
+            const aliases = resolveOutputOperandAliases(extras.output_operand_aliases, @intCast(extras.dynamic_grid_bounds.len));
 
             const op = callTpuCustomCall(.{
                 .inputs = &values,
                 .result_types = &res_types,
                 .backend_config = backend_config,
                 .aliases = aliases.constSlice(),
-                .dynamic_grid_bounds = opts.extras.dynamic_grid_bounds,
-                .additional_attributes = opts.extras.additional_attributes,
+                .dynamic_grid_bounds = extras.dynamic_grid_bounds,
+                .additional_attributes = extras.additional_attributes,
             });
 
             var results: Results = undefined;
@@ -212,12 +302,29 @@ pub fn Kernel(
     };
 }
 
+const InputMemorySpaceColor = struct {
+    operand_index: i64,
+    color: i64,
+};
+
+const OutputMemorySpaceColor = struct {
+    color: i64,
+    shape_index: ?[]const i64 = null,
+};
+
+const SparseCoreConfig = struct {
+    tiling: []const u8,
+};
+
 const CustomCallConfig = struct {
     body: []const u8,
     has_communication: ?bool = null,
     serialization_format: i64 = 1,
     needs_layout_passes: bool = true,
     shape_invariant_numerics: bool = false,
+    input_memory_space_colors: ?[]const InputMemorySpaceColor = null,
+    output_memory_space_colors: ?[]const OutputMemorySpaceColor = null,
+    allow_input_fusion: ?[]const bool = null,
     disable_bounds_checks: ?bool = null,
     disable_semaphore_checks: ?bool = null,
 };
@@ -230,20 +337,25 @@ const ScopedMemoryConfig = struct {
 
 const BackendConfig = struct {
     custom_call_config: CustomCallConfig,
+    sparse_core_config: ?SparseCoreConfig = null,
+    device_type: ?[]const u8 = null,
     scoped_memory_configs: ?[]const ScopedMemoryConfig = null,
 };
 
-const BackendConfigOpts = struct {
-    vmem_limit_bytes: ?i64 = null,
-    disable_bounds_checks: ?bool = null,
-    disable_semaphore_checks: ?bool = null,
-    has_communication: ?bool = null,
-};
+const default_serde_pipeline = "mosaic-serde{serialize=true}";
 
+fn checkOperandCount(kernel_name: []const u8, option: []const u8, len: usize, expected: usize) void {
+    stdx.debug.assert(len == 0 or len == expected, "zml.kernel.mosaic_tpu.Kernel({s}).call: {s} has {d} entries, expected {d}", .{ kernel_name, option, len, expected });
+}
+
+/// Serializes `ir` and returns the `tpu_custom_call` backend config JSON.
+/// `extras` is the kernel's `CallExtras`.
 fn buildBackendConfig(
     allocator: std.mem.Allocator,
     ir: [:0]const u8,
-    opts: BackendConfigOpts,
+    serde_pipeline: [:0]const u8,
+    tuple_result: bool,
+    extras: anytype,
 ) ![]u8 {
     const ctx = try newContext();
     defer ctx.deinit();
@@ -258,7 +370,7 @@ fn buildBackendConfig(
 
     const pm = mlir.PassManager.init(ctx);
     defer pm.deinit();
-    try pm.asOpPassManager().addPipeline("mosaic-serde{serialize=true}");
+    try pm.asOpPassManager().addPipeline(serde_pipeline);
     try pm.runOnOp(module.operation());
 
     const Encoder = std.base64.standard.Encoder;
@@ -271,14 +383,55 @@ fn buildBackendConfig(
     };
     defer allocator.free(b64);
 
-    const config = BackendConfig{
+    // Dynamic grid bounds are the leading operands of the custom call.
+    const operand_offset: i64 = @intCast(extras.dynamic_grid_bounds.len);
+    var in_colors: std.ArrayList(InputMemorySpaceColor) = .empty;
+    defer in_colors.deinit(allocator);
+    for (extras.input_memory_spaces, 0..) |ms_opt, i| {
+        if (ms_opt) |ms| {
+            try in_colors.append(allocator, .{
+                .operand_index = @as(i64, @intCast(i)) + operand_offset,
+                .color = @backingInt(ms),
+            });
+        }
+    }
+
+    var out_colors: std.ArrayList(OutputMemorySpaceColor) = .empty;
+    defer out_colors.deinit(allocator);
+    const shape_idx_storage = try allocator.alloc([1]i64, extras.output_memory_spaces.len);
+    defer allocator.free(shape_idx_storage);
+    for (extras.output_memory_spaces, 0..) |ms_opt, i| {
+        if (ms_opt) |ms| {
+            shape_idx_storage[i] = .{@intCast(i)};
+            try out_colors.append(allocator, .{
+                .color = @backingInt(ms),
+                .shape_index = if (tuple_result) &shape_idx_storage[i] else null,
+            });
+        }
+    }
+
+    const device_type_str: ?[]const u8 = if (extras.device_type) |dt| switch (dt) {
+        .tc => "DEVICE_TYPE_TENSORCORE",
+        .sparsecore => "DEVICE_TYPE_SPARSECORE",
+    } else null;
+    const sparse_core_config: ?SparseCoreConfig = if (extras.device_type == .sparsecore)
+        .{ .tiling = (extras.tiling orelse Tiling.compact).asWireString() }
+    else
+        null;
+
+    const config: BackendConfig = .{
         .custom_call_config = .{
             .body = b64,
-            .has_communication = opts.has_communication,
-            .disable_bounds_checks = opts.disable_bounds_checks,
-            .disable_semaphore_checks = opts.disable_semaphore_checks,
+            .has_communication = extras.has_communication,
+            .input_memory_space_colors = if (in_colors.items.len > 0) in_colors.items else null,
+            .output_memory_space_colors = if (out_colors.items.len > 0) out_colors.items else null,
+            .allow_input_fusion = if (extras.allow_input_fusion.len > 0) extras.allow_input_fusion else null,
+            .disable_bounds_checks = extras.disable_bounds_checks,
+            .disable_semaphore_checks = extras.disable_semaphore_checks,
         },
-        .scoped_memory_configs = if (opts.vmem_limit_bytes) |vmem|
+        .sparse_core_config = sparse_core_config,
+        .device_type = device_type_str,
+        .scoped_memory_configs = if (extras.vmem_limit_bytes) |vmem|
             &.{.{ .size = vmem }}
         else
             null,

@@ -46,10 +46,25 @@ pub const IndexMapFn = *const fn (b: *Builder, indices: []const Value, ctx: ?*an
 /// Working window for one pipeline operand. Body must re-emit
 /// `memref_slice`/`squeeze` at each use site. `slot == null` ⇒ trivial-windowing;
 /// `buf == null` ⇒ no operand.
-pub const RefWindow = struct { buf: ?Value = null, slot: ?Value = null };
+pub const RefWindow = struct {
+    buf: ?Value = null,
+    slot: ?Value = null,
+
+    /// The current slot as a `shape` ref: `buf` when trivially windowed, else `Builder.memRefSlot`.
+    pub fn view(self: RefWindow, b: *Builder, shape: []const i64) Value {
+        const buf = self.buf.?;
+        const slot = self.slot orelse return buf;
+        return b.memRefSlot(buf, slot, shape);
+    }
+};
 
 /// The pipeline body — `pallas_call`'s inner kernel.
 pub const BodyFn = *const fn (b: *Builder, grid_indices: []const Value, refs: []const RefWindow, scratches: []const Value, ctx: ?*anyopaque) FinishError!void;
+
+/// Optional prologue hook invoked after trivial input DMAs complete and while initial
+/// non-trivial prefetches are still in flight. `trivial_refs` exposes `.buf` for trivial
+/// operands (non-trivial entries have `.buf == null`).
+pub const PrologueFn = *const fn (b: *Builder, trivial_refs: []const RefWindow, scratches: []const Value, ctx: ?*anyopaque) FinishError!void;
 
 // Optional overrides for a buffered reference's DMA operations.
 // Unspecified operations retain the standard pipeline behavior.
@@ -91,6 +106,7 @@ pub const PipeSpec = struct {
 pub const PipelineOpts = struct {
     body: BodyFn,
     body_ctx: ?*anyopaque = null,
+    prologue: ?PrologueFn = null,
     /// Dynamic (`i32`) grid bounds. Comptime: pass `b.constant(.i32, N)`.
     grid: []const Value,
     /// One per HBM input ref (slot `null` <-> `None` spec).
@@ -140,11 +156,17 @@ pub fn emitPipeline(
     {
         var when = b.openIf(b.cmpi(.sgt, num_steps, c0_i32));
         {
-            for (brefs.items) |*br| if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) br.syncCopyIn(b);
+            // Enqueue all trivial inputs first so they overlap with each other and with initial
+            // non-trivial tile prefetches.
+            for (brefs.items) |*br| {
+                if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) {
+                    b.enqueueDma(br.src, br.window_ref, br.sem_recvs.?, .{});
+                }
+            }
 
             const num_stages = blk: {
                 var m: usize = 2;
-                for (brefs.items) |br| if (br.buffer_count > m) {
+                for (brefs.items) |br| if (!br.is_trivial and br.buffer_count > m) {
                     m = br.buffer_count;
                 };
                 break :blk m;
@@ -157,6 +179,21 @@ pub fn emitPipeline(
                 }
                 for (brefs.items) |*br| sched0.initializeStep(b, br, step);
                 if (opts.trace_scopes) b.traceStop();
+            }
+
+            for (brefs.items) |*br| {
+                if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) {
+                    b.waitDma2(br.sem_recvs.?, br.src, br.window_ref, .{});
+                }
+            }
+
+            if (opts.prologue) |prologue| {
+                var trivial_refs = a.alloc(RefWindow, refs.len) catch unreachable;
+                for (trivial_refs) |*r| r.* = .{};
+                for (brefs.items) |*br| {
+                    if (br.is_trivial) trivial_refs[br.spec_index] = .{ .buf = br.window_ref };
+                }
+                try prologue(b, trivial_refs, scratches, opts.body_ctx);
             }
 
             // iter_args: each bref's slots in spec order (see appendSlotInits), then grid indices.
@@ -345,7 +382,11 @@ pub const BufferedRef = struct {
             const ty = mlir.Type.memRef(elem, shape, null, vmem);
             self.window_ref = memRefAlloca(b, ty);
         }
-        if (!self.is_trivial) {
+        if (self.is_trivial) {
+            if (self.buffer_type == .input or self.buffer_type == .input_output) {
+                self.sem_recvs = semAllocOp(b, dmaSemRefTy(b, null));
+            }
+        } else {
             const sem_arr_ty = dmaSemRefTy(b, self.buffer_count);
             if (self.buffer_type == .input or self.buffer_type == .input_output) self.sem_recvs = semAllocOp(b, sem_arr_ty);
             if (self.buffer_type == .output or self.buffer_type == .input_output) self.sem_sends = semAllocOp(b, sem_arr_ty);
@@ -508,7 +549,7 @@ pub const BufferedRef = struct {
                     if (@mod(dim_size, n) == 0) {
                         size[d] = null;
                     } else {
-                        const tiling: i64 = if (d == bs.len - 1) 128 else if (bs.len >= 2 and d == bs.len - 2) 8 else 1;
+                        const tiling: i64 = if (d == bs.len - 1) b.target.num_lanes else if (bs.len >= 2 and d == bs.len - 2) b.target.num_sublanes else 1;
                         const clamped = @min(n, dim_size);
                         const sz_const = @divFloor(clamped + tiling - 1, tiling) * tiling;
                         size[d] = b.emit(mosaic_tpu.assume_multiple(b.ctx, b.constant(.i32, sz_const).inner, @as(i32, @intCast(tiling)), b.loc()));
@@ -590,65 +631,23 @@ pub const BufferedRef = struct {
         const a = b.arena.allocator();
         const bs = self.spec.block_shape.?;
         const c0 = b.constant(.i32, 0);
-        const nd = 1 + self.block_compact.len;
-        var base = a.alloc(Value, nd) catch unreachable;
-        var result_shape = a.alloc(i64, nd) catch unreachable;
+        var base = a.alloc(Value, 1 + self.block_keep.len) catch unreachable;
+        var shape = a.alloc(i64, self.block_keep.len) catch unreachable;
         var dyn = std.ArrayList(Value).initCapacity(a, self.block_keep.len) catch unreachable;
         base[0] = slot;
-        result_shape[0] = 1;
         for (self.block_keep, 0..) |sd, ci| {
             base[ci + 1] = c0;
             if (dma.size[sd]) |sz| {
-                result_shape[ci + 1] = kDyn;
+                shape[ci] = kDyn;
                 dyn.appendAssumeCapacity(sz);
             } else {
-                result_shape[ci + 1] = switch (bs[sd]) {
+                shape[ci] = switch (bs[sd]) {
                     .blocked => |n| n,
                     else => unreachable,
                 };
             }
         }
-        const sliced = b.memRefSlice(self.window_ref, base, result_shape, dyn.items);
-        const squeezed_shape = a.alloc(i64, self.block_compact.len) catch unreachable;
-        @memcpy(squeezed_shape, result_shape[1..]);
-        return b.memRefSqueeze(sliced, squeezed_shape);
-    }
-
-    fn semAt(b: *Builder, sem_array: Value, i: Value) Value {
-        const sliced = b.memRefSlice(sem_array, &.{i}, &.{1}, &.{});
-        return b.memRefSqueeze(sliced, &.{});
-    }
-
-    fn currentRef(self: *BufferedRef, b: *Builder) Value {
-        if (self.is_trivial or !self.isBuffered()) return self.window_ref;
-        const slot = switch (self.buffer_type) {
-            .output => b.remui(self.copy_out_slot.?, b.constant(.i32, self.buffer_count)),
-            .input => b.remui(self.wait_in_slot.?, b.constant(.i32, self.buffer_count)),
-        };
-        const a = b.arena.allocator();
-        const nd = 1 + self.block_compact.len;
-        var base = a.alloc(Value, nd) catch unreachable;
-        var result_shape = a.alloc(i64, nd) catch unreachable;
-        const c0 = b.constant(.i32, 0);
-        base[0] = slot;
-        result_shape[0] = 1;
-        for (self.block_compact, 0..) |n, ci| {
-            base[ci + 1] = c0;
-            result_shape[ci + 1] = n;
-        }
-        const sliced = b.memRefSlice(self.window_ref, base, result_shape, &.{});
-        return b.memRefSqueeze(sliced, self.block_compact);
-    }
-
-    fn syncCopyIn(self: *BufferedRef, b: *Builder) void {
-        const blk = mlir.Block.init(&.{}, &.{});
-        b.pushBlock(blk);
-        const sem = semAllocOp(b, dmaSemRefTy(b, null));
-        b.enqueueDma(self.src, self.window_ref, sem, .{});
-        b.waitDma2(sem, self.src, self.window_ref, .{});
-        _ = mosaic_tpu.yield(b.ctx, &.{}, b.loc()).appendTo(blk);
-        b.popBlock();
-        _ = mosaic_tpu.region(b.ctx, blk, &.{}, b.loc()).appendTo(b.currentBlock());
+        return b.memRefAt(self.window_ref, base, shape, dyn.items);
     }
 
     fn syncCopyOut(self: *BufferedRef, b: *Builder) void {
@@ -670,7 +669,7 @@ pub const BufferedRef = struct {
         const dma = self.getDmaSlice(b, indices, static_zero_start);
         const src_sl = self.sliceSrc(b, dma);
         const dst_sl = self.sliceWindowAt(b, slot, dma);
-        const sem = semAt(b, self.sem_recvs.?, slot);
+        const sem = b.semAt(self.sem_recvs.?, &.{slot});
         b.enqueueDma(src_sl, dst_sl, sem, .{});
     }
 
@@ -679,7 +678,7 @@ pub const BufferedRef = struct {
         const slot = b.remui(self.wait_in_slot.?, b.constant(.i32, self.buffer_count));
         const src_sl = self.sliceSrc(b, dma);
         const dst_sl = self.sliceWindowAt(b, slot, dma);
-        const sem = semAt(b, self.sem_recvs.?, slot);
+        const sem = b.semAt(self.sem_recvs.?, &.{slot});
         b.waitDma2(sem, src_sl, dst_sl, .{});
     }
 
@@ -690,7 +689,7 @@ pub const BufferedRef = struct {
         // Pallas evaluates `src` (VMEM window) before `dst` (HBM).
         const src_sl = self.sliceWindowAt(b, slot, dma);
         const dst_sl = self.sliceSrc(b, dma);
-        const sem = semAt(b, self.sem_sends.?, slot);
+        const sem = b.semAt(self.sem_sends.?, &.{slot});
         b.enqueueDma(src_sl, dst_sl, sem, .{});
     }
 
@@ -700,7 +699,7 @@ pub const BufferedRef = struct {
         const dma = self.getDmaSlice(b, indices, false);
         const src_sl = self.sliceWindowAt(b, slot, dma);
         const dst_sl = self.sliceSrc(b, dma);
-        const sem = semAt(b, self.sem_sends.?, slot);
+        const sem = b.semAt(self.sem_sends.?, &.{slot});
         b.waitDma2(sem, src_sl, dst_sl, .{});
     }
 
@@ -764,7 +763,7 @@ pub const BufferedRef = struct {
     }
 
     pub fn receiveSemaphoreAt(self: *const BufferedRef, b: *Builder, slot: Value) Value {
-        return semAt(b, self.sem_recvs.?, slot);
+        return b.semAt(self.sem_recvs.?, &.{slot});
     }
 
     pub fn copyOutSlot(self: *const BufferedRef, b: *Builder) Value {
@@ -782,7 +781,7 @@ pub const BufferedRef = struct {
         b: *Builder,
         slot: Value,
     ) Value {
-        return semAt(b, self.sem_sends.?, slot);
+        return b.semAt(self.sem_sends.?, &.{slot});
     }
 };
 
