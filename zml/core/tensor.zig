@@ -1632,50 +1632,90 @@ pub const Tensor = struct {
         stdx.debug.assert(lhs.dtype() == rhs.dtype(), "dotGeneral expects tensors to be of the same type, got {} and {}", .{ lhs.dtype(), rhs.dtype() });
 
         const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
-
-        var res_shape: Shape = .scalar(lhs.dtype());
-        // Validate batching axes
-        var lhs_batching_axes: Axes = .empty;
-        var rhs_batching_axes: Axes = .empty;
+        var lhs_contracting: Axes = .empty;
+        var rhs_contracting: Axes = .empty;
+        for (contracting_axes) |c_axes| {
+            lhs_contracting.appendAssumeCapacity(c_axes[0]);
+            rhs_contracting.appendAssumeCapacity(c_axes[1]);
+        }
+        var lhs_batching: Axes = .empty;
+        var rhs_batching: Axes = .empty;
         for (batching_axes) |b_axes| {
-            const l, const r = b_axes;
-            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneral expects batching dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            lhs_batching.appendAssumeCapacity(b_axes[0]);
+            rhs_batching.appendAssumeCapacity(b_axes[1]);
+        }
+
+        return lhs.dotGeneralWithDType(
+            rhs,
+            lhs_contracting.constSlice(),
+            rhs_contracting.constSlice(),
+            lhs_batching.constSlice(),
+            rhs_batching.constSlice(),
+            lhs.dtype(),
+        );
+    }
+
+    /// Generalized matrix multiplication with explicit output/accumulation element type.
+    /// Same contracting/batching/result-shape semantics as `dotGeneral`, allowing e.g.
+    /// `.f8e4m3fn` x `.f8e4m3fn` -> `.f32` via `stablehlo.dot_general`.
+    pub fn dotGeneralWithDType(
+        lhs: Tensor,
+        rhs: Tensor,
+        lhs_contracting_axes: []const i64,
+        rhs_contracting_axes: []const i64,
+        lhs_batching_axes: []const i64,
+        rhs_batching_axes: []const i64,
+        out_dtype: DataType,
+    ) Tensor {
+        stdx.debug.assert(lhs.dtype().class() == rhs.dtype().class() and out_dtype.class() == lhs.dtype().class(), "dotGeneralWithDType expects compatible operand/output dtype classes, got {}, {} -> {}", .{ lhs.dtype(), rhs.dtype(), out_dtype });
+        stdx.debug.assert(lhs_batching_axes.len == rhs_batching_axes.len, "dotGeneralWithDType expects matching batching axis counts, got {} and {}", .{ lhs_batching_axes.len, rhs_batching_axes.len });
+        stdx.debug.assert(lhs_contracting_axes.len == rhs_contracting_axes.len, "dotGeneralWithDType expects matching contracting axis counts, got {} and {}", .{ lhs_contracting_axes.len, rhs_contracting_axes.len });
+
+        const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
+
+        var res_shape: Shape = .scalar(out_dtype);
+        var resolved_lhs_batching: Axes = .empty;
+        var resolved_rhs_batching: Axes = .empty;
+        for (lhs_batching_axes, rhs_batching_axes) |raw_l, raw_r| {
+            const l = lhs._shape.axis(raw_l);
+            const r = rhs._shape.axis(raw_r);
+            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneralWithDType expects batching dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), l) == null, "dotGeneralWithDType duplicate lhs batching axis {} in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), r) == null, "dotGeneralWithDType duplicate rhs batching axis {} in {f}", .{ r, rhs });
             var t = lhs._shape.tag(l);
             if (t == Shape.TagUnknown) t = rhs._shape.tag(r);
             res_shape = res_shape.appendDim(lhs._shape.dim(l), t);
-            lhs_batching_axes.appendAssumeCapacity(lhs._shape.axis(l));
-            rhs_batching_axes.appendAssumeCapacity(rhs._shape.axis(r));
+            resolved_lhs_batching.appendAssumeCapacity(l);
+            resolved_rhs_batching.appendAssumeCapacity(r);
         }
 
-        // Validate contracting axes
-        var lhs_contracting_axes: Axes = .empty;
-        var rhs_contracting_axes: Axes = .empty;
-        for (contracting_axes) |c_axes| {
-            const l, const r = c_axes;
-            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneral expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
-            lhs_contracting_axes.appendAssumeCapacity(lhs._shape.axis(l));
-            rhs_contracting_axes.appendAssumeCapacity(rhs._shape.axis(r));
+        var resolved_lhs_contracting: Axes = .empty;
+        var resolved_rhs_contracting: Axes = .empty;
+        for (lhs_contracting_axes, rhs_contracting_axes) |raw_l, raw_r| {
+            const l = lhs._shape.axis(raw_l);
+            const r = rhs._shape.axis(raw_r);
+            stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "dotGeneralWithDType expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_contracting.constSlice(), l) == null, "dotGeneralWithDType duplicate lhs contracting axis {} in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_contracting.constSlice(), r) == null, "dotGeneralWithDType duplicate rhs contracting axis {} in {f}", .{ r, rhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), l) == null, "dotGeneralWithDType axis {} cannot be both batching and contracting in {f}", .{ l, lhs });
+            stdx.debug.assert(std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), r) == null, "dotGeneralWithDType axis {} cannot be both batching and contracting in {f}", .{ r, rhs });
+            resolved_lhs_contracting.appendAssumeCapacity(l);
+            resolved_rhs_contracting.appendAssumeCapacity(r);
         }
 
-        // Result shape is obtained by concatenating batching dimensions, (already done)
-        // then dimensions from lhs axes that aren't contracting nor batching,
-        // then dimensions from rhs axes that aren't contracting nor batching.
+        const res_rank = resolved_lhs_batching.len +
+            (lhs.rank() - resolved_lhs_batching.len - resolved_lhs_contracting.len) +
+            (rhs.rank() - resolved_rhs_batching.len - resolved_rhs_contracting.len);
+        stdx.debug.assert(res_rank <= constants.MAX_RANK, "dotGeneralWithDType result rank {} exceeds MAX_RANK {}", .{ res_rank, constants.MAX_RANK });
+
         for (0..lhs.rank()) |l| {
-            if (std.mem.indexOfScalar(i64, lhs_contracting_axes.constSlice(), @intCast(l))) |_| {
-                continue;
-            }
-            if (std.mem.indexOfScalar(i64, lhs_batching_axes.constSlice(), @intCast(l))) |_| {
-                continue;
-            }
+            if (std.mem.indexOfScalar(i64, resolved_lhs_contracting.constSlice(), @intCast(l))) |_| continue;
+            if (std.mem.indexOfScalar(i64, resolved_lhs_batching.constSlice(), @intCast(l))) |_| continue;
             res_shape = res_shape.appendDim(lhs._shape.dim(l), lhs._shape.tag(l));
         }
         for (0..rhs.rank()) |r| {
-            if (std.mem.indexOfScalar(i64, rhs_contracting_axes.constSlice(), @intCast(r))) |_| {
-                continue;
-            }
-            if (std.mem.indexOfScalar(i64, rhs_batching_axes.constSlice(), @intCast(r))) |_| {
-                continue;
-            }
+            if (std.mem.indexOfScalar(i64, resolved_rhs_contracting.constSlice(), @intCast(r))) |_| continue;
+            if (std.mem.indexOfScalar(i64, resolved_rhs_batching.constSlice(), @intCast(r))) |_| continue;
             res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
         }
 
@@ -1685,10 +1725,10 @@ pub const Tensor = struct {
             rhs.value(),
             mlirx.Type.rankedTensor(mlirCtx(), res_shape),
             .{
-                .lhs_batching_dimensions = lhs_batching_axes.constSlice(),
-                .rhs_batching_dimensions = rhs_batching_axes.constSlice(),
-                .lhs_contracting_dimensions = lhs_contracting_axes.constSlice(),
-                .rhs_contracting_dimensions = rhs_contracting_axes.constSlice(),
+                .lhs_batching_dimensions = resolved_lhs_batching.constSlice(),
+                .rhs_batching_dimensions = resolved_rhs_batching.constSlice(),
+                .lhs_contracting_dimensions = resolved_lhs_contracting.constSlice(),
+                .rhs_contracting_dimensions = resolved_rhs_contracting.constSlice(),
                 .dot_precision = .fast,
             },
             currentLoc(),
