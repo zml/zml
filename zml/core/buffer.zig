@@ -295,14 +295,17 @@ pub const Buffer = struct {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
         const placement = placementOrPanic(self._platform, self._shape);
+        const local_shape = placement.localShape(self._shape);
         for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
             const sub_slice = placement.shardSlice(shard_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
-            const size_bytes = placement.localShape(self._shape).byteSize();
+            const shard = self._shards.get(shard_index);
+            const host_layout = try rowMajorHostLayout(self._platform, shard, local_shape.rank());
+            const size_bytes = local_shape.byteSize();
             const destination = sub_slice.data()[0..size_bytes];
-            const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, destination);
+            const maybe_event = try shard.toHostBufferWithLayout(self._platform.pjrt_api, destination, host_layout);
 
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
@@ -318,13 +321,16 @@ pub const Buffer = struct {
         errdefer slice.free(allocator);
 
         const placement = placementOrPanic(self._platform, self._shape);
+        const local_shape = placement.localShape(self._shape);
 
-        var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
+        var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
         for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
             const sub_slice = placement.shardSlice(shard_index, slice);
-            const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
+            const shard = self._shards.get(shard_index);
+            const host_layout = try rowMajorHostLayout(self._platform, shard, local_shape.rank());
+            const maybe_event = try shard.toHostBufferWithLayout(self._platform.pjrt_api, shard_slice.data(), host_layout);
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
                 try event.await(self._platform.pjrt_api, io);
@@ -421,6 +427,131 @@ test "device round-trip" {
     }
 }
 
+test "compiled 2D row-major D2H readback across column-major-prone shapes" {
+    const zml = @import("core.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const platform = zml.testing.env();
+
+    const Out = struct {
+        a: zml.Tensor,
+        b: zml.Tensor,
+        c: zml.Tensor,
+        d: zml.Tensor,
+    };
+    const Fn = struct {
+        fn forward(a: zml.Tensor, b: zml.Tensor, c: zml.Tensor, d: zml.Tensor) Out {
+            return .{
+                .a = a.addConstant(1),
+                .b = b.addConstant(2),
+                .c = c.addConstant(3),
+                .d = d.addConstant(1.5),
+            };
+        }
+    };
+
+    const s_a = zml.Shape.init(.{ 5, 4 }, .i32);
+    const s_b = zml.Shape.init(.{ 3, 2 }, .i32);
+    const s_c = zml.Shape.init(.{ 8, 1 }, .i32);
+    const s_d = zml.Shape.init(.{ 8, 4 }, .f32);
+
+    var exe = try platform.compileFn(allocator, io, Fn.forward, .{
+        zml.Tensor.fromShape(s_a),
+        zml.Tensor.fromShape(s_b),
+        zml.Tensor.fromShape(s_c),
+        zml.Tensor.fromShape(s_d),
+    }, .{});
+    defer exe.deinit();
+
+    var in_a: [5][4]i32 = undefined;
+    var exp_a: [5][4]i32 = undefined;
+    for (0..5) |r| {
+        for (0..4) |col| {
+            const v: i32 = @intCast(r * 10 + col);
+            in_a[r][col] = v;
+            exp_a[r][col] = v + 1;
+        }
+    }
+    var in_b: [3][2]i32 = .{ .{ 1, 2 }, .{ 3, 4 }, .{ -2, -2 } };
+    var exp_b: [3][2]i32 = .{ .{ 3, 4 }, .{ 5, 6 }, .{ 0, 0 } };
+    var in_c: [8][1]i32 = undefined;
+    var exp_c: [8][1]i32 = undefined;
+    for (0..8) |r| {
+        in_c[r][0] = @intCast(r * 7);
+        exp_c[r][0] = in_c[r][0] + 3;
+    }
+    var in_d: [8][4]f32 = undefined;
+    var exp_d: [8][4]f32 = undefined;
+    for (0..8) |r| {
+        for (0..4) |col| {
+            const v: f32 = @floatFromInt(r * 10 + col);
+            in_d[r][col] = v;
+            exp_d[r][col] = v + 1.5;
+        }
+    }
+
+    var buf_a = try zml.Buffer.fromBytes(io, platform, s_a, std.mem.asBytes(&in_a));
+    defer buf_a.deinit();
+    var buf_b = try zml.Buffer.fromBytes(io, platform, s_b, std.mem.asBytes(&in_b));
+    defer buf_b.deinit();
+    var buf_c = try zml.Buffer.fromBytes(io, platform, s_c, std.mem.asBytes(&in_c));
+    defer buf_c.deinit();
+    var buf_d = try zml.Buffer.fromBytes(io, platform, s_d, std.mem.asBytes(&in_d));
+    defer buf_d.deinit();
+
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    var out: zml.Bufferized(Out) = undefined;
+    runner.run(io, .{ buf_a, buf_b, buf_c, buf_d }, .{&out}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Out, &out);
+
+    // 1. toSliceAlloc
+    {
+        const got_a = try out.a.toSliceAlloc(allocator, io);
+        defer got_a.free(allocator);
+        try std.testing.expectEqualSlices(i32, @as(*const [20]i32, @ptrCast(&exp_a)), got_a.constItems(i32));
+
+        const got_b = try out.b.toSliceAlloc(allocator, io);
+        defer got_b.free(allocator);
+        try std.testing.expectEqualSlices(i32, @as(*const [6]i32, @ptrCast(&exp_b)), got_b.constItems(i32));
+
+        const got_c = try out.c.toSliceAlloc(allocator, io);
+        defer got_c.free(allocator);
+        try std.testing.expectEqualSlices(i32, @as(*const [8]i32, @ptrCast(&exp_c)), got_c.constItems(i32));
+
+        const got_d = try out.d.toSliceAlloc(allocator, io);
+        defer got_d.free(allocator);
+        try std.testing.expectEqualSlices(f32, @as(*const [32]f32, @ptrCast(&exp_d)), got_d.constItems(f32));
+    }
+
+    // 2. toSlice
+    {
+        var got_a: [5][4]i32 = undefined;
+        try out.a.toSlice(io, .init(s_a, std.mem.asBytes(&got_a)));
+        try std.testing.expectEqualDeep(exp_a, got_a);
+
+        var got_b: [3][2]i32 = undefined;
+        try out.b.toSlice(io, .init(s_b, std.mem.asBytes(&got_b)));
+        try std.testing.expectEqualDeep(exp_b, got_b);
+
+        var got_c: [8][1]i32 = undefined;
+        try out.c.toSlice(io, .init(s_c, std.mem.asBytes(&got_c)));
+        try std.testing.expectEqualDeep(exp_c, got_c);
+
+        var got_d: [8][4]f32 = undefined;
+        try out.d.toSlice(io, .init(s_d, std.mem.asBytes(&got_d)));
+        try std.testing.expectEqualDeep(exp_d, got_d);
+    }
+
+    // 3. getValue
+    {
+        try std.testing.expectEqualDeep(exp_a, try out.a.getValue([5][4]i32, io));
+        try std.testing.expectEqualDeep(exp_b, try out.b.getValue([3][2]i32, io));
+        try std.testing.expectEqualDeep(exp_c, try out.c.getValue([8][1]i32, io));
+        try std.testing.expectEqualDeep(exp_d, try out.d.getValue([8][4]f32, io));
+    }
+}
+
 pub const PjrtBufferMetadata = struct {
     shape: Shape,
     ty: pjrt.BufferType,
@@ -445,6 +576,18 @@ pub const PjrtBufferMetadata = struct {
         };
     }
 };
+
+/// TPU can lay out a 2D+ shard column-major. Returns the row-major host layout to request
+/// for its D2H copy, or null when the default copy is already row-major.
+fn rowMajorHostLayout(platform: *const Platform, shard: *const pjrt.Buffer, rank: u8) !?pjrt.MemoryLayout {
+    if (platform.target != .tpu or rank < 2) return null;
+    const row_major = constants.minorToMajor(rank);
+    switch (try shard.memoryLayout(platform.pjrt_api)) {
+        .tiled => |tiled| if (std.mem.eql(i64, tiled.minor_to_major, row_major)) return null,
+        .strides => {},
+    }
+    return .{ .tiled = .{ .minor_to_major = row_major, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
+}
 
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
     var sh = shape;
