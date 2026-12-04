@@ -272,10 +272,9 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
             .mosaic_tpu => {
                 projection.weight = projection.weight.transpose(.{ 0, 2, 1 });
             },
-            // Checkpoints store NVFP4 weights in bytes, and the FP8 kernel reads BF16 scales.
-            .metal => if (projection.quantization) |*q| switch (q.scheme) {
+            // Checkpoints store NVFP4 weights in bytes.
+            .metal => if (projection.quantization) |q| switch (q.scheme) {
                 .nvfp4 => projection.weight = packFp4Bytes(projection.weight),
-                .fp8_block128 => q.scales = q.scales.convert(.bf16),
                 else => {},
             },
             else => {},

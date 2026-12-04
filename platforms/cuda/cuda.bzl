@@ -229,12 +229,12 @@ _UBUNTU_PACKAGES = {
 
 _PLUGINS = {
     "amd64": {
-        "sha256": "7f212748e43f9fde15f6913dbfd56f0b02bcfd5ca18f027177ed3b260990450b",
-        "url": "https://mirror.zml.ai/plugins/202611251501.411.1.50448005b284/zml-cuda-linux-amd64.tar.zst",
+        "sha256": "99e3ec1591a9c5924453cb3c9507e44c25b4bacae457a2d61dd6ac7d83210635",
+        "url": "https://mirror.zml.ai/plugins/202612041442.414.1.d57f16448b27/zml-cuda-linux-amd64.tar.zst",
     },
     "arm64": {
-        "sha256": "126faa6069fc9662f4aa376d5b1e1d1f7833d9bf9869b744a8d13aef562b745e",
-        "url": "https://mirror.zml.ai/plugins/202611251501.411.1.50448005b284/zml-cuda-linux-arm64.tar.zst",
+        "sha256": "0fc421846cb5412a104fd0477b2d22f57e1a056e8ba34756ba8af35e2a42b3b4",
+        "url": "https://mirror.zml.ai/plugins/202612041442.414.1.d57f16448b27/zml-cuda-linux-arm64.tar.zst",
     },
 }
 
