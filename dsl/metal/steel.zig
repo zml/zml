@@ -10,44 +10,15 @@
 const std = @import("std");
 
 const builder = @import("builder.zig");
+const fragment = @import("fragment.zig");
 const Builder = builder.Builder;
 const Scalar = builder.Scalar;
 const Type = builder.Type;
 const Value = builder.Value;
 
-/// Per-lane coordinates `(row, col)` inside an `8x8` `simdgroup_matrix`
-/// fragment (`elem_rows = 1`, `elem_cols = 2`: `(row, col)` and `(row, col + 1)`),
-/// plus 4-lane row reductions (`simdShuffleXor` by `1` and `8`).
-pub const Coord = struct {
-    /// Row in `[0..7]`.
-    row: Value,
-    /// Base column in `{0, 2, 4, 6}` (always 2-element aligned).
-    col: Value,
-
-    pub fn compute(b: *Builder, lane: Value) Coord {
-        const l = b.convert(lane, .ushort);
-        const qid = l.shr(2);
-        const row = qid.bitAnd(4).bitOr(l.shr(1).bitAnd(3)).to(.int);
-        const col = qid.bitAnd(2).bitOr(l.bitAnd(1)).shl(1).to(.int);
-        return .{ .row = row, .col = col };
-    }
-
-    pub fn rowReduceMax(b: *Builder, val: Value) Value {
-        var x = val.rvalue();
-        inline for (.{ 1, 8 }) |mask| {
-            x = b.max(x, b.simdShuffleXor(x, b.constant(.ushort, mask)));
-        }
-        return x;
-    }
-
-    pub fn rowReduceSum(b: *Builder, val: Value) Value {
-        var x = val.rvalue();
-        inline for (.{ 1, 8 }) |mask| {
-            x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
-        }
-        return x;
-    }
-};
+/// Per-lane coordinates inside an `8x8` `simdgroup_matrix` fragment: each
+/// lane owns `(row, col)` and `(row, col + 1)`.
+pub const Coord = fragment.Coord(2);
 
 pub const LoadOpts = struct {
     transpose: bool = false,
@@ -202,8 +173,8 @@ test "Tile loads, MMA, row reductions and stores" {
         .stride = .{ .constant = .int },
     });
 
-    const rmax = Coord.rowReduceMax(&b, b.constant(.float, 1.0));
-    const rsum = Coord.rowReduceSum(&b, rmax);
+    const rmax = Coord.rowReduce(&b, .max, b.constant(.float, 1.0));
+    const rsum = Coord.rowReduce(&b, .sum, rmax);
 
     const q_tile = Tile(.bfloat, 2, 4).initUndefined(&b);
     q_tile.load(&b, a.q, 40, .{});

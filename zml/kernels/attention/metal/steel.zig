@@ -228,7 +228,7 @@ pub fn attend(
             const sv = s_tile.getFrag(0, kk);
             local_max = b.max(local_max, b.max(sv.x(), sv.y()));
         }
-        const row_max = steel.Coord.rowReduceMax(b, local_max);
+        const row_max = steel.Coord.rowReduce(b, .max, local_max);
 
         const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
 
@@ -240,7 +240,7 @@ pub fn attend(
             s_tile.setFrag(0, kk, b.vec(.float2, .{ p0, p1 }));
             local_sum = local_sum.add(p0).add(p1);
         }
-        sum_score.assign(sum_score.mul(factor).add(steel.Coord.rowReduceSum(b, local_sum)));
+        sum_score.assign(sum_score.mul(factor).add(steel.Coord.rowReduce(b, .sum, local_sum)));
         o_tile.scale(b, factor);
 
         inline for (0..TK) |kk| {

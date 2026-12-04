@@ -10,31 +10,15 @@
 const std = @import("std");
 
 const builder = @import("builder.zig");
+const fragment = @import("fragment.zig");
 const Builder = builder.Builder;
 const Scalar = builder.Scalar;
 const Type = builder.Type;
 const Value = builder.Value;
 
-/// Per-lane base coordinates inside a `16x16` NAX fragment.
-///
-/// Each lane owns 8 elements:
-/// - row `row` at columns `col .. col + 3` (`frag[0]`)
-/// - row `row + 8` at columns `col .. col + 3` (`frag[1]`)
-pub const Coord = struct {
-    /// Base row in `[0..7]`.
-    row: Value,
-    /// Base column in `{0, 4, 8, 12}` (always 4-element aligned).
-    col: Value,
-
-    /// Computes `(row, col)` from `thread_index_in_simdgroup`.
-    pub fn compute(b: *Builder, lane: Value) Coord {
-        const l = b.convert(lane, .int);
-        const qid = l.shr(2);
-        const row = qid.bitAnd(4).bitOr(l.shr(1).bitAnd(3));
-        const col = qid.bitAnd(2).bitOr(l.bitAnd(1)).shl(2);
-        return .{ .row = row, .col = col };
-    }
-};
+/// Per-lane base coordinates inside a `16x16` NAX fragment: each lane owns
+/// rows `row` and `row + 8` at columns `col .. col + 3`.
+pub const Coord = fragment.Coord(4);
 
 /// Bounds of a tile access: elements of rows `>= rows`, or of columns
 /// `>= cols` when set, load as zero and are not stored.
@@ -42,14 +26,6 @@ pub const Bounds = struct { rows: Value, cols: ?Value = null };
 
 fn offset(x: Value, comptime n: comptime_int) Value {
     return if (n == 0) x else x.add(n);
-}
-
-fn writeRowAcc(slot: *Value, val: Value) void {
-    if (slot.kind == .reference) {
-        slot.assign(val);
-    } else {
-        slot.* = val;
-    }
 }
 
 /// A simdgroup-resident tile of `tile_rows x tile_cols` NAX `16x16` fragments
@@ -228,50 +204,21 @@ pub fn Tile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_co
             }
         }
 
-        /// Row-wise max reduction across all `tile_cols` fragments and across
-        /// the 4 lanes sharing each row (`simdShuffleXor(..., 1)` + `simdShuffleXor(..., 8)`),
-        /// accumulating into `row_acc[tr * 2 + r]`. Works for both SSA values
-        /// and `b.local` references in `row_acc`.
-        pub fn rowReduceMax(self: Self, b: *Builder, row_acc: *[rows_per_thread]Value) void {
-            comptime {
-                if (scalar == .bfloat) @compileError("dsl/metal/nax: rowReduceMax requires .float or .half (no bfloat simd_shuffle_xor)");
-            }
+        /// `acc` with the max or sum of each row this lane holds (index
+        /// `tr * 2 + r`), over all `tile_cols` fragments, folded in.
+        pub fn rowReduce(self: Self, b: *Builder, comptime op: fragment.Reduction, acc: [rows_per_thread]Value) [rows_per_thread]Value {
+            if (scalar == .bfloat) @compileError("dsl/metal/nax: rowReduce requires .float or .half (no bfloat simd_shuffle_xor)");
+            var rows: [rows_per_thread]Value = undefined;
             inline for (0..tile_rows) |tr| {
                 inline for (0..elem_rows) |r| {
                     var v = self.frags[tr][0][r].rvalue();
-                    inline for (1..tile_cols) |tc| {
-                        v = b.max(v, self.frags[tr][tc][r].rvalue());
-                    }
-                    const thr = b.max(b.max(v.x(), v.y()), b.max(v.z(), v.w()));
-                    const qgr = b.max(thr, b.simdShuffleXor(thr, 1));
-                    const sgr = b.max(qgr, b.simdShuffleXor(qgr, 8));
-                    const idx = tr * elem_rows + r;
-                    writeRowAcc(&row_acc[idx], b.max(row_acc[idx].rvalue(), sgr));
+                    inline for (1..tile_cols) |tc| v = op.apply(b, v, self.frags[tr][tc][r].rvalue());
+                    const thr = op.apply(b, op.apply(b, v.x(), v.y()), op.apply(b, v.z(), v.w()));
+                    const i = tr * elem_rows + r;
+                    rows[i] = op.apply(b, acc[i], Coord.rowReduce(b, op, thr));
                 }
             }
-        }
-
-        /// Row-wise sum reduction across all `tile_cols` fragments and across
-        /// the 4 lanes sharing each row (`simdShuffleXor(..., 1)` + `simdShuffleXor(..., 8)`),
-        /// accumulating into `row_acc[tr * 2 + r]`. Works for both SSA values
-        /// and `b.local` references in `row_acc`.
-        pub fn rowReduceSum(self: Self, b: *Builder, row_acc: *[rows_per_thread]Value) void {
-            comptime {
-                if (scalar == .bfloat) @compileError("dsl/metal/nax: rowReduceSum requires .float or .half (no bfloat simd_shuffle_xor)");
-            }
-            inline for (0..tile_rows) |tr| {
-                inline for (0..elem_rows) |r| {
-                    var v = self.frags[tr][0][r].rvalue();
-                    inline for (1..tile_cols) |tc| {
-                        v = v.add(self.frags[tr][tc][r].rvalue());
-                    }
-                    const thr = v.x().add(v.y()).add(v.z().add(v.w()));
-                    const qgr = thr.add(b.simdShuffleXor(thr, 1));
-                    const sgr = qgr.add(b.simdShuffleXor(qgr, 8));
-                    const idx = tr * elem_rows + r;
-                    writeRowAcc(&row_acc[idx], row_acc[idx].rvalue().add(sgr));
-                }
-            }
+            return rows;
         }
 
         /// Multiplies every element of row `r` by `scales[r]` in place.
@@ -366,10 +313,8 @@ test "Tile loads, MMA, row reductions and stores" {
     s_tile.matmulAccum(&b, q_tile, k_tile, .{ .transpose_b = true });
 
     s_tile.scale(&b, 0.125);
-    var row_max = [2]Value{ b.constant(.float, -1.0e38), b.constant(.float, -1.0e38) };
-    s_tile.rowReduceMax(&b, &row_max);
-    var row_sum = [2]Value{ b.local(.float, 0.0), b.local(.float, 0.0) };
-    s_tile.rowReduceSum(&b, &row_sum);
+    _ = s_tile.rowReduce(&b, .max, @splat(b.constant(.float, -1.0e38)));
+    const row_sum = s_tile.rowReduce(&b, .sum, @splat(b.constant(.float, 0.0)));
     s_tile.scaleRows(&b, &row_sum);
 
     s_tile.store(&b, a.out, a.stride, coord, null);

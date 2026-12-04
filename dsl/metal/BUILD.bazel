@@ -3,6 +3,7 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 zig_library(
     name = "builder",
     srcs = [
+        "fragment.zig",
         "nax.zig",
         "steel.zig",
         "types.zig",

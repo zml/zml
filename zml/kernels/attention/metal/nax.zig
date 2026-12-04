@@ -438,9 +438,7 @@ fn softmaxAndUpdate(
         fast_mask.close();
     }
 
-    var tile_max = [2]Value{ b.local(.float, masked_score), b.local(.float, masked_score) };
-    s_tile.rowReduceMax(b, &tile_max);
-
+    const tile_max = s_tile.rowReduce(b, .max, @splat(b.constant(.float, masked_score)));
     var factor: [2]Value = undefined;
     var eff_max: [2]Value = undefined;
     inline for (0..2) |r| {
@@ -460,10 +458,8 @@ fn softmaxAndUpdate(
         }
     }
 
-    inline for (0..2) |r| {
-        sc.sum_score[r].assign(sc.sum_score[r].mul(factor[r]));
-    }
-    s_tile.rowReduceSum(b, sc.sum_score);
+    const sum = s_tile.rowReduce(b, .sum, .{ sc.sum_score[0].mul(factor[0]), sc.sum_score[1].mul(factor[1]) });
+    inline for (0..2) |r| sc.sum_score[r].assign(sum[r]);
     o_tile.scaleRows(b, &factor);
 }
 
