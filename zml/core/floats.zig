@@ -14,8 +14,6 @@ fn FloatConversionHelpers(Float: type) type {
         }
     }
 
-    const zero = FloatHelpers(Float).zero;
-
     return struct {
         const mantissa_bits: u8 = @typeInfo(@FieldType(Float, "mantissa")).int.bits;
         const exponent_bits: u8 = @typeInfo(@FieldType(Float, "exponent")).int.bits;
@@ -58,7 +56,13 @@ fn FloatConversionHelpers(Float: type) type {
         pub fn toF32(x: Float) f32 {
             @setRuntimeSafety(false);
 
-            if (x == zero) return 0.0;
+            if (@hasDecl(Float, "isNan") and x.isNan()) {
+                @branchHint(.unlikely);
+                return std.math.nan(f32);
+            }
+            if (x.exponent == 0 and x.mantissa == 0) {
+                return if (x.sign == 0) 0.0 else -0.0;
+            }
             if (isInf(x)) {
                 @branchHint(.unlikely);
                 return if (x.sign == 0) std.math.inf(f32) else -std.math.inf(f32);
@@ -70,12 +74,15 @@ fn FloatConversionHelpers(Float: type) type {
                     .exponent = @as(u8, x.exponent) + exp_off,
                     .mantissa = f32Mantissa(x),
                 }
-            else
-                .{
+            else blk: {
+                const lz = @clz(x.mantissa);
+                const shift: u5 = @intCast((f32_mantissa_bits - mantissa_bits) + lz + 1);
+                break :blk .{
                     .sign = x.sign,
-                    .exponent = exp_off - @clz(x.mantissa),
-                    .mantissa = @as(u23, x.mantissa) << @clz(x.mantissa),
+                    .exponent = exp_off - lz,
+                    .mantissa = @truncate(@as(u32, x.mantissa) << shift),
                 };
+            };
             return @bitCast(vf32);
         }
 
@@ -272,6 +279,50 @@ test "Float8E4" {
         try std.testing.expectEqual(0.0, Float8T.fromF32(1.0 / 2048.0).toF32());
 
         if (@hasDecl(Float8T, "inf")) @compileError("Float8E4 don't have ±∞ representations");
+    }
+}
+
+test "Float8E4M3FN and Float8E5M2 exhaustive 256-value toF32" {
+    for (0..256) |raw| {
+        const b: u8 = @intCast(raw);
+        const f43: Float8E4M3FN = @bitCast(b);
+        const got43 = f43.toF32();
+        if (f43.isNan()) {
+            try std.testing.expect(std.math.isNan(got43));
+        } else if (f43.exponent == 0 and f43.mantissa == 0) {
+            const expected_bits: u32 = if (f43.sign == 1) 0x8000_0000 else 0x0000_0000;
+            try std.testing.expectEqual(expected_bits, @as(u32, @bitCast(got43)));
+        } else if (f43.exponent == 0) {
+            const mag = @as(f32, @floatFromInt(f43.mantissa)) * std.math.pow(f32, 2.0, -9.0);
+            const expected = if (f43.sign == 1) -mag else mag;
+            try std.testing.expectEqual(expected, got43);
+        } else {
+            const exp_val = std.math.pow(f32, 2.0, @as(f32, @floatFromInt(@as(i32, f43.exponent) - 7)));
+            const mag = (1.0 + @as(f32, @floatFromInt(f43.mantissa)) / 8.0) * exp_val;
+            const expected = if (f43.sign == 1) -mag else mag;
+            try std.testing.expectEqual(expected, got43);
+        }
+
+        const f52: Float8E5M2 = @bitCast(b);
+        const got52 = f52.toF32();
+        if (f52.isNan()) {
+            try std.testing.expect(std.math.isNan(got52));
+        } else if (isInf(f52)) {
+            const expected = if (f52.sign == 1) -std.math.inf(f32) else std.math.inf(f32);
+            try std.testing.expectEqual(expected, got52);
+        } else if (f52.exponent == 0 and f52.mantissa == 0) {
+            const expected_bits: u32 = if (f52.sign == 1) 0x8000_0000 else 0x0000_0000;
+            try std.testing.expectEqual(expected_bits, @as(u32, @bitCast(got52)));
+        } else if (f52.exponent == 0) {
+            const mag = @as(f32, @floatFromInt(f52.mantissa)) * std.math.pow(f32, 2.0, -16.0);
+            const expected = if (f52.sign == 1) -mag else mag;
+            try std.testing.expectEqual(expected, got52);
+        } else {
+            const exp_val = std.math.pow(f32, 2.0, @as(f32, @floatFromInt(@as(i32, f52.exponent) - 15)));
+            const mag = (1.0 + @as(f32, @floatFromInt(f52.mantissa)) / 4.0) * exp_val;
+            const expected = if (f52.sign == 1) -mag else mag;
+            try std.testing.expectEqual(expected, got52);
+        }
     }
 }
 
