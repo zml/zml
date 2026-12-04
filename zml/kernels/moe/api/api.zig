@@ -14,7 +14,7 @@ pub const Options = struct {
     /// scale for per-tensor FP8 when provided. Also emulate quantized NVFP4 and MXFP8
     /// activations on Metal. Triton and Fly NVFP4 experts always quantize their activations.
     quantize_input: bool,
-    /// Where routing weights are applied; FlashInfer, Mosaic and TCL require after_down.
+    /// Where routing weights are applied; FlashInfer and TCL require after_down.
     routing_weight_placement: RoutingWeightPlacement,
     /// Norms computed inside the MoE; none by default.
     normalize: Normalize = .{},

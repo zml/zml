@@ -24,17 +24,22 @@ pub fn gelu(x: Tensor) Tensor {
     return xf.mul(cdf).convert(x.dtype());
 }
 
-fn expandScales(scales: Tensor, shape: Shape) Tensor {
+fn expandScales(scales: Tensor, shape: Shape, scheme: nn.Quantization.Scheme) Tensor {
     if (scales.count() == 1)
         return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
 
     if (scales.rank() < shape.rank())
         return scales.convert(.f32).broad(shape);
-
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
+    // The last tile of a 2D FP8 block scale can cover fewer rows or columns.
+    const tile: ?i64 = switch (scheme) {
+        .fp8_block32 => 32,
+        .fp8_block128 => 128,
+        else => null,
+    };
     var result = scales.convert(.f32);
     for (0..shape.rank()) |axis| {
-        const factor = std.math.divCeil(i64, shape.dim(axis), result.dim(axis)) catch unreachable;
+        const factor = if (axis != 0 and tile != null) tile.? else std.math.divCeil(i64, shape.dim(axis), result.dim(axis)) catch unreachable;
         const expanded = result.shape().insert(axis + 1, .{factor});
         result = result.broadcast(expanded, Shape.range(expanded.rank(), .i64).remove(axis + 1).dims())
             .reshape(result.shape().setDim(axis, result.dim(axis) * factor))
@@ -52,8 +57,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
         weight = weight.bitCast(.f4e2m1).merge(.{ .unpacked = .{ linear.tag, .bitcast } }).renameTag(.unpacked, linear.tag);
     }
     const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
-
-    var result = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
+    var result = weight.convert(.f32).mul(expandScales(scales, weight.shape(), q.scheme));
     if (q.global_scale) |scale| result = result.mul(scale.asMultiplier().broad(result.shape()));
     return result;
 }
@@ -63,8 +67,15 @@ pub fn dequantize(linear: nn.Linear) Tensor {
 fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType) Tensor {
     if (opts.input_quantization == .none) return x.convert(dtype).convert(.f32);
     const q = linear.quantization orelse return x.convert(dtype).convert(.f32);
-    const fixed_mxfp8 = opts.input_quantization == .mxfp8 or opts.input_quantization == .mxfp8_bf16;
-    const scheme = if (fixed_mxfp8) .fp8_block32 else q.scheme;
+    const fixed_fp8 = switch (opts.input_quantization) {
+        .mxfp8, .mxfp8_bf16, .fp8_per_row => true,
+        .automatic, .none => false,
+    };
+    const scheme: nn.Quantization.Scheme = switch (opts.input_quantization) {
+        .mxfp8, .mxfp8_bf16 => .fp8_block32,
+        .fp8_per_row => .fp8_per_channel,
+        .automatic, .none => q.scheme,
+    };
     if (scheme == .nvfp4) {
         const global = if (q.input_scale) |scale| scale.asMultiplier() else Tensor.scalar(1, .f32);
         stdx.debug.assert(global.count() == 1, "reference NVFP4 input scale must be global", .{});
@@ -79,7 +90,7 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
             .reshape(x.shape().withDtype(.f32)).mul(global.asScalar());
     }
     if (opts.input_quantization == .automatic and (!opts.quantize_input or scheme == .mxfp4)) return x.convert(dtype).convert(.f32);
-    const output_dtype = if (fixed_mxfp8) .f8e4m3fn else linear.weight.dtype();
+    const output_dtype = if (fixed_fp8) .f8e4m3fn else linear.weight.dtype();
 
     const max_value: f32 = if (output_dtype == .f8e4m3fnuz) 224 else 448;
     if (scheme == .fp8_per_tensor) {
@@ -90,14 +101,17 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
                 .convert(output_dtype).optimizationBarrier().convert(.f32).mul(scale);
         }
     }
-
     const group: i64 = switch (scheme) {
         .mxfp8, .fp8_block32 => 32,
         .fp8_block128 => 128,
         .fp8_per_channel, .fp8_per_tensor => x.dim(.in),
         else => unreachable,
     };
-    const source = if (opts.input_quantization == .mxfp8_bf16) x.convert(.bf16) else x;
+    const source = switch (opts.input_quantization) {
+        .mxfp8_bf16 => x.convert(.bf16),
+        .fp8_per_row => x.convert(dtype),
+        else => x,
+    };
     const grouped = source.convert(.f32).splitAxis(.in, .{ .group = @divExact(x.dim(.in), group), .element = group });
     const epsilon: f32 = if (scheme == .fp8_block32) 1e-4 else 1e-10;
     var scale = grouped.abs().max(.element).maximum(Tensor.scalar(epsilon, .f32)).scale(1 / max_value);
@@ -134,7 +148,7 @@ pub const Options = struct {
     /// Model fixed backend contracts independently of optional input quantization:
     /// Metal uses weight-only quantization; specialized MXFP4 GEMMs always use MXFP8 inputs.
     /// CuTe additionally rounds the intermediate activation to BF16 before quantizing.
-    input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16 } = .automatic,
+    input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16, fp8_per_row } = .automatic,
     routing_weight_placement: RoutingWeightPlacement = .after_down,
     /// Which value of each route is rounded to the input dtype before the routes are summed in FP32.
     /// They only differ for weights applied after the down projection: kernels that store the
