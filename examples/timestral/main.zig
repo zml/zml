@@ -66,20 +66,21 @@ pub fn main(init: std.process.Init) !void {
     exe_args.set(.{ buffers, input_buffer });
 
     executable.call(io, exe_args, &results, .{});
-    var result = results.get(zml.Buffer);
-    defer result.deinit();
+    var result = results.get(zml.Bufferized(model.PostProcessor.Output));
+    defer result.quantiles.deinit();
+    defer result.feedback.deinit();
 
-    const result_slice = try result.toSliceAlloc(allocator, io);
-    defer result_slice.free(allocator);
+    const quantiles_slice = try result.quantiles.toSliceAlloc(allocator, io);
+    defer quantiles_slice.free(allocator);
 
     std.debug.print(
         "\n\nThe result is {d}\n",
-        .{result_slice},
+        .{quantiles_slice},
     );
 
     if (args.output) |output| {
         const inputs: zml.Slice = .init(input_shape, input_bytes);
-        try writeSafetensors(allocator, io, output, &.{ "inputs", "outputs" }, &.{ inputs, result_slice });
+        try writeSafetensors(allocator, io, output, &.{ "inputs", "outputs" }, &.{ inputs, quantiles_slice });
     }
 }
 
