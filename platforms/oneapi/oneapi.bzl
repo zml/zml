@@ -1,8 +1,8 @@
 load("@llvm//:http_bsdtar_archive.bzl", http_archive = "http_bsdtar_archive")
 load("//bazel:http_deb_archive.bzl", "http_deb_archive")
 
-_PLUGIN_ONEAPI_URL = "https://mirror.zml.ai/plugins/202611171217.382.1.a7d39ad9d349/zml-oneapi-linux-amd64.tar.zst"
-_PLUGIN_ONEAPI_SHA256 = "3ec4d6a1aacbb392699c359221bc0924a122141f8a17bb2ce1a6e1624860eecd"
+_PLUGIN_ONEAPI_URL = "https://mirror.zml.ai/plugins/202612041938.417.1.e80a0260cc70/zml-oneapi-linux-amd64.tar.zst"
+_PLUGIN_ONEAPI_SHA256 = "e32ea597e99fa1176d28344b055a20d0c52d26c6990a11a172f564609d46335d"
 
 ONEAPI_VERSION = "2026.1"
 
