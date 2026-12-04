@@ -95,6 +95,19 @@ pub const Options = struct {
     xla_dump_fusion_visualization: bool = false,
     xla_dump_hlo_pass_re: ?[]const u8 = null,
     xla_dump_emitter_re: ?[]const u8 = null,
+    xla_flags_override: []const FlagOverride = &.{},
+
+    pub const FlagOverride = struct {
+        name: []const u8,
+        value: Value,
+
+        pub const Value = union(enum) {
+            bool: bool,
+            int: i64,
+            double: f64,
+            string: []const u8,
+        };
+    };
 };
 
 /// Errors surfaced while lowering and compiling a ZML program.
@@ -863,6 +876,16 @@ fn setXlaOverrideFlag(map: *c.upb_Map, flag: []const u8, value: anytype, upb_are
                 .bool => c.xla_OptionOverrideProto_set_bool_field(field, value),
                 .comptime_int, .int => c.xla_OptionOverrideProto_set_int_field(field, @intCast(value)),
                 .comptime_float, .float => c.xla_OptionOverrideProto_set_double_field(field, @floatCast(value)),
+                .@"union" => {
+                    if (@TypeOf(value) == Options.FlagOverride.Value) {
+                        switch (value) {
+                            .bool => |v| c.xla_OptionOverrideProto_set_bool_field(field, v),
+                            .int => |v| c.xla_OptionOverrideProto_set_int_field(field, v),
+                            .double => |v| c.xla_OptionOverrideProto_set_double_field(field, v),
+                            .string => |v| c.xla_OptionOverrideProto_set_string_field(field, upb.stringView(v)),
+                        }
+                    } else std.debug.panic("Unsupported value type: {}", .{@TypeOf(value)});
+                },
                 else => c.xla_OptionOverrideProto_set_string_field(field, upb.stringView(value)),
             }
             break :blk @ptrCast(field);
@@ -1007,6 +1030,10 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
             },
             else => {},
+        }
+
+        for (opts.xla_flags_override) |flag_override| {
+            try setXlaOverrideFlag(overrides_map, flag_override.name, flag_override.value, upb_arena);
         }
 
         if (opts.xla_dump_to) |xla_dump_to| {
