@@ -307,6 +307,19 @@ pub fn partitionId() Tensor {
     return Tensor._result(.init(.{}, .u32), op.result(0));
 }
 
+/// Ties `tensors` together through one `stablehlo.optimization_barrier` and rebinds each to its result.
+pub fn optimizationBarrier(tensors: []const *Tensor) void {
+    const ctx = Compiler.current();
+    const values = ctx.alloc(*const mlir.Value, tensors.len);
+    const types = ctx.alloc(*const mlir.Type, tensors.len);
+    for (tensors, values, types) |t, *value, *ty| {
+        value.* = t.value();
+        ty.* = t.value().type_();
+    }
+    const op = stablehlo.optimizationBarrier(ctx.mlir_ctx, values, types, ctx.location).appendTo(ctx.currentScope().block);
+    for (tensors, 0..) |t, i| t.* = Tensor._result(t.shape(), op.result(i));
+}
+
 pub const ReduceArgs = struct {
     left: Tensor,
     right: Tensor,
