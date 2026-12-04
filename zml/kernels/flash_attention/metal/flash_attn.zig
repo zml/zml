@@ -15,9 +15,6 @@ const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const masked_score = attention.masked_score;
-const log2e = attention.log2e;
-const max_half = attention.max_half;
 const simd_width = attention.simd_width;
 
 /// fa_vec: bf16 decode, one query per batch row. Simdgroup s takes query head
@@ -70,15 +67,8 @@ pub const FaVec = struct {
 
     fn impl(b: *Builder, cfg: Cfg, a: anytype) void {
         const D = cfg.head_dim;
-        const D4 = @divExact(D, 4);
-        // A K/V row spans NL lanes of NI float4s; a simdgroup reads R rows per step.
-        const NL = @min(D4, simd_width);
-        const R = @divExact(simd_width, NL);
-        const NI = @divExact(D4, NL);
-        const C = simd_width;
         const HG = cfg.heads;
         const NWG = cfg.splits;
-        const full: metal.LoopOpts = .{ .unroll = .full };
 
         const num_heads = a.args.field("num_heads");
         const n_kv = a.args.field("n_kv");
@@ -99,114 +89,35 @@ pub const FaVec = struct {
 
         const position_bytes = n_kv.to(.ulong).mul(D * 2);
         const first = r.to(.ulong).mul(a.args.field("k_len").to(.ulong)).mul(position_bytes).add(ikv.to(.ulong).mul(D * 2));
-        const k0 = a.k.add(first);
-        const v0 = a.v.add(first);
-
-        const vec: attention.VecRow(.bfloat) = .{
-            .nl = NL,
-            .ni = NI,
-            .use_vec128 = R == 1 and @rem(NI, 2) == 0,
-            .lane = if (R == 1) a.tiisg else a.tiisg.rem(NL),
+        const decode: attention.VecDecode = .{
+            .head_dim = D,
+            .splits = NWG,
+            .lane = a.tiisg,
+            .split = iwg,
+            .live = live,
+            .row = rid,
+            .rows = nrows,
+            .q = a.q,
+            .k = a.k.add(first),
+            .v = a.v.add(first),
+            .dst = a.dst,
+            .args = a.args,
+            .kv_len = kv_len,
         };
-        const sub = a.tiisg.div(NL).to(.int);
-        const o = b.array(.float4, @intCast(NI));
-        var zero_o = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-        {
-            o.store(zero_o.iv, b.constant(.float4, 0));
-            zero_o.close();
-        }
-
-        const scale_log2 = a.args.field("scale").mul(log2e);
-        const S = b.local(.float, 0.0);
-        const M = b.local(.float, masked_score);
-
-        const qr = b.array(.float4, @intCast(NI));
-        vec.loadToFloat4(b, a.q.add(rid.mul(D).mul(2)), qr);
-
-        const ic0 = b.local(.int, iwg);
-        var blocks = b.openLoop(.{});
-        {
-            const ic = ic0.mul(C);
-            var past = b.openIf(ic.ge(kv_len));
-            {
-                blocks.breakLoop();
-                past.close();
-            }
-
-            const s = b.local(.float, 0.0);
-            var qk = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-            {
-                const cc = qk.iv;
-                const p = b.min(if (R == 1) ic.add(cc) else ic.add(cc.to(.int).mul(R)).add(sub), kv_len.sub(1));
-                const d = vec.dotWithFloat4(b, k0.add(p.to(.ulong).mul(position_bytes)), qr);
-                if (R == 1) {
-                    s.assign(b.ternary(a.tiisg.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
-                } else {
-                    var x = d;
-                    var mask: i32 = 1;
-                    while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
-                    const t = b.simdShuffle(x, a.tiisg.rem(R).mul(NL));
-                    s.assign(b.ternary(a.tiisg.div(R).to(.short).eq(cc), t, s.rvalue()));
-                }
-                qk.close();
-            }
-
-            const pos = ic.add(a.tiisg.to(.int));
-            const score = b.ternary(pos.lt(kv_len), s.mul(scale_log2), b.constant(.float, -max_half));
-
-            const m = M.rvalue();
-            M.assign(b.simdMax(b.max(M.rvalue(), score)));
-            const ms = b.fast().exp2(m.sub(M));
-            const vs = b.fast().exp2(score.sub(M));
-            S.assign(S.mul(ms).add(b.simdSum(vs)));
-
-            var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-            {
-                o.store(rescale.iv, o.load(rescale.iv).mul(ms));
-                rescale.close();
-            }
-
-            var pv = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-            {
-                const cc = pv.iv;
-                const row = cc.to(.int).mul(R).add(sub);
-                const p = b.min(if (R == 1) ic.add(cc) else ic.add(row), kv_len.sub(1));
-                const w = b.vec(.float4, .{if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row)});
-                vec.accumWeightedRow(b, v0.add(p.to(.ulong).mul(position_bytes)), o, w);
-                pv.close();
-            }
-
-            blocks.next();
-            ic0.assign(ic0.add(live));
-            blocks.close();
-        }
-
-        var mask: i32 = NL;
-        while (mask < simd_width) : (mask *= 2) {
-            var sum = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-            {
-                o.store(sum.iv, o.load(sum.iv).add(b.simdShuffleXor(o.load(sum.iv), b.constant(.ushort, mask))));
-                sum.close();
-            }
-        }
-
-        var first_row = if (R > 1) b.openIf(sub.eq(0)) else null;
-        if (NWG == 1) {
-            const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
-            vec.storeOutput(b, a.dst.to(.bfloat4).add(rid.mul(D4)), o, inv_sum);
-        } else {
-            // [rows][D4][splits] float4 partials, then [rows][splits] (S, M).
-            vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(NWG)), o, NWG, iwg);
-            var lane0 = b.openIf(a.tiisg.eq(0));
-            {
-                const dst1 = a.dst.to(.float).add(nrows.mul(D).mul(NWG)).add(rid.mul(2 * NWG));
-                dst1.store(b.lift(2).mul(iwg), S);
-                dst1.store(b.lift(2).mul(iwg).add(1), M);
-                lane0.close();
-            }
-        }
-        if (first_row) |*scope| scope.close();
+        const keys: Keys = .{ .position_bytes = position_bytes };
+        decode.run(b, keys);
     }
+
+    /// K/V rows `position_bytes` apart from the batch row's first.
+    const Keys = struct {
+        position_bytes: Value,
+
+        pub fn chunk(_: Keys, _: *Builder, _: Value, _: Value) void {}
+
+        pub fn row(self: Keys, _: *Builder, _: void, base: Value, p: Value, _: Value) Value {
+            return base.add(p.to(.ulong).mul(self.position_bytes));
+        }
+    };
 };
 
 fn liveSplits(b: *Builder, kv_len: Value, splits: i32) Value {
@@ -241,64 +152,23 @@ pub const FaVecReduce = struct {
             .tiisg = .{ .thread_index_in_simdgroup = .ushort },
             .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
         });
-        const NWG = cfg.splits;
-        if (NWG > 4 * simd_width) std.debug.panic("fa_vec_reduce: {d} splits, at most {d}", .{ NWG, 4 * simd_width });
-        const NP = @divFloor(NWG + simd_width - 1, simd_width);
-        const DV = cfg.head_dim;
-        const DV4 = @divExact(DV, 4);
-        const full: metal.LoopOpts = .{ .unroll = .full };
-
         const rid = a.tgpig.at(0).to(.ulong);
         const r = a.tgpig.at(0).div(a.args.field("num_heads").to(.uint)).to(.int);
         const i = a.tgpig.at(1).to(.int).mul(simdgroups).add(a.sgitg.to(.int));
-        const dst4 = a.dst.to(.bfloat4).add(rid.mul(DV4));
-        const live = liveSplits(b, b.min(a.token_index.load(r).add(1), a.args.field("k_len")), NWG);
-
-        const ss = a.htmp.to(.float).add(a.tgpg.at(0).to(.ulong).mul(DV).mul(NWG)).add(rid.mul(2 * NWG));
-        const Mj = b.array(.float, @intCast(NP));
-        const Sj = b.array(.float, @intCast(NP));
-        const mx = b.local(.float, masked_score);
-        var load = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = load.iv;
-            const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
-            const ok = idx.lt(live);
-            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
-            Sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0)));
-            mx.assign(b.max(mx.rvalue(), Mj.load(j)));
-            load.close();
-        }
-        const m = b.simdMax(mx.rvalue());
-        const sum = b.local(.float, 0.0);
-        var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = weigh.iv;
-            Mj.store(j, b.fast().exp2(Mj.load(j).sub(m)));
-            sum.assign(sum.add(Sj.load(j).mul(Mj.load(j))));
-            weigh.close();
-        }
-        const S = b.simdSum(sum.rvalue());
-        const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
-
-        const htmp4 = a.htmp.to(.float4).add(rid.mul(DV4).mul(NWG));
-        const acc = b.local(.float4, b.constant(.float4, 0));
-        var parts = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = parts.iv;
-            const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
-            var ok = b.openIf(idx.lt(live));
-            {
-                acc.assign(acc.add(htmp4.load(i.mul(NWG).add(idx)).mul(Mj.load(j))));
-                ok.close();
-            }
-            parts.close();
-        }
-        const v = b.simdSum(acc.rvalue());
-        var lane0 = b.openIf(a.tiisg.eq(0));
-        {
-            dst4.store(i, v.mul(inv_sum).to(.bfloat4));
-            lane0.close();
-        }
+        const dst4 = a.dst.to(.bfloat4).add(rid.mul(@divExact(cfg.head_dim, 4)));
+        const live = liveSplits(b, b.min(a.token_index.load(r).add(1), a.args.field("k_len")), cfg.splits);
+        const merge: attention.MergeSplits = .{
+            .htmp = a.htmp,
+            .rows = a.tgpg.at(0),
+            .row = rid,
+            .i = i,
+            .lane = a.tiisg,
+            .live = live,
+            .splits = cfg.splits,
+            .head_dim = cfg.head_dim,
+            .dst = dst4,
+        };
+        merge.run(b);
     }
 };
 

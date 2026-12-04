@@ -13,9 +13,6 @@ const Scalar = metal.Scalar;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const masked_score = attention.masked_score;
-const log2e = attention.log2e;
-const max_half = attention.max_half;
 const simd_width = attention.simd_width;
 
 /// fa_vec_paged: bf16 decode over paged caches, one query head per
@@ -89,17 +86,7 @@ pub const FaVecPaged = struct {
     fn impl(b: *Builder, cfg: Cfg, a: anytype) void {
         const D = cfg.head_dim;
         const D4 = @divExact(D, 4);
-        // A K/V row spans NL lanes of NI float4s; a simdgroup reads R rows per step.
-        const NL = @min(D4, simd_width);
-        const R = @divExact(simd_width, NL);
-        const NI = @divExact(D4, NL);
-        const C = simd_width;
-        const BS = cfg.block_size;
-        const PS = cfg.position_stride;
-        const paging: Paging = if (@rem(BS, C) == 0) .one_page else if (BS == 16) .two_pages else .per_row;
         const NWG = cfg.splits;
-        const SPT = cfg.splits_per_tg;
-        const full: metal.LoopOpts = .{ .unroll = .full };
 
         const num_heads = a.args.field("num_heads");
         const group = num_heads.div(a.args.field("n_kv"));
@@ -108,7 +95,7 @@ pub const FaVecPaged = struct {
         const ikv = iq2.div(group);
         const s_in_tg = a.sgitg.to(.int);
         const tg_x = a.tgpig.at(0).to(.int);
-        const iwg = tg_x.mul(SPT).add(s_in_tg);
+        const iwg = tg_x.mul(cfg.splits_per_tg).add(s_in_tg);
         const rid = r.to(.long).mul(num_heads.to(.uint)).add(iq2);
         const nrows = a.tgpg.at(2).to(.long).mul(num_heads.to(.uint));
 
@@ -128,171 +115,81 @@ pub const FaVecPaged = struct {
         }
 
         const seq = sequenceOf(b, a, r);
-        const kv_len = seq.kv_len;
-        const kv_lo = seq.kv_lo;
-        const ic0_lo = kv_lo.div(C);
         const live = if (NWG > 1) liveSplits(b, seq, NWG) else b.lift(@as(i32, 1));
 
         if (NWG > 1) b.returnIf(iwg.ge(live));
 
-        const pt = a.block_tables.add(seq.idx.to(.ulong).mul(a.args.field("max_blocks").to(.uint)));
-        const k_cache = a.k_cache.add(ikv.to(.ulong).mul(D).mul(2));
-        const v_cache = a.v_cache.add(ikv.to(.ulong).mul(D).mul(2));
-
-        const vec: attention.VecRow(.bfloat) = .{
-            .nl = NL,
-            .ni = NI,
-            .use_vec128 = R == 1 and @rem(NI, 2) == 0,
-            .lane = if (R == 1) a.tiisg else a.tiisg.rem(NL),
+        const decode: attention.VecDecode = .{
+            .head_dim = D,
+            .splits = NWG,
+            .lane = a.tiisg,
+            .split = iwg,
+            .live = live,
+            .row = rid,
+            .rows = nrows,
+            .q = a.q,
+            .k = a.k_cache.add(ikv.to(.ulong).mul(D).mul(2)),
+            .v = a.v_cache.add(ikv.to(.ulong).mul(D).mul(2)),
+            .dst = a.dst,
+            .args = a.args,
+            .kv_len = seq.kv_len,
+            .kv_lo = seq.kv_lo,
+            .sinks = if (cfg.has_sinks) a.sinks else null,
+            .rel_bias = if (cfg.bias_extent > 0) a.rel_bias else null,
+            .bias_extent = cfg.bias_extent,
         };
-        const sub = a.tiisg.div(NL).to(.int);
-        const o = b.array(.float4, @intCast(NI));
-        var zero_o = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-        {
-            o.store(zero_o.iv, b.constant(.float4, 0));
-            zero_o.close();
+        const pages: Pages = .{
+            .table = a.block_tables.add(seq.idx.to(.ulong).mul(a.args.field("max_blocks").to(.uint))),
+            .block_size = cfg.block_size,
+            .position_stride = cfg.position_stride,
+        };
+        decode.run(b, pages);
+    }
+
+    /// K/V rows of a sequence's pages, `position_stride` elements apart in a
+    /// page of `block_size` positions.
+    const Pages = struct {
+        table: Value,
+        block_size: i32,
+        position_stride: i32,
+
+        /// The pages a chunk of 32 positions, starting at a multiple of 32, spans.
+        const Paging = enum { one_page, two_pages, per_row };
+
+        const Chunk = struct { p0_off: Value, p1_off: Value };
+
+        fn paging(self: Pages) Paging {
+            return if (@rem(self.block_size, simd_width) == 0) .one_page else if (self.block_size == 16) .two_pages else .per_row;
         }
 
-        // A sink is one more logit with a zero value. With splits, the reduction adds it.
-        const scale_log2 = a.args.field("scale").mul(log2e);
-        const sinked = cfg.has_sinks and NWG == 1;
-        const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
-        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
-
-        const qr = b.array(.float4, @intCast(NI));
-        vec.loadToFloat4(b, a.q.add(rid.mul(D).mul(2)), qr);
-
-        const ic0 = b.local(.int, ic0_lo.add(iwg));
-        var blocks = b.openLoop(.{});
-        {
-            const ic = ic0.mul(C);
-            var past = b.openIf(ic.ge(kv_len));
-            {
-                blocks.breakLoop();
-                past.close();
-            }
-
-            // Hoist page-table lookups out of the 32-row QK and PV inner loops.
-            const page_bytes: u32 = @intCast(BS * PS * 2);
-            const row_bytes: u32 = @intCast(PS * 2);
-            const p0_off = if (paging != .per_row)
-                pt.load(ic.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
+        /// Looks up the chunk's pages once for its 32 rows.
+        pub fn chunk(self: Pages, b: *Builder, ic: Value, kv_len: Value) Chunk {
+            const page_bytes: u32 = @intCast(self.block_size * self.position_stride * 2);
+            const p0_off = if (self.paging() != .per_row)
+                self.table.load(ic.div(self.block_size)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
             else
                 b.constant(.ulong, 0);
-            const p1_clamped = if (paging == .two_pages) b.min(ic.add(16), kv_len.sub(1)) else ic;
-            const p1_off = if (paging == .two_pages)
-                pt.load(p1_clamped.div(16)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
+            const p1_off = if (self.paging() == .two_pages)
+                self.table.load(b.min(ic.add(16), kv_len.sub(1)).div(16)).to(.uint).to(.ulong).mul(b.constant(.uint, page_bytes))
             else
                 p0_off;
-
-            const s = b.local(.float, 0.0);
-            var qk = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-            {
-                const cc = qk.iv;
-                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
-                const p = b.min(ic.add(row), kv_len.sub(1));
-                const k_row_ptr = cachedRowPtr(b, k_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
-                const d = vec.dotWithFloat4(b, k_row_ptr, qr);
-                if (R == 1) {
-                    s.assign(b.ternary(a.tiisg.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
-                } else {
-                    var x = d;
-                    var mask: i32 = 1;
-                    while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
-                    const t = b.simdShuffle(x, a.tiisg.rem(R).mul(NL));
-                    s.assign(b.ternary(a.tiisg.div(R).to(.short).eq(cc), t, s.rvalue()));
-                }
-                qk.close();
-            }
-
-            const pos = ic.add(a.tiisg.to(.int));
-            const in_kv = pos.lt(kv_len).bitAnd(pos.ge(kv_lo));
-            var logit = s.mul(scale_log2);
-            // The query is at kv_len - 1.
-            if (cfg.bias_extent > 0) logit = logit.add(attention.relativeBias(b, a.rel_bias, rid, kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e));
-            const score = b.ternary(in_kv, logit, b.constant(.float, -max_half));
-
-            const m = M.rvalue();
-            M.assign(b.simdMax(b.max(M.rvalue(), score)));
-            const ms = b.fast().exp2(m.sub(M));
-            const vs = b.fast().exp2(score.sub(M));
-            S.assign(S.mul(ms).add(b.simdSum(vs)));
-
-            var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-            {
-                o.store(rescale.iv, o.load(rescale.iv).mul(ms));
-                rescale.close();
-            }
-
-            var pv = b.openForOpts(b.constant(.short, 0), @divExact(C, R), 1, full);
-            {
-                const cc = pv.iv;
-                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub);
-                const p = b.min(ic.add(row), kv_len.sub(1));
-                const v_row_ptr = cachedRowPtr(b, v_cache, pt, p, row, p0_off, p1_off, BS, PS, row_bytes, paging);
-                const w = b.vec(.float4, .{if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row)});
-                vec.accumWeightedRow(b, v_row_ptr, o, w);
-                pv.close();
-            }
-
-            blocks.next();
-            ic0.assign(ic0.add(live));
-            blocks.close();
+            return .{ .p0_off = p0_off, .p1_off = p1_off };
         }
 
-        var mask: i32 = NL;
-        while (mask < simd_width) : (mask *= 2) {
-            var sum = b.openForOpts(b.constant(.short, 0), NI, 1, full);
-            {
-                o.store(sum.iv, o.load(sum.iv).add(b.simdShuffleXor(o.load(sum.iv), b.constant(.ushort, mask))));
-                sum.close();
+        pub fn row(self: Pages, b: *Builder, c: Chunk, cache: Value, p: Value, chunk_row: Value) Value {
+            const BS = self.block_size;
+            const row_bytes: u32 = @intCast(self.position_stride * 2);
+            switch (self.paging()) {
+                .one_page => return cache.add(c.p0_off.add(p.rem(BS).to(.uint).mul(b.constant(.uint, row_bytes)))),
+                .two_pages => return cache.add(b.ternary(chunk_row.lt(16), c.p0_off, c.p1_off).add(p.rem(16).to(.uint).mul(b.constant(.uint, row_bytes)))),
+                .per_row => {
+                    const page = self.table.load(p.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, BS * self.position_stride));
+                    const in_page = p.rem(BS).to(.uint).mul(b.constant(.uint, self.position_stride));
+                    return cache.add(page.add(in_page).mul(2));
+                },
             }
         }
-
-        var first = if (R > 1) b.openIf(sub.eq(0)) else null;
-        if (NWG == 1) {
-            const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
-            vec.storeOutput(b, a.dst.to(.bfloat4).add(rid.mul(D4)), o, inv_sum);
-        } else {
-            // [rows][D4][splits] float4 partials, then [rows][splits] (S, M).
-            vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(NWG)), o, NWG, iwg);
-            var lane0 = b.openIf(a.tiisg.eq(0));
-            {
-                const dst1 = a.dst.to(.float).add(nrows.mul(D).mul(NWG)).add(rid.mul(2 * NWG));
-                dst1.store(b.lift(2).mul(iwg), S);
-                dst1.store(b.lift(2).mul(iwg).add(1), M);
-                lane0.close();
-            }
-        }
-        if (first) |*scope| scope.close();
-    }
-
-    /// The pages a chunk of 32 positions, starting at a multiple of 32, spans.
-    const Paging = enum { one_page, two_pages, per_row };
-
-    fn cachedRowPtr(
-        b: *Builder,
-        cache: Value,
-        pt: Value,
-        p: Value,
-        row: Value,
-        p0_off: Value,
-        p1_off: Value,
-        BS: i32,
-        PS: i32,
-        row_bytes: u32,
-        paging: Paging,
-    ) Value {
-        switch (paging) {
-            .one_page => return cache.add(p0_off.add(p.rem(BS).to(.uint).mul(b.constant(.uint, row_bytes)))),
-            .two_pages => return cache.add(b.ternary(row.lt(16), p0_off, p1_off).add(p.rem(16).to(.uint).mul(b.constant(.uint, row_bytes)))),
-            .per_row => {
-                const page = pt.load(p.div(BS)).to(.uint).to(.ulong).mul(b.constant(.uint, BS * PS));
-                const in_page = p.rem(BS).to(.uint).mul(b.constant(.uint, PS));
-                return cache.add(page.add(in_page).mul(2));
-            },
-        }
-    }
+    };
 };
 
 /// The sequence of query row `r` and its causal KV range [kv_lo, kv_len).
@@ -364,22 +261,15 @@ pub const FaVecPagedReduce = struct {
             .tiisg = .{ .thread_index_in_simdgroup = .ushort },
             .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
         });
-        const NWG = cfg.splits;
-        if (NWG > 4 * simd_width) std.debug.panic("fa_vec_paged_reduce: {d} splits, at most {d}", .{ NWG, 4 * simd_width });
-        const NP = @divFloor(NWG + simd_width - 1, simd_width);
-        const DV = cfg.head_dim;
-        const DV4 = @divExact(DV, 4);
-        const full: metal.LoopOpts = .{ .unroll = .full };
-
         const rid = a.tgpig.at(0).to(.ulong);
         const r = a.tgpig.at(0).div(a.args.field("num_heads").to(.uint)).to(.int);
         const i = a.tgpig.at(1).to(.int).mul(simdgroups).add(a.sgitg.to(.int));
-        const dst4 = a.dst.to(.bfloat4).add(rid.mul(DV4));
+        const dst4 = a.dst.to(.bfloat4).add(rid.mul(@divExact(cfg.head_dim, 4)));
 
         const live = b.local(.int, 0);
         var real = b.openIf(r.lt(a.cu_seqlens_q.load(a.args.field("num_seqs"))));
         {
-            live.assign(liveSplits(b, sequenceOf(b, a, r), NWG));
+            live.assign(liveSplits(b, sequenceOf(b, a, r), cfg.splits));
             real.close();
         }
         var empty = b.openIf(live.le(0));
@@ -393,52 +283,19 @@ pub const FaVecPagedReduce = struct {
             empty.close();
         }
 
-        const ss = a.htmp.to(.float).add(a.tgpg.at(0).to(.ulong).mul(DV).mul(NWG)).add(rid.mul(2 * NWG));
-        const Mj = b.array(.float, @intCast(NP));
-        const Sj = b.array(.float, @intCast(NP));
-        const mx = b.local(.float, masked_score);
-        var load = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = load.iv;
-            const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
-            const ok = idx.lt(live);
-            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
-            Sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0)));
-            mx.assign(b.max(mx.rvalue(), Mj.load(j)));
-            load.close();
-        }
-        const sink = if (cfg.has_sinks) a.sinks.load(rid).mul(log2e) else null;
-        const m = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x) else b.simdMax(mx.rvalue());
-        const sum = b.local(.float, 0.0);
-        var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = weigh.iv;
-            Mj.store(j, b.fast().exp2(Mj.load(j).sub(m)));
-            sum.assign(sum.add(Sj.load(j).mul(Mj.load(j))));
-            weigh.close();
-        }
-        const S = if (sink) |x| b.simdSum(sum.rvalue()).add(b.fast().exp2(x.sub(m))) else b.simdSum(sum.rvalue());
-        const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
-
-        const htmp4 = a.htmp.to(.float4).add(rid.mul(DV4).mul(NWG));
-        const acc = b.local(.float4, b.constant(.float4, 0));
-        var parts = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = parts.iv;
-            const idx = a.tiisg.to(.int).add(j.to(.int).mul(simd_width));
-            var ok = b.openIf(idx.lt(live));
-            {
-                acc.assign(acc.add(htmp4.load(i.mul(NWG).add(idx)).mul(Mj.load(j))));
-                ok.close();
-            }
-            parts.close();
-        }
-        const v = b.simdSum(acc.rvalue());
-        var lane0 = b.openIf(a.tiisg.eq(0));
-        {
-            dst4.store(i, v.mul(inv_sum).to(.bfloat4));
-            lane0.close();
-        }
+        const merge: attention.MergeSplits = .{
+            .htmp = a.htmp,
+            .rows = a.tgpg.at(0),
+            .row = rid,
+            .i = i,
+            .lane = a.tiisg,
+            .live = live,
+            .splits = cfg.splits,
+            .head_dim = cfg.head_dim,
+            .dst = dst4,
+            .sinks = if (cfg.has_sinks) a.sinks else null,
+        };
+        merge.run(b);
     }
 };
 
