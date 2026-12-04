@@ -2199,21 +2199,49 @@ pub const Tensor = struct {
         }
 
         pub fn absolute(s: Slice, d: i64) Slice {
+            stdx.debug.assert((s.end == to_the_end) or (s.len == to_the_end), "Setting both .len and .end in Slice {f} is ambiguous", .{s});
             const start = if (s.start < 0) d + s.start else s.start;
             const end = if (s.singleton)
                 start + 1
+            else if (s.len != to_the_end)
+                start + s.len
             else if (s.end == to_the_end)
                 d
             else if (s.end < 0)
                 d + s.end
-            else if (s.len != to_the_end)
-                start + s.len
             else
                 s.end;
             const res: Slice = .{ .start = start, .end = end, .step = s.step, .singleton = s.singleton };
             stdx.debug.assert(start < end, "Slice {f} is invalid for axis of dimension {d} (resolved to {f})", .{ s, d, res });
             stdx.debug.assert(end <= d, "Slice {f} is invalid for axis of dimension {d} (resolved to {f})", .{ s, d, res });
             return res;
+        }
+
+        test absolute {
+            { //  Start without anything else goes to the end
+                const s: Slice = .{ .start = 1 };
+                const a1 = s.absolute(10);
+                try std.testing.expectEqual(a1.start, 1);
+                try std.testing.expectEqual(a1.end, 10);
+            }
+            { // Start and end define a slice
+                const s: Slice = .{ .start = 1, .end = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 5);
+            }
+            { // Start and len define a slice
+                const s: Slice = .{ .start = 1, .len = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 6);
+            }
+            { // Singleton
+                const s: Slice = .{ .start = 4, .singleton = true };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 4);
+                try std.testing.expectEqual(a.end, 5);
+            }
         }
 
         const to_the_end = std.math.maxInt(i64);
