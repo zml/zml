@@ -56,7 +56,7 @@ fn linear(shape: Shape, scheme: ?zml.Quantization.Scheme, bias: bool, multiplier
         .nvfp4 => .init(.{ shape.dim(0), shape.dim(1), @divExact(shape.dim(2), 16) }, .f8e4m3fn),
         .fp8_per_tensor => .init(.{ shape.dim(0), 1, 1 }, .f32),
         .fp8_per_channel => .init(.{ shape.dim(0), shape.dim(1), 1 }, .f32),
-        .fp8_block128 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 128), @divExact(shape.dim(2), 128) }, .f32),
+        .fp8_block128 => .init(.{ shape.dim(0), @divFloor(shape.dim(1) + 127, 128), @divFloor(shape.dim(2) + 127, 128) }, .f32),
         .fp8_block32 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 32), @divExact(shape.dim(2), 32) }, .f32),
     };
 
@@ -92,6 +92,17 @@ pub fn makeExpertFixture(c: anytype) ExpertFixture {
         .gate_up = linear(.init(.{ .expert = c.experts, .dout = projection_width, .d = c.width }, c.activation_dtype), c.scheme, c.bias, 7),
         .down = linear(.init(.{ .expert = c.experts, .d = c.width, .dout = c.intermediate }, c.activation_dtype), c.scheme, c.bias, 11),
     };
+    if (@hasField(@TypeOf(c), "backend") and c.backend == .mosaic_tpu and c.scheme != null) {
+        for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }) |projection| {
+            const q = &projection.quantization.?;
+            const shape = q.scales.shape();
+            // Vary scales across experts, output channels and adjacent K blocks.
+            const group = Tensor.arange(.{ .end = @intCast(shape.count()) }, .i32).remainder(.scalar(7, .i32)).convert(.f32);
+            const dtype = if (@hasField(@TypeOf(c), "scale_dtype")) (c.scale_dtype orelse shape.dtype()) else shape.dtype();
+            const scale = if (q.scheme.isMx() or dtype == .f8e8m0) group.scale(-@log(@as(f32, 2))).exp() else group.addConstant(1).scale(1.0 / 51.0);
+            q.scales = scale.reshape(shape.withDtype(.f32)).convert(dtype);
+        }
+    }
     if (c.non_unit_scales) {
         for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }, 0..) |projection, i| {
             const q = &projection.quantization.?;
@@ -190,6 +201,10 @@ pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row
             },
             .triton => if (scheme == .mxfp4) {
                 projection.weight = packFp4Bytes(projection.weight);
+            },
+            .mosaic_tpu => if (scheme == .mxfp4) {
+                projection.weight = packFp4Bytes(projection.weight);
+                projection.quantization.?.scales = projection.quantization.?.scales.bitCast(.u8);
             },
             // Checkpoints store NVFP4 weights in bytes.
             .metal => if (projection.quantization) |q| switch (q.scheme) {
