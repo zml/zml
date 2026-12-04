@@ -938,11 +938,6 @@ pub const S3 = struct {
                 }
 
                 retries += 1;
-                log.warn(
-                    "S3 HEAD failed for {s}: {}; retry {}/{}",
-                    .{ sub_path, err, retries, max_retries },
-                );
-
                 try self.base.inner.sleep(
                     .fromMilliseconds(delay_ms),
                     .awake,
