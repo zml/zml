@@ -12,6 +12,7 @@ zig_library(
         "//stdx",
         "//zml/constants",
         "//zml/core",
+        "//zml/kernels/scaled_dot",
         "//zml/meta",
         "//zml/quantization",
     ],
