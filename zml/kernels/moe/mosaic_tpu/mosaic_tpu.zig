@@ -10,44 +10,27 @@ const Tensor = zml.Tensor;
 const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
-pub const gmm_ep = @import("gmm_ep.zig");
+const gmm_ep = @import("gmm_ep.zig");
 
 const log = std.log.scoped(.@"zml/moe/mosaic_tpu");
+pub const Capability = zml.platform.tpu.ComputeCapability;
+
+/// Whether Mosaic TPU MoE can execute unquantized experts on this TPU generation.
+pub fn supportsCapability(cap: Capability) bool {
+    return cap.supportsMatmul(.bf16, .bf16) and cap.smemCapacityBytes() >= 256 * 1024;
+}
+
+/// Whether Mosaic TPU MoE supports quantized MX/FP8 expert kernels on this TPU generation.
+pub fn supportsQuantized(cap: Capability) bool {
+    return supportsCapability(cap) and cap.supportsMatmul(.f8e4m3fn, .f8e4m3fn);
+}
+
+pub fn isAvailable(platform: *const zml.Platform) bool {
+    return platform.target == .tpu and supportsCapability(zml.platform.tpu.computeCapability(platform));
+}
 
 var gate_up_transpose: std.atomic.Value(bool) = .init(false);
 var down_transpose: std.atomic.Value(bool) = .init(false);
-
-fn validateOptions(opts: GlobalOptions) void {
-    stdx.debug.assert(!opts.quantize_input, "Optional FP8 input quantization requires the Triton MoE backend", .{});
-    stdx.debug.assert(opts.routing_weight_placement == .after_down, "Non-Triton MoE backends require routing weights after the down projection", .{});
-    stdx.debug.assert(opts.normalize.per_route_after_down == null, "mosaic_tpu backend does not support normalize.per_route_after_down", .{});
-}
-
-fn validateInputs(hidden: Tensor, gate_up: Tensor, down: Tensor, weights: Tensor, ids: Tensor) !void {
-    switch (hidden.dtype()) {
-        .bf16, .f16, .f32 => {},
-        else => return error.UnsupportedType,
-    }
-    switch (gate_up.dtype()) {
-        .bf16, .f16, .f32 => {},
-        else => return error.UnsupportedType,
-    }
-    switch (down.dtype()) {
-        .bf16, .f16, .f32 => {},
-        else => return error.UnsupportedType,
-    }
-    switch (weights.dtype()) {
-        .bf16, .f16, .f32 => {},
-        else => return error.UnsupportedType,
-    }
-    if (ids.dtype() != .i32) return error.UnsupportedType;
-    if (hidden.dim(.in) != gate_up.dim(.in)) return error.InvalidShape;
-    if (@rem(gate_up.dim(.out), 2) != 0) return error.InvalidShape;
-    if (down.dim(.mid) != @divFloor(gate_up.dim(.out), 2)) return error.InvalidShape;
-    if (ids.dim(.token) != hidden.dim(.token) or weights.dim(.token) != hidden.dim(.token)) return error.InvalidShape;
-    if (ids.dim(.topk) != weights.dim(.topk)) return error.InvalidShape;
-    if (gate_up.dim(.expert) != down.dim(.expert)) return error.InvalidShape;
-}
 
 fn warningTranspose(flag: *std.atomic.Value(bool), projection_name: []const u8, expected_shape: []const u8) void {
     if (!flag.swap(true, .monotonic)) {
@@ -78,12 +61,13 @@ fn canonicalizeDown(w2: Tensor, hidden_size: i64, gate_up_out: i64) !Tensor {
     return error.InvalidShape;
 }
 
-fn histogramCounts(ids: Tensor, num_bins: i64) Tensor {
+fn histogramCounts(ids: Tensor, valid: Tensor, num_bins: i64) Tensor {
     const zeros = Tensor.zeroes(.init(.{ .expert = num_bins }, .i32));
-    const ones = Tensor.constant(.{ .i32 = 1 }).broad(ids.shape().withDtype(.i32));
+    const safe_ids = ids.mask(valid, 0);
+    const updates = valid.convert(.i32);
     return zeros.scatterSlices(
-        .{ .expert = ids },
-        ones,
+        .{ .expert = safe_ids },
+        updates,
         .{
             .update_fn = Tensor.ScatterOpts.increment,
             .indices_are_unique = false,
@@ -91,13 +75,20 @@ fn histogramCounts(ids: Tensor, num_bins: i64) Tensor {
     );
 }
 
-fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: Tensor, tile_m: i64) struct {
-    rows: Tensor,
+const AlignedGroupLayout = struct {
     group_sizes: Tensor,
+    /// Aligned row of each sorted route, or -1 for invalid and remote routes. Scatters to these
+    /// rows rely on XLA dropping the out-of-bounds updates: only the in-bounds rows are unique.
     positions: Tensor,
-} {
+    max_padded_rows: i64,
+};
+
+fn computeAlignedGroupLayout(cap: Capability, routes: i64, expert_ids_sorted: Tensor, valid_sorted: Tensor, group_sizes: Tensor, tile_m: i64, row_align: i64) AlignedGroupLayout {
+    const lanes: i64 = cap.numLanes();
+    const sublanes: i64 = cap.numSublanes();
     const num_groups = group_sizes.dim(.expert);
-    const max_padded_rows = rows.dim(.token) + num_groups * (tile_m - 1);
+    const raw_max = @divCeil(routes + @min(routes, num_groups) * (tile_m - 1), tile_m) * tile_m;
+    const max_padded_rows = @divCeil(raw_max, row_align) * row_align;
 
     const group_ends = group_sizes.cumulativeSum(.expert);
     const group_starts = Tensor.concatenate(&.{
@@ -112,44 +103,127 @@ fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: 
         padded_group_ends.slice(.expert, .{ .end = num_groups - 1 }),
     }, .expert);
 
-    const logical_positions = Tensor.arange(.{ .end = rows.dim(.token) }, .i32).withTags(.{.token});
-    const group_start_per_token = group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_group_start_per_token = padded_group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_positions = logical_positions.sub(group_start_per_token).add(padded_group_start_per_token).withTags(.{.token});
+    const group_offset = padded_group_starts.sub(group_starts);
+    const table_chunks = @divCeil(num_groups, lanes);
+    const table_pad = table_chunks * lanes - num_groups;
+    const offset_padded = if (table_pad > 0)
+        group_offset.pad(0, .{ .expert = Tensor.Pad{ .high = table_pad } })
+    else
+        group_offset;
+    const offset_table = offset_padded
+        .reshape(.{ .chunk = table_chunks, .sublane = 1, .c = lanes })
+        .broad(.init(.{ .chunk = table_chunks, .sublane = sublanes, .c = lanes }, .i32))
+        .merge(.{ .r = .{ .chunk, .sublane } });
 
-    const padded = Tensor.zeroes(rows.shape().setDim(.token, max_padded_rows))
+    const routes_rows = @divCeil(@divCeil(routes, lanes), sublanes) * sublanes;
+    const routes_pad = routes_rows * lanes - routes;
+    const invalid_id: i32 = @intCast(num_groups);
+    const ids_masked = expert_ids_sorted.mask(valid_sorted, invalid_id);
+    const ids_padded = if (routes_pad > 0)
+        ids_masked.pad(invalid_id, .{ .token = Tensor.Pad{ .high = routes_pad } })
+    else
+        ids_masked;
+    const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
+    const buf_bytes: i64 = @intCast(
+        zml.kernel.mosaic_tpu.vmemBufferBytes(cap, @intCast(table_chunks * sublanes), @intCast(lanes), .i32) +
+            2 * zml.kernel.mosaic_tpu.vmemBufferBytes(cap, @intCast(routes_rows), @intCast(lanes), .i32),
+    );
+    const aligned_pos_vmem = @min(vmem_cap, @max(@divFloor(vmem_cap, 16), buf_bytes + 1024 * 1024));
+    const pos_2d = gmm_ep.AlignedPositionsKernel.call(.{
+        .group_offset = offset_table,
+        .expert_ids = ids_padded.reshape(.{ .r = routes_rows, .c = lanes }),
+    }, .{ .positions = zml.Shape.init(.{ .r = routes_rows, .c = lanes }, .i32) }, .{
+        .cfg = .{
+            .routes_rows = routes_rows,
+            .table_chunks = table_chunks,
+            .num_groups = num_groups,
+            .capability = cap,
+        },
+        .extras = .{ .vmem_limit_bytes = aligned_pos_vmem },
+    }).positions;
+    const pos_flat = pos_2d.reshape(.{ .token = routes_rows * lanes });
+    const padded_positions = if (routes_pad > 0) pos_flat.slice(.token, .{ .end = routes }) else pos_flat;
+
+    return .{
+        .group_sizes = padded_group_sizes,
+        .positions = padded_positions,
+        .max_padded_rows = max_padded_rows,
+    };
+}
+
+fn alignSortedRowsByGroup(cap: Capability, rows: Tensor, expert_ids_sorted: Tensor, valid_sorted: Tensor, group_sizes: Tensor, tile_m: i64) struct {
+    rows: Tensor,
+    group_sizes: Tensor,
+    positions: Tensor,
+} {
+    const layout = computeAlignedGroupLayout(cap, rows.dim(.token), expert_ids_sorted, valid_sorted, group_sizes, tile_m, tile_m);
+    const padded = Tensor.zeroes(rows.shape().setDim(.token, layout.max_padded_rows))
         .scatterSlices(
-        .{ .token = padded_positions },
+        .{ .token = layout.positions },
         rows,
         .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
     );
 
     return .{
         .rows = padded,
-        .group_sizes = padded_group_sizes,
-        .positions = padded_positions,
+        .group_sizes = layout.group_sizes,
+        .positions = layout.positions,
     };
 }
 
-fn permuteSmallBatch(hidden: Tensor, sorted_route: Tensor, topk: i64) Tensor {
-    const num_tokens = hidden.dim(.token);
-    const num_routes = num_tokens * topk;
-
-    const token_indices = Tensor.arange(.{ .end = num_tokens }, .i32)
-        .withTags(.{.token})
-        .repeat1d(.token, @intCast(topk))
-        .rename(.{ .token = .route });
-    const token_indices_sorted = token_indices.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .route });
-
-    const onehot_shape = zml.Shape.init(.{ .route = num_routes, .token_src = num_tokens }, .i32);
-    const token_indices_2d = token_indices_sorted.insertAxes(.last, .{.token_src}).broad(onehot_shape);
-    const source_tokens_2d = Tensor.arange(.{ .end = num_tokens }, .i32)
-        .withTags(.{.token_src})
-        .insertAxes(0, .{.route})
-        .broad(onehot_shape);
-    const onehot = token_indices_2d.cmp(.EQ, source_tokens_2d).convert(hidden.dtype());
-
-    return onehot.dot(hidden.rename(.{ .token = .token_src }), .token_src).rename(.{ .route = .token });
+/// Places each sorted route's token row in its expert's tile-aligned group with one gather
+/// from `[hidden; 0]`: padding rows read the trailing zero row.
+fn alignHiddenByGroup(
+    cap: Capability,
+    hidden: Tensor,
+    sorted_route: Tensor,
+    expert_ids_sorted: Tensor,
+    valid_sorted: Tensor,
+    group_sizes: Tensor,
+    tile_m: i64,
+    row_align: i64,
+) struct {
+    rows: Tensor,
+    group_sizes: Tensor,
+    positions: Tensor,
+    padded_token_ids: ?Tensor,
+} {
+    const tokens = hidden.dim(.token);
+    const routes = sorted_route.dim(.perm);
+    const layout = computeAlignedGroupLayout(cap, routes, expert_ids_sorted, valid_sorted, group_sizes, tile_m, row_align);
+    if (tokens == 1) {
+        const padded_valid = Tensor.zeroes(.init(.{ .token = layout.max_padded_rows }, .i32))
+            .scatterSlices(
+                .{ .token = layout.positions },
+                valid_sorted.convert(.i32),
+                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+            ).cmp(.NE, .scalar(0, .i32));
+        const padded_shape = hidden.shape().setDim(.token, layout.max_padded_rows);
+        return .{
+            .rows = hidden.broad(padded_shape).mask(padded_valid.broad(padded_shape.withDtype(.bool)), 0),
+            .group_sizes = layout.group_sizes,
+            .positions = layout.positions,
+            .padded_token_ids = null,
+        };
+    }
+    // `flat_ids` is `[topk, token]` flattened, so flat route `r` belongs to token `r % tokens`.
+    const token_indices_sorted = sorted_route.remainderConst(tokens).rename(.{ .perm = .token });
+    const sentinel = Tensor.scalar(@as(i32, @intCast(tokens)), .i32);
+    const padded_token_ids = sentinel.broad(.init(.{ .token = layout.max_padded_rows }, .i32))
+        .scatterSlices(
+        .{ .token = layout.positions },
+        token_indices_sorted,
+        .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+    );
+    const zero_row = Tensor.zeroes(hidden.shape().setDim(.token, 1));
+    const hidden_with_zero = Tensor.concatenate(&.{ hidden, zero_row }, .token);
+    const padded_rows = hidden_with_zero.gather(.{ .token = padded_token_ids.rename(.{ .token = .padded }) }, .{}).rename(.{ .padded = .token });
+    return .{
+        .rows = padded_rows,
+        .group_sizes = layout.group_sizes,
+        .positions = layout.positions,
+        .padded_token_ids = padded_token_ids,
+    };
 }
 
 fn gmmDType(dtype: zml.DataType) mtt.DType {
@@ -161,59 +235,225 @@ fn gmmDType(dtype: zml.DataType) mtt.DType {
     };
 }
 
-pub fn callGmmEp(
-    lhs: Tensor,
-    rhs_k_n: Tensor,
-    group_sizes: Tensor,
-    out_dtype: zml.DataType,
-    fuse_act: gmm_ep.Cfg.FuseAct,
-) Tensor {
+const Projection = struct {
+    weight: Tensor,
+    scales: ?Tensor = null,
+    block_k: i64 = 1,
+    block_n: i64 = 1,
+    packed_fp4: bool = false,
+    transposed_weights: bool = false,
+    transposed_scales: bool = false,
+
+    fn nativeMx4(self: Projection, dtype: zml.DataType) bool {
+        return self.packed_fp4 and (dtype == .bf16 or dtype == .f8e4m3fn) and self.scales.?.dtype() == .i8;
+    }
+
+    fn quantized(linear: nn.Linear, input_size: i64) Projection {
+        const q = linear.quantization.?;
+        stdx.debug.assert(!q.swizzled_scales and q.global_scale == null and q.input_scale == null, "Mosaic quantized experts require plain block scales", .{});
+        const block_k: i64 = switch (q.scheme) {
+            .mxfp4, .mxfp8, .fp8_block32 => 32,
+            .fp8_block128 => 128,
+            else => stdx.debug.panic("Unsupported Mosaic expert scheme {}", .{q.scheme}),
+        };
+        stdx.debug.assert(q.scheme == .fp8_block128 or @mod(input_size, block_k) == 0, "Mosaic {} experts require K divisible by {}, got {}", .{ q.scheme, block_k, input_size });
+        const is_fp4 = q.scheme == .mxfp4;
+        const transposed_weights = is_fp4 and linear.weight.dtype() == .i8 and
+            linear.tag != zml.Shape.TagUnknown and linear.weight.shape().tag(1) == linear.tag;
+        var w = if (transposed_weights)
+            linear.weight.withTags(.{ .expert, .in, .out })
+        else
+            linear.weight.withTags(.{ .expert, .out, .in });
+        if (is_fp4 and w.dtype() == .f4e2m1) {
+            w = w.splitAxis(.in, .{ .byte = @divExact(w.dim(.in), 2), .nibble = 2 }).bitCast(.i8).rename(.{ .byte = .in });
+        } else if (is_fp4 and w.dtype() == .u8) {
+            w = w.bitCast(.i8);
+        }
+        stdx.debug.assert(if (is_fp4) w.dtype() == .i8 else w.dtype() == .f8e4m3fn, "Invalid {} expert weight type {}", .{ q.scheme, w.dtype() });
+        stdx.debug.assert(w.dim(.in) == @divExact(input_size, @as(i64, if (is_fp4) 2 else 1)), "Invalid contracting dimension for {} expert weights {}", .{ q.scheme, w.shape() });
+        const out = w.dim(.out);
+        const mx = q.scheme == .mxfp4 or q.scheme == .mxfp8;
+        const block_n = if (mx) 1 else block_k;
+        const transposed_scales = is_fp4 and q.scales.dtype() == .i8 and
+            linear.tag != zml.Shape.TagUnknown and q.scales.shape().tag(1) == linear.tag;
+        var scales = if (transposed_scales)
+            q.scales.withTags(.{ .expert, .block_k, .block_n })
+        else
+            q.scales.withTags(.{ .expert, .block_n, .block_k });
+        stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and scales.dim(.block_k) == @divCeil(input_size, block_k) and scales.dim(.block_n) == @divCeil(out, block_n), "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
+        switch (scales.dtype()) {
+            .f8e8m0 => scales = scales.bitCast(.i8),
+            .i8, .u8 => {
+                stdx.debug.assert(mx, "Byte scales require MX expert weights, got {}", .{q.scheme});
+                scales = scales.bitCast(.i8);
+            },
+            .f32, .bf16, .f16 => {},
+            else => stdx.debug.panic("Unsupported {} expert scale type {}", .{ q.scheme, scales.dtype() }),
+        }
+        return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
+    }
+};
+
+/// VMEM budget for two buffers of dual-MXU MXFP4 weight tiles (24 MiB on 64 MiB VMEM).
+fn fastMx4WeightVmem(cap: Capability) i64 {
+    return @divFloor(@as(i64, @intCast(cap.vmemCapacityBytes())) * 3, 8);
+}
+
+/// Picks the scaled kernel's weight column tile from the rest of `cfg`.
+fn scaledColumnTile(cfg: gmm_ep.Cfg) i64 {
+    const n = cfg.size_n;
+    const cap = cfg.capability;
+    const lanes: i64 = cap.numLanes();
+    const mxu_cols: i64 = cap.mxuColumnSize();
+    const dual_cols = 2 * mxu_cols;
+    // Packed FP4 bytes per weight column.
+    const column_bytes = @divExact(cfg.size_k, 2);
+    const fast_weight_vmem = fastMx4WeightVmem(cap);
+    if (gmm_ep.canUseFastMx4Bf16(cfg)) {
+        if (cfg.fuse_act == .silu) return @divExact(n, 2);
+        if (@mod(n, dual_cols) == 0 and 2 * column_bytes * n <= fast_weight_vmem) return n;
+        for ([_]i64{ 5, 4, 3, 2, 1 }) |mult| {
+            const width = mult * dual_cols;
+            if (@mod(n, width) == 0 and 2 * column_bytes * width <= fast_weight_vmem) return width;
+        }
+    } else if (cfg.packed_fp4 and cfg.scale_dtype == .i8 and (cfg.lhs_dtype == .bf16 or cfg.lhs_dtype == .f8e4m3fn)) {
+        // Leave at least half the default VMEM budget (16 MiB on 64 MiB VMEM) for activations, scales, and accumulators.
+        const weight_vmem_half = @divFloor(@as(i64, @intCast(cap.vmemCapacityBytes())), 4);
+        for ([_]i64{ 4, 3 }) |mult| {
+            const width = mult * mxu_cols;
+            if (@mod(n, width) == 0 and 3 * width * column_bytes <= weight_vmem_half) return width;
+        }
+    }
+    return if (@mod(n, dual_cols) == 0) dual_cols else if (@mod(n, mxu_cols) == 0) mxu_cols else lanes;
+}
+
+const SwigluParams = struct {
+    limit: ?f32 = null,
+    bias: ?f32 = null,
+};
+
+fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, group_sizes: Tensor, result_dtype: zml.DataType, fuse_act: gmm_ep.Cfg.FuseAct, swiglu: SwigluParams, tile_m: i64, quantize_input: bool) Tensor {
+    // Mosaic has no vector<f16> load on TPU. Widen exactly for the MXU
+    // and round back at the original projection boundary.
+    const lhs = if (input.dtype() == .f16) input.convert(.f32) else input;
+    const rhs_k_n = if (projection.weight.dtype() == .f16) projection.weight.convert(.f32) else projection.weight;
+    const out_dtype = if (result_dtype == .f16) zml.DataType.f32 else result_dtype;
     const k = lhs.dim(1);
     const n = rhs_k_n.dim(.out);
     const out_n = switch (fuse_act) {
         .none => n,
-        .silu, .gelu => @divExact(n, 2),
+        .silu => @divExact(n, 2),
     };
-    const aligned_k = @divFloor(k + 127, 128) * 128;
-    const aligned_n = if (fuse_act == .none) @divFloor(out_n + 127, 128) * 128 else out_n;
+    const lanes: i64 = cap.numLanes();
+    const sublanes: i64 = cap.numSublanes();
+    const bf16_sublane: i64 = cap.sublaneTiling(.bf16);
+    const aligned_k = @divCeil(k, lanes) * lanes;
+    const aligned_n = if (fuse_act == .none) @divCeil(out_n, lanes) * lanes else out_n;
+    const rhs_aligned_n = if (fuse_act == .none) aligned_n else n;
 
-    const cfg: gmm_ep.Cfg = .{
+    var x = lhs;
+    var w = rhs_k_n;
+    var scales = projection.scales;
+    if (scales != null and (k != aligned_k or n != rhs_aligned_n)) {
+        // A DMA window spanning the logical row end must read defined padding.
+        x = x.withTags(.{ .token, .in }).pad(0, .{ .in = Tensor.Pad{ .high = aligned_k - k } });
+        const packed_width: i64 = if (projection.packed_fp4) 2 else 1;
+        w = w.pad(0, .{ .in = Tensor.Pad{ .high = @divExact(aligned_k - k, packed_width) }, .out = Tensor.Pad{ .high = rhs_aligned_n - n } });
+        scales = scales.?.pad(0, .{
+            .block_k = Tensor.Pad{ .high = @divExact(aligned_k, projection.block_k) - scales.?.dim(.block_k) },
+            .block_n = Tensor.Pad{ .high = @divExact(rhs_aligned_n, projection.block_n) - scales.?.dim(.block_n) },
+        });
+    }
+
+    const row_scale = if (quantize_input) blk: {
+        const values = x.withTags(.{ .token, .in }).convert(.f32);
+        const scale = values.abs().max(.in).maximum(Tensor.scalar(1e-10, .f32)).divByConst(448);
+        x = values.div(scale.broad(values.shape())).clamp(.scalar(-448, .f32), .scalar(448, .f32)).convert(.f8e4m3fn);
+        break :blk scale;
+    } else null;
+
+    var cfg: gmm_ep.Cfg = .{
         .size_m = lhs.dim(.token),
-        .size_k = k,
-        .size_n = n,
+        .size_k = if (scales != null) aligned_k else k,
+        .size_n = if (scales != null) rhs_aligned_n else n,
         .size_group = rhs_k_n.dim(.expert),
         .size_lhs_group = group_sizes.dim(.expert),
-        .tile_m = 128,
+        .tile_m = tile_m,
         .tile_k = aligned_k,
-        .tile_n = if (fuse_act == .none) aligned_n else out_n,
-        .lhs_dtype = gmmDType(lhs.dtype()),
-        .rhs_dtype = gmmDType(rhs_k_n.dtype()),
+        .tile_n = aligned_n,
+        .lhs_dtype = if (quantize_input) .f8e4m3fn else gmmDType(lhs.dtype()),
+        .rhs_dtype = if (projection.scales != null) zml.kernel.mosaic_tpu.from(rhs_k_n.dtype()) else gmmDType(rhs_k_n.dtype()),
+        .block_k = if (projection.scales != null) projection.block_k else 0,
+        .block_n = projection.block_n,
+        .scale_dtype = if (scales) |block_scales| zml.kernel.mosaic_tpu.from(block_scales.dtype()) else .f32,
+        .packed_fp4 = projection.packed_fp4,
+        .transposed_weights = projection.transposed_weights,
+        .transposed_scales = projection.transposed_scales,
         .out_dtype = gmmDType(out_dtype),
         .acc_dtype = .f32,
-        .size_lhs_sublane = 8,
+        .size_lhs_sublane = if (quantize_input)
+            @as(i64, cap.sublaneTiling(.f8e4m3fn))
+        else if (projection.transposed_weights and projection.transposed_scales and projection.packed_fp4 and @mod(tile_m, bf16_sublane) == 0)
+            bf16_sublane
+        else
+            sublanes,
         .fuse_act = fuse_act,
+        .swiglu_limit = swiglu.limit,
+        .swiglu_bias = swiglu.bias,
+        .capability = cap,
     };
+    if (scales != null) cfg.tile_n = scaledColumnTile(cfg);
 
-    const out = gmm_ep.TpuKernel.call(
-        .{
-            .group_sizes = group_sizes.withTags(.{.expert}),
-            .group_offset = Tensor.zeroes(.init(.{1}, .i32)),
-            .lhs = lhs,
-            .rhs = rhs_k_n,
-        },
-        .{
-            .out = zml.Shape.init(.{ .token = lhs.dim(.token), .out = aligned_n }, out_dtype),
-        },
-        .{
-            .cfg = cfg,
-            .extras = .{
-                // todo leverage tpu api like this https://github.com/openxla/tokamax/blob/f65135e85acd7571531be91d4d3241e1929421f0/tokamax/_src/ops/ragged_dot/pallas_mosaic_tpu_v2_tgmm_kernel.py#L692
-                .vmem_limit_bytes = 32 * 1024 * 1024,
-            },
-        },
-    ).out;
+    const expert_group_sizes = group_sizes.withTags(.{.expert});
+    const group_offset = Tensor.zeroes(.init(.{1}, .i32));
+    const out_shape = zml.Shape.init(.{ .token = lhs.dim(.token), .out = aligned_n }, out_dtype);
+    const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
+    const vmem_bytes: i64 = if (cfg.rhsTileN() > 4 * @as(i64, cap.mxuColumnSize())) @divFloor(vmem_cap * 3, 4) else @divFloor(vmem_cap, 2);
+    const out = if (scales) |block_scales|
+        gmm_ep.ScaledKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
+    else
+        gmm_ep.TpuKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out;
 
-    return out.slice(.out, .{ .end = out_n });
+    const postscaled = if (row_scale) |scale| out.mul(scale.withTags(.{ .token, .out }).broad(out.shape())) else out;
+    return postscaled.slice(.out, .{ .end = out_n }).convert(result_dtype);
+}
+
+fn nativeMx4RowTile(cap: Capability, routes: i64, experts: i64, local_experts: i64, fp8_input: bool, fast_dual_mxu: bool) i64 {
+    // The dual-MXU bf16 path is bound by weight reads and dequantization, so a taller row tile
+    // costs little on cold experts and saves re-dequantizing weights for hot prefill experts.
+    if (fast_dual_mxu and !fp8_input and local_experts <= 128) {
+        if (routes >= 3072) return 64;
+        if (routes >= 1536) return 32;
+        return 16;
+    }
+    // Scale the row window with expected routes per expert (~2x mean routes/expert).
+    // Dual-MXU bf16 requires tile_m % sublaneTiling(.bf16) == 0.
+    var rows: i64 = if (fp8_input)
+        @as(i64, cap.sublaneTiling(.f8e4m3fn))
+    else if (fast_dual_mxu)
+        @as(i64, cap.sublaneTiling(.bf16))
+    else
+        @as(i64, cap.numSublanes());
+    const max_rows: i64 = if (fp8_input) @max(rows, 64) else @max(rows, 128);
+    while (rows < max_rows and rows * experts < 2 * routes) rows *= 2;
+    return rows;
+}
+
+/// Only the dual-MXU path fuses SwiGLU, so this must imply `gmm_ep.canUseFastMx4Bf16` for gate/up.
+fn canFuseMx4Swiglu(cap: Capability, gate_up: Projection, activation: Activation, hidden_dtype: zml.DataType, k: i64, mid: i64, tile_m: i64, quantize_input: bool) bool {
+    if (!gmm_ep.supportsDualMxuMx4(cap)) return false;
+    if (quantize_input or hidden_dtype != .bf16) return false;
+    if (!gate_up.nativeMx4(hidden_dtype) or !gate_up.transposed_weights or !gate_up.transposed_scales) return false;
+    switch (activation) {
+        .swiglu => |s| if (s.scale != null) return false,
+        else => return false,
+    }
+    const lanes: i64 = cap.numLanes();
+    const mxu_cols: i64 = cap.mxuColumnSize();
+    const bf16_tile: i64 = cap.sublaneTiling(.bf16);
+    const aligned_k = @divCeil(k, lanes) * lanes;
+    if (@mod(aligned_k, mxu_cols) != 0 or @mod(mid, mxu_cols) != 0 or @mod(tile_m, bf16_tile) != 0) return false;
+    return 2 * @divExact(aligned_k, 2) * (2 * mid) <= fastMx4WeightVmem(cap);
 }
 
 pub fn fusedExperts(
@@ -223,82 +463,219 @@ pub fn fusedExperts(
     down_: nn.Linear,
     opts: GlobalOptions,
 ) zml.Tensor {
-    validateOptions(opts);
-    const expert_map_ = routing.expertMap();
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "mosaic_tpu backend does not support normalize.per_route_after_down", .{});
+    const platform = zml.Compiler.current().platform;
+    const cap: Capability = if (platform.target == .tpu) zml.platform.tpu.computeCapability(platform) else .v7x;
+    const gate_scheme = gate_up_.quantizationScheme();
+    const down_scheme = down_.quantizationScheme();
+    // Only MXFP4 experts on TPUs with native FP8 matmul have an FP8 activation kernel.
+    const quantize_input = opts.quantize_input and gate_scheme == .mxfp4 and cap.supportsMatmul(.f8e4m3fn, .f8e4m3fn);
+    if (quantize_input) {
+        stdx.debug.assert(down_scheme == .mxfp4, "Mosaic FP8 activations require two MXFP4 projections", .{});
+    }
+
+    stdx.debug.assert(routing.ids.dtype() == .i32, "Mosaic MoE routing IDs must be i32, got {}", .{routing.ids.dtype()});
+    stdx.debug.assert(switch (routing.weights.dtype()) {
+        .bf16, .f16, .f32 => true,
+        else => false,
+    }, "Mosaic MoE routing weights must be floating point, got {}", .{routing.weights.dtype()});
 
     const tokens = hidden_states.dim(.t);
     const hidden = hidden_states.reshape(.{ .token = tokens, .in = hidden_states.dim(.d) });
-    // TODO(Corentin): Better error message
-    const gate_up = canonicalizeGateUp(gate_up_.weight, hidden.dim(.in)) catch |e| stdx.debug.panic("Invalid gate_up weights for fusedExperts: {}", .{e});
-    const down = canonicalizeDown(down_.weight, hidden.dim(.in), gate_up.dim(.out)) catch |e| stdx.debug.panic("Invalid down weights for fusedExperts: {}", .{e});
+    const gate_up: Projection = if (gate_up_.quantization != null) .quantized(gate_up_, hidden.dim(.in)) else .{ .weight = canonicalizeGateUp(gate_up_.weight, hidden.dim(.in)) catch |e| stdx.debug.panic("Invalid Mosaic gate/up weights {f}: {}", .{ gate_up_.weight.shape(), e }) };
+    const mid = @divExact(gate_up.weight.dim(.out), opts.activation.widthDivisor());
+    const down: Projection = if (down_.quantization != null) .quantized(down_, mid) else .{ .weight = canonicalizeDown(down_.weight, hidden.dim(.in), 2 * mid) catch |e| stdx.debug.panic("Invalid Mosaic down weights {f}: {}", .{ down_.weight.shape(), e }) };
+    if (quantize_input and gate_scheme == .mxfp4) stdx.debug.assert(gate_up.scales.?.dtype() == .i8 and down.scales.?.dtype() == .i8, "Symmetric FP8 from MXFP4 requires E8M0 scales", .{});
+    stdx.debug.assert(gate_up.weight.dim(.expert) == down.weight.dim(.expert), "Mosaic MoE gate/up and down projections must have the same local expert count", .{});
+    stdx.debug.assert(down.weight.dim(.out) == hidden.dim(.in), "Mosaic MoE down projection must restore the hidden width", .{});
     const weights = routing.weights.reshape(.{ .token = tokens, .topk = routing.weights.dim(.topk) });
-    const ids = routing.ids.reshape(.{ .token = tokens, .topk = routing.ids.dim(.topk) });
+    const ids = routing.localIds().reshape(.{ .token = tokens, .topk = routing.ids.dim(.topk) });
 
-    const num_experts = routing.global_num_experts;
-    if (expert_map_) |expert_map| {
-        if (expert_map.dtype() != .i32) stdx.debug.panic("expert_map must be of dtype i32, got {}", .{expert_map.dtype()});
-        if (expert_map.rank() != 1 or expert_map.dim(.expert) != num_experts) stdx.debug.panic("expert_map must be a 1D tensor of length num_experts, got shape {}", .{expert_map.shape()});
-    }
-
-    const flat_ids_global = ids.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
+    const flat_ids = ids.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
     const flat_weights = weights.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
+    const local_route_mask = flat_ids.cmp(.GE, .scalar(0, .i32)).logical(.AND, flat_ids.cmp(.LT, .scalar(routing.local_num_experts, .i32)));
+    // Sort remote/invalid routes after all local experts (sentinel = local_num_experts) so they
+    // never count into group_sizes[0] and never execute fake expert 0 in gmm_ep.
+    const flat_ids_sort = flat_ids.mask(local_route_mask, @as(i32, @intCast(routing.local_num_experts)));
 
-    const flat_ids_local, const local_route_mask = if (expert_map_) |expert_map| blk: {
-        const mapped = expert_map.gather(.{ .expert = flat_ids_global }, .{}).withTags(.{.route});
-        const route_mask = mapped.cmp(.GE, Tensor.scalar(0, .i32).broad(mapped.shape()));
-        const safe_ids = route_mask.select(mapped, Tensor.zeroes(mapped.shape()));
-        break :blk .{ safe_ids, route_mask };
-    } else .{
-        flat_ids_global,
-        Tensor.scalar(true, .bool).broad(flat_ids_global.shape()),
+    const sorted_route = flat_ids_sort.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
+    const expert_ids_sorted = flat_ids_sort.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
+    // Derive sorted validity directly from `expert_ids_sorted` (remote routes were masked to
+    // `local_num_experts`) to avoid offloading a 1D `pred` gather to SparseCore.
+    const local_route_mask_sorted = expert_ids_sorted.cmp(.LT, .scalar(@as(i32, @intCast(routing.local_num_experts)), .i32));
+    const router_weights_sorted = flat_weights.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
+
+    const group_sizes = histogramCounts(flat_ids_sort, local_route_mask, gate_up.weight.dim(.expert));
+    const activation_dtype: zml.DataType = if (quantize_input) .f8e4m3fn else hidden.dtype();
+    const fast_dual_mxu = gmm_ep.supportsDualMxuMx4(cap) and !quantize_input and gate_up.transposed_weights and gate_up.transposed_scales and down.transposed_weights and down.transposed_scales;
+    const lanes: i64 = cap.numLanes();
+    const sublanes: i64 = cap.numSublanes();
+    const tile_m: i64 = if (gate_up.nativeMx4(activation_dtype) and down.nativeMx4(activation_dtype))
+        nativeMx4RowTile(cap, tokens * ids.dim(.topk), routing.global_num_experts, gate_up.weight.dim(.expert), quantize_input, fast_dual_mxu)
+    else if (quantize_input)
+        @as(i64, cap.sublaneTiling(.f8e4m3fn))
+    else if (gate_up.scales == null)
+        lanes
+    else if (tokens < lanes)
+        sublanes
+    else
+        @max(sublanes, @as(i64, 32));
+
+    const act_preserves_zero = switch (opts.activation) {
+        .swiglu => |s| (s.bias orelse 0) == 0,
+        else => true,
     };
+    // Keep activations in the already-aligned layout between gate_up and down when no
+    // per-expert gate_up bias is present, eliminating a gather and a full second scatter.
+    const fuse_aligned_intermediate = gate_up_.bias == null and
+        (opts.routing_weight_placement == .before_down or act_preserves_zero);
+    const fuse_swiglu = fuse_aligned_intermediate and canFuseMx4Swiglu(cap, gate_up, opts.activation, hidden.dtype(), hidden.dim(.in), mid, tile_m, quantize_input);
+    const fast_bf16_down_out = fast_dual_mxu and hidden.dtype() == .bf16 and down_.bias == null and opts.routing_weight_placement == .before_down;
+    const down_out_dim = down.weight.dim(.out);
+    const use_combine_kernel = gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
+        tokens > 1 and tokens <= 1024 and @mod(down_out_dim, 2 * @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
 
-    const sorted_route = flat_ids_local.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
-    const hidden_sorted = if (expert_map_ != null)
-        permuteSmallBatch(hidden, sorted_route, ids.dim(.topk))
-    else blk: {
-        // If not sharded, we can save the sort + gather by just repeating the hidden states for each expert and gathering with the sorted route
-        const hidden_repeated = hidden.repeat1d(.token, @intCast(ids.dim(.topk))).rename(.{ .token = .route });
-        break :blk hidden_repeated.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
+    const aligned_hidden = alignHiddenByGroup(cap, hidden, sorted_route, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m, if (use_combine_kernel) lanes else tile_m);
+    const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
+
+    var down_out = if (fuse_aligned_intermediate) blk: {
+        var activated = if (fuse_swiglu)
+            groupedProjection(
+                cap,
+                aligned_hidden.rows,
+                gate_up,
+                aligned_hidden.group_sizes,
+                hidden.dtype(),
+                .silu,
+                .{ .limit = opts.activation.swiglu.limit, .bias = opts.activation.swiglu.bias },
+                tile_m,
+                quantize_input,
+            )
+        else act_blk: {
+            const gate_up_aligned = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input);
+            const projected = if (gate_up.scales != null) gate_up_aligned.convert(hidden.dtype()).optimizationBarrier() else gate_up_aligned;
+            break :act_blk opts.activation.applyActivation(projected, .concatenated);
+        };
+        if (opts.routing_weight_placement == .before_down) {
+            const aligned_weights = Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
+                .scatterSlices(
+                .{ .token = aligned_hidden.positions },
+                router_weights_sorted.mask(local_route_mask_sorted, 0),
+                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+            );
+            if (fuse_swiglu) {
+                activated = activated.convert(.f32)
+                    .mul(aligned_weights.convert(.f32).broad(activated.shape().withDtype(.f32)))
+                    .convert(hidden.dtype());
+            } else {
+                activated = activated.mul(aligned_weights.convert(activated.dtype()).broad(activated.shape()));
+            }
+        }
+        if (!fuse_swiglu) {
+            if (down.scales != null) activated = activated.convert(hidden.dtype());
+            if (quantize_input) activated = activated.optimizationBarrier();
+        }
+        const down_out_dtype = if (fast_bf16_down_out or down.scales == null) hidden.dtype() else zml.DataType.f32;
+        const down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, tile_m, quantize_input);
+        // Rows already weighted and without a down bias are combined straight from the aligned layout.
+        if (down_.bias == null and opts.routing_weight_placement == .before_down and tokens > 1) {
+            if (use_combine_kernel) return combineAlignedRows(cap, down_aligned, aligned_hidden.group_sizes, aligned_hidden.padded_token_ids.?, tokens);
+            // Compose aligned-row lookup and unsorted restore into a single BF16 gather.
+            const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
+            const restore_aligned_pos = gather_pos_1.gather(.{ .route = restore_indices }, .{}).rename(.{ .restore = .route });
+            const unsorted = down_aligned.gather(.{ .token = restore_aligned_pos }, .{})
+                .mask(local_route_mask.broad(.init(.{ .route = local_route_mask.dim(.route), .out = down_out_dim }, .bool)), 0)
+                .convert(hidden.dtype());
+            const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = tokens, .out = down_out_dim });
+            return sumRoutes(restored, .topk, down.scales != null).reshape(.{ .t = tokens, .d = down_out_dim });
+        }
+        break :blk down_aligned.gather(.{ .token = gather_pos_1 }, .{}).rename(.{ .route = .token });
+    } else blk: {
+        var gate_up_out = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input)
+            .gather(.{ .token = gather_pos_1 }, .{})
+            .rename(.{ .route = .token });
+        gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
+
+        if (gate_up_.bias) |bias| {
+            const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
+            gate_up_out = gate_up_out.add(bias_per_token.convert(gate_up_out.dtype()));
+        }
+
+        const projected = if (gate_up.scales != null) gate_up_out.convert(hidden.dtype()).optimizationBarrier() else gate_up_out;
+        var activated = opts.activation.applyActivation(projected, .concatenated);
+        if (opts.routing_weight_placement == .before_down) activated = activated.mul(router_weights_sorted.convert(activated.dtype()).broad(activated.shape()));
+        if (down.scales != null) activated = activated.convert(hidden.dtype());
+        if (quantize_input) activated = activated.optimizationBarrier();
+
+        const aligned_activated = alignSortedRowsByGroup(cap, activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
+        const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
+        break :blk groupedProjection(cap, aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input)
+            .gather(.{ .token = gather_pos_2 }, .{})
+            .rename(.{ .route = .token });
     };
-    const expert_ids_sorted = flat_ids_local.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
-    const local_route_mask_sorted = local_route_mask.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
-    const sorted_weights = flat_weights.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
-    const router_weights_sorted = local_route_mask_sorted.select(
-        sorted_weights,
-        Tensor.zeroes(sorted_weights.shape()),
-    );
-
-    const group_sizes = histogramCounts(flat_ids_local, gate_up.dim(.expert));
-    const tile_m: i64 = 128;
-    const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, group_sizes, tile_m);
-
-    var gate_up_out = callGmmEp(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, hidden.dtype(), .none)
-        .gather(.{ .token = aligned_hidden.positions.rename(.{ .token = .route }) }, .{})
-        .rename(.{ .route = .token });
-
-    if (gate_up_.bias) |bias| {
-        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
-        gate_up_out = gate_up_out.add(bias_per_token);
-    }
-
-    const activated = opts.activation.applyActivation(gate_up_out, .concatenated);
-
-    const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, group_sizes, tile_m);
-    var down_out = callGmmEp(aligned_activated.rows, down, aligned_activated.group_sizes, hidden.dtype(), .none)
-        .gather(.{ .token = aligned_activated.positions.rename(.{ .token = .route }) }, .{})
-        .rename(.{ .route = .token });
 
     if (down_.bias) |bias| {
-        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
-        down_out = down_out.add(bias_per_token);
+        const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted.mask(local_route_mask_sorted, 0) }, .{});
+        down_out = down_out.add(bias_per_token.convert(down_out.dtype()));
     }
 
-    const weighted = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
+    if (opts.routing_weight_placement == .after_down) down_out = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
+    // Mask after the bias and routing weight so an invalid route always contributes zero.
+    const weighted = down_out.mask(local_route_mask_sorted.broad(down_out.shape().withDtype(.bool)), 0).convert(hidden.dtype());
 
-    const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
-    const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
-    const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = hidden.dim(.token), .out = down.dim(.out) });
-    const combined = restored.sum(.topk).squeeze(.topk);
-    return combined.reshape(.{ .t = tokens, .d = down.dim(.out) });
+    const combined = if (tokens == 1)
+        sumRoutes(weighted, .token, down.scales != null)
+    else blk: {
+        const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
+        const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
+        break :blk sumRoutes(unsorted.reshape(.{ .topk = ids.dim(.topk), .token = tokens, .out = down_out_dim }), .topk, down.scales != null);
+    };
+    return combined.reshape(.{ .t = tokens, .d = down_out_dim });
+}
+
+/// Sums route contributions over `axis`, accumulating in F32 when `f32_sum`.
+fn sumRoutes(routes: Tensor, axis: anytype, f32_sum: bool) Tensor {
+    return if (f32_sum) routes.convert(.f32).sum(axis).squeeze(axis).convert(routes.dtype()) else routes.sum(axis).squeeze(axis);
+}
+
+/// Sums each token's weighted expert rows straight from the aligned layout with `CombineTokensKernel`.
+fn combineAlignedRows(cap: Capability, rows: Tensor, group_sizes: Tensor, padded_token_ids: Tensor, tokens: i64) Tensor {
+    const lanes: i64 = cap.numLanes();
+    const sublanes: i64 = cap.numSublanes();
+    const bf16_tile: i64 = cap.sublaneTiling(.bf16);
+    const size_m = rows.dim(.token);
+    const size_n = rows.dim(.out);
+    const tok_rows = @divCeil(@divExact(size_m, lanes), sublanes) * sublanes;
+    const tok_pad = tok_rows * lanes - size_m;
+    const padded_ids = if (tok_pad > 0)
+        padded_token_ids.pad(-1, .{ .token = Tensor.Pad{ .high = tok_pad } })
+    else
+        padded_token_ids;
+    const tokens_pad = @divCeil(tokens, bf16_tile) * bf16_tile;
+    const tile_n: i64 = if (tokens_pad <= 256 and @mod(size_n, 5120) == 0)
+        5120
+    else if (tokens_pad <= 512 and @mod(size_n, 2560) == 0)
+        2560
+    else if (@mod(size_n, 1024) == 0)
+        1024
+    else
+        512;
+    const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
+    const combined = gmm_ep.CombineTokensKernel.call(.{
+        .group_sizes = group_sizes.withTags(.{.expert}),
+        .padded_token_ids = padded_ids.reshape(.{ .r = tok_rows, .c = lanes }),
+        .src = rows,
+    }, .{ .out = zml.Shape.init(.{ .t = tokens_pad, .d = size_n }, .bf16) }, .{
+        .cfg = .{
+            .size_m = size_m,
+            .size_n = size_n,
+            .size_group = group_sizes.dim(.expert),
+            .tokens_pad = tokens_pad,
+            .tok_rows = tok_rows,
+            .tile_n = tile_n,
+            .capability = cap,
+        },
+        .extras = .{ .vmem_limit_bytes = @divFloor(vmem_cap * 3, 8) },
+    }).out;
+    return if (tokens_pad == tokens) combined else combined.slice(.t, .{ .end = tokens });
 }

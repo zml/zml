@@ -75,7 +75,17 @@ pub const Backend = enum {
                     .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => error.UnsupportedQuantization,
                 };
             },
-            .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
+            .tpu => b: {
+                if (!mosaic_tpu.isAvailable(platform)) break :b .stablehlo;
+                const s = scheme orelse break :b .mosaic_tpu;
+                const cap = zml.platform.tpu.computeCapability(platform);
+                const quantized_backend: Backend = if (mosaic_tpu.supportsQuantized(cap)) .mosaic_tpu else .stablehlo;
+                break :b switch (s) {
+                    .mxfp4 => if (dtype == .f4e2m1 or nn.isPackedFp4(s, dtype)) quantized_backend else error.UnsupportedQuantization,
+                    .mxfp8, .fp8_block32, .fp8_block128 => if (dtype == .f8e4m3fn) quantized_backend else error.UnsupportedQuantization,
+                    else => error.UnsupportedQuantization,
+                };
+            },
             .furiosa => b: {
                 const s = scheme orelse break :b .tcl;
                 break :b switch (s) {
@@ -107,7 +117,7 @@ pub const Backend = enum {
                 .cuda, .rocm, .oneapi => true,
                 else => false,
             },
-            .mosaic_tpu => platform.target == .tpu,
+            .mosaic_tpu => mosaic_tpu.isAvailable(platform),
             .metal => platform.target == .metal,
             .tcl => platform.target == .furiosa,
         };
