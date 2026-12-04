@@ -1,15 +1,7 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_zig//zig:defs.bzl", "zig_library", "zig_shared_library")
+load("@rules_zig//zig:defs.bzl", "zig_library")
 
-zig_shared_library(
-    name = "zmlxoneapi",
-    main = "zmlxoneapi.zig",
-    shared_lib_name = "libzmlxoneapi.so.0",
-    target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["@libzml_oneapi//:__subpackages__"],
-    zigopts = ["-fno-stack-check"],
-    deps = ["//stdx"],
-)
+exports_files(["libzml_oneapi.BUILD.bazel"])
 
 cc_library(
     name = "libzml_oneapi",
@@ -31,9 +23,7 @@ zig_library(
         "//stdx",
         "@rules_zig//zig/runfiles",
     ] + select({
-        "//platforms:oneapi.enabled": [
-            ":libzml_oneapi",
-        ],
+        "//platforms:oneapi.enabled": [":libzml_oneapi"],
         "//conditions:default": [],
     }),
 )
