@@ -109,18 +109,6 @@ pub fn zeroRows(b: *Builder, base: Value, rows: Value, stride: Value, comptime h
     }
 }
 
-/// Bounds-checked BF16 relative position bias lookup (0 when out of range).
-pub fn loadRelBias(b: *Builder, rel_bias: Value, row_head: Value, distance: Value, extent: Value) Value {
-    var in_range = b.openIfElse(distance.ge(0).bitAnd(distance.lt(extent)), .{.float});
-    {
-        in_range.yieldThen(.{rel_bias.load(row_head.mul(extent.to(.ulong)).add(distance.to(.ulong))).to(.float)});
-    }
-    {
-        in_range.yieldElse(.{b.constant(.float, 0.0)});
-    }
-    return in_range.results[0];
-}
-
 /// The bias `rel_bias[row, distance]` of the key `distance` positions before the
 /// query, for distances below `extent`; 0 otherwise.
 pub fn relativeBias(b: *Builder, rel_bias: Value, row: Value, distance: Value, extent: i32) Value {

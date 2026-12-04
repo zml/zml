@@ -23,7 +23,8 @@ pub const PagedAttnNax = struct {
         causal: bool = true,
         has_window: bool = false,
         has_sinks: bool = false,
-        has_rel_bias: bool = false,
+        /// 0 without a relative bias.
+        bias_extent: i32 = 0,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
@@ -143,7 +144,8 @@ pub const PagedAttnNax = struct {
             .causal = cfg.causal,
             .sliding_window = if (cfg.has_window) a.args.field("sliding_window") else null,
             .sinks = if (cfg.has_sinks) a.sinks else null,
-            .rel_bias = if (cfg.has_rel_bias) .{ .values = a.rel_bias, .extent = a.args.field("bias_extent") } else null,
+            .rel_bias = if (cfg.bias_extent > 0) a.rel_bias else null,
+            .bias_extent = cfg.bias_extent,
             .token_heads = .{ .first = first_token, .num_heads = num_heads, .head = head_idx },
         }, Rows.init(spec, a.k_cache, block_table, kv_head_idx, num_kv_heads, cfg.block_size), Rows.init(spec, a.v_cache, block_table, kv_head_idx, num_kv_heads, cfg.block_size));
     }
@@ -170,7 +172,7 @@ test "the NAX paged attention kernels emit verified modules" {
                     .causal = false,
                     .has_window = true,
                     .has_sinks = true,
-                    .has_rel_bias = true,
+                    .bias_extent = 1024,
                 }));
             }
         }

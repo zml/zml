@@ -251,7 +251,7 @@ fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
         .splits = launch.splits,
         .has_window = ctx.has_window,
         .has_sinks = ctx.has_sinks,
-        .has_rel_bias = ctx.bias_extent > 0,
+        .bias_extent = ctx.bias_extent,
     };
     const args = decodeArgs(ctx, launch.heads);
     const out = paged_decode_gqa.PagedDecodeGqa.Kernel.call(.{
@@ -280,7 +280,6 @@ fn decodeArgs(ctx: Ctx, heads_per_tg: i32) paged_attn.DecodeHostArgs {
         .max_blocks = ctx.max_blocks,
         .num_seqs = ctx.num_seqs,
         .sliding_window = ctx.sliding_window,
-        .bias_extent = ctx.bias_extent,
         .heads_per_tg = heads_per_tg,
         .scale = ctx.scale,
     };
@@ -339,7 +338,7 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
         .causal = ctx.causal,
         .has_window = ctx.has_window,
         .has_sinks = ctx.has_sinks,
-        .has_rel_bias = ctx.bias_extent > 0,
+        .bias_extent = ctx.bias_extent,
     };
     const nax_spec = paged_attn_nax.PagedAttnNax.tileSpec(nax_cfg);
     const nax_q_blocks: u32 = @intCast(@divFloor(ctx.total_q_tokens + nax_bq - 1, nax_bq) + ctx.num_seqs);
@@ -350,7 +349,6 @@ fn dispatchTiledDualTier(ctx: Ctx) zml.Tensor {
         .num_seqs = ctx.num_seqs,
         .total_q_tokens = ctx.total_q_tokens,
         .sliding_window = ctx.sliding_window,
-        .bias_extent = ctx.bias_extent,
         .scale = ctx.scale,
     };
 

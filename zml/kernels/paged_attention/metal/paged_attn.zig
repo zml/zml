@@ -191,8 +191,6 @@ pub const DecodeHostArgs = extern struct {
     num_seqs: i32,
     /// Below 0 for global attention.
     sliding_window: i32,
-    /// 0 without a relative bias.
-    bias_extent: i32,
     /// Query heads per paged_decode_gqa threadgroup.
     heads_per_tg: i32,
     scale: f32,
@@ -332,8 +330,6 @@ pub const TiledHostArgs = extern struct {
     total_q_tokens: i32,
     /// Below 0 for global attention.
     sliding_window: i32,
-    /// 0 without a relative bias.
-    bias_extent: i32,
     scale: f32,
 };
 

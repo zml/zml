@@ -27,7 +27,8 @@ pub const PagedDecodeGqa = struct {
         splits: i32,
         has_window: bool = false,
         has_sinks: bool = false,
-        has_rel_bias: bool = false,
+        /// 0 without a relative bias.
+        bias_extent: i32 = 0,
     };
 
     pub const Kernel = metal.Kernel(Cfg, .{
@@ -138,7 +139,6 @@ pub const PagedDecodeGqa = struct {
         const max_blocks = a.args.field("max_blocks");
         const num_seqs = a.args.field("num_seqs");
         const sliding_window = a.args.field("sliding_window");
-        const bias_extent = a.args.field("bias_extent");
         const hg = a.args.field("heads_per_tg");
         const scale = a.args.field("scale");
 
@@ -238,13 +238,7 @@ pub const PagedDecodeGqa = struct {
             const pos = ic.add(lane_i);
             const in_kv = lane_i.lt(BK).bitAnd(pos.lt(seq.kv_len)).bitAnd(pos.ge(seq.kv_lo));
             const logit = b.local(.float, s.mul(scale_log2));
-            if (cfg.has_rel_bias) {
-                var add_bias = b.openIf(in_kv);
-                {
-                    logit.assign(logit.add(attention.loadRelBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), bias_extent).mul(log2e)));
-                    add_bias.close();
-                }
-            }
+            if (cfg.bias_extent > 0) logit.assign(logit.add(attention.relativeBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e)));
             const score = b.ternary(in_kv, logit.rvalue(), b.constant(.float, masked_score));
 
             const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score), sinked);
@@ -329,7 +323,7 @@ test "the GQA paged decode kernels emit verified modules" {
                     .splits = splits,
                     .has_window = true,
                     .has_sinks = true,
-                    .has_rel_bias = true,
+                    .bias_extent = 1024,
                 }));
             }
         }
