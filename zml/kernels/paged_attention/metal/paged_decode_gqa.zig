@@ -1,7 +1,7 @@
 //! paged_decode_gqa: single-token decode over paged caches for up to eight
 //! query heads of a KV head per threadgroup, one simdgroup each, staging each
 //! K/V chunk in threadgroup memory once for all of them.
-//! paged_decode_gqa_reduce merges the split partials.
+//! paged_attn.PagedDecodeReduce merges the split partials.
 
 const std = @import("std");
 
@@ -18,67 +18,6 @@ const Value = metal.Value;
 const masked_score = attention.masked_score;
 const log2e = attention.log2e;
 const simd_width = attention.simd_width;
-
-pub const HostArgs = extern struct {
-    num_heads: i32,
-    num_kv_heads: i32,
-    max_blocks: i32,
-    num_seqs: i32,
-    sliding_window: i32,
-    bias_extent: i32,
-    heads_per_tg: i32,
-    scale: f32,
-};
-
-pub const Args: metal.Struct = .of("paged_decode_gqa_args", HostArgs);
-
-const SeqInfo = struct {
-    idx: Value,
-    kv_len: Value,
-    kv_lo: Value,
-};
-
-fn findSequence(
-    b: *Builder,
-    cu_seqlens_q: Value,
-    seq_lens: Value,
-    num_seqs: Value,
-    sliding_window: Value,
-    r: Value,
-    has_window: bool,
-) SeqInfo {
-    const lo = b.local(.int, 0);
-    const hi = b.local(.int, num_seqs.sub(1));
-    var search = b.openLoop(.{});
-    {
-        search.body(lo.lt(hi));
-    }
-    {
-        const mid = lo.add(hi).add(1).shr(1);
-        var half = b.openIfElse(cu_seqlens_q.load(mid).le(r), .{});
-        {
-            lo.assign(mid);
-            half.elseBranch();
-        }
-        {
-            hi.assign(mid.sub(1));
-            half.close();
-        }
-        search.close();
-    }
-    const idx = lo.rvalue();
-    const q_start = cu_seqlens_q.load(idx);
-    const q_len = cu_seqlens_q.load(idx.add(1)).sub(q_start);
-    const q_pos = r.sub(q_start);
-    const kv_len = seq_lens.load(idx).sub(q_len).add(q_pos).add(1);
-    const kv_lo = if (has_window) b.max(0, kv_len.sub(sliding_window)) else b.constant(.int, 0);
-    return .{ .idx = idx, .kv_len = kv_len, .kv_lo = kv_lo };
-}
-
-fn computeLiveSplits(b: *Builder, seq: SeqInfo, BK: i32, splits: i32) Value {
-    const chunks = seq.kv_len.add(BK - 1).div(BK).sub(seq.kv_lo.div(BK));
-    return b.ternary(seq.kv_len.le(seq.kv_lo), b.constant(.int, 0), b.min(splits, b.max(0, chunks)));
-}
 
 pub const PagedDecodeGqa = struct {
     pub const Cfg = struct {
@@ -163,7 +102,7 @@ pub const PagedDecodeGqa = struct {
             .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
             .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
             .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
-            .args = .{ .constant_struct = Args },
+            .args = .{ .constant_struct = paged_attn.DecodeArgs },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
             .tgpg = .{ .threadgroups_per_grid = .uint3 },
@@ -232,8 +171,8 @@ pub const PagedDecodeGqa = struct {
             pad_row.close();
         }
 
-        const seq = findSequence(b, a.cu_seqlens_q, a.seq_lens, num_seqs, sliding_window, r, cfg.has_window);
-        const live = if (cfg.splits > 1) computeLiveSplits(b, seq, BK, cfg.splits) else b.constant(.int, 1);
+        const seq: paged_attn.Sequence = .of(b, a.cu_seqlens_q, a.seq_lens, num_seqs, if (cfg.has_window) sliding_window else null, r);
+        const live = if (cfg.splits > 1) seq.liveSplits(b, BK, cfg.splits) else b.constant(.int, 1);
         if (cfg.splits > 1) {
             b.returnIf(iwg.ge(live));
         }
@@ -372,138 +311,6 @@ pub const PagedDecodeGqa = struct {
     }
 };
 
-pub const PagedDecodeGqaReduce = struct {
-    pub const Cfg = struct {
-        dtype: Type,
-        head_dim: i32,
-        splits: i32,
-        has_window: bool = false,
-        has_sinks: bool = false,
-    };
-
-    pub const simdgroups: u32 = 8;
-
-    pub const Kernel = metal.Kernel(Cfg, .{
-        .name = "paged_decode_gqa_reduce",
-        .inputs = &.{ "htmp", "seq_lens", "cu_seqlens_q", "sinks" },
-        .outputs = &.{"dst"},
-        .constants = &.{"args"},
-        .run = run,
-    });
-
-    fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        if (cfg.splits < 1 or cfg.splits > 64) {
-            std.debug.panic("paged_decode_gqa_reduce: splits {d} out of range (1..64)", .{cfg.splits});
-        }
-        const T = cfg.dtype;
-        const T4: Type = .vec(T.scalar, 4);
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
-        const a = try b.declareArgs(.{
-            .htmp = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
-            .seq_lens = int_in,
-            .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
-            .dst = .{ .buffer = .{ .type = T, .restrict = true } },
-            .args = .{ .constant_struct = Args },
-            .tgp = .{ .threadgroup_position_in_grid = .uint2 },
-            .tgpg = .{ .threadgroups_per_grid = .uint2 },
-            .lane = .{ .thread_index_in_simdgroup = .uint },
-            .sgid = .{ .simdgroup_index_in_threadgroup = .uint },
-        });
-
-        const BD = cfg.head_dim;
-        const D4 = @divExact(BD, 4);
-        const NP: i32 = @divFloor(cfg.splits + simd_width - 1, simd_width);
-        const full: metal.LoopOpts = .{ .unroll = .full };
-
-        const num_heads = a.args.field("num_heads");
-        const num_seqs = a.args.field("num_seqs");
-        const sliding_window = a.args.field("sliding_window");
-
-        const rid = a.tgp.x().to(.ulong);
-        const r = a.tgp.x().div(num_heads.to(.uint)).to(.int);
-        const i = a.tgp.y().to(.int).mul(@as(i32, @intCast(simdgroups))).add(a.sgid.to(.int));
-
-        const dst4 = a.dst.to(T4).add(rid.mul(D4));
-
-        const live = b.local(.int, 0);
-        var real = b.openIf(r.lt(a.cu_seqlens_q.load(num_seqs)));
-        {
-            const seq = findSequence(b, a.cu_seqlens_q, a.seq_lens, num_seqs, sliding_window, r, cfg.has_window);
-            live.assign(computeLiveSplits(b, seq, PagedDecodeGqa.bk(BD), cfg.splits));
-            real.close();
-        }
-        var empty = b.openIf(live.le(0));
-        {
-            var lane0 = b.openIf(a.lane.eq(0));
-            {
-                dst4.store(i, b.constant(T4, 0));
-                lane0.close();
-            }
-            b.return_();
-            empty.close();
-        }
-
-        const nwg_u = b.constant(.ulong, cfg.splits);
-        const ss = a.htmp.add(a.tgpg.x().to(.ulong).mul(BD).mul(nwg_u)).add(rid.mul(nwg_u.mul(2)));
-
-        const mj = b.array(.float, @intCast(NP));
-        const sj = b.array(.float, @intCast(NP));
-        const mx = b.local(.float, masked_score);
-        var load = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = load.iv;
-            const idx = a.lane.to(.int).add(j.to(.int).mul(simd_width));
-            const ok = idx.lt(live);
-            mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
-            sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0.0)));
-            mx.assign(b.max(mx.rvalue(), mj.load(j)));
-            load.close();
-        }
-
-        const sink_val = if (cfg.has_sinks) a.sinks.load(rid).mul(log2e) else b.constant(.float, masked_score);
-        const m = if (cfg.has_sinks) b.max(b.simdMax(mx.rvalue()), sink_val) else b.simdMax(mx.rvalue());
-
-        const sum = b.local(.float, 0.0);
-        var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = weigh.iv;
-            const idx = a.lane.to(.int).add(j.to(.int).mul(simd_width));
-            const ok = idx.lt(live).bitAnd(mj.load(j).gt(masked_score));
-            const w = b.ternary(ok, b.fast().exp2(mj.load(j).sub(m)), 0.0);
-            mj.store(j, w);
-            sum.assign(sum.add(sj.load(j).mul(w)));
-            weigh.close();
-        }
-
-        const total_s = if (cfg.has_sinks)
-            b.simdSum(sum.rvalue()).add(b.fast().exp2(sink_val.sub(m)))
-        else
-            b.simdSum(sum.rvalue());
-        const inv_sum = b.ternary(total_s.gt(0.0), b.lift(1.0).div(total_s), 0.0);
-
-        const htmp4 = a.htmp.to(.float4).add(rid.mul(D4).mul(nwg_u));
-        const acc = b.local(.float4, b.constant(.float4, 0.0));
-        var parts = b.openForOpts(b.constant(.short, 0), NP, 1, full);
-        {
-            const j = parts.iv;
-            const idx = a.lane.to(.int).add(j.to(.int).mul(simd_width));
-            var ok = b.openIf(idx.lt(live));
-            {
-                acc.assign(acc.add(htmp4.load(i.to(.ulong).mul(nwg_u).add(idx.to(.ulong))).mul(mj.load(j))));
-                ok.close();
-            }
-            parts.close();
-        }
-        const v = b.simdSum(acc.rvalue());
-        var lane0 = b.openIf(a.lane.eq(0));
-        {
-            dst4.store(i, v.mul(inv_sum).to(T4));
-            lane0.close();
-        }
-    }
-};
-
 test "the GQA paged decode kernels emit verified modules" {
     const allocator = std.testing.allocator;
     for ([_]Type{ .half, .bfloat }) |dtype| {
@@ -524,15 +331,6 @@ test "the GQA paged decode kernels emit verified modules" {
                     .has_sinks = true,
                     .has_rel_bias = true,
                 }));
-                if (splits > 1) {
-                    allocator.free(try PagedDecodeGqaReduce.Kernel.emit(allocator, .{
-                        .dtype = dtype,
-                        .head_dim = head_dim,
-                        .splits = splits,
-                        .has_window = true,
-                        .has_sinks = true,
-                    }));
-                }
             }
         }
     }

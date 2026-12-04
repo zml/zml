@@ -1,5 +1,5 @@
-//! Metal paged attention kernels: fa_vec_paged and its split-K reduce for
-//! decode, and paged_attention_tiled otherwise.
+//! Metal paged attention kernels: fa_vec_paged and the split reduce of both
+//! decode kernels, and paged_attention_tiled otherwise.
 
 const std = @import("std");
 
@@ -28,24 +28,13 @@ pub const FaVecPaged = struct {
         splits: i32,
         /// Number of splits processed per threadgroup (>= 1, divides `splits`).
         splits_per_tg: i32 = 1,
+        has_window: bool = false,
         /// Reads a sink logit per query token and head, `sinks[tokens, heads]`.
         has_sinks: bool = false,
         /// Distances covered by the relative bias `rel_bias[tokens, heads, extent]`,
         /// added to the logit of the key that many positions before the query; 0 for none.
         bias_extent: i32 = 0,
     };
-
-    pub const HostArgs = extern struct {
-        num_heads: i32,
-        n_kv: i32,
-        max_blocks: i32,
-        num_seqs: i32,
-        scale: f32,
-        /// Below 0 for global attention.
-        sliding_window: i32,
-    };
-
-    pub const Args: metal.Struct = .of("fa_vec_paged_args", HostArgs);
 
     pub const Kernel = metal.Kernel(Cfg, .{
         .name = "fa_vec_paged",
@@ -65,7 +54,7 @@ pub const FaVecPaged = struct {
         const char_in: ArgSpec = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } };
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .args = .{ .constant_struct = Args },
+            .args = .{ .constant_struct = DecodeArgs },
             .q = char_in,
             .k_cache = char_in,
             .v_cache = char_in,
@@ -89,7 +78,7 @@ pub const FaVecPaged = struct {
         const NWG = cfg.splits;
 
         const num_heads = a.args.field("num_heads");
-        const group = num_heads.div(a.args.field("n_kv"));
+        const group = num_heads.div(a.args.field("num_kv_heads"));
         const r = a.tgpig.at(2).to(.int);
         const iq2 = a.tgpig.at(1).to(.int);
         const ikv = iq2.div(group);
@@ -99,8 +88,9 @@ pub const FaVecPaged = struct {
         const rid = r.to(.long).mul(num_heads.to(.uint)).add(iq2);
         const nrows = a.tgpg.at(2).to(.long).mul(num_heads.to(.uint));
 
-        // Padding rows: FaVecPagedReduce zeroes them when there are splits.
-        var padding = b.openIf(r.ge(a.cu_seqlens_q.load(a.args.field("num_seqs"))));
+        // Padding rows: PagedDecodeReduce zeroes them when there are splits.
+        const num_seqs = a.args.field("num_seqs");
+        var padding = b.openIf(r.ge(a.cu_seqlens_q.load(num_seqs)));
         {
             if (NWG == 1) {
                 const dst4 = a.dst.to(.bfloat4).add(rid.mul(D4));
@@ -114,8 +104,8 @@ pub const FaVecPaged = struct {
             padding.close();
         }
 
-        const seq = sequenceOf(b, a, r);
-        const live = if (NWG > 1) liveSplits(b, seq, NWG) else b.lift(@as(i32, 1));
+        const seq: Sequence = .of(b, a.cu_seqlens_q, a.seq_lens, num_seqs, if (cfg.has_window) a.args.field("sliding_window") else null, r);
+        const live = if (NWG > 1) seq.liveSplits(b, simd_width, NWG) else b.lift(@as(i32, 1));
 
         if (NWG > 1) b.returnIf(iwg.ge(live));
 
@@ -192,47 +182,78 @@ pub const FaVecPaged = struct {
     };
 };
 
-/// The sequence of query row `r` and its causal KV range [kv_lo, kv_len).
-fn sequenceOf(b: *Builder, a: anytype, r: Value) struct { idx: Value, kv_len: Value, kv_lo: Value } {
-    const first_seq = b.local(.int, 0);
-    const last_seq = b.local(.int, a.args.field("num_seqs").sub(1));
-    var search = b.openLoop(.{});
-    {
-        search.body(first_seq.lt(last_seq));
-    }
-    {
-        const mid = first_seq.add(last_seq).add(1).div(2);
-        var half = b.openIfElse(a.cu_seqlens_q.load(mid).le(r), .{});
+/// The runtime arguments of the decode kernels, fa_vec_paged, paged_decode_gqa
+/// and their split reduce.
+pub const DecodeHostArgs = extern struct {
+    num_heads: i32,
+    num_kv_heads: i32,
+    max_blocks: i32,
+    num_seqs: i32,
+    /// Below 0 for global attention.
+    sliding_window: i32,
+    /// 0 without a relative bias.
+    bias_extent: i32,
+    /// Query heads per paged_decode_gqa threadgroup.
+    heads_per_tg: i32,
+    scale: f32,
+};
+
+pub const DecodeArgs: metal.Struct = .of("paged_decode_args", DecodeHostArgs);
+
+/// The sequence of decode query row `r` and the keys it attends, [kv_lo, kv_len).
+pub const Sequence = struct {
+    idx: Value,
+    kv_len: Value,
+    kv_lo: Value,
+
+    pub fn of(b: *Builder, cu_seqlens_q: Value, seq_lens: Value, num_seqs: Value, sliding_window: ?Value, r: Value) Sequence {
+        const lo = b.local(.int, 0);
+        const hi = b.local(.int, num_seqs.sub(1));
+        var search = b.openLoop(.{});
         {
-            first_seq.assign(mid);
-            half.elseBranch();
+            search.body(lo.lt(hi));
         }
         {
-            last_seq.assign(mid.sub(1));
-            half.close();
+            const mid = lo.add(hi).add(1).shr(1);
+            var half = b.openIfElse(cu_seqlens_q.load(mid).le(r), .{});
+            {
+                lo.assign(mid);
+                half.elseBranch();
+            }
+            {
+                hi.assign(mid.sub(1));
+                half.close();
+            }
+            search.close();
         }
-        search.close();
+        const idx = lo.rvalue();
+        const q_start = cu_seqlens_q.load(idx);
+        const q_len = cu_seqlens_q.load(idx.add(1)).sub(q_start);
+        const q_pos = r.sub(q_start);
+        const kv_len = seq_lens.load(idx).sub(q_len).add(q_pos).add(1);
+        const kv_lo = if (sliding_window) |window| b.max(0, kv_len.sub(window)) else b.constant(.int, 0);
+        return .{ .idx = idx, .kv_len = kv_len, .kv_lo = kv_lo };
     }
-    const idx = first_seq.rvalue();
-    const q_pos = r.sub(a.cu_seqlens_q.load(idx));
-    const query_len = a.cu_seqlens_q.load(idx.add(1)).sub(a.cu_seqlens_q.load(idx));
-    const kv_len = a.seq_lens.load(idx).sub(query_len).add(q_pos).add(1);
-    const kv_lo = b.ternary(a.args.field("sliding_window").lt(0), 0, b.max(0, kv_len.sub(a.args.field("sliding_window"))));
-    return .{ .idx = idx, .kv_len = kv_len, .kv_lo = kv_lo };
-}
 
-fn liveSplits(b: *Builder, seq: anytype, splits: i32) Value {
-    const chunks = seq.kv_len.add(simd_width - 1).div(simd_width).sub(seq.kv_lo.div(simd_width));
-    return b.min(splits, chunks);
-}
+    /// The splits, at most `splits`, whose first chunk of `chunk` keys holds
+    /// keys of the sequence.
+    pub fn liveSplits(seq: Sequence, b: *Builder, chunk: i32, splits: i32) Value {
+        const chunks = seq.kv_len.add(chunk - 1).div(chunk).sub(seq.kv_lo.div(chunk));
+        return b.ternary(seq.kv_len.le(seq.kv_lo), b.constant(.int, 0), b.min(splits, b.max(0, chunks)));
+    }
+};
 
-/// fa_vec_paged_reduce: merges the fa_vec_paged split partials.
-pub const FaVecPagedReduce = struct {
+/// paged_decode_reduce: merges the split partials of fa_vec_paged and
+/// paged_decode_gqa.
+pub const PagedDecodeReduce = struct {
     pub const Cfg = struct {
+        dtype: Type,
+        head_dim: i32,
         /// Number of partials per row in `htmp`.
         splits: i32,
-        /// The head dimension.
-        head_dim: i32,
+        /// Keys per chunk of the decode kernel.
+        chunk: i32,
+        has_window: bool = false,
         /// Adds a sink logit per query token and head, `sinks[tokens, heads]`.
         has_sinks: bool = false,
     };
@@ -240,7 +261,7 @@ pub const FaVecPagedReduce = struct {
     pub const simdgroups = 8;
 
     pub const Kernel = metal.Kernel(Cfg, .{
-        .name = "fa_vec_paged_reduce",
+        .name = "paged_decode_reduce",
         .inputs = &.{ "htmp", "seq_lens", "cu_seqlens_q", "sinks" },
         .outputs = &.{"dst"},
         .constants = &.{"args"},
@@ -250,7 +271,7 @@ pub const FaVecPagedReduce = struct {
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .args = .{ .constant_struct = FaVecPaged.Args },
+            .args = .{ .constant_struct = DecodeArgs },
             .htmp = .{ .buffer = .{ .type = .char, .const_ = true, .restrict = true } },
             .seq_lens = int_in,
             .cu_seqlens_q = int_in,
@@ -261,22 +282,25 @@ pub const FaVecPagedReduce = struct {
             .tiisg = .{ .thread_index_in_simdgroup = .ushort },
             .sgitg = .{ .simdgroup_index_in_threadgroup = .ushort },
         });
+        const T4: Type = .vec(cfg.dtype.scalar, 4);
         const rid = a.tgpig.at(0).to(.ulong);
         const r = a.tgpig.at(0).div(a.args.field("num_heads").to(.uint)).to(.int);
         const i = a.tgpig.at(1).to(.int).mul(simdgroups).add(a.sgitg.to(.int));
-        const dst4 = a.dst.to(.bfloat4).add(rid.mul(@divExact(cfg.head_dim, 4)));
+        const dst4 = a.dst.to(T4).add(rid.mul(@divExact(cfg.head_dim, 4)));
 
         const live = b.local(.int, 0);
-        var real = b.openIf(r.lt(a.cu_seqlens_q.load(a.args.field("num_seqs"))));
+        const num_seqs = a.args.field("num_seqs");
+        var real = b.openIf(r.lt(a.cu_seqlens_q.load(num_seqs)));
         {
-            live.assign(liveSplits(b, sequenceOf(b, a, r), cfg.splits));
+            const seq: Sequence = .of(b, a.cu_seqlens_q, a.seq_lens, num_seqs, if (cfg.has_window) a.args.field("sliding_window") else null, r);
+            live.assign(seq.liveSplits(b, cfg.chunk, cfg.splits));
             real.close();
         }
         var empty = b.openIf(live.le(0));
         {
             var lane0 = b.openIf(a.tiisg.eq(0));
             {
-                dst4.store(i, b.constant(.float4, 0).to(.bfloat4));
+                dst4.store(i, b.constant(T4, 0));
                 lane0.close();
             }
             b.return_();
@@ -519,11 +543,11 @@ test "the paged attention kernels emit verified modules" {
     for ([_]i32{ 32, 64, 128, 256, 512 }) |head_dim| {
         for ([_][2]i32{ .{ 1, 1 }, .{ 8, 8 }, .{ 128, 8 } }) |launch| {
             allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 16, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1] }));
-            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1], .has_sinks = true, .bias_extent = 1024 }));
+            allocator.free(try FaVecPaged.Kernel.emit(allocator, .{ .head_dim = head_dim, .block_size = 64, .position_stride = 2 * head_dim, .splits = launch[0], .splits_per_tg = launch[1], .has_window = true, .has_sinks = true, .bias_extent = 1024 }));
         }
         for ([_]i32{ 16, 128 }) |splits| {
-            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim }));
-            allocator.free(try FaVecPagedReduce.Kernel.emit(allocator, .{ .splits = splits, .head_dim = head_dim, .has_sinks = true }));
+            allocator.free(try PagedDecodeReduce.Kernel.emit(allocator, .{ .dtype = .bfloat, .head_dim = head_dim, .splits = splits, .chunk = 32 }));
+            allocator.free(try PagedDecodeReduce.Kernel.emit(allocator, .{ .dtype = .half, .head_dim = head_dim, .splits = splits, .chunk = 16, .has_window = true, .has_sinks = true }));
         }
     }
     for ([_]Type{ .half, .bfloat }) |dtype| {

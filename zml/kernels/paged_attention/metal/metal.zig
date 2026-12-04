@@ -207,14 +207,6 @@ fn dispatch(ctx: Ctx) zml.Tensor {
 
         // With one query head per KV head there is nothing to share:
         // fa_vec_paged reads K/V straight into registers.
-        const args: paged_attn.FaVecPaged.HostArgs = .{
-            .num_heads = ctx.num_heads,
-            .n_kv = ctx.num_kv_heads,
-            .max_blocks = ctx.max_blocks,
-            .num_seqs = ctx.num_seqs,
-            .scale = ctx.scale,
-            .sliding_window = ctx.sliding_window,
-        };
         const nrows = ctx.total_q_tokens * ctx.num_heads;
         const launch = attention.vecLaunch(nrows, 1, span, core_count);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
@@ -223,10 +215,11 @@ fn dispatch(ctx: Ctx) zml.Tensor {
             .position_stride = ctx.num_kv_heads * ctx.head_dim,
             .splits = launch.splits,
             .splits_per_tg = launch.splits_per_threadgroup,
+            .has_window = ctx.has_window,
             .has_sinks = ctx.has_sinks,
             .bias_extent = ctx.bias_extent,
         };
-        const dst = if (launch.splits == 1) ctx.q.shape() else zml.Shape.init(.{nrows * (ctx.head_dim * launch.splits + 2 * launch.splits)}, .f32);
+        const args = decodeArgs(ctx, 1);
         const out = paged_attn.FaVecPaged.Kernel.call(.{
             .q = ctx.q,
             .k_cache = ctx.k_cache,
@@ -236,20 +229,13 @@ fn dispatch(ctx: Ctx) zml.Tensor {
             .cu_seqlens_q = ctx.query_start_len,
             .sinks = ctx.sinks,
             .rel_bias = ctx.rel_bias,
-        }, .{ .dst = dst }, .{
+        }, .{ .dst = partialsShape(ctx, launch.splits) }, .{
             .cfg = cfg,
             .grid = .{ @intCast(@divExact(launch.splits, launch.splits_per_threadgroup)), @intCast(ctx.num_heads), @intCast(ctx.total_q_tokens) },
             .threadgroup = .{ 32, @intCast(launch.splits_per_threadgroup), 1 },
             .constants = .{ .args = .of(args) },
         }).dst;
-        if (launch.splits == 1) return out;
-
-        return paged_attn.FaVecPagedReduce.Kernel.call(.{ .htmp = out, .seq_lens = ctx.seq_lens, .cu_seqlens_q = ctx.query_start_len, .sinks = ctx.sinks }, .{ .dst = ctx.q.shape() }, .{
-            .cfg = .{ .splits = launch.splits, .head_dim = ctx.head_dim, .has_sinks = ctx.has_sinks },
-            .grid = .{ @intCast(nrows), @intCast(@divExact(ctx.head_dim, 4 * paged_attn.FaVecPagedReduce.simdgroups)), 1 },
-            .threadgroup = .{ 32, paged_attn.FaVecPagedReduce.simdgroups, 1 },
-            .constants = .{ .args = .of(args) },
-        }).dst;
+        return reduceSplits(ctx, out, launch.splits, attention.simd_width, args);
     }
 
     return dispatchTiledDualTier(ctx);
@@ -258,20 +244,8 @@ fn dispatch(ctx: Ctx) zml.Tensor {
 fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
     const bk = paged_decode_gqa.PagedDecodeGqa.bk(ctx.head_dim);
     const launch = gqaDecodeLaunch(ctx.num_seqs, ctx.num_heads, ctx.group, span, bk, core_count);
-    const dtype = metal.from(ctx.q.dtype());
-
-    const args: paged_decode_gqa.HostArgs = .{
-        .num_heads = ctx.num_heads,
-        .num_kv_heads = ctx.num_kv_heads,
-        .max_blocks = ctx.max_blocks,
-        .num_seqs = ctx.num_seqs,
-        .sliding_window = ctx.sliding_window,
-        .bias_extent = ctx.bias_extent,
-        .heads_per_tg = launch.heads,
-        .scale = ctx.scale,
-    };
     const cfg: paged_decode_gqa.PagedDecodeGqa.Cfg = .{
-        .dtype = dtype,
+        .dtype = metal.from(ctx.q.dtype()),
         .head_dim = ctx.head_dim,
         .block_size = ctx.block_size,
         .splits = launch.splits,
@@ -279,13 +253,7 @@ fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
         .has_sinks = ctx.has_sinks,
         .has_rel_bias = ctx.bias_extent > 0,
     };
-
-    const nrows = ctx.total_q_tokens * ctx.num_heads;
-    const dst_shape = if (launch.splits == 1)
-        ctx.q.shape()
-    else
-        zml.Shape.init(.{nrows * (ctx.head_dim * launch.splits + 2 * launch.splits)}, .f32);
-
+    const args = decodeArgs(ctx, launch.heads);
     const out = paged_decode_gqa.PagedDecodeGqa.Kernel.call(.{
         .q = ctx.q,
         .k_cache = ctx.k_cache,
@@ -295,34 +263,51 @@ fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
         .cu_seqlens_q = ctx.query_start_len,
         .sinks = ctx.sinks,
         .rel_bias = ctx.rel_bias,
-    }, .{ .dst = dst_shape }, .{
+    }, .{ .dst = partialsShape(ctx, launch.splits) }, .{
         .cfg = cfg,
         .grid = .{ @intCast(launch.splits), @intCast(@divExact(ctx.num_heads, launch.heads)), @intCast(ctx.total_q_tokens) },
         .threadgroup = .{ 32, @intCast(launch.heads), 1 },
         .threadgroup_memory = paged_decode_gqa.PagedDecodeGqa.threadgroupMemory(cfg),
         .constants = .{ .args = .of(args) },
     }).dst;
+    return reduceSplits(ctx, out, launch.splits, bk, args);
+}
 
-    if (launch.splits == 1) return out;
+fn decodeArgs(ctx: Ctx, heads_per_tg: i32) paged_attn.DecodeHostArgs {
+    return .{
+        .num_heads = ctx.num_heads,
+        .num_kv_heads = ctx.num_kv_heads,
+        .max_blocks = ctx.max_blocks,
+        .num_seqs = ctx.num_seqs,
+        .sliding_window = ctx.sliding_window,
+        .bias_extent = ctx.bias_extent,
+        .heads_per_tg = heads_per_tg,
+        .scale = ctx.scale,
+    };
+}
 
-    const d4 = @divExact(ctx.head_dim, 4);
-    const grid_y: u32 = @intCast(@divFloor(d4 + 7, 8));
+/// The decode output, or with splits the float partials and (sum, max) pairs
+/// of every row.
+fn partialsShape(ctx: Ctx, splits: i32) zml.Shape {
+    if (splits == 1) return ctx.q.shape();
+    return .init(.{ctx.total_q_tokens * ctx.num_heads * (ctx.head_dim * splits + 2 * splits)}, .f32);
+}
 
-    return paged_decode_gqa.PagedDecodeGqaReduce.Kernel.call(.{
-        .htmp = out,
-        .seq_lens = ctx.seq_lens,
-        .cu_seqlens_q = ctx.query_start_len,
-        .sinks = ctx.sinks,
-    }, .{ .dst = ctx.q.shape() }, .{
+/// Merges the split partials of a decode kernel with `chunk` keys per chunk.
+fn reduceSplits(ctx: Ctx, partials: zml.Tensor, splits: i32, chunk: i32, args: paged_attn.DecodeHostArgs) zml.Tensor {
+    if (splits == 1) return partials;
+    const Reduce = paged_attn.PagedDecodeReduce;
+    return Reduce.Kernel.call(.{ .htmp = partials, .seq_lens = ctx.seq_lens, .cu_seqlens_q = ctx.query_start_len, .sinks = ctx.sinks }, .{ .dst = ctx.q.shape() }, .{
         .cfg = .{
-            .dtype = dtype,
+            .dtype = metal.from(ctx.q.dtype()),
             .head_dim = ctx.head_dim,
-            .splits = launch.splits,
+            .splits = splits,
+            .chunk = chunk,
             .has_window = ctx.has_window,
             .has_sinks = ctx.has_sinks,
         },
-        .grid = .{ @intCast(nrows), grid_y, 1 },
-        .threadgroup = .{ 32, paged_decode_gqa.PagedDecodeGqaReduce.simdgroups, 1 },
+        .grid = .{ @intCast(ctx.total_q_tokens * ctx.num_heads), @intCast(@divExact(ctx.head_dim, 4 * Reduce.simdgroups)), 1 },
+        .threadgroup = .{ 32, Reduce.simdgroups, 1 },
         .constants = .{ .args = .of(args) },
     }).dst;
 }
