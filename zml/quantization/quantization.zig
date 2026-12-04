@@ -81,8 +81,10 @@ pub const Quantization = struct {
                     scale.count() > 1 and scale.rank() == 2 and
                     scale.dim(0) == n and scale.dim(1) == 1,
                 .fp8_block32 => (weight.dtype() == .f8e4m3fn or weight.dtype() == .f8e4m3fnuz) and
-                    (scale.dtype() == .f8e8m0 or ((scale.dtype() == .bf16 or scale.dtype() == .f32) and scale.count() > 1)) and
-                    scale.rank() == 2 and scale.dim(0) * 32 == n and scale.dim(1) * 32 == k,
+                    (scale.dtype() == .f8e8m0 or scale.dtype() == .u8 or ((scale.dtype() == .bf16 or scale.dtype() == .f32) and scale.count() > 1)) and
+                    scale.rank() == 2 and
+                    scale.dim(0) == (std.math.divCeil(i64, n, 32) catch unreachable) and
+                    scale.dim(1) == (std.math.divCeil(i64, k, 32) catch unreachable),
                 .fp8_block128 => (weight.dtype() == .f8e4m3fn or weight.dtype() == .f8e4m3fnuz or weight.dtype() == .f8e8m0) and
                     (scale.dtype() == .bf16 or scale.dtype() == .f32) and
                     scale.count() > 1 and scale.rank() == 2 and
@@ -386,10 +388,12 @@ test "Quantization.Scheme.classify" {
     ));
 
     inline for (.{ .f8e4m3fn, .f8e4m3fnuz }) |dtype| {
-        try expect(@as(?Quantization.Scheme, .fp8_block32), Quantization.Scheme.classify(
-            .init(.{ .dout = 1280, .d = 5120 }, dtype),
-            .init(.{ .dout = 40, .sc = 160 }, .f8e8m0),
-        ));
+        inline for (.{ .f8e8m0, .u8 }) |sdt| {
+            try expect(@as(?Quantization.Scheme, .fp8_block32), Quantization.Scheme.classify(
+                .init(.{ .dout = 1280, .d = 5120 }, dtype),
+                .init(.{ .dout = 40, .sc = 160 }, sdt),
+            ));
+        }
     }
 
     // GLM uses f32 scales and permits a partial final 128-row tile.
