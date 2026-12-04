@@ -69,12 +69,6 @@ pub fn broadcastLast(x: Tensor, axis: anytype) Tensor {
     return last.broad(x.shape());
 }
 
-/// Conceptually split a Tensor in equal patches and repeat the last value in in every patch.
-pub fn patchwiseBroadcastLast(x: Tensor, axis: anytype, patch_size: u31) Tensor {
-    const last = x.slice(axis, .{ .start = patch_size - 1, .step = patch_size });
-    return last.stutter1d(last.axis(axis), patch_size);
-}
-
 /// Element-wise inverse hyperbolic sine (StableHLO has no asinh op).
 ///
 /// Uses asinh(x) = sign(x) * log1p(|x| + x² / (1 + sqrt(1 + x²))), which avoids the
