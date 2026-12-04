@@ -4,6 +4,8 @@ zig_library(
     name = "metal",
     srcs = [
         "paged_attn.zig",
+        "sparse_attn.zig",
+        "sparse_attn_test.zig",
     ],
     import_name = "zml/kernels/paged_attention/metal",
     main = "metal.zig",

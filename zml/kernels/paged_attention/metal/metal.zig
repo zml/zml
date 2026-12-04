@@ -5,11 +5,14 @@ const stdx = @import("stdx");
 const zml = @import("zml/core");
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const paged_attn = @import("paged_attn.zig");
+const sparse_attn = @import("sparse_attn.zig");
 
 const log = std.log.scoped(.@"zml/attention/metal");
 
 test {
     _ = paged_attn;
+    _ = sparse_attn;
+    _ = @import("sparse_attn_test.zig");
 }
 
 pub const Options = struct {
@@ -58,27 +61,62 @@ pub const Parameters = struct {
 };
 
 pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, opts: AttentionOptions) zml.Tensor {
-    if (opts.mask == .indices) @panic("Sparse Attention is not implemented on Metal");
+    const dtype = q.dtype();
+    if (dtype != .bf16 and dtype != .f16) std.debug.panic("paged attention: Metal takes bf16 or f16 queries, not {t}", .{dtype});
+    if (k_cache.dtype() != dtype or v_cache.dtype() != dtype) std.debug.panic("paged attention: Metal takes caches of the queries' {t}, not {t} and {t}", .{ dtype, k_cache.dtype(), v_cache.dtype() });
 
     const num_kv_heads = q.dim(.hkv);
 
-    const qh = q.merge(.{ .h = .{ .hkv, .hg } }).transpose(.{ .b, .h, .hd });
+    const qh = q.transpose(.{ .b, .hkv, .hg, .hd }).merge(.{ .h = .{ .hkv, .hg } });
     const kc = k_cache.transpose(.{ .page, .k_chunk, .hkv, .hd });
     const vc = v_cache.transpose(.{ .page, .k_chunk, .hkv, .hd });
+    const scale = opts.scale orelse 1.0 / @sqrt(@as(f32, @floatFromInt(q.dim(.hd))));
+    const sinks: ?zml.Tensor = if (opts.sink) |sink| switch (sink.rank()) {
+        // The kernels read a sink per token and head.
+        1 => sink.convert(.f32).withTags(.{.h}).broad(.init(.{ .b = qh.dim(.b), .h = qh.dim(.h) }, .f32)),
+        else => blk: {
+            const s = sink.convert(.f32).transpose(.{ .b, .h });
+            stdx.debug.assert(s.dim(.b) == qh.dim(.b) and s.dim(.h) == qh.dim(.h), "paged attention: sink shape {f} must match [tokens={d}, heads={d}]", .{ s.shape(), qh.dim(.b), qh.dim(.h) });
+            break :blk s;
+        },
+    } else null;
 
-    const sliding_window: i32 = if (opts.mask.slidingWindow()) |window| @intCast(window) else -1;
-
-    const out = dispatch(qh, kc, vc, parameters.block_table, parameters.seq_lens, parameters.query_start_len, .{
-        .is_causal = opts.mask.isCausal(),
-        .sliding_window = sliding_window,
-        .scale = opts.scale orelse 1.0 / @sqrt(@as(f32, @floatFromInt(q.dim(.hd)))),
-        .sinks = if (opts.sink) |sink| switch (sink.rank()) {
-            // The kernels read a sink per token and head.
-            1 => sink.convert(.f32).withTags(.{.h}).broad(.init(.{ .b = qh.dim(.b), .h = qh.dim(.h) }, .f32)),
-            else => sink.convert(.f32).transpose(.{ .b, .h }),
-        } else null,
-        .rel_bias = if (opts.rel_bias) |bias| bias.convert(.bf16).transpose(.{ .b, .h, .distance }) else null,
-    });
+    const out = switch (opts.mask) {
+        .indices => |raw_indices| blk: {
+            if (opts.rel_bias != null) @panic("paged attention: relative bias is not supported with sparse indices");
+            stdx.debug.assert(
+                raw_indices.rank() == 2 and raw_indices.dtype() == .i32 and raw_indices.shape().hasTags(.{ .b, .topk }),
+                "paged attention: sparse indices must be an i32 tensor tagged .b, .topk, got {f}",
+                .{raw_indices.shape()},
+            );
+            stdx.debug.assert(
+                raw_indices.dim(.b) == q.dim(.b) and raw_indices.dim(.topk) > 0,
+                "paged attention: sparse indices {f} must match queries {f} with topk > 0",
+                .{ raw_indices.shape(), q.shape() },
+            );
+            stdx.debug.assert(
+                q.dim(.hkv) == kc.dim(.hkv) and kc.shape().eql(vc.shape()) and q.dim(.hd) == kc.dim(.hd),
+                "paged attention: sparse attention requires matching query and KV heads and head_dim",
+                .{},
+            );
+            const indices = raw_indices.transpose(.{ .b, .topk });
+            const block_table = if (parameters.block_table.shape().hasTags(.{ .b, .p }))
+                parameters.block_table.transpose(.{ .b, .p })
+            else
+                parameters.block_table;
+            break :blk sparse_attn.call(qh, kc, vc, indices, block_table, parameters.seq_lens, parameters.query_start_len, .{
+                .scale = scale,
+                .sinks = sinks,
+            });
+        },
+        .standard => dispatch(qh, kc, vc, parameters.block_table, parameters.seq_lens, parameters.query_start_len, .{
+            .is_causal = opts.mask.isCausal(),
+            .sliding_window = if (opts.mask.slidingWindow()) |window| @intCast(window) else -1,
+            .scale = scale,
+            .sinks = sinks,
+            .rel_bias = if (opts.rel_bias) |bias| bias.convert(.bf16).transpose(.{ .b, .h, .distance }) else null,
+        }),
+    };
 
     // [total_q_tokens, num_heads, head_dim] -> {.b, .hkv, .hg, .hd} (q's order)
     return out.splitAxis(.h, .{ .hkv = num_kv_heads, .hg = .auto }).transpose(q.shape());
