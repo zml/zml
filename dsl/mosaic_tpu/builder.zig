@@ -2686,3 +2686,57 @@ pub fn expectSerializable(ir: []const u8) !void {
     try module.operation().writeBytecode(.{ .desired_emit_version = 0 }, &bytecode.writer);
     try std.testing.expect(bytecode.written().len > 0);
 }
+
+test "explicit dual-MXU matmul push/acc/pop and region accumulator scoping" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "dual_mxu");
+    defer b.deinit();
+    const args = try b.declareArgs(.{
+        .lhs = .{ .ref = .{ .shape = &.{ 16, 256 }, .dtype = .bf16, .memory_space = .vmem } },
+        .rhs = .{ .ref = .{ .shape = &.{ 256, 256 }, .dtype = .bf16, .memory_space = .vmem } },
+        .out = .{ .ref = .{ .shape = &.{ 16, 256 }, .dtype = .f32, .memory_space = .vmem, .role = .output } },
+    });
+
+    const lhs = b.refLoad(args.lhs);
+    const rhs = b.refLoad(args.rhs);
+
+    // TPU7x: mxu_column_size=256, num_lanes=128 => vregs_per_entry=2,
+    // 16 rows / 8 sublanes = 2 entries => 4 vregs per [16, 256] accumulator.
+    const acc0_a = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    const acc0_b = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    const acc1_a = b.allocAcc(.{ 16, 256 }, .f32, 1);
+    try std.testing.expectEqual(@as(i32, 0), acc0_a.base_address);
+    try std.testing.expectEqual(@as(i32, 4), acc0_b.base_address);
+    try std.testing.expectEqual(@as(i32, 0), acc1_a.base_address);
+
+    b.matmulPushRhs(rhs, 0, .{ .staging_register = 0, .transpose = true });
+    b.matmulPushRhs(rhs, 1, .{ .staging_register = 1, .transpose = false });
+    b.matmulAccLhs(acc0_a, lhs, .{ .load_staged_rhs = 0 });
+    b.matmulAccLhs(acc0_b, lhs, .{}); // reuse active RHS
+    b.matmulAccLhs(acc1_a, lhs, .{ .load_staged_rhs = 1 });
+    const res0 = b.matmulPop(acc0_a).add(b.matmulPop(acc0_b));
+    const res1 = b.matmulPop(acc1_a);
+
+    // Scoped region reclaims its accumulator allocations on closeRegion.
+    const region = b.openRegion();
+    const scoped_acc = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    try std.testing.expectEqual(@as(i32, 8), scoped_acc.base_address);
+    b.matmulAccLhs(scoped_acc, lhs, .{});
+    _ = b.matmulPop(scoped_acc);
+    b.closeRegion(region);
+
+    const after_region = b.allocAcc(.{ 16, 256 }, .f32, 0);
+    try std.testing.expectEqual(@as(i32, 8), after_region.base_address);
+    b.matmulAccLhs(after_region, lhs, .{});
+    const res_after = b.matmulPop(after_region);
+
+    b.refStore(args.out, res0.add(res1).add(res_after));
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_push_rhs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_acc_lhs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "tpu.matmul_pop") != null);
+    try expectSerializable(ir);
+}
