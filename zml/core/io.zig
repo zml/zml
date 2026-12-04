@@ -1223,9 +1223,8 @@ const DispatchSpans = struct {
 //
 // Only devices owned by this process get a shard writer. Bytes of spans owned
 // by remote devices only are still read, then dropped at commit. A window that
-// starts in such a span has no destination buffer, so it borrows the unused
-// tail of a local shard DMA buffer. Once every local shard is complete, it
-// uses a block from the pool instead (`discard_block`).
+// starts in such a span has no destination buffer, so it is backed by a block
+// from the pool (`discard_block`), held until the next local window.
 const DirectMemoryWriter = struct {
     allocator: std.mem.Allocator,
     shard_writers: []DirectShardWriter,
@@ -1243,8 +1242,8 @@ const DirectMemoryWriter = struct {
     // Logical maximum public alias window before forcing a cross-shard flush fence.
     dma_chunk_size: usize,
     shard_progress: ?[]ShardProgress = null,
-    // Pool block backing windows of remote-only spans once every local shard
-    // is complete. Taken from the pool of `shard_writers[0]`.
+    // Pool block backing windows that start in a remote-only span. Taken from
+    // the pool of `shard_writers[0]`.
     // TODO(erwan/brabier): Rework IO so that we don't need this
     discard_block: ?[]u8 = null,
     interface: std.Io.Writer,
@@ -1549,11 +1548,12 @@ const DirectMemoryWriter = struct {
         // so only newly advanced bytes are scattered on the next commit.
         const next_span = self.dispatch_spans.spans[self.span_index];
         const backing = if (next_span.primary_writer) |primary_index| backing: {
+            self.releaseDiscardBlock();
             const next_writer = &self.shard_writers[primary_index];
             self.active_writer_index = primary_index;
             self.window_start = next_writer.interface.end;
             break :backing next_writer.interface.buffer;
-        } else try self.borrowDiscardWindow();
+        } else try self.discardWindow();
 
         // Publish the next public alias. Its visible length is allowed to
         // coalesce across upcoming spans until a buffer, chunk or tensor boundary.
@@ -1569,28 +1569,9 @@ const DirectMemoryWriter = struct {
         self.interface.end = self.window_start;
     }
 
-    // Returns free memory for a window over bytes that will be dropped: the
-    // largest unused tail among local shard DMA buffers, or the discard block
-    // once every local shard is complete.
-    fn borrowDiscardWindow(self: *DirectMemoryWriter) std.Io.Writer.Error![]u8 {
-        var best: ?usize = null;
-        var best_free: usize = 0;
-        for (self.shard_writers, 0..) |*writer, i| {
-            const free = writer.interface.buffer.len - writer.interface.end;
-            if (free > best_free) {
-                best = i;
-                best_free = free;
-            }
-        }
-        if (best) |i| {
-            const writer = &self.shard_writers[i];
-            self.active_writer_index = i;
-            self.window_start = writer.interface.end;
-            return writer.interface.buffer;
-        }
-
-        // Every local shard has submitted its last transfer, which returned its
-        // DMA buffers to the pool.
+    // Returns the discard block, the memory for a window over bytes that will
+    // be dropped.
+    fn discardWindow(self: *DirectMemoryWriter) std.Io.Writer.Error![]u8 {
         const block = self.discard_block orelse block: {
             const writer = &self.shard_writers[0];
             const block = writer.pool.get(writer.allocator, writer.io) catch |err| {
