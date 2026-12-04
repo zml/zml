@@ -16,7 +16,10 @@ const Case = struct {
     activation: Activation = .{ .swiglu = .{} },
     scheme: ?zml.Quantization.Scheme = null,
     activation_dtype: zml.DataType = .bf16,
+    scale_dtype: ?zml.DataType = null,
     quantize_input: bool = false,
+    transposed_scales: bool = false,
+    transposed_weights: bool = false,
     placement: Placement = .after_down,
     bias: bool = false,
     non_unit_scales: bool = false,
@@ -69,6 +72,36 @@ const Case = struct {
 
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
+        const fused_tpu_mx4 = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.transposed_weights and !c.quantize_input;
+        // TPU7x's native FP8 MXU has coarser accumulation than XLA's reference dot, which can
+        // nudge a few intermediate activations across FP8's 12.5% rounding boundaries before down.
+        const tpu_mx4_fp8 = c.backend == .mosaic_tpu and c.scheme == .mxfp4 and c.quantize_input;
+        if (fused_tpu_mx4 or tpu_mx4_fp8) {
+            const exp_s = try output.expected.toSliceAlloc(allocator, io);
+            defer exp_s.free(allocator);
+            const act_s = try output.actual.toSliceAlloc(allocator, io);
+            defer act_s.free(allocator);
+            var sq_err: f64 = 0;
+            var sq_ref: f64 = 0;
+            var max_err: f64 = 0;
+            var max_ref: f64 = 0;
+            for (exp_s.items(zml.floats.BFloat16), act_s.items(zml.floats.BFloat16)) |e_bf, a_bf| {
+                const e: f64 = e_bf.toF32();
+                const a: f64 = a_bf.toF32();
+                try std.testing.expect(std.math.isFinite(a));
+                const d = @abs(a - e);
+                sq_err += d * d;
+                sq_ref += e * e;
+                max_err = @max(max_err, d);
+                max_ref = @max(max_ref, @abs(e));
+            }
+            const rel_rms = @sqrt(sq_err / @max(sq_ref, 1e-12));
+            const max_rms: f64 = if (tpu_mx4_fp8) 0.04 else 0.01;
+            const max_rel: f64 = if (tpu_mx4_fp8) 0.08 else 0.05;
+            try std.testing.expect(rel_rms < max_rms);
+            try std.testing.expect(max_err <= @max(max_rel * max_ref, 0.0625));
+            return;
+        }
         try zml.testing.expectClose(io, output.expected, output.actual, .{
             // Share the NVFP4 comparison budget across CUDA backends.
             .absolute_tolerance = if (c.scheme == .nvfp4) 0.078125 else 0.015625,
@@ -127,7 +160,7 @@ fn linear(shape: Shape, scheme: ?zml.Quantization.Scheme, bias: bool, multiplier
         .nvfp4 => .init(.{ shape.dim(0), shape.dim(1), @divExact(shape.dim(2), 16) }, .f8e4m3fn),
         .fp8_per_tensor => .init(.{ shape.dim(0), 1, 1 }, .f32),
         .fp8_per_channel => .init(.{ shape.dim(0), shape.dim(1), 1 }, .f32),
-        .fp8_block128 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 128), @divExact(shape.dim(2), 128) }, .f32),
+        .fp8_block128 => .init(.{ shape.dim(0), @divFloor(shape.dim(1) + 127, 128), @divFloor(shape.dim(2) + 127, 128) }, .f32),
         .fp8_block32 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 32), @divExact(shape.dim(2), 32) }, .f32),
     };
 
@@ -163,6 +196,17 @@ fn makeExpertFixture(c: Case) ExpertFixture {
         .gate_up = linear(.init(.{ .expert = c.experts, .dout = projection_width, .d = c.width }, c.activation_dtype), c.scheme, c.bias, 7),
         .down = linear(.init(.{ .expert = c.experts, .d = c.width, .dout = c.intermediate }, c.activation_dtype), c.scheme, c.bias, 11),
     };
+    if (c.backend == .mosaic_tpu and c.scheme != null) {
+        for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }) |projection| {
+            const q = &projection.quantization.?;
+            const shape = q.scales.shape();
+            // Vary scales across experts, output channels and adjacent K blocks.
+            const group = Tensor.arange(.{ .end = @intCast(shape.count()) }, .i32).remainder(.scalar(7, .i32)).convert(.f32);
+            const dtype = c.scale_dtype orelse shape.dtype();
+            const scale = if (q.scheme.isMx() or dtype == .f8e8m0) group.scale(-@log(@as(f32, 2))).exp() else group.addConstant(1).scale(1.0 / 51.0);
+            q.scales = scale.reshape(shape.withDtype(.f32)).convert(dtype);
+        }
+    }
     if (c.non_unit_scales) {
         for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }, 0..) |projection, i| {
             const q = &projection.quantization.?;
@@ -270,7 +314,11 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
                 projection.weight = packFp4Bytes(projection.weight);
             },
             .mosaic_tpu => {
-                projection.weight = projection.weight.transpose(.{ 0, 2, 1 });
+                if (scheme == null) projection.weight = projection.weight.transpose(.{ 0, 2, 1 });
+                if (scheme == .mxfp4) {
+                    projection.weight = packFp4Bytes(projection.weight);
+                    projection.quantization.?.scales = projection.quantization.?.scales.bitCast(.u8);
+                }
             },
             // Checkpoints store NVFP4 weights in bytes.
             .metal => if (projection.quantization) |q| switch (q.scheme) {
@@ -305,11 +353,24 @@ fn forward(input: Tensor, c: Case) Outputs {
         // Metal quantizes activations only when asked.
         .metal => if (c.quantize_input) .automatic else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
+        .mosaic_tpu => if (c.scheme == .mxfp4 and c.quantize_input) .fp8_per_row else .automatic,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
         else => .automatic,
     };
     const canonical = makeExpertFixture(c);
-    const prepared = prepareForBackend(canonical, c.backend, c.quantize_input);
+    var prepared = prepareForBackend(canonical, c.backend, c.quantize_input);
+    if (c.transposed_weights) {
+        for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
+            const w = &projection.weight;
+            w.* = w.bitCast(.i8).withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
+        }
+    }
+    if (c.transposed_scales) {
+        for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
+            const scales = &projection.quantization.?.scales;
+            scales.* = scales.bitCast(.i8).withTags(.{ Shape.toTag(.expert), Shape.toTag(.scale_output), projection.tag }).transpose(.{ 0, 2, 1 });
+        }
+    }
 
     const route_shape = Shape.init(.{ .t = c.tokens, .topk = c.topk }, .i32);
     const route = Tensor.arange(.{ .end = @intCast(route_shape.count()) }, .i32).reshape(route_shape);
@@ -441,6 +502,7 @@ const Format = struct {
     non_unit_scales: bool = false,
     scheme: ?zml.Quantization.Scheme = null,
     activation_dtype: zml.DataType = .bf16,
+    scale_dtype: ?zml.DataType = null,
 };
 
 const Matrix = struct {
@@ -480,6 +542,7 @@ const Matrix = struct {
             .activation = activation,
             .scheme = format.scheme,
             .activation_dtype = format.activation_dtype,
+            .scale_dtype = format.scale_dtype,
             .non_unit_scales = format.non_unit_scales,
             .quantize_input = quantize_input,
             .placement = placement,
@@ -1030,11 +1093,124 @@ test "Mosaic TPU compatibility matrix" {
 
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // canonicalizeDown currently requires a gated projection; quantized weights
-    // are not supported by gmmDType. Plain activations need a backend fix first.
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
         .formats = &.{ .{}, .{ .activation_dtype = .f16 }, .{ .activation_dtype = .f32 } },
         .activations = &gated_activations,
         .biases = &.{ false, true },
     }, .{});
+}
+
+test "Mosaic TPU quantized expert projections" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu or !zml.moe.mosaic_tpu.supportsQuantized(zml.platform.tpu.computeCapability(platform))) return error.SkipZigTest;
+    const Backend = zml.moe.Backend;
+    try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .mxfp4, .i8));
+    try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .mxfp4, .f4e2m1));
+    try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .fp8_block32, .f8e4m3fn));
+    try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .fp8_block32, .f8e4m3fnuz));
+    try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .nvfp4, .u8));
+
+    const pipeline: Pipeline = .{ .platform = platform };
+    try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .fp8_per_channel, .f8e4m3fn));
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .quantize_inputs = &.{true},
+        .activations = &.{.{ .swiglu = .{ .limit = 7 } }},
+        .placements = &.{ .before_down, .after_down },
+        .biases = &.{true},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 2 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 96, .unrouted = true },
+            .{ .tokens = 128, .topk = 2, .experts = 4, .width = 512, .intermediate = 256 },
+        },
+    }, .{ .producers = 1 });
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{ .{ .scheme = .mxfp4 }, .{ .scheme = .fp8_block128 }, .{ .scheme = .fp8_block32 }, .{ .scheme = .mxfp8 } },
+        .activations = &.{.{ .swiglu = .{ .limit = 7 } }},
+        .placements = &.{ .before_down, .after_down },
+        .biases = &.{true},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 2 },
+            .{ .tokens = 17, .topk = 2, .unrouted = true },
+            .{ .tokens = 128, .topk = 2, .experts = 4, .width = 384, .intermediate = 512 },
+        },
+    }, .{ .producers = 1 });
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .fp8_block32 },
+            .{ .scheme = .fp8_block32, .scale_dtype = .f8e8m0 },
+            .{ .scheme = .fp8_block128 },
+            .{ .scheme = .fp8_block128, .scale_dtype = .bf16 },
+        },
+        .activations = &.{.{ .swiglu = .{} }},
+        .placements = &.{.before_down},
+        .shapes = &.{.{ .tokens = 5, .width = 160, .intermediate = 96, .experts = 4, .topk = 2 }},
+    }, .{ .producers = 1 });
+}
+
+test "Mosaic TPU quantized expert projections on two TensorCores" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu or !zml.moe.mosaic_tpu.supportsQuantized(zml.platform.tpu.computeCapability(platform)) or !platform.physical_mesh.hasAxis(.link)) return error.SkipZigTest;
+    const mesh = try @constCast(platform).registerMeshWithStrategy(
+        "mosaic_quantized_expert_test",
+        .mesh(.{ .experts = .high_bandwidth }),
+        .parseBindings(.{ .experts = .{.link} }),
+    );
+    if (mesh.numPartitionsForLogicalAxis(.experts) != 2) return error.SkipZigTest;
+    const case: Case = .{
+        .backend = .mosaic_tpu,
+        .scheme = .mxfp4,
+        .placement = .before_down,
+        .tokens = 3,
+        .topk = 2,
+        .experts = 4,
+        .bias = true,
+        .unrouted = true,
+        .expert_mesh = mesh,
+    };
+    const exe = try case.compile(std.testing.allocator, std.testing.io, platform);
+    defer exe.deinit();
+    try case.check(std.testing.allocator, std.testing.io, platform, &exe);
+
+    var fp8 = case;
+    fp8.quantize_input = true;
+    fp8.transposed_scales = true;
+    fp8.width = 160;
+    fp8.intermediate = 96;
+    const fp8_exe = try fp8.compile(std.testing.allocator, std.testing.io, platform);
+    defer fp8_exe.deinit();
+    try fp8.check(std.testing.allocator, std.testing.io, platform, &fp8_exe);
+
+    // Exercise the dual-MXU (fused SwiGLU + 1D-pipelined full-N) and single-MXU W4A16 MXFP4 paths
+    // ([E, K/2, N] i8 weights + [E, K/32, N] i8 scales) including DeepSeek-V4.1 dimensions
+    // (width=5120, intermediate=2304, swiglu limit=10.0) and FP8-activation transposed weights.
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, quantize_input: bool, bias: bool, limit: ?f32 = null, experts: i64 = 4, topk: i64 = 2 }{
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .quantize_input = false, .bias = true },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false },
+        .{ .tokens = 5, .width = 256, .intermediate = 128, .quantize_input = false, .bias = false },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .quantize_input = true, .bias = false },
+        .{ .tokens = 1, .width = 5120, .intermediate = 2304, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 32, .width = 5120, .intermediate = 2304, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 256, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false, .limit = 10.0 },
+        .{ .tokens = 512, .width = 2560, .intermediate = 512, .quantize_input = false, .bias = false, .limit = 10.0, .experts = 8, .topk = 6 },
+        .{ .tokens = 1024, .width = 512, .intermediate = 256, .quantize_input = false, .bias = false, .limit = 10.0, .experts = 8, .topk = 6 },
+    }) |variant| {
+        var transposed = case;
+        transposed.tokens = variant.tokens;
+        transposed.experts = variant.experts;
+        transposed.topk = variant.topk;
+        transposed.quantize_input = variant.quantize_input;
+        transposed.bias = variant.bias;
+        transposed.activation = .{ .swiglu = .{ .limit = variant.limit } };
+        transposed.transposed_weights = true;
+        transposed.transposed_scales = true;
+        transposed.width = variant.width;
+        transposed.intermediate = variant.intermediate;
+        const transposed_exe = try transposed.compile(std.testing.allocator, std.testing.io, platform);
+        defer transposed_exe.deinit();
+        try transposed.check(std.testing.allocator, std.testing.io, platform, &transposed_exe);
+    }
 }
