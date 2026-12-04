@@ -732,10 +732,8 @@ pub const MemoryWriter = union(enum) {
         };
     }
 
-    /// The writer to stream the tensor into, in global row-major order.
-    /// In multi-process jobs, a direct writer skips the byte ranges that only
-    /// remote devices own when it is fed from a `std.Io.File.Reader`, through
-    /// `sendFile`. Writing those ranges any other way fails with `error.WriteFailed`.
+    /// The writer to stream the whole tensor into, in global row-major order.
+    /// In multi-process jobs, bytes owned only by remote devices are dropped.
     pub fn interface(self: *MemoryWriter) *std.Io.Writer {
         return switch (self.*) {
             .direct => &self.direct.interface,
@@ -1003,8 +1001,7 @@ const ShardProgress = struct {
 //
 // In multi-process jobs only local devices have a shard writer. Ranges owned
 // solely by remote devices still get a span, with a null primary writer, so
-// the spans stay contiguous; `DirectMemoryWriter.sendFile` skips those bytes
-// in the file.
+// the spans stay contiguous; their bytes are read and dropped.
 const DispatchSpans = struct {
     const DispatchSpan = struct {
         start: usize,
@@ -1224,10 +1221,11 @@ const DispatchSpans = struct {
 // `byte_cursor` is the global tensor position. Shard writer `interface.end` is
 // local to the current shard DMA buffer.
 //
-// Only devices owned by this process get a shard writer. The public window
-// never extends into spans owned by remote devices only: it is empty there,
-// and `sendFile` skips those bytes by moving the file offset. Any other way of
-// writing them, such as `drain`, fails with `error.WriteFailed`.
+// Only devices owned by this process get a shard writer. Bytes of spans owned
+// by remote devices only are still read, then dropped at commit. A window that
+// starts in such a span has no destination buffer, so it borrows the unused
+// tail of a local shard DMA buffer. Once every local shard is complete, it
+// uses a block from the pool instead (`discard_block`).
 const DirectMemoryWriter = struct {
     allocator: std.mem.Allocator,
     shard_writers: []DirectShardWriter,
@@ -1238,13 +1236,16 @@ const DirectMemoryWriter = struct {
     // Global tensor byte offset already scattered into shard writers.
     byte_cursor: usize = 0,
     // Shard writer whose DMA buffer is currently exposed as `interface.buffer`,
-    // or null when the window is empty.
+    // or null when the window is empty or backed by `discard_block`.
     active_writer_index: ?usize = null,
     // Start offset of new reader bytes inside the active shard writer buffer.
     window_start: usize = 0,
     // Logical maximum public alias window before forcing a cross-shard flush fence.
     dma_chunk_size: usize,
     shard_progress: ?[]ShardProgress = null,
+    // Pool block backing windows of remote-only spans once every local shard
+    // is complete. Taken from the pool of `shard_writers[0]`.
+    discard_block: ?[]u8 = null,
     interface: std.Io.Writer,
 
     pub fn init(
@@ -1314,7 +1315,6 @@ const DirectMemoryWriter = struct {
                     .drain = drain,
                     .flush = flush,
                     .rebase = rebase,
-                    .sendFile = sendFile,
                 },
             },
         };
@@ -1324,6 +1324,7 @@ const DirectMemoryWriter = struct {
 
     pub fn deinit(self: *DirectMemoryWriter) void {
         self.setProgress(null);
+        self.releaseDiscardBlock();
         for (self.shard_writers) |*writer| {
             writer.deinit();
         }
@@ -1352,26 +1353,6 @@ const DirectMemoryWriter = struct {
             state.node.setCompletedItems(0);
         }
         self.shard_progress = states;
-    }
-
-    // Reads locally owned bytes straight into the window, and skips the bytes
-    // only remote devices own by moving the file offset.
-    fn sendFile(w: *std.Io.Writer, file_reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
-        const self: *DirectMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
-
-        // A full window may end the local run: commit it to reach the next span.
-        if (self.interface.end == self.interface.buffer.len) try self.commitWindow();
-        if (self.span_index >= self.dispatch_spans.spans.len) return std.Io.Writer.Error.WriteFailed;
-
-        const span = self.dispatch_spans.spans[self.span_index];
-        if (span.primary_writer != null) return w.sendFileReading(file_reader, limit);
-
-        const n = limit.minInt(span.end - self.byte_cursor);
-        file_reader.seekBy(@intCast(n)) catch return error.ReadFailed;
-        self.byte_cursor += n;
-        if (self.byte_cursor == span.end) self.span_index += 1;
-        try self.exposeNextWindow();
-        return n;
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -1438,7 +1419,15 @@ const DirectMemoryWriter = struct {
             }
         }
 
+        self.releaseDiscardBlock();
         self.interface = .failing;
+    }
+
+    fn releaseDiscardBlock(self: *DirectMemoryWriter) void {
+        const block = self.discard_block orelse return;
+        const writer = &self.shard_writers[0];
+        writer.pool.put(writer.io, block);
+        self.discard_block = null;
     }
 
     fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
@@ -1485,37 +1474,38 @@ const DirectMemoryWriter = struct {
             const n = @min(source.len - consumed, span.end - self.byte_cursor);
             const chunk = source[consumed..][0..n];
 
-            // The first span in the active alias is already in the primary DMA
-            // buffer. Later ranges use the active buffer as scratch and must be
-            // copied into their real destination writer. The window never
-            // covers a span without a local primary.
-            const primary_index = span.primary_writer.?;
-            if (primary_index == self.active_writer_index and consumed == 0) {
-                self.shard_writers[primary_index].interface.end += n;
-            } else {
-                const primary_writer = &self.shard_writers[primary_index];
-                if (primary_index == self.active_writer_index) {
-                    @memmove(primary_writer.interface.buffer[primary_writer.interface.end..][0..n], chunk);
-                    primary_writer.interface.end += n;
+            // Bytes owned by remote devices only are dropped.
+            if (span.primary_writer) |primary_index| {
+                // The first span in the active alias is already in the primary DMA
+                // buffer. Later ranges use the active buffer as scratch and must be
+                // copied into their real destination writer.
+                if (primary_index == self.active_writer_index and consumed == 0) {
+                    self.shard_writers[primary_index].interface.end += n;
                 } else {
-                    try primary_writer.interface.writeAll(chunk);
-                }
-            }
-            if (self.shard_progress) |states| {
-                states[primary_index].set(states[primary_index].completed + n);
-            }
-
-            const mirror_writer_end = span.mirror_writer_start + span.mirror_writer_len;
-            for (self.dispatch_spans.mirror_writers[span.mirror_writer_start..mirror_writer_end]) |mirror_writer_index| {
-                const mirror_writer = &self.shard_writers[mirror_writer_index];
-                if (mirror_writer_index == self.active_writer_index) {
-                    @memmove(mirror_writer.interface.buffer[mirror_writer.interface.end..][0..n], chunk);
-                    mirror_writer.interface.end += n;
-                } else {
-                    try mirror_writer.interface.writeAll(chunk);
+                    const primary_writer = &self.shard_writers[primary_index];
+                    if (primary_index == self.active_writer_index) {
+                        @memmove(primary_writer.interface.buffer[primary_writer.interface.end..][0..n], chunk);
+                        primary_writer.interface.end += n;
+                    } else {
+                        try primary_writer.interface.writeAll(chunk);
+                    }
                 }
                 if (self.shard_progress) |states| {
-                    states[mirror_writer_index].set(states[mirror_writer_index].completed + n);
+                    states[primary_index].set(states[primary_index].completed + n);
+                }
+
+                const mirror_writer_end = span.mirror_writer_start + span.mirror_writer_len;
+                for (self.dispatch_spans.mirror_writers[span.mirror_writer_start..mirror_writer_end]) |mirror_writer_index| {
+                    const mirror_writer = &self.shard_writers[mirror_writer_index];
+                    if (mirror_writer_index == self.active_writer_index) {
+                        @memmove(mirror_writer.interface.buffer[mirror_writer.interface.end..][0..n], chunk);
+                        mirror_writer.interface.end += n;
+                    } else {
+                        try mirror_writer.interface.writeAll(chunk);
+                    }
+                    if (self.shard_progress) |states| {
+                        states[mirror_writer_index].set(states[mirror_writer_index].completed + n);
+                    }
                 }
             }
 
@@ -1556,36 +1546,69 @@ const DirectMemoryWriter = struct {
         // Rotate the public alias to the primary writer for the next stream
         // span. `window_start` preserves that writer's already-buffered prefix
         // so only newly advanced bytes are scattered on the next commit.
-        // Remote-only spans get an empty window: `sendFile` skips them.
         const next_span = self.dispatch_spans.spans[self.span_index];
-        self.active_writer_index = next_span.primary_writer;
-        const primary_index = next_span.primary_writer orelse {
-            self.interface.buffer = &.{};
-            self.interface.end = 0;
-            self.window_start = 0;
-            return;
-        };
-        const next_writer = &self.shard_writers[primary_index];
-        self.window_start = next_writer.interface.end;
-        const next_buffer = next_writer.interface.buffer;
+        const backing = if (next_span.primary_writer) |primary_index| backing: {
+            const next_writer = &self.shard_writers[primary_index];
+            self.active_writer_index = primary_index;
+            self.window_start = next_writer.interface.end;
+            break :backing next_writer.interface.buffer;
+        } else try self.borrowDiscardWindow();
 
         // Publish the next public alias. Its visible length is allowed to
-        // coalesce across upcoming spans until a buffer or chunk boundary, or
-        // a span without a local primary.
-        const buffer_remaining = next_buffer.len - self.window_start;
+        // coalesce across upcoming spans until a buffer or chunk boundary.
+        // A remote-only window stops at the next local span, so local bytes
+        // always land zero-copy in their primary buffer.
+        const buffer_remaining = backing.len - self.window_start;
         const chunk_offset = @mod(self.byte_cursor, self.dma_chunk_size);
         const chunk_remaining = if (chunk_offset == 0) self.dma_chunk_size else self.dma_chunk_size - chunk_offset;
         const window_end = self.byte_cursor + @min(buffer_remaining, chunk_remaining);
-        var local_end = next_span.end;
+        var run_end = next_span.end;
         for (self.dispatch_spans.spans[self.span_index + 1 ..]) |span| {
-            if (local_end >= window_end or span.primary_writer == null) break;
-            local_end = span.end;
+            if (run_end >= window_end) break;
+            if (next_span.primary_writer == null and span.primary_writer != null) break;
+            run_end = span.end;
         }
-        const visible_remaining = @min(window_end, local_end) - self.byte_cursor;
+        const visible_remaining = @min(window_end, run_end) - self.byte_cursor;
         if (visible_remaining == 0) return std.Io.Writer.Error.WriteFailed;
 
-        self.interface.buffer = next_buffer[0 .. self.window_start + visible_remaining];
+        self.interface.buffer = backing[0 .. self.window_start + visible_remaining];
         self.interface.end = self.window_start;
+    }
+
+    // Returns free memory for a window over bytes that will be dropped: the
+    // largest unused tail among local shard DMA buffers, or the discard block
+    // once every local shard is complete.
+    fn borrowDiscardWindow(self: *DirectMemoryWriter) std.Io.Writer.Error![]u8 {
+        var best: ?usize = null;
+        var best_free: usize = 0;
+        for (self.shard_writers, 0..) |*writer, i| {
+            const free = writer.interface.buffer.len - writer.interface.end;
+            if (free > best_free) {
+                best = i;
+                best_free = free;
+            }
+        }
+        if (best) |i| {
+            const writer = &self.shard_writers[i];
+            self.active_writer_index = i;
+            self.window_start = writer.interface.end;
+            return writer.interface.buffer;
+        }
+
+        // Every local shard has submitted its last transfer, which returned its
+        // DMA buffers to the pool.
+        const block = self.discard_block orelse block: {
+            const writer = &self.shard_writers[0];
+            const block = writer.pool.get(writer.allocator, writer.io) catch |err| {
+                log.err("unable to get a discard buffer from the pool: {any}", .{err});
+                return std.Io.Writer.Error.WriteFailed;
+            };
+            self.discard_block = block;
+            break :block block;
+        };
+        self.active_writer_index = null;
+        self.window_start = 0;
+        return block;
     }
 };
 
@@ -1593,7 +1616,7 @@ const DirectMemoryWriterDeviceTest = struct {
     const WriteMode = enum {
         stream_remaining,
         writable_slice_greedy,
-        /// Streams from a `std.Io.File.Reader`, which goes through `sendFile`.
+        /// Streams from a `std.Io.File.Reader`, like `TensorReader`.
         file_reader,
     };
 
