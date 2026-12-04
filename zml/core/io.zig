@@ -1245,6 +1245,7 @@ const DirectMemoryWriter = struct {
     shard_progress: ?[]ShardProgress = null,
     // Pool block backing windows of remote-only spans once every local shard
     // is complete. Taken from the pool of `shard_writers[0]`.
+    // TODO(erwan/brabier): Rework IO so that we don't need this
     discard_block: ?[]u8 = null,
     interface: std.Io.Writer,
 
@@ -1555,20 +1556,13 @@ const DirectMemoryWriter = struct {
         } else try self.borrowDiscardWindow();
 
         // Publish the next public alias. Its visible length is allowed to
-        // coalesce across upcoming spans until a buffer or chunk boundary.
-        // A remote-only window stops at the next local span, so local bytes
-        // always land zero-copy in their primary buffer.
+        // coalesce across upcoming spans until a buffer, chunk or tensor boundary.
+        const total = self.dispatch_spans.spans[self.dispatch_spans.spans.len - 1].end;
         const buffer_remaining = backing.len - self.window_start;
         const chunk_offset = @mod(self.byte_cursor, self.dma_chunk_size);
         const chunk_remaining = if (chunk_offset == 0) self.dma_chunk_size else self.dma_chunk_size - chunk_offset;
-        const window_end = self.byte_cursor + @min(buffer_remaining, chunk_remaining);
-        var run_end = next_span.end;
-        for (self.dispatch_spans.spans[self.span_index + 1 ..]) |span| {
-            if (run_end >= window_end) break;
-            if (next_span.primary_writer == null and span.primary_writer != null) break;
-            run_end = span.end;
-        }
-        const visible_remaining = @min(window_end, run_end) - self.byte_cursor;
+        const tensor_remaining = total - self.byte_cursor;
+        const visible_remaining = @min(buffer_remaining, @min(chunk_remaining, tensor_remaining));
         if (visible_remaining == 0) return std.Io.Writer.Error.WriteFailed;
 
         self.interface.buffer = backing[0 .. self.window_start + visible_remaining];
