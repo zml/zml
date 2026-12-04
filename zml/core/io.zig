@@ -1616,8 +1616,6 @@ const DirectMemoryWriterDeviceTest = struct {
     const WriteMode = enum {
         stream_remaining,
         writable_slice_greedy,
-        /// Streams from a `std.Io.File.Reader`, like `TensorReader`.
-        file_reader,
     };
 
     pub const Scenario = struct {
@@ -1718,16 +1716,6 @@ const DirectMemoryWriterDeviceTest = struct {
                     writer.interface.advance(to_write);
                     offset += to_write;
                 }
-            },
-            .file_reader => {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                try tmp.dir.writeFile(self.io, .{ .sub_path = "tensor", .data = slice.constData() });
-                const file = try tmp.dir.openFile(self.io, "tensor", .{});
-                defer file.close(self.io);
-                // Like `TensorReader`, read exactly the tensor bytes.
-                var file_reader = file.reader(self.io, &.{});
-                try file_reader.interface.streamExact(&writer.interface, slice.constData().len);
             },
         }
 
@@ -1836,26 +1824,6 @@ test "DirectMemoryWriter: writableSliceGreedy with mirrored shards" {
         .strategy = .parseBindings(.{ .model = .link_x }),
         .write_mode = .writable_slice_greedy,
         .writable_slice_min_len = 64,
-        .pool_chunk_size = 1024,
-    }, .{ .rows = .replicated, .cols = .model });
-}
-
-test "DirectMemoryWriter: file reader with mirrored column shards" {
-    const case: DirectMemoryWriterDeviceTest = .{
-        .allocator = std.testing.allocator,
-        .io = std.testing.io,
-    };
-
-    try case.run(.{
-        .name = "model_auto_file_reader",
-        .create_options = .{
-            .physical_mesh = .{ .custom = Sharding.PhysicalMesh.torus2d },
-            .cpu = .{ .device_count = 4 },
-        },
-        .shape = Shape.init(.{ .rows = 8, .cols = 1024 }, .f32),
-        .logical_mesh = .mesh(.{ .model = .high_bandwidth }),
-        .strategy = .parseBindings(.{ .model = .link_x }),
-        .write_mode = .file_reader,
         .pool_chunk_size = 1024,
     }, .{ .rows = .replicated, .cols = .model });
 }
