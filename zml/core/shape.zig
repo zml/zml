@@ -1469,6 +1469,7 @@ pub const Shape = struct {
             for (options) |d| {
                 res.appendAssumeCapacity(d);
             }
+            return res;
         }
 
         if (comptime stdx.meta.isStruct(V)) {
