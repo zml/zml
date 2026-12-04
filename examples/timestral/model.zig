@@ -81,6 +81,7 @@ pub const Role = enum(u8) {
 };
 
 // TODO we will need to merge all inputs into one (with roles) to handle fixed shape.
+// TODO Use extra batch dimension for symetric averaging.
 // TODO missing left pad_to_patch when not a multiple of 32
 
 /// Handle user input and computes mask, roles, and batch id.
@@ -205,11 +206,9 @@ pub const PreProcessor = struct {
 /// The builder scales the inputs
 pub const PatchBuilder = struct {
     pub const Options = struct {
-        minimum_scale: f32,
         patch_size: u32,
-        scale_factor_exponent: f32 = 10.0,
-        stabilize_with_global: bool,
         use_asinh: bool,
+        stats: scaling.CausalStatsOptions,
     };
 
     options: Options,
@@ -239,15 +238,7 @@ pub const PatchBuilder = struct {
         );
 
         // Scaling locations and scale for all timesteps
-        var stats = scaling.computeCausalStatistics(
-            rows.values,
-            rows.mask,
-            .{
-                .minimum_scale = self.options.minimum_scale,
-                .stabilize_with_global = self.options.stabilize_with_global,
-            },
-            .time,
-        );
+        var stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time);
 
         // Reshape in patches
         stats.locations = self.toPatches(stats.locations);
@@ -624,6 +615,122 @@ pub const HorizonReframer = struct {
     }
 };
 
+pub const PostProcessor = struct {
+    pub const Output = struct {
+        /// Post processed quantiles meant for the user.
+        quantiles: Tensor,
+        /// Feedback to pass to continue the autoregressive loop
+        feedback: Tensor,
+    };
+
+    pub const Options = struct {
+        median_index: u32,
+        stats: scaling.CausalStatsOptions,
+        // TODO should these be set separately for every element in the batch?
+        quantile_real_cap_k: f32 = 1e4,
+        clip_nonnegative: bool = true,
+        extreme_value_threshold: f32 = 1e30,
+    };
+
+    options: Options,
+
+    pub fn forward(self: PostProcessor, quantiles: Tensor, rows: PreProcessor.Rows) Output {
+        // Perhaps there should be a step / bastraction for that
+        // TODO must select target rows only
+        var qtls = quantiles;
+        if (self.options.quantile_real_cap_k > 0) {
+            qtls = self.capQuantiles(quantiles, rows);
+        }
+        // TODO handle symetric averaging here
+        // In practice: twice the cost for better precision: in benchmarks, not server?
+
+        if (self.options.clip_nonnegative) {
+            qtls = clipNonNegative(quantiles, rows);
+        }
+
+        // TODO must fill other roles
+        const medians = quantiles.slice(.quantile, .single(self.options.median_index));
+        const feedback = self.zeroExtremeValues(medians);
+
+        return .{
+            .quantiles = assertedTags(qtls, .{ .row, .time, .quantile }),
+            .feedback = assertedTags(feedback, .{ .row, .time }),
+        };
+    }
+
+    fn zeroExtremeValues(self: PostProcessor, x: Tensor) Tensor {
+        const threshold: Tensor = .scalar(self.options.extreme_value_threshold, x.dtype());
+        const zero: Tensor = .scalar(0, x.dtype());
+
+        const in_threshold: Tensor = .cmp(x.abs(), .LT, threshold);
+        const to_keep: Tensor = .logical(in_threshold, .AND, x.isFinite());
+        return to_keep.select(x, zero);
+    }
+
+    /// Clamp to a minimum of zeros series whose observed context is non-negative.
+    ///
+    /// Context must also have at least one observation (similar to author implementation),
+    /// though in practice a series with no observation is pure junk.
+    /// Other rows are left untouched.
+    ///
+    /// Contrary to the author implementation, this is done on forward filled preprocessed
+    /// inputs, so the mask is not applied to check filter out negatives in
+    /// unobserved positions.
+    fn clipNonNegative(quantiles: Tensor, rows: PreProcessor.Rows) Tensor {
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(rows.values, .{ .row, .time });
+        assertTags(rows.mask, .{ .row, .time });
+
+        const zero: Tensor = .constant(quantiles.dtype().zero());
+
+        // Values are forward filled (leading gaps are 0), so no mask needed here.
+        const all_nonneg = Tensor.cmp(rows.values, .GE, zero).all(.time);
+        const any_obs = rows.mask.any(.time);
+        const eligible: Tensor = .logical(any_obs, .AND, all_nonneg);
+
+        const clipped = quantiles.clampMin(zero);
+        const out = eligible.broad(quantiles.shape()).select(clipped, quantiles);
+        return assertedTags(out, .{ .row, .time, .quantile });
+    }
+
+    /// Clamp quantiles around the range of each row's observed context.
+    ///
+    /// The bounds are the observed minimum and maximum of the context (0 when nothing is
+    /// observed), widened by the causal scale at the last time step multiplied by
+    /// `quantile_real_cap_k`.
+    /// Guards against forecasts exploding far outside the data range.
+    fn capQuantiles(self: PostProcessor, quantiles: Tensor, rows: PreProcessor.Rows) Tensor {
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(rows.values, .{ .row, .time });
+        assertTags(rows.mask, .{ .row, .time });
+
+        const dtype = rows.values.dtype();
+        const pos_inf: Tensor = .constant(dtype.maxValue());
+        const neg_inf: Tensor = .constant(dtype.minValue());
+        const zero: Tensor = .constant(dtype.zero());
+
+        // Observed context extrema, `{.row, .time = 1}`; non-finite (no observation) becomes 0.
+        const ctx_max: Tensor = t: {
+            const max = rows.mask.select(rows.values, neg_inf).max(.time);
+            break :t max.isFinite().select(max, zero);
+        };
+        const ctx_min: Tensor = t: {
+            const min = rows.mask.select(rows.values, pos_inf).min(.time);
+            break :t min.isFinite().select(min, zero);
+        };
+
+        // Causal scale at the last time step, `{.row, .time = 1}`.
+        const stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time);
+        const anchor_scale = stats.scales.slice(.time, .{ .start = -1 })
+            .scale(self.options.quantile_real_cap_k);
+
+        const lo = Tensor.sub(ctx_min, anchor_scale).broad(quantiles.shape());
+        const hi = Tensor.add(ctx_max, anchor_scale).broad(quantiles.shape());
+        const out = quantiles.clamp(lo, hi);
+        return assertedTags(out, .{ .row, .time, .quantile });
+    }
+};
+
 pub const Model = struct {
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
@@ -631,11 +738,17 @@ pub const Model = struct {
     transformer: Transformer,
     head: QuantileHead,
     reframer: HorizonReframer,
+    post_processor: PostProcessor,
 
     pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
+        const stats_options = config.pick(scaling.CausalStatsOptions);
         return .{
             .representation = .init(store.withPrefix("representation"), config.patch_size),
-            .patch_builder = .{ .options = config.pick(PatchBuilder.Options) },
+            .patch_builder = .{ .options = .{
+                .stats = stats_options,
+                .patch_size = config.patch_size,
+                .use_asinh = config.use_asinh,
+            } },
             .attn_planner = .{
                 .options = config.pick(AttentionPlanner.Options),
                 .horizon_patches = config.block_size,
@@ -647,6 +760,10 @@ pub const Model = struct {
             ),
             .head = .init(store.withPrefix("head"), config.pick(QuantileHead.Options)),
             .reframer = .init(config.pick(HorizonReframer.Options)),
+            .post_processor = .{ .options = .{
+                .stats = stats_options,
+                .median_index = config.medianIndex(),
+            } },
         };
     }
 
@@ -660,7 +777,7 @@ pub const Model = struct {
         QuantileHead.unloadBuffers(&buf.head);
     }
 
-    pub fn forward(self: Model, targets: Tensor) Tensor {
+    pub fn forward(self: Model, targets: Tensor) PostProcessor.Output {
         // Tokens for past time steps
         assertTags(targets, .{ .batch, .variate, .time });
         const preprocessed = PreProcessor.forward(targets);
@@ -692,8 +809,12 @@ pub const Model = struct {
 
         // Reframe quantile logits in their own frame and converts gaps to median to quantiles.
         const quantiles = self.reframer.forward(denorm, preprocessed, patches.stats);
+        assertTags(quantiles, .{ .row, .time, .quantile });
 
-        return quantiles;
+        // Split quantile post processing depending if they are intended for the user or autoregressed
+        const out = self.post_processor.forward(quantiles, preprocessed);
+
+        return out;
     }
 };
 
