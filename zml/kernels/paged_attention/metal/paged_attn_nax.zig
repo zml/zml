@@ -53,17 +53,17 @@ pub const PagedAttnNax = struct {
             std.debug.panic("pa_nax: block_size must be > 0, got {d}", .{cfg.block_size});
         }
         const T = cfg.dtype;
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .q = .{ .buffer = .{ .type = T, .const_ = true } },
-            .k_cache = .{ .buffer = .{ .type = T, .const_ = true } },
-            .v_cache = .{ .buffer = .{ .type = T, .const_ = true } },
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .block_tables = int_in,
             .seq_lens = int_in,
             .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true } },
-            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true } },
-            .out = .{ .buffer = .{ .type = T } },
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+            .out = .{ .buffer = .{ .type = T, .restrict = true } },
             .args = .{ .constant_struct = paged_attn.TiledArgs },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },

@@ -50,14 +50,14 @@ pub const FaNax = struct {
             std.debug.panic("fa_nax: unsupported dtype {s}", .{cfg.dtype.name()});
         }
         const T = cfg.dtype;
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true } };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
         const a = try b.declareArgs(.{
-            .q = .{ .buffer = .{ .type = T, .const_ = true } },
-            .k = .{ .buffer = .{ .type = T, .const_ = true } },
-            .v = .{ .buffer = .{ .type = T, .const_ = true } },
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
             .token_index = int_in,
             .live = int_in,
-            .out = .{ .buffer = .{ .type = T } },
+            .out = .{ .buffer = .{ .type = T, .restrict = true } },
             .args = .{ .constant_struct = Args },
             .shared_mem = .{ .threadgroup = .char },
             .tgp = .{ .threadgroup_position_in_grid = .uint3 },
