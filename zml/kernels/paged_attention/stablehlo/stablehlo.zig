@@ -59,6 +59,8 @@ pub fn pagedAttention(
         .standard => |options| if (options.sliding_window != null) @panic("Sliding window attention mask is not supported on StableHLO"),
         .indices => @panic("Sparse attention mask is not supported on StableHLO"),
     }
+    if (opts.sink != null) @panic("Attention sinks are not supported on StableHLO");
+    if (opts.rel_bias != null) @panic("Relative attention biases are not supported on StableHLO");
 
     const page_size = k.dim(.k_chunk);
 
