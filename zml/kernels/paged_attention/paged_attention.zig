@@ -6,6 +6,7 @@ const zml = @import("zml/core");
 pub const AttentionMask = @import("zml/kernels/paged_attention/options").AttentionMask;
 pub const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 pub const cute = @import("zml/kernels/paged_attention/cute");
+pub const fly = @import("zml/kernels/paged_attention/fly");
 const metal = @import("zml/kernels/paged_attention/metal");
 const tpu = @import("zml/kernels/paged_attention/mosaic_tpu");
 const stablehlo = @import("zml/kernels/paged_attention/stablehlo");
@@ -25,6 +26,7 @@ test {
 
 pub const Backend = enum {
     cute,
+    fly,
     triton,
     mosaic_tpu,
     metal,
@@ -34,7 +36,7 @@ pub const Backend = enum {
     pub fn auto(platform: *const zml.Platform) Backend {
         return switch (platform.target) {
             .cuda => if (cute.isAvailable(platform)) .cute else .triton,
-            .rocm => .triton,
+            .rocm => if (fly.isAvailable(platform)) .fly else .triton,
             .oneapi => .triton,
             .tpu => .mosaic_tpu,
             .metal => .metal,
@@ -47,6 +49,7 @@ pub const Backend = enum {
     pub fn isAvailable(backend: Backend, platform: *const zml.Platform) bool {
         return switch (backend) {
             .cute => cute.isAvailable(platform),
+            .fly => fly.isAvailable(platform),
             .stablehlo => true,
             .tcl => platform.target == .furiosa,
             .triton => switch (platform.target) {
@@ -61,6 +64,7 @@ pub const Backend = enum {
 
 pub const Options = union(Backend) {
     cute: cute.Options,
+    fly: fly.paged.Options,
     triton: triton.paged.Options,
     mosaic_tpu: tpu.mosaic_tpu.Options,
     metal: metal.Options,
@@ -96,7 +100,7 @@ pub const Options = union(Backend) {
                     .head_dim = args.head_dim,
                 },
             },
-            inline .cute, .triton, .metal, .stablehlo, .tcl => |t| @unionInit(Options, @tagName(t), .{
+            inline .cute, .fly, .triton, .metal, .stablehlo, .tcl => |t| @unionInit(Options, @tagName(t), .{
                 .batch_size = args.batch_size,
                 .max_num_pages = args.max_num_pages,
                 .max_seqlen_q = args.max_seqlen_q,
@@ -120,6 +124,7 @@ pub const Options = union(Backend) {
 
 pub const Parameters = union(Backend) {
     cute: cute.Parameters,
+    fly: fly.paged.Parameters,
     triton: triton.paged.Parameters,
     mosaic_tpu: tpu.mosaic_tpu.Parameters,
     metal: metal.Parameters,
@@ -174,7 +179,7 @@ pub const KvCache = union(enum) {
 
         const kv: KvCache = switch (self) {
             .split => |split| switch (backend) {
-                .cute, .triton, .mosaic_tpu, .metal, .stablehlo, .tcl => .{
+                .cute, .fly, .triton, .mosaic_tpu, .metal, .stablehlo, .tcl => .{
                     .split = .{
                         .k = split.k.scatterSlices(
                             .{ .page = page_index, .k_chunk = offset },
@@ -222,6 +227,10 @@ const Attention = struct {
             .cute => |p| switch (args.kv_cache) {
                 .split => |split| cute.pagedAttention(p, args.q, split.k, split.v, args.opts),
                 .dense => @panic("CuTe paged attention requires split KV pages"),
+            },
+            .fly => |p| switch (args.kv_cache) {
+                .split => |split| fly.paged.pagedAttention(p, args.q, split.k, split.v, args.opts),
+                .dense => std.debug.panic("fused KV pages are only supported with the mosaic_tpu backend", .{}),
             },
             .triton => |triton_parameters| switch (args.kv_cache) {
                 .split => |split| triton.paged.pagedAttention(triton_parameters, args.q, split.k, split.v, args.opts),
@@ -457,7 +466,7 @@ test pagedAttention {
 
             const parameters_d: zml.Bufferized(Parameters) = switch (parameters) {
                 .triton => triton_parameters_d,
-                inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
+                inline .cute, .fly, .metal, .mosaic_tpu, .stablehlo, .tcl => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
                     .block_table = triton_parameters_d.triton.block_table,
                     .seq_lens = triton_parameters_d.triton.seq_lens,
                     .query_start_len = triton_parameters_d.triton.query_start_len,
