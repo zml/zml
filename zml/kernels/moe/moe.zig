@@ -62,10 +62,11 @@ pub const Backend = enum {
             },
             .rocm => b: {
                 const s = scheme orelse break :b .triton;
+                const cc = zml.platform.rocm.computeCapability(platform);
                 break :b switch (s) {
-                    .mxfp4, .mxfp8 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
-                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
-                    .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
+                    .mxfp4, .mxfp8, .nvfp4 => if (cc == .gfx942) .fly else .triton,
+                    .fp8_block128 => if (cc == .gfx1201) .fly else .triton,
+                    .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => .triton,
                 };
             },
             .oneapi => b: {
@@ -100,7 +101,10 @@ pub const Backend = enum {
             .cute => cute.isAvailable(platform),
             .flashinfer_cutlass => flashinfer_cutlass.isAvailable(platform),
             .fly => switch (platform.target) {
-                .rocm => zml.platform.rocm.computeCapability(platform) == .gfx942,
+                .rocm => blk: {
+                    const cc = zml.platform.rocm.computeCapability(platform);
+                    break :blk cc == .gfx942 or cc == .gfx1201;
+                },
                 else => false,
             },
             .triton => switch (platform.target) {
@@ -181,7 +185,46 @@ pub const Partitioning = struct {
             .out_specs = .replicated,
         };
     }
+
+    /// Shards the intermediate dimension (`.dout` on `gate_up` and contracting `.dout` on `down`)
+    /// over `mesh_axis`. All experts, input tokens, routing IDs/weights and output are replicated.
+    pub fn intermediate(comptime mesh_axis: @EnumLiteral()) Partitioning {
+        const sharded: Logical = .parse(.{ .dout = mesh_axis });
+        return .{
+            .in_specs = .{
+                .input = .replicated,
+                .ids = .replicated,
+                .weights = .replicated,
+                .gate_up = sharded,
+                .down = sharded,
+            },
+            .out_specs = .replicated,
+        };
+    }
 };
+
+/// Dispatches local (pre-all-reduce) fused experts for a single device shard inside
+/// a `manualComputation`. Callers combining routed + shared partials before a single
+/// standard `allReduce` can invoke this directly.
+pub fn fusedExpertsLocal(
+    input: zml.Tensor,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    backend: Backend,
+    opts: Options,
+) zml.Tensor {
+    return switch (backend) {
+        .stablehlo => stablehlo.fusedExperts(input, routing, gate_up, down, opts),
+        .cute => cute.fusedExperts(input, routing, gate_up, down, opts),
+        .flashinfer_cutlass => flashinfer_cutlass.fusedExperts(input, routing, gate_up, down, opts),
+        .triton => triton.fusedExperts(input, routing, gate_up, down, opts),
+        .fly => fly.fusedExperts(input, routing, gate_up, down, opts),
+        .mosaic_tpu => mosaic_tpu.fusedExperts(input, routing, gate_up, down, opts),
+        .metal => metal.fusedExperts(input, routing, gate_up, down, opts),
+        .tcl => tcl.fusedExperts(input, routing, gate_up, down, opts),
+    };
+}
 
 /// Input has shape {.t, .d}; routing IDs and weights have shape {.t, .topk}.
 /// Returns {.t, .d}. Flatten batched input with merge(.{ .t = .{ .b, .s } }).
@@ -223,21 +266,34 @@ pub fn forwardMoe(
 
     const tokens = shapes.input.partition(.t);
     const experts = shapes.gate_up.partition(.expert);
+    const gate_up_inter = shapes.gate_up.partition(1);
+    const down_inter = shapes.down.partition(2);
     // Local kernels require complete feature vectors and top-k routing lists.
     stdx.debug.assert(shapes.input.partition(.d) == .replicated and shapes.ids.partition(.topk) == .replicated and shapes.weights.partition(.topk) == .replicated, "MoE feature and top-k dimensions must be replicated", .{});
-    // The expert-axis reduction must add contributions for the same token rows.
+    // The reduction axis must add contributions for the same token rows.
     // Sharding tokens along that axis would mix contributions for different tokens.
     stdx.debug.assert(shapes.ids.partition(.t) == tokens and shapes.weights.partition(.t) == tokens and output_shape.partition(.t) == tokens and output_shape.partition(.d) == .replicated, "MoE input, routing and output must have matching token partitioning", .{});
-    stdx.debug.assert(shapes.down.partition(.expert) == experts and (!experts.isSharded() or experts != tokens), "MoE projections must agree on expert partitioning; tokens must be replicated along the expert axis", .{});
-    for ([_]zml.Shape{ shapes.gate_up, shapes.down }) |shape| {
-        stdx.debug.assert(!shape.containsPartitionSpec(.open), "MoE kernel weight partitioning must be closed", .{});
-        for (0..shape.rank()) |axis| {
-            stdx.debug.assert(axis == shape.axis(.expert) or shape.partition(axis) == .replicated, "MoE kernel weights can only be partitioned along experts", .{});
+    stdx.debug.assert(shapes.down.partition(.expert) == experts and gate_up_inter == down_inter, "MoE projections must agree on expert and intermediate partitioning", .{});
+    stdx.debug.assert(!(experts.isSharded() and gate_up_inter.isSharded()), "MoE weights cannot be partitioned along both experts and intermediate simultaneously", .{});
+    stdx.debug.assert((!experts.isSharded() or experts != tokens) and (!gate_up_inter.isSharded() or gate_up_inter != tokens), "MoE tokens must be replicated along the MoE reduction axis", .{});
+    if (gate_up_inter.isSharded()) {
+        stdx.debug.assert(down.bias == null, "MoE intermediate sharding does not support down_proj bias", .{});
+        stdx.debug.assert(opts.normalize.per_route_after_down == null, "MoE intermediate sharding does not support per_route_after_down normalization", .{});
+    }
+    for ([_]struct { shape: zml.Shape, inter_axis: usize }{
+        .{ .shape = shapes.gate_up, .inter_axis = 1 },
+        .{ .shape = shapes.down, .inter_axis = 2 },
+    }) |entry| {
+        stdx.debug.assert(!entry.shape.containsPartitionSpec(.open), "MoE kernel weight partitioning must be closed", .{});
+        for (0..entry.shape.rank()) |axis| {
+            stdx.debug.assert(axis == entry.shape.axis(.expert) or axis == entry.inter_axis or entry.shape.partition(axis) == .replicated, "MoE kernel weights can only be partitioned along experts or intermediate", .{});
         }
     }
     const expert_axis = experts.meshAxis();
-    const parallel = if (expert_axis) |axis| mesh.grid.axis_sizes[axis] > 1 else false;
-    if (backend == .metal) stdx.debug.assert(!parallel, "This MoE backend does not support expert parallelism", .{});
+    const inter_axis = gate_up_inter.meshAxis();
+    const reduce_axis = expert_axis orelse inter_axis;
+    const parallel = if (reduce_axis) |axis| mesh.grid.axis_sizes[axis] > 1 else false;
+    if (backend == .metal) stdx.debug.assert(!parallel, "This MoE backend does not support parallel MoE", .{});
 
     const Call = struct {
         input: zml.Tensor,
@@ -249,6 +305,7 @@ pub fn forwardMoe(
         opts: Options,
         mesh: *const zml.Mesh,
         expert_axis: ?u3,
+        reduce_axis: ?u3,
         global_experts: u32,
 
         fn forward(args: @This(), _: zml.Shape) zml.Tensor {
@@ -269,7 +326,7 @@ pub fn forwardMoe(
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
-            return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
+            return if (args.reduce_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
     };
     const args: Call = .{
@@ -282,35 +339,57 @@ pub fn forwardMoe(
         .opts = opts,
         .mesh = mesh,
         .expert_axis = if (parallel) expert_axis else null,
+        .reduce_axis = if (parallel) reduce_axis else null,
         .global_experts = @intCast(gate_up.weight.dim(.expert)),
     };
     const Logical = zml.Sharding.Partitioning.Logical;
     var projection_specs: [2]zml.ops.PartitionSpecs(nn.Linear) = undefined;
-    for ([_]nn.Linear{ gate_up, down }, &projection_specs) |linear, *specs| {
+    for ([_]struct { linear: nn.Linear, inter_dim: usize }{
+        .{ .linear = gate_up, .inter_dim = 1 },
+        .{ .linear = down, .inter_dim = 2 },
+    }, &projection_specs) |entry, *specs| {
         meta.mapAlloc(struct {
-            fn spec(ctx: struct { experts: i64, axis: ?zml.Shape.Tag }, tensor: zml.Tensor) Logical {
-                const axis = ctx.axis orelse return .replicated;
+            fn spec(ctx: struct { experts: i64, expert_axis: ?zml.Shape.Tag, inter_axis: ?zml.Shape.Tag, inter_dim: usize }, tensor: zml.Tensor) Logical {
                 if (tensor.count() == 1) return .replicated;
-                // Packed scales may be untagged; experts are their leading dimension.
-                const dim = tensor.shape().hasTag(.expert) orelse 0;
-                stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
-                return .{ .mapping = .{
-                    .src = .init(&.{if (tensor.shape().hasTag(.expert) != null) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
-                    .tgt = .init(&.{axis}),
-                } };
+                if (ctx.expert_axis) |axis| {
+                    // Packed scales may be untagged; experts are their leading dimension.
+                    const dim = tensor.shape().hasTag(.expert) orelse 0;
+                    stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
+                    return .{ .mapping = .{
+                        .src = .init(&.{if (tensor.shape().hasTag(.expert) != null) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
+                        .tgt = .init(&.{axis}),
+                    } };
+                }
+                if (ctx.inter_axis) |axis| {
+                    if (tensor.rank() <= ctx.inter_dim) return .replicated;
+                    const tag = tensor.shape().tag(ctx.inter_dim);
+                    const src_tag = if (tag != zml.Shape.TagUnknown)
+                        tag
+                    else if (ctx.inter_dim == 1)
+                        zml.Shape.toTag(._1)
+                    else
+                        zml.Shape.toTag(._2);
+                    return .{ .mapping = .{
+                        .src = .init(&.{src_tag}),
+                        .tgt = .init(&.{axis}),
+                    } };
+                }
+                return .replicated;
             }
         }.spec, zml.Compiler.current().arena.allocator(), .{
-            .experts = linear.weight.dim(.expert),
-            .axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
-        }, linear, specs) catch @panic("OOM");
+            .experts = entry.linear.weight.dim(.expert),
+            .expert_axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
+            .inter_axis = if (inter_axis) |axis| mesh.logical.axes.get(axis) else null,
+            .inter_dim = entry.inter_dim,
+        }, entry.linear, specs) catch @panic("OOM");
     }
-    // Option tensors with an `.expert` axis are sharded like the projections; others are replicated.
+    // Option tensors with an `.expert` axis are sharded like the projections when EP is active; others are replicated.
     var opts_specs: zml.ops.PartitionSpecs(Options) = undefined;
     meta.mapAlloc(struct {
         fn spec(per_expert: Logical, tensor: zml.Tensor) Logical {
             return if (tensor.shape().hasTag(.expert) != null) per_expert else .replicated;
         }
-    }.spec, zml.Compiler.current().arena.allocator(), projection_specs[1].weight, opts, &opts_specs) catch @panic("OOM");
+    }.spec, zml.Compiler.current().arena.allocator(), if (expert_axis != null) projection_specs[1].weight else .replicated, opts, &opts_specs) catch @panic("OOM");
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
         .in_specs = .{
             .input = partitioning.in_specs.input,
@@ -318,6 +397,148 @@ pub fn forwardMoe(
             .weights = partitioning.in_specs.weights,
             .gate_up = projection_specs[0],
             .down = projection_specs[1],
+            .opts = opts_specs,
+        },
+        .out_specs = partitioning.out_specs,
+    });
+}
+
+/// Like `forwardMoe`, but also computes a row-parallel gated shared-expert down
+/// projection on each shard and sums the local routed + shared partials before a
+/// single standard `allReduceOnAxis`. Requires intermediate sharding matching the
+/// shared expert's `.dout` shard axis and no `shared_down.bias`.
+pub fn forwardMoeWithShared(
+    input: zml.Tensor,
+    topk_ids: zml.Tensor,
+    topk_weights: zml.Tensor,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    shared_x1: zml.Tensor,
+    shared_down: nn.Linear,
+    shared_gate: zml.Tensor,
+    backend: Backend,
+    mesh: *const zml.Mesh,
+    partitioning: Partitioning,
+    opts: Options,
+) zml.Tensor {
+    validateRoutingInputs(input, topk_ids, topk_weights);
+    stdx.debug.assert(shared_down.bias == null, "forwardMoeWithShared does not support shared_down bias", .{});
+    const shapes = .{
+        .input = input.shape().withPartitioning(mesh, partitioning.in_specs.input),
+        .gate_up = gate_up.weight.shape().withPartitioning(mesh, partitioning.in_specs.gate_up),
+    };
+    const output_shape = input.shape().withPartitioning(mesh, partitioning.out_specs);
+    const inter_axis = shapes.gate_up.partition(1).meshAxis();
+    const parallel = if (inter_axis) |axis| mesh.grid.axis_sizes[axis] > 1 else false;
+    const Logical = zml.Sharding.Partitioning.Logical;
+    const inter_logical: Logical = if (inter_axis) |axis| .{ .mapping = .{
+        .src = .init(&.{zml.Shape.toTag(.dout)}),
+        .tgt = .init(&.{mesh.logical.axes.get(axis)}),
+    } } else .replicated;
+
+    const Call = struct {
+        input: zml.Tensor,
+        ids: zml.Tensor,
+        weights: zml.Tensor,
+        gate_up: nn.Linear,
+        down: nn.Linear,
+        shared_x1: zml.Tensor,
+        shared_down: nn.Linear,
+        shared_gate: zml.Tensor,
+        backend: Backend,
+        opts: Options,
+        mesh: *const zml.Mesh,
+        reduce_axis: ?u3,
+        global_experts: u32,
+
+        fn forward(args: @This(), _: zml.Shape) zml.Tensor {
+            const routing: LocalRouting = .{
+                .ids = args.ids,
+                .weights = args.weights,
+                .global_num_experts = args.global_experts,
+                .local_num_experts = @intCast(args.gate_up.weight.dim(.expert)),
+                .expert_start = null,
+            };
+            const routed_partial = fusedExpertsLocal(args.input, routing, args.gate_up, args.down, args.backend, args.opts);
+            const shared_partial = args.shared_down.forward(args.shared_x1, args.shared_x1.dtype()).mul(args.shared_gate);
+            const combined = routed_partial.add(shared_partial.reshape(routed_partial.shape()));
+            return if (args.reduce_axis) |axis| zml.ops.allReduceOnAxis(combined, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else combined;
+        }
+    };
+
+    var projection_specs: [2]zml.ops.PartitionSpecs(nn.Linear) = undefined;
+    for ([_]struct { linear: nn.Linear, inter_dim: usize }{
+        .{ .linear = gate_up, .inter_dim = 1 },
+        .{ .linear = down, .inter_dim = 2 },
+    }, &projection_specs) |entry, *specs| {
+        meta.mapAlloc(struct {
+            fn spec(ctx: struct { inter_axis: ?zml.Shape.Tag, inter_dim: usize }, tensor: zml.Tensor) Logical {
+                if (tensor.count() == 1) return .replicated;
+                if (ctx.inter_axis) |axis| {
+                    if (tensor.rank() <= ctx.inter_dim) return .replicated;
+                    const tag = tensor.shape().tag(ctx.inter_dim);
+                    const src_tag = if (tag != zml.Shape.TagUnknown)
+                        tag
+                    else if (ctx.inter_dim == 1)
+                        zml.Shape.toTag(._1)
+                    else
+                        zml.Shape.toTag(._2);
+                    return .{ .mapping = .{
+                        .src = .init(&.{src_tag}),
+                        .tgt = .init(&.{axis}),
+                    } };
+                }
+                return .replicated;
+            }
+        }.spec, zml.Compiler.current().arena.allocator(), .{
+            .inter_axis = if (inter_axis) |axis| mesh.logical.axes.get(axis) else null,
+            .inter_dim = entry.inter_dim,
+        }, entry.linear, specs) catch @panic("OOM");
+    }
+    var opts_specs: zml.ops.PartitionSpecs(Options) = undefined;
+    meta.mapAlloc(struct {
+        fn spec(_: void, _: zml.Tensor) Logical {
+            return .replicated;
+        }
+    }.spec, zml.Compiler.current().arena.allocator(), {}, opts, &opts_specs) catch @panic("OOM");
+
+    const shared_down_specs: zml.ops.PartitionSpecs(nn.Linear) = .{
+        .weight = inter_logical,
+        .bias = null,
+        .quantization = if (shared_down.quantization) |q| .{
+            .scales = if (q.scales.rank() == 2 and q.scales.dim(.sc) > 1) (if (inter_axis) |axis| Logical{ .mapping = .{
+                .src = .init(&.{zml.Shape.toTag(.sc)}),
+                .tgt = .init(&.{mesh.logical.axes.get(axis)}),
+            } } else .replicated) else .replicated,
+            .global_scale = if (q.global_scale != null) .{ .value = .replicated } else null,
+            .input_scale = if (q.input_scale != null) .{ .value = .replicated } else null,
+        } else null,
+    };
+
+    return zml.ops.manualComputation(Call.forward, .{
+        .input = input,
+        .ids = topk_ids,
+        .weights = topk_weights,
+        .gate_up = gate_up,
+        .down = down,
+        .shared_x1 = shared_x1,
+        .shared_down = shared_down,
+        .shared_gate = shared_gate,
+        .backend = backend,
+        .opts = opts,
+        .mesh = mesh,
+        .reduce_axis = if (parallel) inter_axis else null,
+        .global_experts = @intCast(gate_up.weight.dim(.expert)),
+    }, output_shape, mesh, .{
+        .in_specs = .{
+            .input = partitioning.in_specs.input,
+            .ids = partitioning.in_specs.ids,
+            .weights = partitioning.in_specs.weights,
+            .gate_up = projection_specs[0],
+            .down = projection_specs[1],
+            .shared_x1 = inter_logical,
+            .shared_down = shared_down_specs,
+            .shared_gate = .replicated,
             .opts = opts_specs,
         },
         .out_specs = partitioning.out_specs,

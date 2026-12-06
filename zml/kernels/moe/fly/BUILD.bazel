@@ -3,6 +3,9 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 zig_library(
     name = "fly",
     srcs = [
+        "decode_moe.zig",
+        "fp8_moe.zig",
+        "gemv.zig",
         "moe.zig",
     ],
     import_name = "zml/kernels/moe/fly",
@@ -15,6 +18,16 @@ zig_library(
         "//zml/kernels/moe/triton",
         "//zml/nn",
         "//zml/quantization",
+    ],
+)
+
+zig_test(
+    name = "ir_test",
+    main = "ir_test.zig",
+    deps = [
+        ":fly",
+        "//mlir",
+        "//zml/core",
     ],
 )
 

@@ -15,40 +15,43 @@ pub const Align = struct {
         cumsum: Tensor,
     };
 
-    fn supports(ids: Tensor, sorted: Tensor, experts: Tensor, total: Tensor, cumsum: Tensor, block_size: i64) bool {
-        for ([_]Tensor{ ids, sorted, experts, total, cumsum }) |tensor| {
-            if (tensor.rank() != 1 or tensor.dtype() != .i32) return false;
-        }
-        const num_experts = cumsum.dim(0) - 1;
-        if (num_experts < 1 or num_experts > 512 or total.dim(0) != 1 or ids.dim(0) > std.math.maxInt(i32) or
+    fn supports(ids: Tensor, capacity: i64, num_experts: i64, block_size: i64) bool {
+        if (ids.rank() != 1 or ids.dtype() != .i32) return false;
+        if (num_experts < 1 or num_experts > 512 or ids.dim(0) > std.math.maxInt(i32) or
             block_size <= 0 or block_size > 128 or @mod(block_size, 16) != 0) return false;
         const capacity_bound = if (ids.dim(0) < num_experts)
             ids.dim(0) * block_size
         else
             @divTrunc(ids.dim(0) + num_experts * (block_size - 1) + block_size - 1, block_size) * block_size;
-        return capacity_bound <= std.math.maxInt(i32) and sorted.dim(0) >= capacity_bound and
-            sorted.dim(0) <= std.math.maxInt(i32) and @mod(sorted.dim(0), block_size) == 0 and
-            experts.dim(0) == @divTrunc(sorted.dim(0), block_size);
+        return capacity_bound <= std.math.maxInt(i32) and capacity >= capacity_bound and
+            capacity <= std.math.maxInt(i32) and @mod(capacity, block_size) == 0;
     }
 
-    /// All four outputs alias their corresponding input buffers. Invalid expert IDs
-    /// are ignored, and all unused expert blocks are marked -1. Prefix ends in LDS
-    /// let each thread find its output block's expert without scanning every expert.
-    pub fn call(ids: Tensor, sorted: Tensor, experts: Tensor, total: Tensor, cumsum: Tensor, block_size: i64) Result {
-        std.debug.assert(Align.supports(ids, sorted, experts, total, cumsum, block_size));
+    /// Invalid expert IDs (< 0 or >= num_experts) are ignored, and all unused expert
+    /// blocks are marked -1. All four outputs are completely initialized by the kernel
+    /// without pre-zeroing dummy input buffers.
+    pub fn call(ids: Tensor, capacity: i64, num_experts: i64, block_size: i64) Result {
+        std.debug.assert(Align.supports(ids, capacity, num_experts, block_size));
+        const wave_size = fly.waveSize(zml.Compiler.current().platform);
+        const blocks = @divExact(capacity, block_size);
         const cfg: Config = .{
             .routes = ids.dim(0),
-            .experts = cumsum.dim(0) - 1,
-            .capacity = sorted.dim(0),
-            .blocks = experts.dim(0),
+            .experts = num_experts,
+            .capacity = capacity,
+            .blocks = blocks,
             .block_size = block_size,
             .padding = block_size - 1,
+            .wave_size = wave_size,
         };
-        const result = Kernel.call(.{ .ids = ids, .sorted = sorted, .experts = experts, .total = total, .cumsum_in = cumsum }, .{ .sorted_token_ids = sorted.shape(), .expert_ids = experts.shape(), .num_tokens_post_pad = total.shape(), .cumsum = cumsum.shape() }, .{
+        const result = Kernel.call(.{ .ids = ids }, .{
+            .sorted_token_ids = Shape.init(.{ .g = capacity }, .i32),
+            .expert_ids = Shape.init(.{ .g = blocks }, .i32),
+            .num_tokens_post_pad = Shape.init(.{ .g = 1 }, .i32),
+            .cumsum = Shape.init(.{ .g = num_experts + 1 }, .i32),
+        }, .{
             .cfg = cfg,
             .threads = 512,
             .grid = .{ 2, 1, 1 },
-            .output_operand_aliases = .{ .sorted_token_ids = .sorted, .expert_ids = .experts, .num_tokens_post_pad = .total, .cumsum = .cumsum_in },
         });
         return .{ .sorted_token_ids = result.sorted_token_ids, .expert_ids = result.expert_ids, .num_tokens_post_pad = result.num_tokens_post_pad, .cumsum = result.cumsum };
     }
@@ -60,11 +63,12 @@ pub const Align = struct {
         blocks: i64,
         block_size: i64,
         padding: i64,
+        wave_size: i32 = 64,
     };
 
     const Kernel = zml.kernel.fly.Kernel(Config, .{
         .name = "fly_moe_align",
-        .inputs = &.{ "ids", "sorted", "experts", "total", "cumsum_in" },
+        .inputs = &.{"ids"},
         .outputs = &.{ "sorted_token_ids", "expert_ids", "num_tokens_post_pad", "cumsum" },
         .run = run,
     });
@@ -77,9 +81,10 @@ pub const Align = struct {
         const one = b.constant(.i32, 1);
         const experts = b.constant(.i32, cfg.experts);
         // Distinct arrays match the histogram, inclusive ends and wave totals.
+        const num_waves: i64 = @divExact(@as(i64, 512), @as(i64, cfg.wave_size));
         const counts = b.sharedArray(.i32, 512, 16);
         const ends = b.sharedArray(.i32, 512, 16);
-        const waves = b.sharedArray(.i32, 8, 16);
+        const waves = b.sharedArray(.i32, num_waves, 16);
         var fill = b.openIfElse(b.blockId(.x).ne(0), .{});
         {
             var positions = b.openFor(tid64, cfg.capacity, 512, .{});
@@ -105,21 +110,27 @@ pub const Align = struct {
             b.barrier();
 
             const padded = counts.at(tid).add(cfg.padding).divUnsigned(cfg.block_size).mul(cfg.block_size);
-            const lane = tid.remUnsigned(64);
-            const wave = tid.divUnsigned(64);
+            const lane = tid.remUnsigned(cfg.wave_size);
+            const wave = tid.divUnsigned(cfg.wave_size);
             var prefix = padded;
-            inline for (.{ 1, 2, 4, 8, 16, 32 }) |shift| {
-                const peer = prefix.shuffle(.up, shift, 64);
-                prefix = prefix.add(lane.cmpUnsigned(.ge, shift).select(peer, zero));
+            switch (cfg.wave_size) {
+                inline 32, 64 => |W| {
+                    comptime var shift: i32 = 1;
+                    inline while (shift < W) : (shift *= 2) {
+                        const peer = prefix.shuffle(.up, shift, W);
+                        prefix = prefix.add(lane.cmpUnsigned(.ge, shift).select(peer, zero));
+                    }
+                },
+                else => unreachable,
             }
-            var last_lane = b.openIf(lane.eq(63));
+            var last_lane = b.openIf(lane.eq(cfg.wave_size - 1));
             {
                 waves.set(wave, prefix);
                 last_lane.close();
             }
             b.barrier();
 
-            var sums = b.openFor(zero, 8, 1, .{ zero, zero });
+            var sums = b.openFor(zero, @as(i32, @intCast(num_waves)), 1, .{ zero, zero });
             {
                 const value = waves.at(sums.iv);
                 const preceding = sums.carried[0].add(sums.iv.cmpUnsigned(.lt, wave).select(value, zero));

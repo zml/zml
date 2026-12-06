@@ -1,0 +1,17 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary")
+
+# Head-to-head single-GPU benchmark comparing FlyDSL vs. Triton kernels in
+# zml/kernels/moe on exact Qwen4-35B-A3B-FP8 shapes (cold-GDDR6 multi-layer).
+zig_binary(
+    name = "bench",
+    main = "bench.zig",
+    tags = ["manual"],
+    deps = [
+        "//stdx",
+        "//zml",
+        "//zml/kernels/moe",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/fly",
+        "//zml/kernels/moe/triton",
+    ],
+)
