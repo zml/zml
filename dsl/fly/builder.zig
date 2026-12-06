@@ -367,6 +367,11 @@ pub const Value = struct {
         const l, const r = self.coerceArith(rhs);
         return k.emit(arith.shrui(k.ctx, l.inner, r.inner, k.loc()));
     }
+    pub fn shrS(self: Value, rhs: anytype) Value {
+        const k = self.kern();
+        const l, const r = self.coerceArith(rhs);
+        return k.emit(arith.shrsi(k.ctx, l.inner, r.inner, k.loc()));
+    }
     pub fn divUnsigned(self: Value, rhs: anytype) Value {
         const k = self.kern();
         const l, const r = self.coerceArith(rhs);
@@ -405,6 +410,17 @@ pub const Value = struct {
         const k = self.kern();
         const l, const r = self.coerceArith(rhs);
         return k.emitFast(arith.maxnumf(k.ctx, l.inner, r.inner, k.loc()));
+    }
+    /// Propagates NaNs; use `minNum` to select the numeric operand instead.
+    pub fn minimum(self: Value, rhs: anytype) Value {
+        const k = self.kern();
+        const l, const r = self.coerceArith(rhs);
+        return k.emitFast(arith.minimumf(k.ctx, l.inner, r.inner, k.loc()));
+    }
+    pub fn minNum(self: Value, rhs: anytype) Value {
+        const k = self.kern();
+        const l, const r = self.coerceArith(rhs);
+        return k.emitFast(arith.minnumf(k.ctx, l.inner, r.inner, k.loc()));
     }
 
     /// Interpret integer operands and results as unsigned.
@@ -577,6 +593,27 @@ pub const Value = struct {
         const off: Value = if (@TypeOf(offset) == Value) offset else k.constant(.i32, offset);
         const wid = k.constant(.i32, width);
         return k.emit(gpu.shuffle(k.ctx, self.inner, off.inner, wid.inner, mode, k.loc()));
+    }
+
+    pub const WaveReduceKind = enum { add, maxf, minf, maxi, mini };
+
+    /// Butterfly reduction across `width` lanes (must be a power of two <= wave size).
+    /// Every lane receives the full reduced value with zero LDS traffic.
+    pub fn waveReduce(self: Value, comptime reduce_op: WaveReduceKind, comptime width: i32) Value {
+        comptime std.debug.assert(width > 0 and (width & (width - 1)) == 0);
+        var acc = self;
+        comptime var offset: i32 = width >> 1;
+        inline while (offset > 0) : (offset >>= 1) {
+            const peer = acc.shuffleXor(offset, width);
+            acc = switch (reduce_op) {
+                .add => acc.add(peer),
+                .maxf => acc.maxNum(peer),
+                .minf => acc.minNum(peer),
+                .maxi => acc.gt(peer).select(acc, peer),
+                .mini => acc.lt(peer).select(acc, peer),
+            };
+        }
+        return acc;
     }
 
     pub const ReduceKind = enum { add, mul, minf, maxf, minsi, maxsi, and_, or_, xor };
@@ -1117,12 +1154,43 @@ pub const Builder = struct {
     pub fn exp(self: *Builder, x: Value) Value {
         return self.emitFast(math.exp(self.ctx, x.inner, self.loc()));
     }
-
+    pub fn exp2(self: *Builder, x: Value) Value {
+        return self.emitFast(math.exp2(self.ctx, x.inner, self.loc()));
+    }
     pub fn log(self: *Builder, x: Value) Value {
         return self.emitFast(math.log(self.ctx, x.inner, self.loc()));
     }
+    pub fn log2(self: *Builder, x: Value) Value {
+        return self.emitFast(math.log2(self.ctx, x.inner, self.loc()));
+    }
+    pub fn sin(self: *Builder, x: Value) Value {
+        return self.emitFast(math.sin(self.ctx, x.inner, self.loc()));
+    }
+    pub fn cos(self: *Builder, x: Value) Value {
+        return self.emitFast(math.cos(self.ctx, x.inner, self.loc()));
+    }
+    pub fn tanh(self: *Builder, x: Value) Value {
+        return self.emitFast(math.tanh(self.ctx, x.inner, self.loc()));
+    }
+    pub fn abs(self: *Builder, x: Value) Value {
+        return self.emitFast(math.absf(self.ctx, x.inner, self.loc()));
+    }
     pub fn fma(self: *Builder, a: Value, b: Value, c: Value) Value {
         return self.emitFast(math.fma(self.ctx, a.inner, b.inner, c.inner, self.loc()));
+    }
+
+    /// Construct a `16x16x16` GFX120x (RDNA4) WMMA atom for the requested operand/acc dtypes.
+    /// Supports `(bf16, bf16) -> f32`, `(f16, f16) -> f32`, and FP8 (`f8e4m3fn`/`f8e5m2`) -> `f32`.
+    pub fn mmaAtomGfx120x(self: *Builder, a_dtype: DType, b_dtype: DType, acc_dtype: DType) Value {
+        const op_ty = must(fly_rocdl.MmaOpGFX120XWMMAType.get(self.ctx, .{
+            .m = 16,
+            .n = 16,
+            .k = 16,
+            .elemTyA = a_dtype.toMlir(self.ctx),
+            .elemTyB = b_dtype.toMlir(self.ctx),
+            .elemTyAcc = acc_dtype.toMlir(self.ctx),
+        })).type_();
+        return self.mmaAtom(op_ty);
     }
 
     /// A matrix atom with SSA operands; unlike `gemm`, this needs no register
@@ -1147,23 +1215,116 @@ pub const Builder = struct {
         return self.emit(rocdl.ops.fdot2(self.ctx, a.inner, b.inner, c.inner, .float(self.ctx, .f32), .{ .clamp = .boolean(self.ctx, false) }, self.loc()));
     }
 
-    /// CDNA3 packed FP8 conversion, selecting two bytes from the low/high word.
+    /// `a.x * b.x + a.y * b.y + c` for `vector<2xbf16>` operands, accumulated in F32.
+    pub fn dot2Bf16(self: *Builder, a: Value, b: Value, c: Value) Value {
+        return self.emit(rocdl.ops.fdot2_f32_bf16(self.ctx, a.inner, b.inner, c.inner, .float(self.ctx, .f32), .{ .clamp = .boolean(self.ctx, false) }, self.loc()));
+    }
+
+    /// Accumulate dot product of two `vector<2xbf16>` operands into `c: f32`.
+    /// Uses native `rocdl.fdot2.f32.bf16` when `use_fdot2` is true (RDNA3+, CDNA4+)
+    /// and portable `bf16 -> f32` FMA otherwise (e.g. CDNA3 `gfx942`).
+    pub fn dot2Bf16Compat(self: *Builder, a: Value, b: Value, c: Value, use_fdot2: bool) Value {
+        if (use_fdot2) return self.dot2Bf16(a, b, c);
+        const af = a.to(.f32);
+        const bf = b.to(.f32);
+        return self.fma(af.extract(1), bf.extract(1), self.fma(af.extract(0), bf.extract(0), c));
+    }
+
+    /// GFX120x (RDNA4) `16x16x16` FP8 (`f8e4m3fn`) WMMA taking packed `vector<2xi32>`
+    /// operands (8 FP8 bytes per lane) and returning `vector<8xf32>`.
+    pub fn wmmaF32_16x16x16_Fp8Fp8(self: *Builder, a: Value, b: Value, c: Value) Value {
+        return self.emit(rocdl.ops.wmma_f32_16x16x16_fp8_fp8(self.ctx, a.inner, b.inner, c.inner, c.type_(), self.loc()));
+    }
+
+    /// CDNA3/RDNA4 packed FP8 conversion, selecting two bytes from the low/high half of `bits`.
     pub fn cvtPkF32Fp8(self: *Builder, bits: Value, high: bool) Value {
         return self.emit(rocdl.cvtPkF32Fp8(self.ctx, bits.inner, high, self.loc()));
     }
 
-    pub const AtomicScope = enum { workgroup, agent };
+    /// Pack two `f32` values into the low (`high=false`) or high (`high=true`) 16 bits of `old` as FP8 (`f8e4m3fn`).
+    pub fn cvtPkFp8F32(self: *Builder, a: Value, b: Value, old: Value, high: bool) Value {
+        return self.emit(rocdl.ops.cvt_pk_fp8_f32(self.ctx, a.inner, b.inner, old.inner, .int(self.ctx, .i32), .boolean(self.ctx, high), self.loc()));
+    }
 
-    /// Monotonic i32 addition to a global or shared pointer. Callers provide
-    /// barriers or kernel dependencies before reading the completed counters.
-    pub fn ptrAtomicAdd(self: *Builder, ptr: Value, value: Value, scope: AtomicScope) Value {
-        std.debug.assert(ptr.elemDType() == .i32 and value.type_().eql(DType.i32.toMlir(self.ctx)));
+    pub const AtomicScope = enum { workgroup, agent };
+    pub const AtomicBinOp = llvm.AtomicBinOp;
+    pub const AtomicOrdering = llvm.AtomicOrdering;
+
+    /// Ordered atomic read-modify-write on a 32-bit global or shared pointer.
+    pub fn ptrAtomicRmwOrdered(
+        self: *Builder,
+        ptr: Value,
+        value: Value,
+        bin_op: AtomicBinOp,
+        ordering: AtomicOrdering,
+        scope: AtomicScope,
+    ) Value {
+        const dt = ptr.elemDType();
+        std.debug.assert((dt == .i32 or dt == .f32) and value.type_().eql(dt.toMlir(self.ctx)));
         const space: i32 = switch (scope) {
             .workgroup => 3,
             .agent => 1,
         };
         const llvm_ptr = self.emit(fly.ops.to_llvm_ptr(self.ctx, ptr.inner, .int(self.ctx, .i32, space), self.loc()));
-        return self.emit(llvm.atomicrmw(self.ctx, llvm_ptr.inner, value.inner, .add, .monotonic, .{ .syncscope = @tagName(scope), .alignment = 4 }, self.loc()));
+        return self.emit(llvm.atomicrmw(self.ctx, llvm_ptr.inner, value.inner, bin_op, ordering, .{ .syncscope = @tagName(scope), .alignment = 4 }, self.loc()));
+    }
+
+    /// Monotonic atomic read-modify-write on a 32-bit global or shared pointer.
+    /// Callers provide barriers or kernel dependencies before consuming results.
+    pub fn ptrAtomicRmw(self: *Builder, ptr: Value, value: Value, bin_op: AtomicBinOp, scope: AtomicScope) Value {
+        return self.ptrAtomicRmwOrdered(ptr, value, bin_op, .monotonic, scope);
+    }
+
+    /// Monotonic i32 addition to a global or shared pointer. Callers provide
+    /// barriers or kernel dependencies before reading the completed counters.
+    pub fn ptrAtomicAdd(self: *Builder, ptr: Value, value: Value, scope: AtomicScope) Value {
+        std.debug.assert(ptr.elemDType() == .i32);
+        return self.ptrAtomicRmw(ptr, value, .add, scope);
+    }
+
+    /// Acquire-release i32 addition on an agent-visible global pointer.
+    /// Ensures prior global writes on all participating workgroups are visible
+    /// to the workgroup observing the final count.
+    pub fn ptrAtomicAddAcqRel(self: *Builder, ptr: Value, value: Value) Value {
+        std.debug.assert(ptr.elemDType() == .i32);
+        return self.ptrAtomicRmwOrdered(ptr, value, .add, .acq_rel, .agent);
+    }
+
+    /// Ordered atomic load of a 32-bit global or shared pointer.
+    pub fn ptrLoadAtomic(self: *Builder, ptr: Value, ordering: AtomicOrdering, scope: AtomicScope) Value {
+        const dt = ptr.elemDType();
+        std.debug.assert(dt == .i32 or dt == .f32);
+        const space: i32 = switch (scope) {
+            .workgroup => 3,
+            .agent => 1,
+        };
+        const llvm_ptr = self.emit(fly.ops.to_llvm_ptr(self.ctx, ptr.inner, .int(self.ctx, .i32, space), self.loc()));
+        return self.emit(llvm.load(self.ctx, llvm_ptr.inner, dt.toMlir(self.ctx), .{
+            .alignment = 4,
+            .ordering = ordering,
+            .syncscope = @tagName(scope),
+        }, self.loc()));
+    }
+
+    /// Ordered atomic store to a 32-bit global or shared pointer.
+    pub fn ptrStoreAtomic(self: *Builder, ptr: Value, value: Value, ordering: AtomicOrdering, scope: AtomicScope) void {
+        const dt = ptr.elemDType();
+        std.debug.assert((dt == .i32 or dt == .f32) and value.type_().eql(dt.toMlir(self.ctx)));
+        const space: i32 = switch (scope) {
+            .workgroup => 3,
+            .agent => 1,
+        };
+        const llvm_ptr = self.emit(fly.ops.to_llvm_ptr(self.ctx, ptr.inner, .int(self.ctx, .i32, space), self.loc()));
+        self.emitNone(llvm.store(self.ctx, value.inner, llvm_ptr.inner, .{
+            .alignment = 4,
+            .ordering = ordering,
+            .syncscope = @tagName(scope),
+        }, self.loc()));
+    }
+
+    /// AMDGPU `s_sleep` hint for low-contention spin loops.
+    pub fn sSleep(self: *Builder, ticks: i32) void {
+        self.emitNone(rocdl.ops.s_sleep(self.ctx, .int(self.ctx, .i32, ticks), self.loc()));
     }
 
     /// Static LDS, as an `n:1` tensor in shared memory. Each call is its own
@@ -1980,4 +2141,78 @@ test "comparisons take index ivs and vectors" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "RDNA4 math, waveReduce, atomicRmw, and gfx120x BF16/FP8 WMMA build and verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+
+    var b = try Builder.open(std.testing.allocator, ctx, "rdna4_primitives");
+    defer b.deinit();
+    const a = try b.declareArgs(.{
+        .counters = .{ .tensor = .{ .dtype = .i32, .dims = &.{32} } },
+        .accum = .{ .tensor = .{ .dtype = .f32, .dims = &.{32} } },
+    });
+
+    const x = b.constant(.f32, 0.5);
+    _ = b.exp2(x);
+    _ = b.log2(x);
+    _ = b.sin(x);
+    _ = b.cos(x);
+    _ = b.tanh(x);
+    _ = b.abs(x);
+    _ = x.minNum(b.constant(.f32, 1.0));
+    _ = x.minimum(b.constant(.f32, 1.0));
+    _ = b.constant(.i32, -8).shrS(1);
+    _ = x.waveReduce(.add, 32);
+    _ = x.waveReduce(.maxf, 32);
+
+    _ = b.ptrAtomicRmw(a.counters.emitIter(), b.constant(.i32, 7), .max, .agent);
+    _ = b.ptrAtomicRmw(a.accum.emitIter(), b.constant(.f32, 1.0), .fadd, .agent);
+
+    const wmma_bf16 = b.mmaAtomGfx120x(.bf16, .bf16, .f32);
+    const bf16_frag = b.constant(.bf16, 0).splat(8);
+    const acc = b.constant(.f32, 0).splat(8);
+    _ = b.mmaAtomCall(wmma_bf16, bf16_frag, bf16_frag, acc);
+
+    const wmma_fp8 = b.mmaAtomGfx120x(.f8e4m3fn, .f8e4m3fn, .f32);
+    const fp8_frag = b.constant(.i8, 0).splat(8).bitCast(.f8e4m3fn);
+    _ = b.mmaAtomCall(wmma_fp8, fp8_frag, fp8_frag, acc);
+
+    const packed_fp8 = b.constant(.i32, 0).splat(2);
+    _ = b.wmmaF32_16x16x16_Fp8Fp8(packed_fp8, packed_fp8, acc);
+    _ = b.cvtPkFp8F32(x, x, b.constant(.i32, 0), false);
+    const bf16_pair = b.constant(.bf16, 0).splat(2);
+    _ = b.dot2Bf16(bf16_pair, bf16_pair, x);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    for ([_][]const u8{
+        "math.exp2",
+        "math.log2",
+        "math.sin",
+        "math.cos",
+        "math.tanh",
+        "math.absf",
+        "arith.minnumf",
+        "arith.minimumf",
+        "arith.shrsi",
+        "gpu.shuffle xor",
+        "llvm.atomicrmw max",
+        "llvm.atomicrmw fadd",
+        "!fly_rocdl.gfx120x.wmma<16x16x16, (bf16, bf16) -> f32",
+        "!fly_rocdl.gfx120x.wmma<16x16x16, (f8E4M3FN, f8E4M3FN) -> f32",
+        "rocdl.wmma.f32.16x16x16.fp8_fp8",
+        "rocdl.cvt.pk.fp8.f32",
+        "rocdl.fdot2.f32.bf16",
+    }) |needle| {
+        if (std.mem.indexOf(u8, ir, needle) == null) {
+            std.debug.print("IR missing `{s}`:\n{s}\n", .{ needle, ir });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const reparsed = try mlir.Module.parse(ctx, ir);
+    defer reparsed.deinit();
+    try std.testing.expect(reparsed.operation().verify());
 }

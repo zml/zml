@@ -98,6 +98,21 @@ fn warpsFor(p: *const platform_.Platform, threads: i32) i32 {
     return @divExact(threads, wave);
 }
 
+/// True on RDNA4 (`gfx1200`/`gfx1201`) ROCm devices.
+pub fn isRdna4(p: *const platform_.Platform) bool {
+    const cc = platform_.rocm.computeCapability(p) orelse return false;
+    return cc.architecture() == .rdna4;
+}
+
+/// True on ROCm architectures with native `v_dot2_f32_bf16` (RDNA3+, CDNA4+).
+pub fn hasDot2Bf16(p: *const platform_.Platform) bool {
+    const cc = platform_.rocm.computeCapability(p) orelse return false;
+    return switch (cc.architecture()) {
+        .rdna3, .rdna3_5, .rdna4, .cdna4 => true,
+        .cdna1, .cdna2, .cdna3, .rdna2 => false,
+    };
+}
+
 /// The matrix atom this device provides, or null when it has none: WMMA
 /// arrived with RDNA3, so gfx1030 has no matrix instruction at all.
 pub fn mmaFlavor(p: *const platform_.Platform) ?MmaFlavor {

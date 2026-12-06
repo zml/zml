@@ -295,16 +295,26 @@ pub const LoadOpts = struct {
     /// The memory is not written while the kernel runs (`!invariant.load`; on NVPTX
     /// global memory this selects the non-coherent `ld.global.nc`).
     invariant: bool = false,
+    /// Optional atomic memory ordering (e.g. `.acquire`).
+    ordering: ?AtomicOrdering = null,
+    /// Optional synchronization scope, e.g. `"agent"`.
+    syncscope: ?[]const u8 = null,
 };
 
 /// llvm.load — a value of type `result_type` through `pointer`.
 pub fn load(ctx: *mlir.Context, pointer: *const mlir.Value, result_type: *const mlir.Type, opts: LoadOpts, location: *const mlir.Location) *mlir.Operation {
-    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 4) = .empty;
     if (opts.alignment) |bytes| {
         attrs.appendAssumeCapacity(.named(ctx, "alignment", .int(ctx, .i64, bytes)));
     }
     if (opts.invariant) {
         attrs.appendAssumeCapacity(.named(ctx, "invariant", .unit(ctx)));
+    }
+    if (opts.ordering) |ordering| {
+        attrs.appendAssumeCapacity(.named(ctx, "ordering", .int(ctx, .i64, @backingInt(ordering))));
+    }
+    if (opts.syncscope) |syncscope| {
+        attrs.appendAssumeCapacity(.named(ctx, "syncscope", .string(ctx, syncscope)));
     }
     return mlir.Operation.make(ctx, "llvm.load", .{
         .operands = .{ .flat = &.{pointer} },
@@ -317,13 +327,23 @@ pub fn load(ctx: *mlir.Context, pointer: *const mlir.Value, result_type: *const 
 pub const StoreOpts = struct {
     /// Alignment in bytes (none: the natural alignment of the type).
     alignment: ?u64 = null,
+    /// Optional atomic memory ordering (e.g. `.release`).
+    ordering: ?AtomicOrdering = null,
+    /// Optional synchronization scope, e.g. `"agent"`.
+    syncscope: ?[]const u8 = null,
 };
 
 /// llvm.store — `value` through `pointer`.
 pub fn store(ctx: *mlir.Context, value: *const mlir.Value, pointer: *const mlir.Value, opts: StoreOpts, location: *const mlir.Location) *mlir.Operation {
-    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 1) = .empty;
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 3) = .empty;
     if (opts.alignment) |bytes| {
         attrs.appendAssumeCapacity(.named(ctx, "alignment", .int(ctx, .i64, bytes)));
+    }
+    if (opts.ordering) |ordering| {
+        attrs.appendAssumeCapacity(.named(ctx, "ordering", .int(ctx, .i64, @backingInt(ordering))));
+    }
+    if (opts.syncscope) |syncscope| {
+        attrs.appendAssumeCapacity(.named(ctx, "syncscope", .string(ctx, syncscope)));
     }
     return mlir.Operation.make(ctx, "llvm.store", .{
         .operands = .{ .flat = &.{ value, pointer } },
