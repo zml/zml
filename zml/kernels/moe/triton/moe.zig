@@ -1706,3 +1706,1189 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
         live.close();
     }
 }
+
+// =============================================================================
+// Decode FP8 block-128 MoE GEMV kernels (M <= 4, no block_m=16 WMMA padding)
+// =============================================================================
+
+/// Wave32-friendly decode GEMV for MoE gate_up + fused SwiGLU (fp8_block128).
+/// Accumulates [block_n, 128] in registers across the entire K-loop and reduces
+/// once at the end, avoiding inner-loop LDS barriers.
+pub const FusedMoeGemvGateUpSwiglu = struct {
+    pub const Cfg = struct {
+        n_half: i64,
+        k: i64,
+        top_k: i64,
+        block_n: i64 = 1,
+        block_k: i64 = 512,
+        weight_dtype: DType = .f8e4m3fn,
+        scale_dtype: DType = .f32,
+        activation: Activation = .{ .swiglu = .{} },
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_moe_gemv_gate_up_swiglu",
+        .inputs = &.{ "x_ptr", "w_ptr", "ws_ptr", "topk_ids_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.block_k, 128) == 0);
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+        std.debug.assert(@rem(cfg.n_half, 128) == 0);
+        std.debug.assert(@rem(128, cfg.block_n) == 0);
+
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = cfg.weight_dtype },
+            .ws_ptr = .{ .ptr = cfg.scale_dtype },
+            .topk_ids_ptr = .{ .ptr = .i32 },
+            .out_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const pid_tr = b.programId(.y).to(.i64);
+        const tok = pid_tr.div(cfg.top_k);
+        const expert_id = b.load(a.topk_ids_ptr.addPtr(pid_tr)).to(.i64);
+
+        const n_base = pid_n.mul(cfg.block_n);
+        const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const out_ptrs = a.out_ptr.addPtr(pid_tr.mul(cfg.n_half).add(offs_n));
+
+        var live = b.openIf(expert_id.ge(0));
+        {
+            const k_scale_blocks = @divExact(cfg.k, 128);
+            const scales_per_iter = @divExact(cfg.block_k, 128);
+            const k_iters = @divExact(cfg.k, cfg.block_k);
+            const n_scale_blocks = @divExact(cfg.n_half, 128);
+            const n_scale_g = n_base.div(128);
+            const n_scale_u = n_scale_g.add(n_scale_blocks);
+
+            const w_gate_base = expert_id.mul(2 * cfg.n_half * cfg.k);
+            const w_up_base = w_gate_base.add(cfg.n_half * cfg.k);
+            const ws_expert_base = expert_id.mul(2 * n_scale_blocks * k_scale_blocks);
+            const ws_gate_row = ws_expert_base.add(n_scale_g.mul(k_scale_blocks));
+            const ws_up_row = ws_expert_base.add(n_scale_u.mul(k_scale_blocks));
+            const x_base = tok.mul(cfg.k);
+
+            if (cfg.block_n == 1 and scales_per_iter > 1) {
+                // Wide 1D coalesced FP8 loads (e.g. block_k=512 = 16 bytes/lane = global_load_b128 on wave32).
+                const row_off = n_base.mul(cfg.k);
+                const offs_s = b.arange(0, scales_per_iter, .i64);
+                var loop = b.openFor(@as(i64, 0), k_iters, @as(i64, 1), .{
+                    b.zeros(&.{ scales_per_iter, 128 }, .f32),
+                    b.zeros(&.{ scales_per_iter, 128 }, .f32),
+                });
+                {
+                    const k_it = loop.iv;
+                    const k_off = k_it.mul(cfg.block_k);
+                    const s_off = k_it.mul(scales_per_iter);
+                    const x_k = b.reshape(b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32), &.{ scales_per_iter, 128 });
+                    const s_g = b.broadcastTo(b.load(a.ws_ptr.addPtr(ws_gate_row.add(s_off).add(offs_s))).to(.f32).expandDims(1), &.{ scales_per_iter, 128 });
+                    const s_u = b.broadcastTo(b.load(a.ws_ptr.addPtr(ws_up_row.add(s_off).add(offs_s))).to(.f32).expandDims(1), &.{ scales_per_iter, 128 });
+                    const tile_off = row_off.add(k_off).add(offs_k);
+                    const w_g = b.reshape(b.load(a.w_ptr.addPtr(w_gate_base).addPtr(tile_off)).to(.f32), &.{ scales_per_iter, 128 });
+                    const w_u = b.reshape(b.load(a.w_ptr.addPtr(w_up_base).addPtr(tile_off)).to(.f32), &.{ scales_per_iter, 128 });
+                    loop.yield(.{
+                        loop.carried[0].add(w_g.mul(x_k.mul(s_g))),
+                        loop.carried[1].add(w_u.mul(x_k.mul(s_u))),
+                    });
+                }
+                var gate = b.sum(b.reshape(loop.results[0], &.{cfg.block_k}));
+                var up = b.sum(b.reshape(loop.results[1], &.{cfg.block_k}));
+                const swiglu = cfg.activation.swiglu;
+                if (swiglu.limit) |limit| {
+                    gate = gate.minimum(limit);
+                    up = up.minimum(limit).maximum(-limit);
+                }
+                if (swiglu.bias) |bias| up = up.add(bias);
+                const activated = up.mul(gate.div(b.exp(gate.mul(-1.0)).add(1.0)));
+                b.store(a.out_ptr.addPtr(pid_tr.mul(cfg.n_half).add(n_base)), activated.to(.bf16));
+            } else if (cfg.block_n == 1) {
+                const row_off = n_base.mul(cfg.k);
+                var loop = b.openFor(@as(i64, 0), k_scale_blocks, @as(i64, 1), .{
+                    b.zeros(&.{128}, .f32),
+                    b.zeros(&.{128}, .f32),
+                });
+                {
+                    const k_blk = loop.iv;
+                    const k_off = k_blk.mul(128);
+                    const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                    const s_g = b.load(a.ws_ptr.addPtr(ws_gate_row.add(k_blk))).to(.f32);
+                    const s_u = b.load(a.ws_ptr.addPtr(ws_up_row.add(k_blk))).to(.f32);
+                    const tile_off = row_off.add(k_off).add(offs_k);
+                    const w_g = b.load(a.w_ptr.addPtr(w_gate_base).addPtr(tile_off)).to(.f32);
+                    const w_u = b.load(a.w_ptr.addPtr(w_up_base).addPtr(tile_off)).to(.f32);
+                    loop.yield(.{
+                        loop.carried[0].add(w_g.mul(x_k.mul(s_g))),
+                        loop.carried[1].add(w_u.mul(x_k.mul(s_u))),
+                    });
+                }
+                var gate = b.sum(loop.results[0]);
+                var up = b.sum(loop.results[1]);
+                const swiglu = cfg.activation.swiglu;
+                if (swiglu.limit) |limit| {
+                    gate = gate.minimum(limit);
+                    up = up.minimum(limit).maximum(-limit);
+                }
+                if (swiglu.bias) |bias| up = up.add(bias);
+                const activated = up.mul(gate.div(b.exp(gate.mul(-1.0)).add(1.0)));
+                b.store(a.out_ptr.addPtr(pid_tr.mul(cfg.n_half).add(n_base)), activated.to(.bf16));
+            } else {
+                const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k).expandDims(1), &.{ cfg.block_n, 128 });
+
+                var loop = b.openFor(@as(i64, 0), k_scale_blocks, @as(i64, 1), .{
+                    b.zeros(&.{ cfg.block_n, 128 }, .f32),
+                    b.zeros(&.{ cfg.block_n, 128 }, .f32),
+                });
+                {
+                    const k_blk = loop.iv;
+                    const k_off = k_blk.mul(128);
+                    const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+
+                    const s_g = b.load(a.ws_ptr.addPtr(ws_gate_row.add(k_blk))).to(.f32);
+                    const s_u = b.load(a.ws_ptr.addPtr(ws_up_row.add(k_blk))).to(.f32);
+                    const xg_2d = b.broadcastTo(x_k.mul(s_g).expandDims(0), &.{ cfg.block_n, 128 });
+                    const xu_2d = b.broadcastTo(x_k.mul(s_u).expandDims(0), &.{ cfg.block_n, 128 });
+
+                    const col_off_2d = b.broadcastTo(k_off.add(offs_k).expandDims(0), &.{ cfg.block_n, 128 });
+                    const tile_off = row_off_2d.add(col_off_2d);
+
+                    const w_g = b.load(a.w_ptr.addPtr(w_gate_base).addPtr(tile_off)).to(.f32);
+                    const w_u = b.load(a.w_ptr.addPtr(w_up_base).addPtr(tile_off)).to(.f32);
+
+                    loop.yield(.{
+                        loop.carried[0].add(w_g.mul(xg_2d)),
+                        loop.carried[1].add(w_u.mul(xu_2d)),
+                    });
+                }
+
+                var gate = b.sumOpts(loop.results[0], .{ .axis = 1 });
+                var up = b.sumOpts(loop.results[1], .{ .axis = 1 });
+                const swiglu = cfg.activation.swiglu;
+                if (swiglu.limit) |limit| {
+                    gate = gate.minimum(limit);
+                    up = up.minimum(limit).maximum(-limit);
+                }
+                if (swiglu.bias) |bias| up = up.add(bias);
+                const activated = up.mul(gate.div(b.exp(gate.mul(-1.0)).add(1.0)));
+                b.store(out_ptrs, activated.to(.bf16));
+            }
+        }
+        live.close();
+    }
+};
+
+/// Wave32-friendly decode GEMV for MoE down_proj + fused routing-weight multiply & top-k combine.
+/// Accumulates [block_n, 128] in registers across all top-k routes and K-blocks,
+/// performing a single reduction after both loops.
+pub const FusedMoeGemvDownCombine = struct {
+    pub const Cfg = struct {
+        n_out: i64,
+        k_in: i64,
+        top_k: i64,
+        block_n: i64 = 4,
+        block_k: i64 = 128,
+        weight_dtype: DType = .f8e4m3fn,
+        scale_dtype: DType = .f32,
+        routing_weight_dtype: DType = .f32,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_moe_gemv_down_combine",
+        .inputs = &.{ "mid_ptr", "w_ptr", "ws_ptr", "topk_ids_ptr", "rw_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(cfg.block_k == 128);
+        std.debug.assert(@rem(cfg.k_in, 128) == 0);
+        std.debug.assert(@rem(cfg.n_out, 128) == 0);
+        std.debug.assert(@rem(128, cfg.block_n) == 0);
+
+        const a = try b.declareArgs(.{
+            .mid_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = cfg.weight_dtype },
+            .ws_ptr = .{ .ptr = cfg.scale_dtype },
+            .topk_ids_ptr = .{ .ptr = .i32 },
+            .rw_ptr = .{ .ptr = cfg.routing_weight_dtype },
+            .out_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const n_base = pid_n.mul(cfg.block_n);
+        const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+
+        const k_blocks = @divExact(cfg.k_in, 128);
+        const n_scale_blocks = @divExact(cfg.n_out, 128);
+        const n_scale = n_base.div(128);
+        const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k_in).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+
+        var outer = b.openFor(@as(i64, 0), cfg.top_k, @as(i64, 1), .{b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32)});
+        {
+            const tr = tok.mul(cfg.top_k).add(outer.iv);
+            const expert_id = b.load(a.topk_ids_ptr.addPtr(tr)).to(.i64);
+            const rw = b.load(a.rw_ptr.addPtr(tr)).to(.f32);
+            const valid_e = expert_id.ge(0);
+            const safe_e = b.select(valid_e, expert_id, b.constant(.i64, 0));
+            const eff_rw = b.select(valid_e, rw, b.constant(.f32, 0.0));
+
+            const w_expert_base = safe_e.mul(cfg.n_out * cfg.k_in);
+            const ws_row = safe_e.mul(n_scale_blocks * k_blocks).add(n_scale.mul(k_blocks));
+            const mid_base = tr.mul(cfg.k_in);
+
+            var acc = outer.carried[0];
+            const k_blocks_u: usize = @intCast(k_blocks);
+            for (0..k_blocks_u) |kb_u| {
+                const k_blk: i64 = @intCast(kb_u);
+                const k_off: i64 = k_blk * 128;
+                const a_k = b.load(a.mid_ptr.addPtr(mid_base.add(k_off).add(offs_k))).to(.f32);
+                const s = b.load(a.ws_ptr.addPtr(ws_row.add(k_blk))).to(.f32);
+                const a_2d = b.broadcastTo(a_k.mul(s.mul(eff_rw)).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+                const col_off_2d = b.broadcastTo(offs_k.add(k_off).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+                const w = b.load(a.w_ptr.addPtr(w_expert_base).addPtr(row_off_2d.add(col_off_2d))).to(.f32);
+                acc = acc.add(w.mul(a_2d));
+            }
+            outer.yield(.{acc});
+        }
+
+        const out = b.sumOpts(outer.results[0], .{ .axis = 1 });
+        b.store(a.out_ptr.addPtr(tok.mul(cfg.n_out).add(offs_n)), out.to(.bf16));
+    }
+};
+
+/// Single-kernel MoE router top-K + softmax for small expert counts (<= 512, top_k <= 16).
+/// Replaces sort + gather + softmax (3-4 kernels/layer) with 1 warp-level register kernel.
+pub const RouterTopKSoftmax = struct {
+    pub const Cfg = struct {
+        num_experts: i64,
+        block_e: i64,
+        top_k: i64,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "router_topk_softmax",
+        .inputs = &.{"logits_ptr"},
+        .outputs = &.{ "scores", "ids" },
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(cfg.top_k > 0 and cfg.top_k <= 16);
+        std.debug.assert(cfg.block_e >= cfg.num_experts);
+
+        const a = try b.declareArgs(.{
+            .logits_ptr = .{ .ptr = .f32 },
+            .scores_ptr = .{ .ptr = .f32 },
+            .ids_ptr = .{ .ptr = .i32 },
+        });
+
+        const tok = b.programId(.x).to(.i64);
+        const offs = b.arange(0, cfg.block_e, .i32);
+        const valid = offs.lt(@as(i32, @intCast(cfg.num_experts)));
+        const neg_inf = b.constant(.f32, -std.math.inf(f32));
+        const neg_inf_vec = b.splat(neg_inf, &.{cfg.block_e});
+        const sentinel_idx = b.splat(b.constant(.i32, @as(i32, @intCast(cfg.block_e))), &.{cfg.block_e});
+
+        var vals = b.loadOpts(a.logits_ptr.addPtr(tok.mul(cfg.num_experts).add(offs.to(.i64))), .{
+            .mask = valid,
+            .other = neg_inf_vec,
+        });
+
+        const top_k: usize = @intCast(cfg.top_k);
+        var top_vals: [16]Value = undefined;
+        var top_ids: [16]Value = undefined;
+        for (0..top_k) |k| {
+            const v = vals.max();
+            const is_max = vals.eq(b.splat(v, &.{cfg.block_e}));
+            const idx = b.select(is_max, offs, sentinel_idx).min();
+            top_vals[k] = v;
+            top_ids[k] = idx;
+            vals = b.select(offs.eq(b.splat(idx, &.{cfg.block_e})), neg_inf_vec, vals);
+        }
+
+        const max_v = top_vals[0];
+        var exps: [16]Value = undefined;
+        var sum_exp = b.constant(.f32, 0.0);
+        for (0..top_k) |k| {
+            exps[k] = b.exp(top_vals[k].sub(max_v));
+            sum_exp = sum_exp.add(exps[k]);
+        }
+        const inv_sum = b.constant(.f32, 1.0).div(sum_exp);
+        const out_base = tok.mul(cfg.top_k);
+        for (0..top_k) |k| {
+            b.store(a.scores_ptr.addPtr(out_base.add(@as(i64, @intCast(k)))), exps[k].mul(inv_sum));
+            b.store(a.ids_ptr.addPtr(out_base.add(@as(i64, @intCast(k)))), top_ids[k]);
+        }
+    }
+};
+
+test "decode FP8 block-128 MoE GEMV and RouterTopKSoftmax emit valid TTIR" {
+    const allocator = std.testing.allocator;
+    const ir_up = try FusedMoeGemvGateUpSwiglu.Kernel.emit(allocator, .{
+        .n_half = 256,
+        .k = 2048,
+        .top_k = 8,
+    });
+    defer allocator.free(ir_up);
+    try std.testing.expect(std.mem.indexOf(u8, ir_up, "@fused_moe_gemv_gate_up_swiglu") != null);
+
+    const ir_down = try FusedMoeGemvDownCombine.Kernel.emit(allocator, .{
+        .n_out = 2048,
+        .k_in = 256,
+        .top_k = 8,
+    });
+    defer allocator.free(ir_down);
+    try std.testing.expect(std.mem.indexOf(u8, ir_down, "@fused_moe_gemv_down_combine") != null);
+
+    const ir_router = try RouterTopKSoftmax.Kernel.emit(allocator, .{
+        .num_experts = 256,
+        .block_e = 256,
+        .top_k = 8,
+    });
+    defer allocator.free(ir_router);
+    try std.testing.expect(std.mem.indexOf(u8, ir_router, "@router_topk_softmax") != null);
+
+    const ir_gemv = try Bf16Gemv.Kernel.emit(allocator, .{
+        .n = 6176,
+        .k = 2048,
+    });
+    defer allocator.free(ir_gemv);
+    try std.testing.expect(std.mem.indexOf(u8, ir_gemv, "@bf16_gemv") != null);
+
+    const ir_norm = try FusedRmsNormGated.Kernel.emit(allocator, .{
+        .d = 128,
+        .eps = 1e-6,
+        .use_silu = true,
+    });
+    defer allocator.free(ir_norm);
+    try std.testing.expect(std.mem.indexOf(u8, ir_norm, "@fused_rms_norm_gated") != null);
+
+    const ir_sh_up = try FusedSharedGateUpSwiglu.Kernel.emit(allocator, .{
+        .n_half = 256,
+        .k = 2048,
+    });
+    defer allocator.free(ir_sh_up);
+    try std.testing.expect(std.mem.indexOf(u8, ir_sh_up, "@fused_shared_gate_up_swiglu") != null);
+
+    const ir_sh_dn = try FusedSharedDownGatedAdd.Kernel.emit(allocator, .{
+        .n_out = 2048,
+        .k_in = 256,
+    });
+    defer allocator.free(ir_sh_dn);
+    try std.testing.expect(std.mem.indexOf(u8, ir_sh_dn, "@fused_shared_down_gated_add") != null);
+
+    const ir_hc_norm = try HcCombineNorm.Kernel.emit(allocator, .{
+        .hc_count = 4,
+        .d = 2048,
+        .eps = 1e-6,
+        .has_combine = true,
+    });
+    defer allocator.free(ir_hc_norm);
+    try std.testing.expect(std.mem.indexOf(u8, ir_hc_norm, "@hc_combine_norm") != null);
+
+    const ir_hc_dn = try HcDownInjectAct.Kernel.emit(allocator, .{
+        .rank = 256,
+        .hc_count = 4,
+        .k = 8192,
+        .has_inject = true,
+    });
+    defer allocator.free(ir_hc_dn);
+    try std.testing.expect(std.mem.indexOf(u8, ir_hc_dn, "@hc_down_inject_act") != null);
+
+    const ir_hc_up = try HcUpGateMix.Kernel.emit(allocator, .{
+        .hc_count = 4,
+        .d = 2048,
+        .rank = 256,
+    });
+    defer allocator.free(ir_hc_up);
+    try std.testing.expect(std.mem.indexOf(u8, ir_hc_up, "@hc_up_gate_mix") != null);
+}
+
+// =============================================================================
+// Wave32 BF16 decode GEMV, SharedExpert, FusedRmsNormGated, HyperConnections
+// =============================================================================
+
+/// Wave32-friendly BF16 GEMV for small-batch decode (M <= 4) with K % block_k == 0.
+/// Accumulates [block_n, block_k] in registers and reduces once after the K-loop.
+pub const Bf16Gemv = struct {
+    pub const Cfg = struct {
+        n: i64,
+        k: i64,
+        block_n: i64 = 4,
+        block_k: i64 = 256,
+        out_dtype: DType = .bf16,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "bf16_gemv",
+        .inputs = &.{ "x_ptr", "w_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = .bf16 },
+            .out_ptr = .{ .ptr = cfg.out_dtype },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const n_base = pid_n.mul(cfg.block_n);
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const k_blocks = @divExact(cfg.k, cfg.block_k);
+        const x_base = tok.mul(cfg.k);
+
+        if (cfg.block_n == 1) {
+            const w_base = n_base.mul(cfg.k);
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const w_k = b.load(a.w_ptr.addPtr(w_base.add(k_off).add(offs_k))).to(.f32);
+                loop.yield(.{loop.carried[0].add(w_k.mul(x_k))});
+            }
+            const out = b.sum(loop.results[0]);
+            b.store(a.out_ptr.addPtr(tok.mul(cfg.n).add(n_base)), out.to(cfg.out_dtype));
+            return;
+        }
+
+        const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+        const mask_n = offs_n.lt(cfg.n);
+        const mask_2d = b.broadcastTo(mask_n.expandDims(1), &.{ cfg.block_n, cfg.block_k });
+        const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+        const zero_2d = b.zeros(&.{ cfg.block_n, cfg.block_k }, .bf16);
+
+        var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32)});
+        {
+            const k_off = loop.iv.mul(cfg.block_k);
+            const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+            const x_2d = b.broadcastTo(x_k.expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const col_off_2d = b.broadcastTo(k_off.add(offs_k).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const w = if (@rem(cfg.n, cfg.block_n) == 0)
+                b.load(a.w_ptr.addPtr(row_off_2d.add(col_off_2d))).to(.f32)
+            else
+                b.loadOpts(a.w_ptr.addPtr(row_off_2d.add(col_off_2d)), .{
+                    .mask = mask_2d,
+                    .other = zero_2d,
+                }).to(.f32);
+            loop.yield(.{loop.carried[0].add(w.mul(x_2d))});
+        }
+
+        const out = b.sumOpts(loop.results[0], .{ .axis = 1 });
+        const out_ptrs = a.out_ptr.addPtr(tok.mul(cfg.n).add(offs_n));
+        if (@rem(cfg.n, cfg.block_n) == 0) {
+            b.store(out_ptrs, out.to(cfg.out_dtype));
+        } else {
+            b.storeOpts(out_ptrs, out.to(cfg.out_dtype), .{ .mask = mask_n });
+        }
+    }
+};
+
+/// 1D BF16 GEMV with fused input sigmoid gate (`(x * sigmoid(gate)) @ W^T`).
+/// Eliminates the standalone `attn_output * sigmoid(gate)` kernel before `o_proj`.
+pub const Bf16GemvGated = struct {
+    pub const Cfg = struct {
+        n: i64,
+        k: i64,
+        block_k: i64 = 256,
+        out_dtype: DType = .bf16,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "bf16_gemv_gated",
+        .inputs = &.{ "x_ptr", "gate_ptr", "w_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .gate_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = .bf16 },
+            .out_ptr = .{ .ptr = cfg.out_dtype },
+        });
+
+        const n_idx = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const k_blocks = @divExact(cfg.k, cfg.block_k);
+        const x_base = tok.mul(cfg.k);
+        const w_base = n_idx.mul(cfg.k);
+
+        var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+        {
+            const k_off = loop.iv.mul(cfg.block_k);
+            const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+            const g_k = b.load(a.gate_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+            const sig_g = b.constant(.f32, 1.0).div(b.exp(g_k.mul(-1.0)).add(1.0));
+            const xg_k = x_k.mul(sig_g).to(.bf16).to(.f32);
+            const w_k = b.load(a.w_ptr.addPtr(w_base.add(k_off).add(offs_k))).to(.f32);
+            loop.yield(.{loop.carried[0].add(w_k.mul(xg_k))});
+        }
+        const out = b.sum(loop.results[0]);
+        b.store(a.out_ptr.addPtr(tok.mul(cfg.n).add(n_idx)), out.to(cfg.out_dtype));
+    }
+};
+
+/// Fused SharedExpert gate_up GEMV + SwiGLU + scalar shared_expert_gate sigmoid.
+/// Grid.x = (n_half / block_n) + 1; the extra WG computes sigmoid(dot(x, w_gate)).
+pub const FusedSharedGateUpSwiglu = struct {
+    pub const Cfg = struct {
+        n_half: i64,
+        k: i64,
+        block_n: i64 = 4,
+        block_k: i64 = 256,
+        /// True when weight rows are interleaved `[g0, u0, g1, u1, ...]` (`FusionSpec.groups == null` on BF16);
+        /// false when concatenated `[g0..g_{n-1}, u0..u_{n-1}]`.
+        interleaved: bool = true,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_shared_gate_up_swiglu",
+        .inputs = &.{ "x_ptr", "w_gu_ptr", "w_gate_ptr" },
+        .outputs = &.{ "mid", "gate_out" },
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.n_half, cfg.block_n) == 0);
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .w_gu_ptr = .{ .ptr = .bf16 },
+            .w_gate_ptr = .{ .ptr = .bf16 },
+            .mid_ptr = .{ .ptr = .bf16 },
+            .gate_out_ptr = .{ .ptr = .f32 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+        const n_blocks = @divExact(cfg.n_half, cfg.block_n);
+        const k_blocks = @divExact(cfg.k, cfg.block_k);
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const x_base = tok.mul(cfg.k);
+
+        var is_gate = b.openIf(pid_n.eq(n_blocks));
+        {
+            var gloop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+            {
+                const k_off = gloop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const w_k = b.load(a.w_gate_ptr.addPtr(k_off.add(offs_k))).to(.f32);
+                gloop.yield(.{gloop.carried[0].add(x_k.mul(w_k))});
+            }
+            const g_sum = b.sum(gloop.results[0]).to(.bf16).to(.f32);
+            const g_sig = b.constant(.f32, 1.0).div(b.exp(g_sum.mul(-1.0)).add(1.0)).to(.bf16).to(.f32);
+            b.store(a.gate_out_ptr.addPtr(tok), g_sig);
+        }
+        is_gate.close();
+
+        var is_gu = b.openIf(pid_n.lt(n_blocks));
+        {
+            const n_base = pid_n.mul(cfg.block_n);
+            const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+            const gate_row_off_2d = if (cfg.interleaved)
+                b.broadcastTo(offs_n.mul(2 * cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k })
+            else
+                b.broadcastTo(offs_n.mul(cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+            const up_row_off_2d = if (cfg.interleaved)
+                b.broadcastTo(offs_n.mul(2).add(1).mul(cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k })
+            else
+                b.broadcastTo(offs_n.add(cfg.n_half).mul(cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{
+                b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32),
+                b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32),
+            });
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const x_2d = b.broadcastTo(x_k.expandDims(0), &.{ cfg.block_n, cfg.block_k });
+                const col_off_2d = b.broadcastTo(k_off.add(offs_k).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+                const w_g = b.load(a.w_gu_ptr.addPtr(gate_row_off_2d.add(col_off_2d))).to(.f32);
+                const w_u = b.load(a.w_gu_ptr.addPtr(up_row_off_2d.add(col_off_2d))).to(.f32);
+                loop.yield(.{
+                    loop.carried[0].add(w_g.mul(x_2d)),
+                    loop.carried[1].add(w_u.mul(x_2d)),
+                });
+            }
+            const gate = b.sumOpts(loop.results[0], .{ .axis = 1 });
+            const up = b.sumOpts(loop.results[1], .{ .axis = 1 });
+            const activated = up.mul(gate.div(b.exp(gate.mul(-1.0)).add(1.0)));
+            b.store(a.mid_ptr.addPtr(tok.mul(cfg.n_half).add(offs_n)), activated.to(.bf16));
+        }
+        is_gu.close();
+    }
+};
+
+/// Fused SharedExpert down_proj GEMV * shared_gate + addend (local MoE partial).
+pub const FusedSharedDownGatedAdd = struct {
+    pub const Cfg = struct {
+        n_out: i64,
+        k_in: i64,
+        block_n: i64 = 4,
+        block_k: i64 = 128,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_shared_down_gated_add",
+        .inputs = &.{ "mid_ptr", "w_ptr", "gate_ptr", "addend_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.n_out, cfg.block_n) == 0);
+        std.debug.assert(@rem(cfg.k_in, cfg.block_k) == 0);
+
+        const a = try b.declareArgs(.{
+            .mid_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = .bf16 },
+            .gate_ptr = .{ .ptr = .f32 },
+            .addend_ptr = .{ .ptr = .bf16 },
+            .out_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const offs_n = pid_n.mul(cfg.block_n).add(b.arange(0, cfg.block_n, .i64));
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const k_blocks = @divExact(cfg.k_in, cfg.block_k);
+        const mid_base = tok.mul(cfg.k_in);
+        const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k_in).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+
+        var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32)});
+        {
+            const k_off = loop.iv.mul(cfg.block_k);
+            const m_k = b.load(a.mid_ptr.addPtr(mid_base.add(k_off).add(offs_k))).to(.f32);
+            const m_2d = b.broadcastTo(m_k.expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const col_off_2d = b.broadcastTo(k_off.add(offs_k).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const w = b.load(a.w_ptr.addPtr(row_off_2d.add(col_off_2d))).to(.f32);
+            loop.yield(.{loop.carried[0].add(w.mul(m_2d))});
+        }
+
+        const gate = b.load(a.gate_ptr.addPtr(tok));
+        const out_offs = tok.mul(cfg.n_out).add(offs_n);
+        const addend = b.load(a.addend_ptr.addPtr(out_offs)).to(.f32);
+        const shared = b.sumOpts(loop.results[0], .{ .axis = 1 }).mul(gate);
+        b.store(a.out_ptr.addPtr(out_offs), shared.add(addend).to(.bf16));
+    }
+};
+
+/// Fused Router GEMV + SharedExpert gate_up SwiGLU + SharedExpert scalar gate sigmoid in ONE launch.
+/// Grid.x = num_experts + s_n_half + 1 (1D full-row per WG, zero inner-loop LDS, saturates all CUs!).
+pub const FusedRouterAndSharedGateUp = struct {
+    pub const Cfg = struct {
+        num_experts: i64,
+        s_n_half: i64,
+        k: i64,
+        block_k: i64 = 1024,
+        interleaved: bool = true,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_router_and_shared_gate_up",
+        .inputs = &.{ "x_ptr", "w_router_ptr", "w_gu_ptr", "w_gate_ptr" },
+        .outputs = &.{ "router_logits", "shared_mid", "shared_gate" },
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .w_router_ptr = .{ .ptr = .bf16 },
+            .w_gu_ptr = .{ .ptr = .bf16 },
+            .w_gate_ptr = .{ .ptr = .bf16 },
+            .router_logits_ptr = .{ .ptr = .f32 },
+            .shared_mid_ptr = .{ .ptr = .bf16 },
+            .shared_gate_ptr = .{ .ptr = .f32 },
+        });
+
+        const pid = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+        const k_blocks = @divExact(cfg.k, cfg.block_k);
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const x_base = tok.mul(cfg.k);
+
+        var is_router = b.openIf(pid.lt(cfg.num_experts));
+        {
+            const w_base = pid.mul(cfg.k);
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const w_k = b.load(a.w_router_ptr.addPtr(w_base.add(k_off).add(offs_k))).to(.f32);
+                loop.yield(.{loop.carried[0].add(w_k.mul(x_k))});
+            }
+            b.store(a.router_logits_ptr.addPtr(tok.mul(cfg.num_experts).add(pid)), b.sum(loop.results[0]));
+        }
+        is_router.close();
+
+        const gu_end = cfg.num_experts + cfg.s_n_half;
+        var is_gu = b.openIf(pid.ge(cfg.num_experts).bitAnd(pid.lt(gu_end)));
+        {
+            const idx = pid.sub(cfg.num_experts);
+            const g_base = if (cfg.interleaved) idx.mul(2 * cfg.k) else idx.mul(cfg.k);
+            const u_base = if (cfg.interleaved) idx.mul(2).add(1).mul(cfg.k) else idx.add(cfg.s_n_half).mul(cfg.k);
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{
+                b.zeros(&.{cfg.block_k}, .f32),
+                b.zeros(&.{cfg.block_k}, .f32),
+            });
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const wg_k = b.load(a.w_gu_ptr.addPtr(g_base.add(k_off).add(offs_k))).to(.f32);
+                const wu_k = b.load(a.w_gu_ptr.addPtr(u_base.add(k_off).add(offs_k))).to(.f32);
+                loop.yield(.{
+                    loop.carried[0].add(wg_k.mul(x_k)),
+                    loop.carried[1].add(wu_k.mul(x_k)),
+                });
+            }
+            const gate = b.sum(loop.results[0]);
+            const up = b.sum(loop.results[1]);
+            const act = up.mul(gate.div(b.exp(gate.mul(-1.0)).add(1.0)));
+            b.store(a.shared_mid_ptr.addPtr(tok.mul(cfg.s_n_half).add(idx)), act.to(.bf16));
+        }
+        is_gu.close();
+
+        var is_sg = b.openIf(pid.eq(gu_end));
+        {
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const w_k = b.load(a.w_gate_ptr.addPtr(k_off.add(offs_k))).to(.f32);
+                loop.yield(.{loop.carried[0].add(w_k.mul(x_k))});
+            }
+            const g_sum = b.sum(loop.results[0]).to(.bf16).to(.f32);
+            const g_sig = b.constant(.f32, 1.0).div(b.exp(g_sum.mul(-1.0)).add(1.0)).to(.bf16).to(.f32);
+            b.store(a.shared_gate_ptr.addPtr(tok), g_sig);
+        }
+        is_sg.close();
+    }
+};
+
+/// Fused FP8 block-128 MoE down_proj + top-k combine + BF16 SharedExpert down_proj * shared_gate!
+/// Eliminates the separate `fused_shared_down_gated_add` kernel and intermediate `r_partial` DRAM traffic.
+pub const FusedMoeAndSharedDownCombine = struct {
+    pub const Cfg = struct {
+        n_out: i64,
+        k_in: i64,
+        s_k_in: i64,
+        top_k: i64,
+        block_n: i64 = 8,
+        weight_dtype: DType = .f8e4m3fn,
+        scale_dtype: DType = .f32,
+        routing_weight_dtype: DType = .f32,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_moe_and_shared_down_combine",
+        .inputs = &.{ "mid_ptr", "w_ptr", "ws_ptr", "topk_ids_ptr", "rw_ptr", "s_mid_ptr", "s_w_ptr", "s_gate_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.k_in, 128) == 0);
+        std.debug.assert(@rem(cfg.s_k_in, 128) == 0);
+        std.debug.assert(@rem(cfg.n_out, 128) == 0);
+        std.debug.assert(@rem(128, cfg.block_n) == 0);
+
+        const a = try b.declareArgs(.{
+            .mid_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = cfg.weight_dtype },
+            .ws_ptr = .{ .ptr = cfg.scale_dtype },
+            .topk_ids_ptr = .{ .ptr = .i32 },
+            .rw_ptr = .{ .ptr = cfg.routing_weight_dtype },
+            .s_mid_ptr = .{ .ptr = .bf16 },
+            .s_w_ptr = .{ .ptr = .bf16 },
+            .s_gate_ptr = .{ .ptr = .f32 },
+            .out_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const n_base = pid_n.mul(cfg.block_n);
+        const k_blocks = @divExact(cfg.k_in, 128);
+        const n_scale_blocks = @divExact(cfg.n_out, 128);
+        const n_scale = n_base.div(128);
+
+        if (cfg.block_n == 1 and cfg.k_in == 256 and cfg.s_k_in == 256) {
+            // Pure 1D full-row fast path: 256B coalesced FP8 loads + 512B BF16 loads, 1 warp/WG, 2048 WGs!
+            const offs_k256 = b.arange(0, 256, .i64);
+            const is_lo = offs_k256.lt(128);
+            const row_off = n_base.mul(256);
+
+            var outer = b.openFor(@as(i64, 0), cfg.top_k, @as(i64, 1), .{b.zeros(&.{256}, .f32)});
+            {
+                const tr = tok.mul(cfg.top_k).add(outer.iv);
+                const expert_id = b.load(a.topk_ids_ptr.addPtr(tr)).to(.i64);
+                const rw = b.load(a.rw_ptr.addPtr(tr)).to(.f32);
+                const valid_e = expert_id.ge(0);
+                const safe_e = b.select(valid_e, expert_id, b.constant(.i64, 0));
+                const eff_rw = b.select(valid_e, rw, b.constant(.f32, 0.0));
+
+                const w_base = safe_e.mul(cfg.n_out * 256).add(row_off);
+                const ws_row = safe_e.mul(n_scale_blocks * 2).add(n_scale.mul(2));
+                const s0 = b.load(a.ws_ptr.addPtr(ws_row)).to(.f32);
+                const s1 = b.load(a.ws_ptr.addPtr(ws_row.add(1))).to(.f32);
+                const scale_v = b.select(is_lo, b.splat(s0, &.{256}), b.splat(s1, &.{256})).mul(eff_rw);
+
+                const a_k = b.load(a.mid_ptr.addPtr(tr.mul(256).add(offs_k256))).to(.f32);
+                const w_k = b.load(a.w_ptr.addPtr(w_base.add(offs_k256))).to(.f32);
+                outer.yield(.{outer.carried[0].add(w_k.mul(a_k.mul(scale_v)))});
+            }
+
+            const s_gate = b.load(a.s_gate_ptr.addPtr(tok));
+            const sm_k = b.load(a.s_mid_ptr.addPtr(tok.mul(256).add(offs_k256))).to(.f32);
+            const sw_k = b.load(a.s_w_ptr.addPtr(row_off.add(offs_k256))).to(.f32);
+            const total_acc = outer.results[0].add(sw_k.mul(sm_k.mul(s_gate)));
+            b.store(a.out_ptr.addPtr(tok.mul(cfg.n_out).add(n_base)), b.sum(total_acc).to(.bf16));
+            return;
+        }
+
+        const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+        const offs_k = b.arange(0, 128, .i64);
+        const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k_in).expandDims(1), &.{ cfg.block_n, 128 });
+
+        var outer = b.openFor(@as(i64, 0), cfg.top_k, @as(i64, 1), .{b.zeros(&.{ cfg.block_n, 128 }, .f32)});
+        {
+            const tr = tok.mul(cfg.top_k).add(outer.iv);
+            const expert_id = b.load(a.topk_ids_ptr.addPtr(tr)).to(.i64);
+            const rw = b.load(a.rw_ptr.addPtr(tr)).to(.f32);
+            const valid_e = expert_id.ge(0);
+            const safe_e = b.select(valid_e, expert_id, b.constant(.i64, 0));
+            const eff_rw = b.select(valid_e, rw, b.constant(.f32, 0.0));
+
+            const w_expert_base = safe_e.mul(cfg.n_out * cfg.k_in);
+            const ws_row = safe_e.mul(n_scale_blocks * k_blocks).add(n_scale.mul(k_blocks));
+            const mid_base = tr.mul(cfg.k_in);
+
+            var acc = outer.carried[0];
+            const k_blocks_u: usize = @intCast(k_blocks);
+            for (0..k_blocks_u) |kb_u| {
+                const k_blk: i64 = @intCast(kb_u);
+                const k_off: i64 = k_blk * 128;
+                const a_k = b.load(a.mid_ptr.addPtr(mid_base.add(k_off).add(offs_k))).to(.f32);
+                const s = b.load(a.ws_ptr.addPtr(ws_row.add(k_blk))).to(.f32);
+                const a_2d = b.broadcastTo(a_k.mul(s.mul(eff_rw)).expandDims(0), &.{ cfg.block_n, 128 });
+                const col_off_2d = b.broadcastTo(offs_k.add(k_off).expandDims(0), &.{ cfg.block_n, 128 });
+                const w = b.load(a.w_ptr.addPtr(w_expert_base).addPtr(row_off_2d.add(col_off_2d))).to(.f32);
+                acc = acc.add(w.mul(a_2d));
+            }
+            outer.yield(.{acc});
+        }
+
+        // Fuse SharedExpert down_proj * shared_gate directly into the same accumulator!
+        var acc = outer.results[0];
+        const s_gate = b.load(a.s_gate_ptr.addPtr(tok));
+        const s_mid_base = tok.mul(cfg.s_k_in);
+        const s_row_off_2d = b.broadcastTo(offs_n.mul(cfg.s_k_in).expandDims(1), &.{ cfg.block_n, 128 });
+        const s_k_blocks: usize = @intCast(@divExact(cfg.s_k_in, 128));
+        for (0..s_k_blocks) |kb_u| {
+            const k_off: i64 = @as(i64, @intCast(kb_u)) * 128;
+            const sm_k = b.load(a.s_mid_ptr.addPtr(s_mid_base.add(k_off).add(offs_k))).to(.f32);
+            const sm_2d = b.broadcastTo(sm_k.mul(s_gate).expandDims(0), &.{ cfg.block_n, 128 });
+            const col_off_2d = b.broadcastTo(offs_k.add(k_off).expandDims(0), &.{ cfg.block_n, 128 });
+            const sw = b.load(a.s_w_ptr.addPtr(s_row_off_2d.add(col_off_2d))).to(.f32);
+            acc = acc.add(sw.mul(sm_2d));
+        }
+
+        const out = b.sumOpts(acc, .{ .axis = 1 });
+        b.store(a.out_ptr.addPtr(tok.mul(cfg.n_out).add(offs_n)), out.to(.bf16));
+    }
+};
+
+/// Single-kernel RMSNorm + gated activation (SiLU or Sigmoid) over power-of-2 head_dim (e.g. 128).
+/// When `packed_group_stride > 0`, reads `gate` directly from packed grouped `qkvzab` without slicing.
+pub const FusedRmsNormGated = struct {
+    pub const Cfg = struct {
+        d: i64,
+        eps: f32,
+        use_silu: bool,
+        packed_group_stride: i64 = 0,
+        packed_z_offset: i64 = 0,
+        packed_heads_per_group: i64 = 1,
+        packed_num_v_heads: i64 = 1,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "fused_rms_norm_gated",
+        .inputs = &.{ "x_ptr", "gate_ptr", "weight_ptr" },
+        .outputs = &.{"out"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .gate_ptr = .{ .ptr = .bf16 },
+            .weight_ptr = .{ .ptr = .bf16 },
+            .out_ptr = .{ .ptr = .bf16 },
+        });
+
+        const row = b.programId(.x).to(.i64);
+        const offs = b.arange(0, cfg.d, .i64);
+        const base = row.mul(cfg.d);
+
+        const x = b.load(a.x_ptr.addPtr(base.add(offs))).to(.f32);
+        const gate_base = if (cfg.packed_group_stride > 0) blk: {
+            const tok = row.div(cfg.packed_num_v_heads);
+            const hv = row.rem(cfg.packed_num_v_heads);
+            const g = hv.div(cfg.packed_heads_per_group);
+            const sub = hv.rem(cfg.packed_heads_per_group);
+            const num_groups = @divExact(cfg.packed_num_v_heads, cfg.packed_heads_per_group);
+            const tok_stride = num_groups * cfg.packed_group_stride;
+            break :blk tok.mul(tok_stride).add(g.mul(cfg.packed_group_stride)).add(cfg.packed_z_offset).add(sub.mul(cfg.d));
+        } else base;
+        const g = b.load(a.gate_ptr.addPtr(gate_base.add(offs))).to(.f32);
+        const w = b.load(a.weight_ptr.addPtr(offs)).to(.f32);
+
+        const mean_sq = b.sum(x.mul(x)).mul(1.0 / @as(f32, @floatFromInt(cfg.d)));
+        const inv_rms = b.rsqrt(mean_sq.add(cfg.eps));
+        const sig = b.constant(.f32, 1.0).div(b.exp(g.mul(-1.0)).add(1.0));
+        const g_act = if (cfg.use_silu) g.mul(sig) else sig;
+        const out = x.mul(inv_rms).mul(w).mul(g_act);
+
+        b.store(a.out_ptr.addPtr(base.add(offs)), out.to(.bf16));
+    }
+};
+
+/// Fused HyperConnection combine (optional: `residual + value * injection`) + grouped RMSNorm (`weight + 1`).
+/// Grid = `(num_tokens * hc_count, 1, 1)`.
+pub const HcCombineNorm = struct {
+    pub const Cfg = struct {
+        hc_count: i64,
+        d: i64,
+        eps: f32,
+        has_combine: bool,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "hc_combine_norm",
+        .inputs = &.{ "residual_ptr", "value_ptr", "injection_ptr", "weight_ptr" },
+        .outputs = &.{ "combined", "normalized" },
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        const a = try b.declareArgs(.{
+            .residual_ptr = .{ .ptr = .bf16 },
+            .value_ptr = .{ .ptr = .bf16 },
+            .injection_ptr = .{ .ptr = .bf16 },
+            .weight_ptr = .{ .ptr = .bf16 },
+            .combined_ptr = .{ .ptr = .bf16 },
+            .normalized_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid = b.programId(.x).to(.i64);
+        const tok = pid.div(cfg.hc_count);
+        const hc = pid.rem(cfg.hc_count);
+        const offs = b.arange(0, cfg.d, .i64);
+        const stream_off = pid.mul(cfg.d).add(offs);
+        const w_off = hc.mul(cfg.d).add(offs);
+
+        const res = b.load(a.residual_ptr.addPtr(stream_off)).to(.f32);
+        const combined = if (cfg.has_combine) blk: {
+            const val = b.load(a.value_ptr.addPtr(tok.mul(cfg.d).add(offs))).to(.f32);
+            const inj = b.load(a.injection_ptr.addPtr(pid)).to(.f32);
+            const c = res.add(val.mul(inj));
+            b.store(a.combined_ptr.addPtr(stream_off), c.to(.bf16));
+            break :blk c;
+        } else res;
+
+        const mean_sq = b.sum(combined.mul(combined)).mul(1.0 / @as(f32, @floatFromInt(cfg.d)));
+        const inv_rms = b.rsqrt(mean_sq.add(cfg.eps));
+        const w = b.load(a.weight_ptr.addPtr(w_off)).to(.f32).add(1.0);
+        b.store(a.normalized_ptr.addPtr(stream_off), combined.mul(inv_rms).mul(w).to(.bf16));
+    }
+};
+
+/// Fused HyperConnection down_inject GEMV (`[rank + hc_count, hc_count * d]`) + activation:
+/// rows `0..rank-1` -> `silu(y / hc_count)` to `lowrank`;
+/// rows `rank..rank+hc_count-1` -> `sigmoid(y / hc_count) * 2` to `injection`.
+pub const HcDownInjectAct = struct {
+    pub const Cfg = struct {
+        rank: i64,
+        hc_count: i64,
+        k: i64,
+        block_n: i64 = 4,
+        block_k: i64 = 256,
+        has_inject: bool = true,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "hc_down_inject_act",
+        .inputs = &.{ "x_ptr", "w_ptr" },
+        .outputs = &.{ "lowrank", "injection" },
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.rank, cfg.block_n) == 0);
+        std.debug.assert(!cfg.has_inject or @rem(cfg.hc_count, cfg.block_n) == 0);
+        std.debug.assert(@rem(cfg.k, cfg.block_k) == 0);
+
+        const a = try b.declareArgs(.{
+            .x_ptr = .{ .ptr = .bf16 },
+            .w_ptr = .{ .ptr = .bf16 },
+            .lowrank_ptr = .{ .ptr = .bf16 },
+            .injection_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_n = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const n_base = pid_n.mul(cfg.block_n);
+        const offs_n = n_base.add(b.arange(0, cfg.block_n, .i64));
+        const offs_k = b.arange(0, cfg.block_k, .i64);
+        const k_blocks = @divExact(cfg.k, cfg.block_k);
+        const x_base = tok.mul(cfg.k);
+
+        const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(cfg.hc_count));
+        const rank_blocks = @divExact(cfg.rank, cfg.block_n);
+
+        if (cfg.block_n == 1) {
+            const w_base = n_base.mul(cfg.k);
+            var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{cfg.block_k}, .f32)});
+            {
+                const k_off = loop.iv.mul(cfg.block_k);
+                const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+                const w_k = b.load(a.w_ptr.addPtr(w_base.add(k_off).add(offs_k))).to(.f32);
+                loop.yield(.{loop.carried[0].add(w_k.mul(x_k))});
+            }
+            const scaled = b.sum(loop.results[0]).mul(inv_hc);
+            const sig = b.constant(.f32, 1.0).div(b.exp(scaled.mul(-1.0)).add(1.0));
+            if (cfg.has_inject) {
+                var is_lr = b.openIf(pid_n.lt(rank_blocks));
+                b.store(a.lowrank_ptr.addPtr(tok.mul(cfg.rank).add(n_base)), scaled.mul(sig).to(.bf16));
+                is_lr.close();
+
+                var is_inj = b.openIf(pid_n.ge(rank_blocks));
+                b.store(a.injection_ptr.addPtr(tok.mul(cfg.hc_count).add(n_base.sub(cfg.rank))), sig.mul(2.0).to(.bf16));
+                is_inj.close();
+            } else {
+                b.store(a.lowrank_ptr.addPtr(tok.mul(cfg.rank).add(n_base)), scaled.mul(sig).to(.bf16));
+            }
+            return;
+        }
+
+        const row_off_2d = b.broadcastTo(offs_n.mul(cfg.k).expandDims(1), &.{ cfg.block_n, cfg.block_k });
+        var loop = b.openFor(@as(i64, 0), k_blocks, @as(i64, 1), .{b.zeros(&.{ cfg.block_n, cfg.block_k }, .f32)});
+        {
+            const k_off = loop.iv.mul(cfg.block_k);
+            const x_k = b.load(a.x_ptr.addPtr(x_base.add(k_off).add(offs_k))).to(.f32);
+            const x_2d = b.broadcastTo(x_k.expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const col_off_2d = b.broadcastTo(k_off.add(offs_k).expandDims(0), &.{ cfg.block_n, cfg.block_k });
+            const w = b.load(a.w_ptr.addPtr(row_off_2d.add(col_off_2d))).to(.f32);
+            loop.yield(.{loop.carried[0].add(w.mul(x_2d))});
+        }
+
+        const scaled = b.sumOpts(loop.results[0], .{ .axis = 1 }).mul(inv_hc);
+        const sig = b.constant(.f32, 1.0).div(b.exp(scaled.mul(-1.0)).add(1.0));
+
+        if (cfg.has_inject) {
+            var is_lr = b.openIf(pid_n.lt(rank_blocks));
+            b.store(a.lowrank_ptr.addPtr(tok.mul(cfg.rank).add(offs_n)), scaled.mul(sig).to(.bf16));
+            is_lr.close();
+
+            var is_inj = b.openIf(pid_n.ge(rank_blocks));
+            const inj_offs = offs_n.sub(cfg.rank);
+            b.store(a.injection_ptr.addPtr(tok.mul(cfg.hc_count).add(inj_offs)), sig.mul(2.0).to(.bf16));
+            is_inj.close();
+        } else {
+            b.store(a.lowrank_ptr.addPtr(tok.mul(cfg.rank).add(offs_n)), scaled.mul(sig).to(.bf16));
+        }
+    }
+};
+
+/// Fused HyperConnection `up` GEMV (`[hc_count * d, rank]`) + `sigmoid(gate) * normalized` + `mean(.hc)`.
+/// Grid = `(d / block_d, num_tokens, 1)`.
+pub const HcUpGateMix = struct {
+    pub const Cfg = struct {
+        hc_count: i64,
+        d: i64,
+        rank: i64,
+        block_d: i64 = 4,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "hc_up_gate_mix",
+        .inputs = &.{ "lowrank_ptr", "w_up_ptr", "normalized_ptr" },
+        .outputs = &.{"mixed"},
+        .run = run,
+    });
+
+    fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        std.debug.assert(@rem(cfg.d, cfg.block_d) == 0);
+        std.debug.assert(std.math.isPowerOfTwo(@as(usize, @intCast(cfg.rank))));
+
+        const a = try b.declareArgs(.{
+            .lowrank_ptr = .{ .ptr = .bf16 },
+            .w_up_ptr = .{ .ptr = .bf16 },
+            .normalized_ptr = .{ .ptr = .bf16 },
+            .mixed_ptr = .{ .ptr = .bf16 },
+        });
+
+        const pid_d = b.programId(.x).to(.i64);
+        const tok = b.programId(.y).to(.i64);
+
+        const offs_r = b.arange(0, cfg.rank, .i64);
+        const lr = b.load(a.lowrank_ptr.addPtr(tok.mul(cfg.rank).add(offs_r))).to(.f32);
+        const hc_count_usize: usize = @intCast(cfg.hc_count);
+        const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(cfg.hc_count));
+
+        if (cfg.block_d == 1) {
+            var mixed_acc = b.constant(.f32, 0.0);
+            for (0..hc_count_usize) |hc_u| {
+                const hc: i64 = @intCast(hc_u);
+                const stream_d = pid_d.add(hc * cfg.d);
+                const w = b.load(a.w_up_ptr.addPtr(stream_d.mul(cfg.rank).add(offs_r))).to(.f32);
+                const gate = b.sum(w.mul(lr));
+                const sig = b.constant(.f32, 1.0).div(b.exp(gate.mul(-1.0)).add(1.0));
+                const norm = b.load(a.normalized_ptr.addPtr(tok.mul(cfg.hc_count * cfg.d).add(stream_d))).to(.f32);
+                mixed_acc = mixed_acc.add(sig.mul(norm));
+            }
+            b.store(a.mixed_ptr.addPtr(tok.mul(cfg.d).add(pid_d)), mixed_acc.mul(inv_hc).to(.bf16));
+            return;
+        }
+
+        const offs_d = pid_d.mul(cfg.block_d).add(b.arange(0, cfg.block_d, .i64));
+        const lr_2d = b.broadcastTo(lr.expandDims(0), &.{ cfg.block_d, cfg.rank });
+        const col_off_2d = b.broadcastTo(offs_r.expandDims(0), &.{ cfg.block_d, cfg.rank });
+
+        var mixed_acc = b.zeros(&.{cfg.block_d}, .f32);
+        for (0..hc_count_usize) |hc_u| {
+            const hc: i64 = @intCast(hc_u);
+            const stream_d = offs_d.add(hc * cfg.d);
+            const row_off_2d = b.broadcastTo(stream_d.mul(cfg.rank).expandDims(1), &.{ cfg.block_d, cfg.rank });
+            const w = b.load(a.w_up_ptr.addPtr(row_off_2d.add(col_off_2d))).to(.f32);
+            const gate = b.sumOpts(w.mul(lr_2d), .{ .axis = 1 });
+            const sig = b.constant(.f32, 1.0).div(b.exp(gate.mul(-1.0)).add(1.0));
+            const norm = b.load(a.normalized_ptr.addPtr(tok.mul(cfg.hc_count * cfg.d).add(stream_d))).to(.f32);
+            mixed_acc = mixed_acc.add(sig.mul(norm));
+        }
+
+        b.store(a.mixed_ptr.addPtr(tok.mul(cfg.d).add(offs_d)), mixed_acc.mul(inv_hc).to(.bf16));
+    }
+};

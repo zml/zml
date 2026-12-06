@@ -128,6 +128,10 @@ pub fn fusedExpertsBase(
     if (expert_map_) |expert_map|
         stdx.debug.assert(expert_map.dtype() == .i32 and expert_map.rank() == 1, "triton backend expected a rank-1 i32 expert map, got rank {} and dtype {}", .{ expert_map.rank(), expert_map.dtype() });
 
+    if (canUseDecodeFp8Block128Gemv(platform, num_tokens, gate_up_, down_, layout, opts)) {
+        return fusedExpertsDecodeFp8Block128Gemv(hidden, routing_, ids, routing_weights, gate_up_, down_, opts);
+    }
+
     const num_experts = if (expert_map_) |expert_map| expert_map.dim(.expert) else gate_up.dim(.expert);
     const routing = prepareRouting(ids, num_experts, @intCast(block_size_m));
 
@@ -186,6 +190,1127 @@ pub fn fusedExpertsBase(
     const output = down_out.convert(.f32).mask(ids.cmp(.GE, .scalar(0, .i32)), 0).sum(.topk).squeeze(.topk).convert(.bf16);
 
     return output.reshape(.{ .t = num_tokens, .d = down.dim(.out) });
+}
+
+fn canUseDecodeFp8Block128Gemv(
+    platform: *const zml.Platform,
+    num_tokens: i64,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    layout: ProjectionLayout,
+    opts: Options,
+) bool {
+    if (platform.target != .rocm and platform.target != .cuda) return false;
+    if (num_tokens <= 0 or num_tokens > 4) return false;
+    if (layout != .concatenated) return false;
+    if (opts.routing_weight_placement != .after_down) return false;
+    if (opts.normalize.per_route_after_down != null) return false;
+    if (opts.quantize_input) return false;
+    if (gate_up.bias != null or down.bias != null) return false;
+    if (gate_up.quantizationScheme() != .fp8_block128 or down.quantizationScheme() != .fp8_block128) return false;
+    if (gate_up.weight.dtype() != .f8e4m3fn or down.weight.dtype() != .f8e4m3fn) return false;
+    switch (opts.activation) {
+        .swiglu => |s| if (s.scale != null) return false,
+        else => return false,
+    }
+    const n_half = @divFloor(gate_up.weight.dim(1), 2);
+    const k_in = gate_up.weight.dim(2);
+    const n_out = down.weight.dim(1);
+    return @rem(n_half, 128) == 0 and @rem(k_in, 128) == 0 and @rem(n_out, 128) == 0;
+}
+
+fn fusedExpertsDecodeFp8Block128Gemv(
+    hidden: Tensor,
+    routing: LocalRouting,
+    ids: Tensor,
+    routing_weights: Tensor,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    opts: Options,
+) Tensor {
+    const num_tokens = hidden.dim(.token);
+    const top_k = ids.dim(.topk);
+    const n_half = @divExact(gate_up.weight.dim(1), 2);
+    const k_in = gate_up.weight.dim(2);
+    const n_out = down.weight.dim(1);
+
+    const local_ids = routing.localIds().reshape(.{ .token = num_tokens, .topk = top_k }).convert(.i32);
+    const gate_up_scales = gate_up.quantizationScales().?;
+    const down_scales = down.quantizationScales().?;
+
+    const up_block_n: i64 = if (@rem(k_in, 512) == 0) 1 else 2;
+    const up_block_k: i64 = if (@rem(k_in, 512) == 0) 512 else 128;
+    const mid = kernels.FusedMoeGemvGateUpSwiglu.Kernel.call(
+        .{
+            .x_ptr = hidden,
+            .w_ptr = gate_up.weight,
+            .ws_ptr = gate_up_scales,
+            .topk_ids_ptr = local_ids,
+        },
+        .{ .out = Shape.init(.{ .token = num_tokens, .topk = top_k, .mid = n_half }, .bf16) },
+        .{
+            .cfg = .{
+                .n_half = n_half,
+                .k = k_in,
+                .top_k = top_k,
+                .block_n = up_block_n,
+                .block_k = up_block_k,
+                .weight_dtype = toDType(gate_up.weight.dtype()),
+                .scale_dtype = toDType(gate_up_scales.dtype()),
+                .activation = opts.activation,
+            },
+            .grid = .{ @intCast(@divExact(n_half, up_block_n)), @intCast(num_tokens * top_k), 1 },
+            .num_warps = 1,
+            .num_stages = 1,
+        },
+    ).out;
+
+    const down_block_n: i64 = 8;
+    const out = kernels.FusedMoeGemvDownCombine.Kernel.call(
+        .{
+            .mid_ptr = mid,
+            .w_ptr = down.weight,
+            .ws_ptr = down_scales,
+            .topk_ids_ptr = local_ids,
+            .rw_ptr = routing_weights,
+        },
+        .{ .out = Shape.init(.{ .t = num_tokens, .d = n_out }, .bf16) },
+        .{
+            .cfg = .{
+                .n_out = n_out,
+                .k_in = n_half,
+                .top_k = top_k,
+                .block_n = down_block_n,
+                .block_k = 128,
+                .weight_dtype = toDType(down.weight.dtype()),
+                .scale_dtype = toDType(down_scales.dtype()),
+                .routing_weight_dtype = toDType(routing_weights.dtype()),
+            },
+            .grid = .{ @intCast(@divExact(n_out, down_block_n)), @intCast(num_tokens), 1 },
+            .num_warps = 2,
+            .num_stages = 1,
+        },
+    ).out;
+
+    return out;
+}
+
+/// Fused decode Router + TopK + FP8-block128 routed MoE + BF16 shared expert under intermediate TP sharding,
+/// emitting a single standard XLA AllReduce across both branches.
+pub fn fusedDecodeMoeAndSharedExpertWithRouter(
+    x: Tensor,
+    router_weight: Tensor,
+    top_k: usize,
+    routed_gate_up: nn.Linear,
+    routed_down: nn.Linear,
+    shared_gate_up_weight: Tensor,
+    shared_gate_up_interleaved: bool,
+    shared_down_weight: Tensor,
+    shared_gate_weight: Tensor,
+    mesh: *const zml.Mesh,
+    comptime mesh_axis: @EnumLiteral(),
+) Tensor {
+    const Call = struct {
+        x: Tensor,
+        router_w: Tensor,
+        r_gu_w: Tensor,
+        r_gu_s: Tensor,
+        r_dn_w: Tensor,
+        r_dn_s: Tensor,
+        s_gu_w: Tensor,
+        s_dn_w: Tensor,
+        s_gate_w: Tensor,
+        top_k: usize,
+        interleaved: bool,
+        mesh: *const zml.Mesh,
+
+        fn forward(a: @This(), _: Shape) Tensor {
+            const num_tokens = a.x.dim(0);
+            const num_experts = a.router_w.dim(0);
+            const r_n_half = @divExact(a.r_gu_w.dim(1), 2);
+            const k_in = a.r_gu_w.dim(2);
+            const n_out = a.r_dn_w.dim(1);
+            const s_n_half = @divExact(a.s_gu_w.dim(0), 2);
+
+            // 1. Fused Router GEMV + SharedExpert gate_up SwiGLU + shared_gate sigmoid (1 kernel!)
+            const rs_bk: i64 = if (@rem(k_in, 1024) == 0) 1024 else if (@rem(k_in, 512) == 0) 512 else 256;
+            const rs_nw: i32 = if (rs_bk >= 1024) 2 else 2;
+            const rs = kernels.FusedRouterAndSharedGateUp.Kernel.call(
+                .{
+                    .x_ptr = a.x,
+                    .w_router_ptr = a.router_w,
+                    .w_gu_ptr = a.s_gu_w,
+                    .w_gate_ptr = a.s_gate_w,
+                },
+                .{
+                    .router_logits = Shape.init(.{ .b = num_tokens, .expert = num_experts }, .f32),
+                    .shared_mid = Shape.init(.{ .b = num_tokens, .mid = s_n_half }, .bf16),
+                    .shared_gate = Shape.init(.{ .b = num_tokens }, .f32),
+                },
+                .{
+                    .cfg = .{
+                        .num_experts = num_experts,
+                        .s_n_half = s_n_half,
+                        .k = k_in,
+                        .block_k = rs_bk,
+                        .interleaved = a.interleaved,
+                    },
+                    .grid = .{ @intCast(num_experts + s_n_half + 1), @intCast(num_tokens), 1 },
+                    .num_warps = rs_nw,
+                    .num_stages = 1,
+                },
+            );
+
+            // 2. Router TopK + Softmax (1 kernel!)
+            const routing_weights, const topk_ids = routerTopKSoftmax(rs.router_logits, a.top_k);
+
+            // 3. Routed FP8 block-128 gate_up + SwiGLU (block_k=512 -> global_load_b128, 1 kernel!)
+            const r_up_bn: i64 = if (@rem(k_in, 512) == 0) 1 else 2;
+            const r_up_bk: i64 = if (@rem(k_in, 512) == 0) 512 else 128;
+            const r_mid = kernels.FusedMoeGemvGateUpSwiglu.Kernel.call(
+                .{
+                    .x_ptr = a.x,
+                    .w_ptr = a.r_gu_w,
+                    .ws_ptr = a.r_gu_s,
+                    .topk_ids_ptr = topk_ids,
+                },
+                .{ .out = Shape.init(.{ .token = num_tokens, .topk = @as(i64, @intCast(a.top_k)), .mid = r_n_half }, .bf16) },
+                .{
+                    .cfg = .{
+                        .n_half = r_n_half,
+                        .k = k_in,
+                        .top_k = @intCast(a.top_k),
+                        .block_n = r_up_bn,
+                        .block_k = r_up_bk,
+                        .weight_dtype = toDType(a.r_gu_w.dtype()),
+                        .scale_dtype = toDType(a.r_gu_s.dtype()),
+                        .activation = .{ .swiglu = .{} },
+                    },
+                    .grid = .{ @intCast(@divExact(r_n_half, r_up_bn)), @intCast(num_tokens * @as(i64, @intCast(a.top_k))), 1 },
+                    .num_warps = 1,
+                    .num_stages = 1,
+                },
+            ).out;
+
+            // 4. Fused Routed FP8 down + top-k combine + SharedExpert BF16 down * shared_gate (1 kernel!)
+            const r_dn_bn: i64 = 8;
+            const r_dn_nw: i32 = 2;
+            const combined_partial = kernels.FusedMoeAndSharedDownCombine.Kernel.call(
+                .{
+                    .mid_ptr = r_mid,
+                    .w_ptr = a.r_dn_w,
+                    .ws_ptr = a.r_dn_s,
+                    .topk_ids_ptr = topk_ids,
+                    .rw_ptr = routing_weights,
+                    .s_mid_ptr = rs.shared_mid,
+                    .s_w_ptr = a.s_dn_w,
+                    .s_gate_ptr = rs.shared_gate,
+                },
+                .{ .out = Shape.init(.{ .b = num_tokens, .d = n_out }, .bf16) },
+                .{
+                    .cfg = .{
+                        .n_out = n_out,
+                        .k_in = r_n_half,
+                        .s_k_in = s_n_half,
+                        .top_k = @intCast(a.top_k),
+                        .block_n = r_dn_bn,
+                        .weight_dtype = toDType(a.r_dn_w.dtype()),
+                        .scale_dtype = toDType(a.r_dn_s.dtype()),
+                        .routing_weight_dtype = toDType(routing_weights.dtype()),
+                    },
+                    .grid = .{ @intCast(@divExact(n_out, r_dn_bn)), @intCast(num_tokens), 1 },
+                    .num_warps = r_dn_nw,
+                    .num_stages = 1,
+                },
+            ).out;
+
+            // 5. Single standard XLA AllReduce across both branches.
+            return zml.ops.allReduceOnAxis(combined_partial, Tensor.add, a.mesh, mesh_axis);
+        }
+    };
+
+    const out_shape = x.shape().withPartitioning(mesh, zml.Sharding.Partitioning.replicated(x.rank()));
+    const sharded_dout: zml.Sharding.Partitioning.Logical = .parse(.{ .dout = mesh_axis });
+    return zml.ops.manualComputation(
+        Call.forward,
+        .{
+            .x = x,
+            .router_w = router_weight,
+            .r_gu_w = routed_gate_up.weight,
+            .r_gu_s = routed_gate_up.quantizationScales().?,
+            .r_dn_w = routed_down.weight,
+            .r_dn_s = routed_down.quantizationScales().?,
+            .s_gu_w = shared_gate_up_weight,
+            .s_dn_w = shared_down_weight,
+            .s_gate_w = shared_gate_weight,
+            .top_k = top_k,
+            .interleaved = shared_gate_up_interleaved,
+            .mesh = mesh,
+        },
+        out_shape,
+        mesh,
+        .{
+            .in_specs = .{
+                .x = .replicated,
+                .router_w = .replicated,
+                .r_gu_w = sharded_dout,
+                .r_gu_s = sharded_dout,
+                .r_dn_w = sharded_dout,
+                .r_dn_s = sharded_dout,
+                .s_gu_w = sharded_dout,
+                .s_dn_w = sharded_dout,
+                .s_gate_w = .replicated,
+            },
+            .out_specs = .replicated,
+        },
+    );
+}
+
+/// Fused decode FP8-block128 routed MoE + BF16 shared expert under intermediate TP sharding,
+/// performing a single AllReduce across both branches (used when synthetic routing is active).
+pub fn fusedDecodeMoeAndSharedExpert(
+    x: Tensor,
+    topk_ids: Tensor,
+    topk_weights: Tensor,
+    routed_gate_up: nn.Linear,
+    routed_down: nn.Linear,
+    shared_gate_up_weight: Tensor,
+    shared_gate_up_interleaved: bool,
+    shared_down_weight: Tensor,
+    shared_gate_weight: Tensor,
+    mesh: *const zml.Mesh,
+    comptime mesh_axis: @EnumLiteral(),
+) Tensor {
+    const Call = struct {
+        x: Tensor,
+        ids: Tensor,
+        weights: Tensor,
+        r_gu_w: Tensor,
+        r_gu_s: Tensor,
+        r_dn_w: Tensor,
+        r_dn_s: Tensor,
+        s_gu_w: Tensor,
+        s_dn_w: Tensor,
+        s_gate_w: Tensor,
+        interleaved: bool,
+        mesh: *const zml.Mesh,
+
+        fn forward(a: @This(), _: Shape) Tensor {
+            const num_tokens = a.x.dim(0);
+            const top_k = a.ids.dim(1);
+            const r_n_half = @divExact(a.r_gu_w.dim(1), 2);
+            const k_in = a.r_gu_w.dim(2);
+            const n_out = a.r_dn_w.dim(1);
+
+            const r_up_bn: i64 = if (@rem(k_in, 512) == 0) 1 else 2;
+            const r_up_bk: i64 = if (@rem(k_in, 512) == 0) 512 else 128;
+            const r_mid = kernels.FusedMoeGemvGateUpSwiglu.Kernel.call(
+                .{
+                    .x_ptr = a.x,
+                    .w_ptr = a.r_gu_w,
+                    .ws_ptr = a.r_gu_s,
+                    .topk_ids_ptr = a.ids.convert(.i32),
+                },
+                .{ .out = Shape.init(.{ .token = num_tokens, .topk = top_k, .mid = r_n_half }, .bf16) },
+                .{
+                    .cfg = .{
+                        .n_half = r_n_half,
+                        .k = k_in,
+                        .top_k = top_k,
+                        .block_n = r_up_bn,
+                        .block_k = r_up_bk,
+                        .weight_dtype = toDType(a.r_gu_w.dtype()),
+                        .scale_dtype = toDType(a.r_gu_s.dtype()),
+                        .activation = .{ .swiglu = .{} },
+                    },
+                    .grid = .{ @intCast(@divExact(r_n_half, r_up_bn)), @intCast(num_tokens * top_k), 1 },
+                    .num_warps = 1,
+                    .num_stages = 1,
+                },
+            ).out;
+
+            const s_n_half = @divExact(a.s_gu_w.dim(0), 2);
+            const s_bk: i64 = if (@rem(k_in, 256) == 0) 256 else 128;
+            const s_up_bn: i64 = 2;
+            const s_gu = kernels.FusedSharedGateUpSwiglu.Kernel.call(
+                .{ .x_ptr = a.x, .w_gu_ptr = a.s_gu_w, .w_gate_ptr = a.s_gate_w },
+                .{
+                    .mid = Shape.init(.{ .b = num_tokens, .mid = s_n_half }, .bf16),
+                    .gate_out = Shape.init(.{ .b = num_tokens }, .f32),
+                },
+                .{
+                    .cfg = .{
+                        .n_half = s_n_half,
+                        .k = k_in,
+                        .block_n = s_up_bn,
+                        .block_k = s_bk,
+                        .interleaved = a.interleaved,
+                    },
+                    .grid = .{ @intCast(@divExact(s_n_half, s_up_bn) + 1), @intCast(num_tokens), 1 },
+                    .num_warps = 2,
+                    .num_stages = 1,
+                },
+            );
+
+            const r_dn_bn: i64 = 8;
+            const r_dn_nw: i32 = 2;
+            const combined_partial = kernels.FusedMoeAndSharedDownCombine.Kernel.call(
+                .{
+                    .mid_ptr = r_mid,
+                    .w_ptr = a.r_dn_w,
+                    .ws_ptr = a.r_dn_s,
+                    .topk_ids_ptr = a.ids.convert(.i32),
+                    .rw_ptr = a.weights,
+                    .s_mid_ptr = s_gu.mid,
+                    .s_w_ptr = a.s_dn_w,
+                    .s_gate_ptr = s_gu.gate_out,
+                },
+                .{ .out = Shape.init(.{ .b = num_tokens, .d = n_out }, .bf16) },
+                .{
+                    .cfg = .{
+                        .n_out = n_out,
+                        .k_in = r_n_half,
+                        .s_k_in = s_n_half,
+                        .top_k = top_k,
+                        .block_n = r_dn_bn,
+                        .weight_dtype = toDType(a.r_dn_w.dtype()),
+                        .scale_dtype = toDType(a.r_dn_s.dtype()),
+                        .routing_weight_dtype = toDType(a.weights.dtype()),
+                    },
+                    .grid = .{ @intCast(@divExact(n_out, r_dn_bn)), @intCast(num_tokens), 1 },
+                    .num_warps = r_dn_nw,
+                    .num_stages = 1,
+                },
+            ).out;
+
+            return zml.ops.allReduceOnAxis(combined_partial, Tensor.add, a.mesh, mesh_axis);
+        }
+    };
+
+    const out_shape = x.shape().withPartitioning(mesh, zml.Sharding.Partitioning.replicated(x.rank()));
+    const sharded_dout: zml.Sharding.Partitioning.Logical = .parse(.{ .dout = mesh_axis });
+    return zml.ops.manualComputation(
+        Call.forward,
+        .{
+            .x = x,
+            .ids = topk_ids,
+            .weights = topk_weights,
+            .r_gu_w = routed_gate_up.weight,
+            .r_gu_s = routed_gate_up.quantizationScales().?,
+            .r_dn_w = routed_down.weight,
+            .r_dn_s = routed_down.quantizationScales().?,
+            .s_gu_w = shared_gate_up_weight,
+            .s_dn_w = shared_down_weight,
+            .s_gate_w = shared_gate_weight,
+            .interleaved = shared_gate_up_interleaved,
+            .mesh = mesh,
+        },
+        out_shape,
+        mesh,
+        .{
+            .in_specs = .{
+                .x = .replicated,
+                .ids = .replicated,
+                .weights = .replicated,
+                .r_gu_w = sharded_dout,
+                .r_gu_s = sharded_dout,
+                .r_dn_w = sharded_dout,
+                .r_dn_s = sharded_dout,
+                .s_gu_w = sharded_dout,
+                .s_dn_w = sharded_dout,
+                .s_gate_w = .replicated,
+            },
+            .out_specs = .replicated,
+        },
+    );
+}
+
+/// Fused Triton router top-K + softmax for `logits: { .b, .expert }` (f32).
+pub fn routerTopKSoftmax(logits: Tensor, top_k: usize) struct { Tensor, Tensor } {
+    const num_tokens = logits.dim(0);
+    const num_experts = logits.dim(1);
+    const block_e: i64 = @intCast(std.math.ceilPowerOfTwo(usize, @intCast(num_experts)) catch unreachable);
+    const res = kernels.RouterTopKSoftmax.Kernel.call(
+        .{ .logits_ptr = logits.convert(.f32) },
+        .{
+            .scores = Shape.init(.{ .b = num_tokens, .topk = @as(i64, @intCast(top_k)) }, .f32),
+            .ids = Shape.init(.{ .b = num_tokens, .topk = @as(i64, @intCast(top_k)) }, .i32),
+        },
+        .{
+            .cfg = .{
+                .num_experts = num_experts,
+                .block_e = block_e,
+                .top_k = @intCast(top_k),
+            },
+            .grid = .{ @intCast(num_tokens), 1, 1 },
+            .num_warps = 4,
+            .num_stages = 1,
+        },
+    );
+    return .{ res.scores, res.ids };
+}
+
+/// Wave32 BF16 decode GEMV (`x: { .b, .d }`, `w: { .dout, .d }`) -> `{ .b, .dout }`.
+/// Uses pure-1D full-row tiling (`block_n = 1`) for maximum cold-GDDR6 streaming bandwidth.
+pub fn bf16GemvOutDtype(x: Tensor, w: Tensor, out_dtype: DataType) Tensor {
+    const num_tokens = x.dim(0);
+    const k = x.dim(1);
+    const n = w.dim(0);
+    stdx.debug.assert(w.dim(1) == k and x.dtype() == .bf16 and w.dtype() == .bf16, "bf16Gemv expects matching BF16 K", .{});
+    const block_n: i64 = 1;
+    const block_k: i64 = if (k == 2048) 2048 else if (@rem(k, 1024) == 0) 1024 else if (@rem(k, 512) == 0) 512 else if (@rem(k, 256) == 0) 256 else 128;
+    const nw: i32 = if (block_k == 2048) 4 else 2;
+    const grid_x = std.math.divCeil(i64, n, block_n) catch unreachable;
+    return kernels.Bf16Gemv.Kernel.call(
+        .{ .x_ptr = x, .w_ptr = w },
+        .{ .out = Shape.init(.{ .b = num_tokens, .dout = n }, out_dtype) },
+        .{
+            .cfg = .{
+                .n = n,
+                .k = k,
+                .block_n = block_n,
+                .block_k = block_k,
+                .out_dtype = toDType(out_dtype),
+            },
+            .grid = .{ @intCast(grid_x), @intCast(num_tokens), 1 },
+            .num_warps = nw,
+            .num_stages = 1,
+        },
+    ).out;
+}
+
+pub fn bf16Gemv(x: Tensor, w: Tensor) Tensor {
+    return bf16GemvOutDtype(x, w, .bf16);
+}
+
+/// Column-parallel BF16 GEMV: `x: {.b, .d}` replicated, `w: {.dout, .d}` sharded `.dout = .model`.
+pub fn bf16GemvColumnParallel(x: Tensor, w: Tensor, mesh: *const zml.Mesh) Tensor {
+    const out_shape = Shape.init(.{ .b = x.dim(0), .dout = w.dim(0) }, .bf16)
+        .withPartitioning(mesh, .{ .b = .replicated, .dout = .model });
+    const Call = struct {
+        x: Tensor,
+        w: Tensor,
+        fn forward(args: @This(), _: Shape) Tensor {
+            return bf16Gemv(args.x, args.w);
+        }
+    };
+    return zml.ops.manualComputation(Call.forward, .{ .x = x, .w = w }, out_shape, mesh, .{
+        .in_specs = .{
+            .x = .replicated,
+            .w = .parse(.{ .dout = .model }),
+        },
+        .out_specs = .parse(.{ .dout = .model }),
+    });
+}
+
+fn bf16GemvGated(x: Tensor, gate: Tensor, w: Tensor) Tensor {
+    const num_tokens = x.dim(0);
+    const k = x.dim(1);
+    const n = w.dim(0);
+    const block_k: i64 = if (@rem(k, 2048) == 0)
+        2048
+    else if (@rem(k, 1024) == 0)
+        1024
+    else if (@rem(k, 512) == 0)
+        512
+    else if (@rem(k, 256) == 0)
+        256
+    else
+        128;
+    const num_warps: i32 = if (block_k >= 1024) 4 else 2;
+    return kernels.Bf16GemvGated.Kernel.call(
+        .{ .x_ptr = x, .gate_ptr = gate, .w_ptr = w },
+        .{ .out = Shape.init(.{ .b = num_tokens, .dout = n }, .bf16) },
+        .{
+            .cfg = .{ .n = n, .k = k, .block_k = block_k, .out_dtype = .bf16 },
+            .grid = .{ @intCast(n), @intCast(num_tokens), 1 },
+            .num_warps = num_warps,
+            .num_stages = 1,
+        },
+    ).out;
+}
+
+/// Row-parallel BF16 GEMV with optional fused `sigmoid(gate)`.
+pub fn bf16GemvRowParallelGated(x: Tensor, gate: ?Tensor, w: Tensor, mesh: *const zml.Mesh) Tensor {
+    const out_shape = Shape.init(.{ .b = x.dim(0), .dout = w.dim(0) }, .bf16)
+        .withPartitioning(mesh, .{ .b = .replicated, .dout = .replicated });
+    const Call = struct {
+        x: Tensor,
+        gate: ?Tensor,
+        w: Tensor,
+        mesh: *const zml.Mesh,
+        fn forward(args: @This(), _: Shape) Tensor {
+            const partial = if (args.gate) |g| bf16GemvGated(args.x, g, args.w) else bf16Gemv(args.x, args.w);
+            return zml.ops.allReduceOnAxis(partial, Tensor.add, args.mesh, .model);
+        }
+    };
+    return zml.ops.manualComputation(Call.forward, .{ .x = x, .gate = gate, .w = w, .mesh = mesh }, out_shape, mesh, .{
+        .in_specs = .{
+            .x = .parse(.{ .d = .model }),
+            .gate = if (gate != null) .parse(.{ .d = .model }) else null,
+            .w = .parse(.{ .d = .model }),
+        },
+        .out_specs = .replicated,
+    });
+}
+
+/// Row-parallel BF16 GEMV: `x: {.b, .d}` sharded `.d = .model`, `w: {.dout, .d}` sharded `.d = .model` -> replicated `{.b, .dout}`.
+pub fn bf16GemvRowParallel(x: Tensor, w: Tensor, mesh: *const zml.Mesh) Tensor {
+    return bf16GemvRowParallelGated(x, null, w, mesh);
+}
+
+/// Fused RMSNorm + gated activation (`x, gate: {.b, .h, .v}`, `weight: {.v}`) sharded `.h = .model`.
+pub fn fusedRmsNormGated(x: Tensor, gate: Tensor, weight: Tensor, eps: f32, use_silu: bool, mesh: *const zml.Mesh) Tensor {
+    const Call = struct {
+        x: Tensor,
+        gate: Tensor,
+        weight: Tensor,
+        eps: f32,
+        use_silu: bool,
+        fn forward(args: @This(), _: Shape) Tensor {
+            const rows = args.x.dim(0) * args.x.dim(1);
+            const d = args.x.dim(2);
+            return kernels.FusedRmsNormGated.Kernel.call(
+                .{ .x_ptr = args.x, .gate_ptr = args.gate, .weight_ptr = args.weight },
+                .{ .out = args.x.shape() },
+                .{
+                    .cfg = .{ .d = d, .eps = args.eps, .use_silu = args.use_silu },
+                    .grid = .{ @intCast(rows), 1, 1 },
+                    .num_warps = 2,
+                    .num_stages = 1,
+                },
+            ).out;
+        }
+    };
+    return zml.ops.manualComputation(
+        Call.forward,
+        .{ .x = x, .gate = gate, .weight = weight, .eps = eps, .use_silu = use_silu },
+        x.shape().withPartitioning(mesh, .{ .h = .model }),
+        mesh,
+        .{
+            .in_specs = .{
+                .x = .parse(.{ .h = .model }),
+                .gate = .parse(.{ .h = .model }),
+                .weight = .replicated,
+            },
+            .out_specs = .parse(.{ .h = .model }),
+        },
+    );
+}
+
+/// Fused RMSNorm + gated activation reading `z` directly from packed grouped `qkvzab: {.b, .dout}` (sharded `.dout = .model`).
+pub fn fusedRmsNormGatedPacked(
+    x: Tensor,
+    packed_qkvzab: Tensor,
+    weight: Tensor,
+    eps: f32,
+    use_silu: bool,
+    group_stride: i64,
+    z_offset: i64,
+    heads_per_group: i64,
+    mesh: *const zml.Mesh,
+) Tensor {
+    const Call = struct {
+        x: Tensor,
+        packed_qkvzab: Tensor,
+        weight: Tensor,
+        eps: f32,
+        use_silu: bool,
+        group_stride: i64,
+        z_offset: i64,
+        heads_per_group: i64,
+        fn forward(args: @This(), _: Shape) Tensor {
+            const rows = args.x.dim(0) * args.x.dim(1);
+            const d = args.x.dim(2);
+            return kernels.FusedRmsNormGated.Kernel.call(
+                .{ .x_ptr = args.x, .gate_ptr = args.packed_qkvzab, .weight_ptr = args.weight },
+                .{ .out = args.x.shape() },
+                .{
+                    .cfg = .{
+                        .d = d,
+                        .eps = args.eps,
+                        .use_silu = args.use_silu,
+                        .packed_group_stride = args.group_stride,
+                        .packed_z_offset = args.z_offset,
+                        .packed_heads_per_group = args.heads_per_group,
+                        .packed_num_v_heads = args.x.dim(1),
+                    },
+                    .grid = .{ @intCast(rows), 1, 1 },
+                    .num_warps = 2,
+                    .num_stages = 1,
+                },
+            ).out;
+        }
+    };
+    return zml.ops.manualComputation(
+        Call.forward,
+        .{
+            .x = x,
+            .packed_qkvzab = packed_qkvzab,
+            .weight = weight,
+            .eps = eps,
+            .use_silu = use_silu,
+            .group_stride = group_stride,
+            .z_offset = z_offset,
+            .heads_per_group = heads_per_group,
+        },
+        x.shape().withPartitioning(mesh, .{ .h = .model }),
+        mesh,
+        .{
+            .in_specs = .{
+                .x = .parse(.{ .h = .model }),
+                .packed_qkvzab = .parse(.{ .dout = .model }),
+                .weight = .replicated,
+            },
+            .out_specs = .parse(.{ .h = .model }),
+        },
+    );
+}
+
+/// Fused HyperConnection combine + grouped RMSNorm (`residual + value * injection`, then RMSNorm*(weight+1)).
+pub fn hcCombineNorm(residual: Tensor, value: ?Tensor, injection: ?Tensor, weight: Tensor, hc_count: u32, eps: f32) struct { Tensor, Tensor } {
+    const num_tokens = residual.dim(0);
+    const total_d = residual.dim(1);
+    const hc: i64 = @intCast(hc_count);
+    const d = @divExact(total_d, hc);
+    const has_combine = value != null and injection != null;
+    const res = kernels.HcCombineNorm.Kernel.call(
+        .{
+            .residual_ptr = residual,
+            .value_ptr = value orelse residual,
+            .injection_ptr = injection orelse residual,
+            .weight_ptr = weight,
+        },
+        .{
+            .combined = residual.shape(),
+            .normalized = residual.shape(),
+        },
+        .{
+            .cfg = .{ .hc_count = hc, .d = d, .eps = eps, .has_combine = has_combine },
+            .grid = .{ @intCast(num_tokens * hc), 1, 1 },
+            .num_warps = 4,
+            .num_stages = 1,
+        },
+    );
+    return .{ if (has_combine) res.combined else residual, res.normalized };
+}
+
+/// Fused HyperConnection `down_inject` GEMV + `div(hc).silu()` / `div(hc).sigmoid().scale(2)`.
+pub fn hcDownInjectAct(normalized: Tensor, w_down: Tensor, rank: i64, hc_count: u32, has_inject: bool) struct { Tensor, Tensor } {
+    const num_tokens = normalized.dim(0);
+    const k = normalized.dim(1);
+    const hc: i64 = @intCast(hc_count);
+    const block_n: i64 = 1;
+    const block_k: i64 = if (@rem(k, 512) == 0) 512 else if (@rem(k, 256) == 0) 256 else 128;
+    const grid_x = @divExact(rank, block_n) + @as(i64, if (has_inject) @divExact(hc, block_n) else 0);
+    const res = kernels.HcDownInjectAct.Kernel.call(
+        .{ .x_ptr = normalized, .w_ptr = w_down },
+        .{
+            .lowrank = Shape.init(.{ .b = num_tokens, .rank = rank }, .bf16),
+            .injection = Shape.init(.{ .b = num_tokens, .hc = hc }, .bf16),
+        },
+        .{
+            .cfg = .{
+                .rank = rank,
+                .hc_count = hc,
+                .k = k,
+                .block_n = block_n,
+                .block_k = block_k,
+                .has_inject = has_inject,
+            },
+            .grid = .{ @intCast(grid_x), @intCast(num_tokens), 1 },
+            .num_warps = 2,
+            .num_stages = 1,
+        },
+    );
+    return .{ res.lowrank, res.injection };
+}
+
+/// Fused HyperConnection `up` GEMV + `sigmoid(gate) * normalized` + `mean(.hc)`.
+pub fn hcUpGateMix(lowrank: Tensor, w_up: Tensor, normalized: Tensor, hc_count: u32) Tensor {
+    const num_tokens = lowrank.dim(0);
+    const rank = lowrank.dim(1);
+    const hc: i64 = @intCast(hc_count);
+    const d = @divExact(normalized.dim(1), hc);
+    const block_d: i64 = 2;
+    return kernels.HcUpGateMix.Kernel.call(
+        .{ .lowrank_ptr = lowrank, .w_up_ptr = w_up, .normalized_ptr = normalized },
+        .{ .mixed = Shape.init(.{ .b = num_tokens, .d = d }, .bf16) },
+        .{
+            .cfg = .{ .hc_count = hc, .d = d, .rank = rank, .block_d = block_d },
+            .grid = .{ @intCast(@divExact(d, block_d)), @intCast(num_tokens), 1 },
+            .num_warps = 1,
+            .num_stages = 1,
+        },
+    ).mixed;
+}
+
+test "decode FP8 block-128 MoE GEMV, RouterTopKSoftmax, Bf16Gemv, SharedExpert, HC match reference on GPU" {
+    const platform = zml.testing.env();
+    if (platform.target != .rocm and platform.target != .cuda) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. RouterTopKSoftmax numerical check against StableHLO topK + softmax
+    const RouterCheck = struct {
+        fn run(logits: Tensor) Tensor {
+            const tri_s, const tri_i = routerTopKSoftmax(logits, 8);
+            const ref = logits.topK(.{ .topk = .expert }, 8, .{});
+            const score_err = tri_s.sub(ref.values.softmax(.topk)).abs().flatten().max(0).squeeze(0);
+            const id_err = tri_i.sub(ref.indices.convert(.i32)).abs().convert(.f32).flatten().max(0).squeeze(0);
+            return score_err.add(id_err);
+        }
+    };
+    {
+        var logits_host: [256]f32 = undefined;
+        for (&logits_host, 0..) |*v, idx| {
+            v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.37) * 3.0;
+        }
+        const sh = Shape.init(.{ .b = 1, .expert = 256 }, .f32);
+        var exe = try platform.compileFn(allocator, io, RouterCheck.run, .{Tensor.fromShape(sh)}, .{});
+        defer exe.deinit();
+        var buf = try zml.Buffer.fromBytes(io, platform, sh, std.mem.asBytes(&logits_host));
+        defer buf.deinit();
+        var res = try exe.eval(allocator, io, .{buf});
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 1e-4);
+    }
+
+    // 2. Bf16Gemv numerical check against dot (block_k=256 and out_dtype=f32)
+    const GemvCheck = struct {
+        fn run(x: Tensor, w: Tensor) Tensor {
+            const got_bf16 = bf16Gemv(x, w).convert(.f32);
+            const got_f32 = bf16GemvOutDtype(x, w, .f32);
+            const ref = x.convert(.f32).dot(w.convert(.f32), .d);
+            const e1 = got_bf16.sub(ref).abs().flatten().max(0).squeeze(0);
+            const e2 = got_f32.sub(ref).abs().flatten().max(0).squeeze(0);
+            return e1.maximum(e2);
+        }
+    };
+    {
+        var x_h: [512]zml.floats.BFloat16 = undefined;
+        var w_h: [20 * 512]zml.floats.BFloat16 = undefined;
+        for (&x_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.1));
+        for (&w_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.03) * 0.5);
+        const xs = Shape.init(.{ .b = 1, .d = 512 }, .bf16);
+        const ws = Shape.init(.{ .dout = 20, .d = 512 }, .bf16);
+        var exe = try platform.compileFn(allocator, io, GemvCheck.run, .{ Tensor.fromShape(xs), Tensor.fromShape(ws) }, .{});
+        defer exe.deinit();
+        var xb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&x_h));
+        defer xb.deinit();
+        var wb = try zml.Buffer.fromBytes(io, platform, ws, std.mem.asBytes(&w_h));
+        defer wb.deinit();
+        var res = try exe.eval(allocator, io, .{ xb, wb });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.08);
+    }
+
+    // 3. FusedRmsNormGated (standard + packed) numerical check
+    const NormCheck = struct {
+        fn run(x: Tensor, g: Tensor, w: Tensor) Tensor {
+            const got = kernels.FusedRmsNormGated.Kernel.call(
+                .{ .x_ptr = x, .gate_ptr = g, .weight_ptr = w },
+                .{ .out = x.shape() },
+                .{ .cfg = .{ .d = 128, .eps = 1e-6, .use_silu = true }, .grid = .{ 4, 1, 1 }, .num_warps = 2, .num_stages = 1 },
+            ).out.convert(.f32);
+            const ref = nn.rmsNorm(x.convert(.f32), .v, 1e-6).mul(w.convert(.f32).broad(x.shape())).mul(g.convert(.f32).silu());
+            return got.sub(ref).abs().flatten().max(0).squeeze(0);
+        }
+    };
+    {
+        var x_h: [4 * 128]zml.floats.BFloat16 = undefined;
+        var g_h: [4 * 128]zml.floats.BFloat16 = undefined;
+        var w_h: [128]zml.floats.BFloat16 = undefined;
+        for (&x_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.2));
+        for (&g_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.15));
+        for (&w_h, 0..) |*v, i| v.* = .fromF32(0.5 + 0.5 * @sin(@as(f32, @floatFromInt(i)) * 0.05));
+        const xs = Shape.init(.{ .b = 1, .h = 4, .v = 128 }, .bf16);
+        const ws = Shape.init(.{ .v = 128 }, .bf16);
+        var exe = try platform.compileFn(allocator, io, NormCheck.run, .{ Tensor.fromShape(xs), Tensor.fromShape(xs), Tensor.fromShape(ws) }, .{});
+        defer exe.deinit();
+        var xb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&x_h));
+        defer xb.deinit();
+        var gb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&g_h));
+        defer gb.deinit();
+        var wb = try zml.Buffer.fromBytes(io, platform, ws, std.mem.asBytes(&w_h));
+        defer wb.deinit();
+        var res = try exe.eval(allocator, io, .{ xb, gb, wb });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.02);
+    }
+
+    // 4. SharedExpert fused kernels (interleaved gate_up + down_gated_add) numerical check
+    const SharedCheck = struct {
+        fn run(x: Tensor, w_gu: Tensor, w_dn: Tensor, w_gate: Tensor, addend: Tensor) Tensor {
+            const gu = kernels.FusedSharedGateUpSwiglu.Kernel.call(
+                .{ .x_ptr = x, .w_gu_ptr = w_gu, .w_gate_ptr = w_gate },
+                .{ .mid = Shape.init(.{ .b = 1, .mid = 128 }, .bf16), .gate_out = Shape.init(.{ .b = 1 }, .f32) },
+                .{ .cfg = .{ .n_half = 128, .k = 256, .block_n = 4, .block_k = 256, .interleaved = true }, .grid = .{ 33, 1, 1 }, .num_warps = 4, .num_stages = 1 },
+            );
+            const got = kernels.FusedSharedDownGatedAdd.Kernel.call(
+                .{ .mid_ptr = gu.mid, .w_ptr = w_dn, .gate_ptr = gu.gate_out, .addend_ptr = addend },
+                .{ .out = addend.shape() },
+                .{ .cfg = .{ .n_out = 256, .k_in = 128, .block_n = 4, .block_k = 128 }, .grid = .{ 64, 1, 1 }, .num_warps = 4, .num_stages = 1 },
+            ).out.convert(.f32);
+
+            const gu_ref = x.dot(w_gu, .d).splitAxis(.dout, .{ .g = 128, .r = 2 });
+            const gate_ref = gu_ref.slice(.r, .single(0)).rename(.{ .g = .mid });
+            const up_ref = gu_ref.slice(.r, .single(1)).rename(.{ .g = .mid });
+            const mid_ref = gate_ref.silu().mul(up_ref);
+            const g_scalar = x.dot(w_gate, .d).sigmoid();
+            const ref = mid_ref.dot(w_dn, .mid).mul(g_scalar.broad(addend.shape())).add(addend).convert(.f32);
+            return got.sub(ref).abs().flatten().max(0).squeeze(0);
+        }
+    };
+    {
+        var x_h: [256]zml.floats.BFloat16 = undefined;
+        var wgu_h: [256 * 256]zml.floats.BFloat16 = undefined;
+        var wdn_h: [256 * 128]zml.floats.BFloat16 = undefined;
+        var wg_h: [256]zml.floats.BFloat16 = undefined;
+        var add_h: [256]zml.floats.BFloat16 = undefined;
+        for (&x_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.11) * 0.5);
+        for (&wgu_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.017) * 0.2);
+        for (&wdn_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.023) * 0.2);
+        for (&wg_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.07) * 0.3);
+        for (&add_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.19) * 0.5);
+        const xs = Shape.init(.{ .b = 1, .d = 256 }, .bf16);
+        const wgus = Shape.init(.{ .dout = 256, .d = 256 }, .bf16);
+        const wdns = Shape.init(.{ .d = 256, .mid = 128 }, .bf16);
+        const wgs = Shape.init(.{ .dout = 1, .d = 256 }, .bf16);
+        var exe = try platform.compileFn(allocator, io, SharedCheck.run, .{
+            Tensor.fromShape(xs), Tensor.fromShape(wgus), Tensor.fromShape(wdns), Tensor.fromShape(wgs), Tensor.fromShape(xs),
+        }, .{});
+        defer exe.deinit();
+        var xb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&x_h));
+        defer xb.deinit();
+        var wgub = try zml.Buffer.fromBytes(io, platform, wgus, std.mem.asBytes(&wgu_h));
+        defer wgub.deinit();
+        var wdnb = try zml.Buffer.fromBytes(io, platform, wdns, std.mem.asBytes(&wdn_h));
+        defer wdnb.deinit();
+        var wgb = try zml.Buffer.fromBytes(io, platform, wgs, std.mem.asBytes(&wg_h));
+        defer wgb.deinit();
+        var addb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&add_h));
+        defer addb.deinit();
+        var res = try exe.eval(allocator, io, .{ xb, wgub, wdnb, wgb, addb });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.05);
+    }
+
+    // 5. HyperConnection 3-kernel pipeline numerical check
+    const HcCheck = struct {
+        fn run(residual: Tensor, value: Tensor, inj_in: Tensor, norm_w: Tensor, w_down: Tensor, w_up: Tensor) Tensor {
+            const comb, const norm = hcCombineNorm(residual, value, inj_in, norm_w, 4, 1e-6);
+            const lr, const inj_out = hcDownInjectAct(norm, w_down, 64, 4, true);
+            const mixed = hcUpGateMix(lr, w_up, norm, 4);
+
+            // Reference
+            const grouped = residual.splitAxis(.d, .{ .hc = 4, .d = 128 });
+            const comb_ref = grouped.add(value.broad(grouped.shape()).mul(inj_in.broad(grouped.shape())));
+            const scale_ref = norm_w.convert(.f32).addConstant(1).splitAxis(.d, .{ .hc = 4, .d = 128 });
+            const norm_ref = nn.rmsNorm(comb_ref.convert(.f32), .d, 1e-6).mul(scale_ref.broad(comb_ref.shape())).convert(.bf16).merge(.{ .d = .{ .hc, .d } });
+            const dn_ref = norm_ref.dot(w_down, .d);
+            const lr_ref = dn_ref.slice(.dout, .{ .end = 64 }).rename(.{ .dout = .rank }).divByConst(4).silu();
+            const inj_ref = dn_ref.slice(.dout, .{ .start = 64 }).rename(.{ .dout = .hc }).divByConst(4).sigmoid().scale(2);
+            const gate_ref = lr_ref.dot(w_up, .rank).sigmoid();
+            const mixed_ref = gate_ref.mul(norm_ref).splitAxis(.d, .{ .hc = 4, .d = 128 }).convert(.f32).mean(.hc).squeeze(.hc).convert(.bf16);
+
+            const e_c = comb.convert(.f32).sub(comb_ref.merge(.{ .d = .{ .hc, .d } }).convert(.f32)).abs().flatten().max(0).squeeze(0);
+            const e_i = inj_out.convert(.f32).sub(inj_ref.convert(.f32)).abs().flatten().max(0).squeeze(0);
+            const e_m = mixed.convert(.f32).sub(mixed_ref.convert(.f32)).abs().flatten().max(0).squeeze(0);
+            return e_c.maximum(e_i).maximum(e_m);
+        }
+    };
+    {
+        var res_h: [512]zml.floats.BFloat16 = undefined;
+        var val_h: [128]zml.floats.BFloat16 = undefined;
+        var inj_h: [4]zml.floats.BFloat16 = undefined;
+        var nw_h: [512]zml.floats.BFloat16 = undefined;
+        var wd_h: [68 * 512]zml.floats.BFloat16 = undefined;
+        var wu_h: [512 * 64]zml.floats.BFloat16 = undefined;
+        for (&res_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.13));
+        for (&val_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.17) * 0.5);
+        for (&inj_h, 0..) |*v, i| v.* = .fromF32(0.8 + 0.1 * @as(f32, @floatFromInt(i)));
+        for (&nw_h, 0..) |*v, i| v.* = .fromF32(0.1 * @sin(@as(f32, @floatFromInt(i)) * 0.05));
+        for (&wd_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.011) * 0.15);
+        for (&wu_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.019) * 0.15);
+        const ress = Shape.init(.{ .b = 1, .d = 512 }, .bf16);
+        const vals = Shape.init(.{ .b = 1, .d = 128 }, .bf16);
+        const injs = Shape.init(.{ .b = 1, .hc = 4 }, .bf16);
+        const nws = Shape.init(.{ .d = 512 }, .bf16);
+        const wds = Shape.init(.{ .dout = 68, .d = 512 }, .bf16);
+        const wus = Shape.init(.{ .d = 512, .rank = 64 }, .bf16);
+        var exe = try platform.compileFn(allocator, io, HcCheck.run, .{
+            Tensor.fromShape(ress), Tensor.fromShape(vals), Tensor.fromShape(injs),
+            Tensor.fromShape(nws),  Tensor.fromShape(wds),  Tensor.fromShape(wus),
+        }, .{});
+        defer exe.deinit();
+        var b0 = try zml.Buffer.fromBytes(io, platform, ress, std.mem.asBytes(&res_h));
+        defer b0.deinit();
+        var b1 = try zml.Buffer.fromBytes(io, platform, vals, std.mem.asBytes(&val_h));
+        defer b1.deinit();
+        var b2 = try zml.Buffer.fromBytes(io, platform, injs, std.mem.asBytes(&inj_h));
+        defer b2.deinit();
+        var b3 = try zml.Buffer.fromBytes(io, platform, nws, std.mem.asBytes(&nw_h));
+        defer b3.deinit();
+        var b4 = try zml.Buffer.fromBytes(io, platform, wds, std.mem.asBytes(&wd_h));
+        defer b4.deinit();
+        var b5 = try zml.Buffer.fromBytes(io, platform, wus, std.mem.asBytes(&wu_h));
+        defer b5.deinit();
+        var res = try exe.eval(allocator, io, .{ b0, b1, b2, b3, b4, b5 });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.05);
+    }
+
+    // 6. FusedRouterAndSharedGateUp numerical check
+    const RouterSharedCheck = struct {
+        fn run(x: Tensor, wr: Tensor, wgu: Tensor, wg: Tensor) Tensor {
+            const res = kernels.FusedRouterAndSharedGateUp.Kernel.call(
+                .{ .x_ptr = x, .w_router_ptr = wr, .w_gu_ptr = wgu, .w_gate_ptr = wg },
+                .{
+                    .router_logits = Shape.init(.{ .b = 1, .expert = 32 }, .f32),
+                    .shared_mid = Shape.init(.{ .b = 1, .mid = 64 }, .bf16),
+                    .shared_gate = Shape.init(.{ .b = 1 }, .f32),
+                },
+                .{ .cfg = .{ .num_experts = 32, .s_n_half = 64, .k = 512, .block_k = 512, .interleaved = true }, .grid = .{ 32 + 64 + 1, 1, 1 }, .num_warps = 2, .num_stages = 1 },
+            );
+            const r_ref = x.convert(.f32).dot(wr.convert(.f32), .d);
+            const gu_ref = x.dot(wgu, .d).splitAxis(.dout, .{ .g = 64, .r = 2 });
+            const mid_ref = gu_ref.slice(.r, .single(0)).silu().mul(gu_ref.slice(.r, .single(1))).convert(.f32);
+            const g_ref = x.dot(wg, .d).sigmoid().convert(.f32).squeeze(.dout);
+            const e1 = res.router_logits.sub(r_ref).abs().flatten().max(0).squeeze(0);
+            const e2 = res.shared_mid.convert(.f32).sub(mid_ref).abs().flatten().max(0).squeeze(0);
+            const e3 = res.shared_gate.sub(g_ref).abs().flatten().max(0).squeeze(0);
+            return e1.maximum(e2).maximum(e3);
+        }
+    };
+    {
+        var x_h: [512]zml.floats.BFloat16 = undefined;
+        var wr_h: [32 * 512]zml.floats.BFloat16 = undefined;
+        var wgu_h: [128 * 512]zml.floats.BFloat16 = undefined;
+        var wg_h: [512]zml.floats.BFloat16 = undefined;
+        for (&x_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.11) * 0.4);
+        for (&wr_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.013) * 0.2);
+        for (&wgu_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.017) * 0.2);
+        for (&wg_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.05) * 0.2);
+        const xs = Shape.init(.{ .b = 1, .d = 512 }, .bf16);
+        const wrs = Shape.init(.{ .expert = 32, .d = 512 }, .bf16);
+        const wgus = Shape.init(.{ .dout = 128, .d = 512 }, .bf16);
+        const wgs = Shape.init(.{ .dout = 1, .d = 512 }, .bf16);
+        var exe = try platform.compileFn(allocator, io, RouterSharedCheck.run, .{
+            Tensor.fromShape(xs), Tensor.fromShape(wrs), Tensor.fromShape(wgus), Tensor.fromShape(wgs),
+        }, .{});
+        defer exe.deinit();
+        var xb = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&x_h));
+        defer xb.deinit();
+        var wrb = try zml.Buffer.fromBytes(io, platform, wrs, std.mem.asBytes(&wr_h));
+        defer wrb.deinit();
+        var wgub = try zml.Buffer.fromBytes(io, platform, wgus, std.mem.asBytes(&wgu_h));
+        defer wgub.deinit();
+        var wgb = try zml.Buffer.fromBytes(io, platform, wgs, std.mem.asBytes(&wg_h));
+        defer wgb.deinit();
+        var res = try exe.eval(allocator, io, .{ xb, wrb, wgub, wgb });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.06);
+    }
+
+    // 7. FusedMoeGemvGateUpSwiglu (block_k=512) + FusedMoeAndSharedDownCombine numerical check
+    const MoeComboCheck = struct {
+        fn run(x: Tensor, w_up: Tensor, ws_up: Tensor, w_dn: Tensor, ws_dn: Tensor, ids: Tensor, rw: Tensor, smid: Tensor, sw: Tensor, sg: Tensor) Tensor {
+            const mid_got = kernels.FusedMoeGemvGateUpSwiglu.Kernel.call(
+                .{ .x_ptr = x, .w_ptr = w_up, .ws_ptr = ws_up, .topk_ids_ptr = ids },
+                .{ .out = Shape.init(.{ .token = 1, .topk = 2, .mid = 128 }, .bf16) },
+                .{ .cfg = .{ .n_half = 128, .k = 512, .top_k = 2, .block_n = 1, .block_k = 512 }, .grid = .{ 128, 2, 1 }, .num_warps = 1, .num_stages = 1 },
+            ).out;
+            const mid_ref = kernels.FusedMoeGemvGateUpSwiglu.Kernel.call(
+                .{ .x_ptr = x, .w_ptr = w_up, .ws_ptr = ws_up, .topk_ids_ptr = ids },
+                .{ .out = Shape.init(.{ .token = 1, .topk = 2, .mid = 128 }, .bf16) },
+                .{ .cfg = .{ .n_half = 128, .k = 512, .top_k = 2, .block_n = 2, .block_k = 128 }, .grid = .{ 64, 2, 1 }, .num_warps = 1, .num_stages = 1 },
+            ).out;
+            const e_up = mid_got.convert(.f32).sub(mid_ref.convert(.f32)).abs().flatten().max(0).squeeze(0);
+
+            const dn_got = kernels.FusedMoeAndSharedDownCombine.Kernel.call(
+                .{
+                    .mid_ptr = mid_got,
+                    .w_ptr = w_dn,
+                    .ws_ptr = ws_dn,
+                    .topk_ids_ptr = ids,
+                    .rw_ptr = rw,
+                    .s_mid_ptr = smid,
+                    .s_w_ptr = sw,
+                    .s_gate_ptr = sg,
+                },
+                .{ .out = Shape.init(.{ .b = 1, .d = 128 }, .bf16) },
+                .{ .cfg = .{ .n_out = 128, .k_in = 128, .s_k_in = 128, .top_k = 2, .block_n = 8 }, .grid = .{ 16, 1, 1 }, .num_warps = 2, .num_stages = 1 },
+            ).out;
+            const dn_r = kernels.FusedMoeGemvDownCombine.Kernel.call(
+                .{ .mid_ptr = mid_got, .w_ptr = w_dn, .ws_ptr = ws_dn, .topk_ids_ptr = ids, .rw_ptr = rw },
+                .{ .out = Shape.init(.{ .b = 1, .d = 128 }, .bf16) },
+                .{ .cfg = .{ .n_out = 128, .k_in = 128, .top_k = 2, .block_n = 8, .block_k = 128 }, .grid = .{ 16, 1, 1 }, .num_warps = 2, .num_stages = 1 },
+            ).out;
+            const dn_ref = dn_r.convert(.f32).add(smid.dot(sw, .mid).convert(.f32).mul(sg.broad(dn_r.shape().withDtype(.f32))));
+            const e_dn = dn_got.convert(.f32).sub(dn_ref).abs().flatten().max(0).squeeze(0);
+            return e_up.maximum(e_dn);
+        }
+    };
+    {
+        const xs = Shape.init(.{ .b = 1, .d = 512 }, .bf16);
+        const wus = Shape.init(.{ .e = 4, .n = 256, .k = 512 }, .f8e4m3fn);
+        const wsus = Shape.init(.{ .e = 4, .n = 2, .k = 4 }, .f32);
+        const wds = Shape.init(.{ .e = 4, .n = 128, .k = 128 }, .f8e4m3fn);
+        const wsds = Shape.init(.{ .e = 4, .n = 1, .k = 1 }, .f32);
+        const is = Shape.init(.{ .t = 1, .k = 2 }, .i32);
+        const rws = Shape.init(.{ .t = 1, .k = 2 }, .f32);
+        const sms = Shape.init(.{ .b = 1, .mid = 128 }, .bf16);
+        const sws = Shape.init(.{ .d = 128, .mid = 128 }, .bf16);
+        const sgs = Shape.init(.{ .b = 1 }, .f32);
+
+        var x_h: [512]zml.floats.BFloat16 = undefined;
+        var wu_h: [4 * 256 * 512]u8 = undefined;
+        var wsu_h: [4 * 2 * 4]f32 = undefined;
+        var wd_h: [4 * 128 * 128]u8 = undefined;
+        var wsd_h: [4]f32 = .{ 0.2, 0.3, 0.4, 0.5 };
+        const ids_h = [_]i32{ 1, 3 };
+        const rw_h = [_]f32{ 0.6, 0.4 };
+        var sm_h: [128]zml.floats.BFloat16 = undefined;
+        var sw_h: [128 * 128]zml.floats.BFloat16 = undefined;
+        const sg_h = [_]f32{0.73};
+        for (&x_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.5);
+        for (&wu_h, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % 60);
+        for (&wsu_h, 0..) |*v, i| v.* = 0.1 + 0.05 * @as(f32, @floatFromInt(i % 7));
+        for (&wd_h, 0..) |*v, i| v.* = @intCast((i * 11 + 5) % 60);
+        for (&sm_h, 0..) |*v, i| v.* = .fromF32(@cos(@as(f32, @floatFromInt(i)) * 0.17) * 0.5);
+        for (&sw_h, 0..) |*v, i| v.* = .fromF32(@sin(@as(f32, @floatFromInt(i)) * 0.03) * 0.2);
+
+        var exe = try platform.compileFn(allocator, io, MoeComboCheck.run, .{
+            Tensor.fromShape(xs), Tensor.fromShape(wus), Tensor.fromShape(wsus), Tensor.fromShape(wds), Tensor.fromShape(wsds),
+            Tensor.fromShape(is), Tensor.fromShape(rws), Tensor.fromShape(sms),  Tensor.fromShape(sws), Tensor.fromShape(sgs),
+        }, .{});
+        defer exe.deinit();
+        var b0 = try zml.Buffer.fromBytes(io, platform, xs, std.mem.asBytes(&x_h));
+        defer b0.deinit();
+        var b1 = try zml.Buffer.fromBytes(io, platform, wus, &wu_h);
+        defer b1.deinit();
+        var b2 = try zml.Buffer.fromBytes(io, platform, wsus, std.mem.asBytes(&wsu_h));
+        defer b2.deinit();
+        var b3 = try zml.Buffer.fromBytes(io, platform, wds, &wd_h);
+        defer b3.deinit();
+        var b4 = try zml.Buffer.fromBytes(io, platform, wsds, std.mem.asBytes(&wsd_h));
+        defer b4.deinit();
+        var b5 = try zml.Buffer.fromBytes(io, platform, is, std.mem.asBytes(&ids_h));
+        defer b5.deinit();
+        var b6 = try zml.Buffer.fromBytes(io, platform, rws, std.mem.asBytes(&rw_h));
+        defer b6.deinit();
+        var b7 = try zml.Buffer.fromBytes(io, platform, sms, std.mem.asBytes(&sm_h));
+        defer b7.deinit();
+        var b8 = try zml.Buffer.fromBytes(io, platform, sws, std.mem.asBytes(&sw_h));
+        defer b8.deinit();
+        var b9 = try zml.Buffer.fromBytes(io, platform, sgs, std.mem.asBytes(&sg_h));
+        defer b9.deinit();
+        var res = try exe.eval(allocator, io, .{ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9 });
+        defer res.deinit();
+        try std.testing.expect((try res.getValue(f32, io)) < 0.05);
+    }
 }
 
 pub const GemmOptions = struct {
