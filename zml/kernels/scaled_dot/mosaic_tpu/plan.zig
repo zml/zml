@@ -148,7 +148,10 @@ fn estimateVmem(
     const v_acc = if (n_in > 1) vmemBytes(capability, bm, bn, .f32) else 0;
     const v_vpu = vmemBytes(capability, bm, mxu_cols * n_lane_mult, .f32) +
         2 * vmemBytes(capability, mxu_cols, mxu_cols, .f32) +
-        2 * vmemBytes(capability, mxu_cols, mxu_cols, .bf16);
+        2 * vmemBytes(capability, mxu_cols, mxu_cols, .bf16) +
+        // Per-row (`block_n == 1`, mxfp8) scale unpacking emits `[256, 128]` i32/f32 gathers
+        // that spill additional stack VMEM in LLO proportional to the weight tile.
+        if (block_n == 1) 8 * vmemBytes(capability, bn, sp.k_s_pad, .f32) else 0;
 
     return v_lhs + v_rhs + v_rscale_raw + v_rscale_f32 + v_lscale + v_out + v_acc + v_vpu;
 }
