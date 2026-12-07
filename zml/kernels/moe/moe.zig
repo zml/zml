@@ -45,7 +45,7 @@ pub const Backend = enum {
             .cuda => b: {
                 const s = scheme orelse break :b .triton;
                 break :b switch (s) {
-                    .mxfp4 => if (cute.isAvailable(platform))
+                    .mxfp4 => if (cute.isMxfp4Supported(platform))
                         .cute
                     else
                         .triton,

@@ -656,6 +656,7 @@ test "FlashInfer compatibility matrix" {
 
 test "specialized CuTe MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
+    if (!zml.moe.cute.isMxfp4Supported(platform)) return error.SkipZigTest;
 
     const pipeline: Pipeline = .{ .platform = platform };
 
@@ -668,43 +669,53 @@ test "specialized CuTe MXFP4 compatibility matrix" {
     }, .{});
 }
 
+// One shape sweeps the options, one option set sweeps the shapes: each option is
+// applied by its own epilogue code, independently of the tile width.
 test "CuTe NVFP4 compatibility matrix" {
     const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
-
+    const arch = zml.moe.cute.arch(platform) orelse return error.SkipZigTest;
     const pipeline: Pipeline = .{ .platform = platform };
+    const swiglu: Activation = .{ .swiglu = .{} };
+    const capped: Activation = .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } };
+
+    // Every activation and routing-weight placement.
+    const activations = [_]Activation{ swiglu, .{ .swiglu = .{ .limit = 0.25 } }, capped };
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
-        .formats = &.{
-            .{ .scheme = .nvfp4 },
-            .{ .scheme = .nvfp4, .non_unit_scales = true },
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = switch (arch) {
+            .sm10x => &activations,
+            .sm120 => &(activations ++ [_]Activation{.geglu_tanh}),
         },
-        .activations = &.{ .{ .swiglu = .{} }, .{ .swiglu = .{ .limit = 0.25 } }, .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } } },
         .placements = &.{ .before_down, .after_down },
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+
+    // Non-unit global scales, then direct decode routing over a long K and every GEMM
+    // tile width from 8 (16 on SM100) to 128.
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4, .non_unit_scales = true }},
+        .activations = &.{swiglu},
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{swiglu},
         .shapes = &.{
             .{ .width = 5120, .intermediate = 2304, .tokens = 1, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 64, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 100, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
         },
     }, .{});
-}
 
-test "CuTe NVFP4 row-scaled activation quantization matrix" {
-    const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
-
-    const pipeline: Pipeline = .{ .platform = platform };
+    // Activations quantized row by row; the down GEMM's reduction dimension is padded.
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
-        .formats = &.{
-            .{ .scheme = .nvfp4 },
-            .{ .scheme = .nvfp4, .non_unit_scales = true },
-        },
-        .activations = &.{.{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } }},
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{capped},
         .quantize_inputs = &.{true},
         .placements = &.{ .before_down, .after_down },
-        // The last shapes pad the down GEMM's reduction dimension to whole K tiles.
         .shapes = &.{
-            .{ .width = 5120, .intermediate = 2304, .tokens = 1, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
             .{ .width = 2304, .intermediate = 1152, .tokens = 1, .topk = 2 },
             .{ .width = 2304, .intermediate = 1152, .tokens = 34, .topk = 3 },
         },

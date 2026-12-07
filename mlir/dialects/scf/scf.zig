@@ -30,11 +30,11 @@ pub fn for_(
     opts: ForOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
-    var operands: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var operands: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     operands.appendSliceAssumeCapacity(&.{ lower, upper, step });
     operands.appendSliceAssumeCapacity(init_args);
 
-    var result_types: stdx.BoundedArray(*const mlir.Type, 64) = .empty;
+    var result_types: stdx.BoundedArray(*const mlir.Type, 128) = .empty;
     for (init_args) |v| result_types.appendAssumeCapacity(v.type_());
 
     var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
@@ -132,7 +132,7 @@ pub fn condition(
     args: []const *const mlir.Value,
     location: *const mlir.Location,
 ) *mlir.Operation {
-    var buf: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var buf: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     buf.appendAssumeCapacity(cond);
     buf.appendSliceAssumeCapacity(args);
     return mlir.Operation.make(ctx, "scf.condition", .{
@@ -187,7 +187,7 @@ pub fn parallel(
     std.debug.assert(lbs.len == ubs.len);
     std.debug.assert(lbs.len == steps.len);
 
-    var operands: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var operands: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     operands.appendSliceAssumeCapacity(lbs);
     operands.appendSliceAssumeCapacity(ubs);
     operands.appendSliceAssumeCapacity(steps);

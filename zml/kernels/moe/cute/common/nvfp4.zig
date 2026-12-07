@@ -1,5 +1,6 @@
-//! CuTe input quantization kernel in front of the persistent NVFP4 GEMMs of
-//! `persistent_nvfp4.zig`: routed NVFP4 input quantization.
+//! CuTe NVFP4 quantization kernels in front of the persistent NVFP4 GEMMs of
+//! every architecture: routed input quantization, with calibrated or per-row
+//! activation scales.
 const std = @import("std");
 
 const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
@@ -334,7 +335,9 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
     }
 
     // The row maximum: each warp's, then all of them through shared memory.
-    const warp_maximum = b.warpMaxF32(maximum);
+    // A shuffle butterfly: the FP32 `redux.sync` is SM100 only.
+    var warp_maximum = maximum;
+    inline for (.{ 16, 8, 4, 2, 1 }) |offset| warp_maximum = warp_maximum.maximum(b.shuffleXor(warp_maximum, offset));
     var first_lane = b.openIf(lane.eq(0));
     warp_maxima.set(.{word.div(32)}, warp_maximum);
     first_lane.close();

@@ -153,9 +153,9 @@ pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row
     const scheme = canonical.gate_up.quantizationScheme();
     if (backend == .cute and scheme == .nvfp4 and row_scaled) {
         // The CuTe down GEMM reduces over whole K tiles: pad it with zero weights and scales.
-        const k_tile = zml.moe.cute.kernels.nvfp4_persistent.k_tile;
-        prepared.down.weight = padLast(prepared.down.weight, k_tile);
-        prepared.down.quantization.?.scales = padLast(prepared.down.quantization.?.scales, @divExact(k_tile, 16));
+        const k_padding = zml.moe.cute.nvfp4KPadding(zml.Compiler.current().platform).?;
+        prepared.down.weight = padLast(prepared.down.weight, k_padding);
+        prepared.down.quantization.?.scales = padLast(prepared.down.quantization.?.scales, @divExact(k_padding, 16));
     }
     const layout = backend.expertsLayout(scheme) catch |err| zml.stdx.debug.panic("fixture layout: {}", .{err});
     // Plain activations have one projection, so gate/up ordering does not apply.
