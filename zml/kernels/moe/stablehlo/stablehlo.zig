@@ -53,9 +53,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
     }
     const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
 
-    const expanded = expandScales(scales, weight.shape());
-
-    var result = weight.convert(.f32).mul(expanded);
+    var result = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
     if (q.global_scale) |scale| result = result.mul(scale.asMultiplier().broad(result.shape()));
     return result;
 }
