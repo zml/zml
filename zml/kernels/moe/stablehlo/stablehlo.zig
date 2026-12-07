@@ -28,7 +28,7 @@ fn expandScales(scales: Tensor, shape: Shape) Tensor {
     if (scales.count() == 1)
         return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
 
-    if (scales.rank() == 1 and scales.count() > 1)
+    if (scales.rank() < shape.rank())
         return scales.convert(.f32).broad(shape);
 
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
