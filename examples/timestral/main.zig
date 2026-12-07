@@ -3,15 +3,18 @@ const std = @import("std");
 const zml = @import("zml");
 const stdx = zml.stdx;
 
-const model = @import("model.zig");
+const model = @import("./model.zig");
+const session = @import("./session.zig");
 
 const Args = struct {
     model: []const u8,
     input: []const u8,
     output: ?[]const u8 = null,
+    max_context: ?u32 = null,
+    ragged_batch_size: u32 = 32,
 
     pub const help =
-        \\Use timestral --model=<path> --input=<path> [--output=<path>]
+        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>]
         \\
         \\ Run Timestral forecasting.
         \\
@@ -19,6 +22,8 @@ const Args = struct {
         \\   --model=<path>    Path to the model repository
         \\   --input=<path>    Safetensors file with an `input` tensor (batch, variate, time).
         \\   --output=<path>   Safetensors file to write the `inputs` and `outputs` tensors to.
+        \\   --max-context=<n>        Maximum time steps per series (default: model context length).
+        \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: 32).
         \\
     ;
 };
@@ -46,16 +51,28 @@ pub fn main(init: std.process.Init) !void {
     var buffers = try forecaster.loadBuffers(allocator, io, platform, &store);
     defer forecaster.unloadBuffers(&buffers, allocator);
 
-    const input_shape: zml.Shape, const input_bytes: []u8 = try readInput(allocator, io, platform, args.input);
-    defer allocator.free(input_bytes);
+    const config = forecaster.parsed_config.value;
+    const max_context = args.max_context orelse config.context_length;
+    if (max_context % config.patch_size != 0) return error.InvalidMaxContext;
 
-    const input: zml.Tensor = .fromShape(input_shape);
+    const ragged: model.RaggedInputs = .{
+        .values = .fromShape(.init(.{ .row = args.ragged_batch_size, .time = max_context }, .f32)),
+        .roles = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u8)),
+        .groups = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u32)),
+    };
 
-    var executable = try platform.compile(allocator, io, forecaster.inner, .forward, .{input}, .{});
+    var series: session.HostTimeSeries = try .init(allocator, ragged);
+    defer series.deinit(allocator);
+
+    try readInput(allocator, io, platform, args.input, &series);
+
+    var executable = try platform.compile(allocator, io, forecaster.inner, .forward, .{ragged}, .{});
     defer executable.deinit();
 
-    var input_buffer: zml.Buffer = try .fromBytes(io, platform, input_shape, input_bytes);
-    defer input_buffer.deinit();
+    var input_buffers = try series.toBuffers(io, platform);
+    defer input_buffers.values.deinit();
+    defer input_buffers.roles.deinit();
+    defer input_buffers.groups.deinit();
 
     var exe_args = try executable.args(allocator);
     defer exe_args.deinit(allocator);
@@ -63,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     var results = try executable.results(allocator);
     defer results.deinit(allocator);
 
-    exe_args.set(.{ buffers, input_buffer });
+    exe_args.set(.{ buffers, input_buffers });
 
     executable.call(io, exe_args, &results, .{});
     var result = results.get(zml.Bufferized(model.PostProcessor.Output));
@@ -79,8 +96,7 @@ pub fn main(init: std.process.Init) !void {
     );
 
     if (args.output) |output| {
-        const inputs: zml.Slice = .init(input_shape, input_bytes);
-        try writeSafetensors(allocator, io, output, &.{ "inputs", "outputs" }, &.{ inputs, quantiles_slice });
+        try writeSafetensors(allocator, io, output, &.{ "inputs", "outputs" }, &.{ series._values, quantiles_slice });
     }
 }
 
@@ -147,8 +163,17 @@ fn safetensorsDtype(dtype: zml.DataType) ![]const u8 {
     };
 }
 
-/// Reads the `input` tensor of a safetensors file into host memory, owned by the caller.
-fn readInput(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !struct { zml.Shape, []u8 } {
+/// Reads the `inputs` tensor `(batch, variate, time)` of a safetensors file into `series`.
+///
+/// Each batch element becomes a group of target rows.
+/// Fails if the series do not fit in the remaining capacity.
+fn readInput(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    path: []const u8,
+    series: *session.HostTimeSeries,
+) !void {
     var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
     defer registry.deinit();
 
@@ -158,13 +183,28 @@ fn readInput(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Plat
     const key = "inputs";
     const shape = store.getShape(key) orelse return error.NotFound;
 
-    const bytes = try allocator.alloc(u8, shape.byteSize());
-    errdefer allocator.free(bytes);
+    const input: zml.Slice = try .alloc(allocator, shape.withTags(.{ .batch, .variate, .time }));
+    defer input.free(allocator);
 
     var io_buffer: [8 * 1024]u8 = undefined;
     var reader = try store.getReader(key, io, &io_buffer);
     defer reader.deinit();
-    _ = try reader.interface.readSliceAll(bytes);
+    _ = try reader.interface.readSliceAll(input.data());
 
-    return .{ shape.withTags(.{ .batch, .variate, .time }), bytes };
+    const n_batch: usize = @intCast(input.shape.dim(.batch));
+    const n_time: usize = @intCast(input.shape.dim(.time));
+    const n_rows: usize = @intCast(input.shape.dim(.batch) * input.shape.dim(.variate));
+    if (n_rows > series.rowsAvailables()) return error.NoCapacity;
+    if (n_time > series.rowsMaxLen()) return error.SerieTooLarge;
+
+    const values = input.constItems(f32);
+    const batch_len = values.len / n_batch;
+    for (0..n_batch) |b| {
+        try series.appendRowBatch(.{
+            .target_rows = values[b * batch_len ..][0..batch_len],
+            .past_cov_rows = &.{},
+            .known_fut_cov_rows = &.{},
+            .row_size = @intCast(n_time),
+        });
+    }
 }
