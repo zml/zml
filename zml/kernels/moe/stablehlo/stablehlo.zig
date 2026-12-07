@@ -50,7 +50,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
 
     const expanded = if (q.scheme == .fp8_per_tensor and weight.rank() == 3 and scales.rank() == 1 and scales.count() > 1) blk: {
         stdx.debug.assert(scales.dim(0) == weight.dim(.expert), "reference FP8 weight scales must contain one value per expert, got {f} for {f}", .{ scales.shape(), weight.shape() });
-        break :blk scales.convert(.f32).withTags(.{.expert}).broad(weight.shape().withDtype(.f32));
+        break :blk scales.convert(.f32).withTags(.{.expert}).broad(weight.shape());
     } else expandScales(scales, weight.shape());
 
     var result = weight.convert(.f32).mul(expanded);
