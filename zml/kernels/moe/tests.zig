@@ -300,7 +300,7 @@ const NormCase = struct {
 fn forward(input: Tensor, c: Case) Outputs {
     // The specialized MXFP4 kernels read MXFP8 activations and store each route's
     // unweighted down projection in BF16.
-    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.moe.triton.supportsFp4Native(zml.Compiler.current().platform);
     const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
         // Metal quantizes activations only when asked.
         .metal => if (c.quantize_input) .automatic else .none,
@@ -665,9 +665,8 @@ test "Triton compatibility matrix" {
         .biases = &.{ false, true },
     }, .{});
 
-    // On CUDA, MXFP4 experts take the specialized path, covered below.
-    if (platform.target != .cuda) {
-        // Other platforms retain the general MXFP4 path and its full contract.
+    // The general MXFP4 path also supports projection bias.
+    if (!zml.moe.triton.supportsFp4Native(platform)) {
         try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
             .activations = &all_activations,
@@ -728,8 +727,8 @@ test "per-route RMS norm" {
     }
 
     if (platform.target == .cuda) {
-        // MXFP4 experts run the fused Triton kernels. Their Combine reads a single token's routes
-        // directly, takes whole rows (one not a power of two, on 8 warps) and an Ergo-like top-8.
+        // On the fused path these shapes exercise Combine's single-token path, a row
+        // whose width is not a power of two, and an Ergo-like top-8.
         const fused_shapes = [_]FixtureShape{
             .{ .tokens = 1, .topk = 3, .unrouted = true },
             specialized_shapes[1],
@@ -747,7 +746,7 @@ test "per-route RMS norm" {
             .norms = &.{eps_free},
             .shapes = &.{ shapes[1], fused_shapes[0] },
         }, .{});
-        // The fused Combine reads per-expert scales by local expert id.
+        // Per-expert scales are indexed by local expert ID.
         if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
             .activations = &.{.relu2},
@@ -757,14 +756,12 @@ test "per-route RMS norm" {
     }
 }
 
-// On CUDA, Triton MXFP4 experts take the specialized kernels.
 test "Triton MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
     if (platform.target != .cuda) return error.SkipZigTest;
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // The specialized path fuses every activation, without projection bias. Its activations
-    // are always MXFP8, so quantize_input has no effect.
+    // Both CUDA paths support these activations and routing weight placements without projection bias.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
         .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .relu2 }),
