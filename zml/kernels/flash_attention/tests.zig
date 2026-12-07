@@ -150,6 +150,102 @@ test "attention: non-causal decode ignores token_index, q=1,k=1000,qh=64,kh=8" {
     );
 }
 
+test "attention: prefill hd=512 and f16 hd=64" {
+    try testAttention(
+        .init(.{ .q = 130, .h = 16, .hd = 64 }, .f16),
+        .init(.{ .k = 130, .h = 2, .hd = 64 }, .f16),
+        &.{0},
+    );
+    try testAttention(
+        .init(.{ .q = 70, .h = 8, .hd = 512 }, .bf16),
+        .init(.{ .k = 100, .h = 2, .hd = 512 }, .bf16),
+        &.{30},
+    );
+}
+
+test "attention: metal live query truncation" {
+    const platform = zml.testing.env();
+    if (platform.target != .metal) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const q_len = 96;
+    const k_len = 160;
+    const nh = 8;
+    const nkv = 2;
+    const d = 128;
+    const live_q = 75;
+    const start_pos = 40;
+    const q_shape: zml.Shape = .init(.{ .q = q_len, .h = nh, .hd = d }, .f16);
+    const k_shape: zml.Shape = .init(.{ .k = k_len, .h = nkv, .hd = d }, .f16);
+
+    var q = try attentionTestInput(q_shape, 101);
+    defer q.deinit();
+    var k = try attentionTestInput(k_shape, 202);
+    defer k.deinit();
+    var v = try attentionTestInput(k_shape, 303);
+    defer v.deinit();
+    var ti = try zml.Buffer.scalar(io, platform, start_pos, .u32);
+    defer ti.deinit();
+    var meta_d: zml.Bufferized(flash_attention.metal.Metadata) = .{
+        .num_tokens = try zml.Buffer.scalar(io, platform, live_q, .u32),
+    };
+    defer flash_attention.metal.Metadata.deinitBuffer(&meta_d);
+
+    const exe = try platform.compileFn(allocator, io, flash_attention.metal.attention, .{
+        zml.Tensor.fromShape(q_shape),
+        zml.Tensor.fromShape(k_shape),
+        zml.Tensor.fromShape(k_shape),
+        zml.Tensor.fromShape(.init(.{}, .u32)),
+        flash_attention.metal.Metadata.init(),
+        true,
+    }, .{ .program_name = "fa_metal_live_queries" });
+    defer exe.deinit();
+
+    var out_d = try exe.eval(allocator, io, .{ q, k, v, ti, meta_d });
+    defer out_d.deinit();
+    const out_h = try out_d.toSliceAlloc(allocator, io);
+    defer out_h.free(allocator);
+    const q_h = try q.toSliceAlloc(allocator, io);
+    defer q_h.free(allocator);
+    const k_h = try k.toSliceAlloc(allocator, io);
+    defer k_h.free(allocator);
+    const v_h = try v.toSliceAlloc(allocator, io);
+    defer v_h.free(allocator);
+    const out = out_h.items(f16);
+
+    const scale = 1.0 / @sqrt(@as(f64, d));
+    var scores: [k_len]f64 = undefined;
+    for (0..q_len) |qi| {
+        for (0..nh) |h| {
+            if (qi >= live_q) {
+                for (out[(qi * nh + h) * d ..][0..d]) |x| try std.testing.expectEqual(0, x);
+                continue;
+            }
+            const kvh = h / (nh / nkv);
+            const keys = scores[0 .. start_pos + qi + 1];
+            var max_s: f64 = -std.math.inf(f64);
+            for (keys, 0..) |*s, kj| {
+                var dot: f64 = 0;
+                for (0..d) |di| dot += @as(f64, q_h.items(f16)[(qi * nh + h) * d + di]) * k_h.items(f16)[(kj * nkv + kvh) * d + di];
+                s.* = dot * scale;
+                max_s = @max(max_s, s.*);
+            }
+            var sum_p: f64 = 0;
+            for (keys) |*s| {
+                s.* = @exp(s.* - max_s);
+                sum_p += s.*;
+            }
+            for (0..d) |di| {
+                var acc: f64 = 0;
+                for (keys, 0..) |s, kj| acc += s * v_h.items(f16)[(kj * nkv + kvh) * d + di];
+                const expected = acc / sum_p;
+                try std.testing.expectApproxEqAbs(expected, out[(qi * nh + h) * d + di], 2e-2 + 2e-2 * @abs(expected));
+            }
+        }
+    }
+}
+
 pub fn testAttention(q_shape: zml.Shape, k_shape: zml.Shape, token_index_h: []const u32) !void {
     return testAttentionOpts(q_shape, k_shape, token_index_h, .{});
 }
