@@ -9,7 +9,10 @@ zig_library(
     import_name = "zml/kernels/scaled_dot/mosaic_tpu",
     main = "mosaic_tpu.zig",
     tags = ["manual"],
-    visibility = ["//zml/kernels/scaled_dot:__pkg__"],
+    visibility = [
+        "//zml/kernels/scaled_dot:__pkg__",
+        "//zml/kernels/scaled_dot/mosaic_tpu/bench:__pkg__",
+    ],
     deps = [
         "//dsl/mosaic_tpu:builder",
         "//stdx",
