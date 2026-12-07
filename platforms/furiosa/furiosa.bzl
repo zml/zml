@@ -6,8 +6,8 @@ def _furiosa_impl(mctx):
     http_archive(
         name = "libzml_furiosa",
         build_file = "libzml_furiosa.BUILD.bazel",
-        url = "https://mirror.zml.ai/plugins/202612041442.414.1.d57f16448b27/zml-furiosa-linux-amd64.tar.zst",
-        sha256 = "f34b54698af82f3ebac039b8a6e65e892bad3b785210b16ee48b86451d6dc6f7",
+        url = "https://mirror.zml.ai/plugins/202612081604.434.1.6c0ce094544d/zml-furiosa-linux-amd64.tar.zst",
+        sha256 = "adc7bcd79c61677660fcacebc47743e9bc126ed3f7f1bc6e6418408df4f0922c",
     )
 
     return mctx.extension_metadata(
