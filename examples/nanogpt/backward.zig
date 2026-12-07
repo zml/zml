@@ -49,7 +49,7 @@ pub fn crossEntropyBackward(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor 
     const onehot = voc_idx.cmp(.EQ, y_full).convert(l.dtype());
 
     const n: f32 = @floatFromInt(y.count());
-    return l.softmax(.voc).sub(onehot).scale(1.0 / n);
+    return l.softmax(.voc).sub(onehot).scale(1.0 / n); // dlogits
 }
 
 /// Manual differentiation for linear backward:
@@ -196,4 +196,96 @@ pub fn blockBackward(block: model.Block, input: zml.Tensor, dout: zml.Tensor) Ba
     const dx = dx1.add(ln1.dx);
 
     return .{ .dx = dx, .grad = .{ .ln_1 = ln1.grad, .attn = attn.grad, .ln_2 = ln2.grad, .mlp = mlp.grad } };
+}
+
+pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) Backward(model.Gpt) {
+    const tr = gpt.transformer;
+    const n = tr.h.len;
+
+    // forward
+    // tok    = wte[idx]                    // {b, t, d}
+    // pos    = wpe[0..T]                   // {t, d}
+    // x0     = tok + broad(pos)            // {b, t, d}
+    // x_i+1  = block_i(x_i)                // ×6
+    // xf     = ln_f(x6)
+    // logits = xf.dot(wte, .d)             // {b, t, voc}
+    // loss   = CE(logits, y)
+    const idx_ = idx.withTags(.{ .b, .t });
+    const T = idx_.dim(.t);
+    const pos = zml.Tensor.arange(.{ .end = T }, .i64).withTags(.{.t});
+
+    const tok = tr.wte.forward(idx_); // {b, t, d}
+    const pos_emb = tr.wpe.forward(pos); // {t, d}
+
+    // block entries
+    const xs = zml.Compiler.current().alloc(zml.Tensor, n + 1);
+    xs[0] = tok.add(pos_emb.broad(tok.shape()));
+    for (tr.h, 0..) |block, i| {
+        xs[i + 1] = block.forward(xs[i]);
+    }
+
+    const xf = tr.ln_f.forward(xs[n]); // {b, t, d}
+    const wte_w = tr.wte.weight.withTags(.{ .voc, .d });
+    const logits = xf.dot(wte_w, .d); // {b, t, voc}
+
+    // backward
+    // dlogits = (softmax(logits) - onehot(y)) / N            {b, t, voc}, N = B*T  loss
+    // dxf       = dlogits.dot(wte, .voc)                     {b, t, d} lm_heads
+    // dwte_head = dlogits.dot(xf, .{b, t})                   {voc, d}
+    // dx6, dln_f = layerNormBackward(ln_f, x6, dxf)   ln_f
+    // dx = dx6
+    // for i=5 to 0 :
+    //     dx, dblock_i = blockBackward(block_i, x_i, dx)
+    // dx = dx0
+    // dtok = dx0                                             {b, t, d}
+    // dpos = sum_b(dx0)                                      {t, d}
+    // dwte_emb = onehot(idx).dot(dtok, .{b, t})              {voc, d}
+    // dwpe     = onehot(pos).dot(dpos, .t)                   {block_size, d}
+    // dwte = dwte_head + dwte_emb                            {voc, d}
+
+    const dlogits = crossEntropyBackward(logits, targets); // {b, t, voc}
+    const head = linearBackward(zml.nn.Linear.init(wte_w, null, .d), xf, dlogits);
+    const lnf = layerNormBackward(tr.ln_f, xs[n], head.dx);
+
+    // blocks, in reverse order
+    const grads_h = zml.Compiler.current().alloc(model.Block, n);
+    var dx = lnf.dx;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const bw = blockBackward(tr.h[i], xs[i], dx);
+        grads_h[i] = bw.grad;
+        dx = bw.dx;
+    }
+    // now dx == dx0
+
+    // x0 = tok + broad(pos)
+    const dtok = dx; // {b, t, d}
+    const dpos = dx.sum(.b).squeeze(.b); // {t, d}
+
+    // wte embedding
+    const tok_onehot = zml.Tensor.iota(logits.shape(), .voc)
+        .cmp(.EQ, idx_.convert(.i32).broad(logits.shape()))
+        .convert(dtok.dtype()); // {b, t, voc}
+    const dwte_emb = tok_onehot.dot(dtok, .{ .b, .t }); // {voc, d}
+
+    // wpe embedding
+    const n_pos = tr.wpe.weight.dim(0); // block_size = 256
+    const pos_shape = zml.Shape.init(.{ .t = T, .voc = n_pos }, .i32);
+    const pos_onehot = zml.Tensor.iota(pos_shape, .voc)
+        .cmp(.EQ, pos.convert(.i32).broad(pos_shape))
+        .convert(dpos.dtype()); // {t, voc}
+    const dwpe = pos_onehot.dot(dpos, .t); // {voc, d}
+
+    const dwte = head.grad.weight.add(dwte_emb); // {voc, d}
+
+    return .{ .dx = dx, .grad = .{
+        .config = gpt.config,
+        .transformer = .{
+            .wte = .{ .weight = dwte },
+            .wpe = .{ .weight = dwpe },
+            .h = grads_h,
+            .ln_f = lnf.grad,
+        },
+    } };
 }

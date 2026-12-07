@@ -314,6 +314,65 @@ fn testBlockBackward(
     try expectGrad(allocator, io, platform, store, prefix ++ ".mlp.c_proj.weight.grad", out.grad.mlp.c_proj.weight, opts);
 }
 
+fn testGptBackward(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    gpt: model.Gpt,
+    gpt_weights: zml.Bufferized(model.Gpt),
+    opts: zml.testing.CompareOpts,
+) !void {
+    const x_tensor = zml.Tensor.fromShape(store.getShape("x").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, "x");
+    defer x_buffer.deinit();
+    const y_tensor = zml.Tensor.fromShape(store.getShape("y").?);
+    var y_buffer = try loadBufferFromStore(allocator, io, platform, store, "y");
+    defer y_buffer.deinit();
+
+    const exe = try platform.compileFn(allocator, io, backward.gptBackward, .{ gpt, x_tensor, y_tensor }, .{ .meshes = &.{} });
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    args.set(.{ gpt_weights, x_buffer, y_buffer });
+
+    var res = try exe.results(allocator);
+    //var out = res.get(zml.Bufferized(backward.Backward(model.Gpt))); // segfaults
+    //defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(backward.Backward(model.Gpt), &out);
+    defer res.deinit(allocator);
+
+    exe.call(io, args, &res, .{});
+
+    var out: zml.Bufferized(backward.Backward(model.Gpt)) = undefined;
+    out.grad = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
+    defer allocator.free(out.grad.transformer.h);
+
+    res.fill(&out);
+    defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(backward.Backward(model.Gpt), &out);
+
+    const g = out.grad.transformer;
+    try expectGrad(allocator, io, platform, store, "transformer.wte.weight.grad", g.wte.weight, opts);
+    try expectGrad(allocator, io, platform, store, "transformer.wpe.weight.grad", g.wpe.weight, opts);
+    try expectGrad(allocator, io, platform, store, "transformer.ln_f.weight.grad", g.ln_f.weight, opts);
+
+    var buf: [64]u8 = undefined;
+    for (g.h, 0..) |blk, i| {
+        const pairs = .{
+            .{ "ln_1", blk.ln_1.weight },
+            .{ "attn.c_attn", blk.attn.c_attn.weight },
+            .{ "attn.c_proj", blk.attn.c_proj.weight },
+            .{ "ln_2", blk.ln_2.weight },
+            .{ "mlp.c_fc", blk.mlp.c_fc.weight },
+            .{ "mlp.c_proj", blk.mlp.c_proj.weight },
+        };
+        inline for (pairs) |p| {
+            const key = try std.fmt.bufPrint(&buf, "transformer.h.{d}." ++ p[0] ++ ".weight.grad", .{i});
+            try expectGrad(allocator, io, platform, store, key, p[1], opts);
+        }
+    }
+}
+
 // Make sure a ZML function yields the same result as PyTorch
 // Loads tensor + buffer from the PyTorch capture
 // Loads the expected answer
@@ -593,4 +652,7 @@ pub fn main(init: std.process.Init) !void {
 
     log.info("{s:_^64}", .{" block backward "});
     try testBlockBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5], gpt_weights.transformer.h[5], .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" gpt backward "});
+    try testGptBackward(allocator, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 }
