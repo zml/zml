@@ -1,0 +1,156 @@
+//! Apple M1–M4 Steel (`8x8` `simdgroup_matrix`) tile helpers for `dsl/metal`.
+//!
+//! Mirrors `dsl/metal/nax.zig` (`nax.Coord` / `nax.Tile`) for `8x8`
+//! `simdgroup_matrix` fragments: each 32-lane simdgroup distributes an `8x8`
+//! fragment across lanes as `elem_cols = 2` contiguous columns at `(row, col)`
+//! (`thread_elements()`). Storing each fragment's 2 lane elements in a
+//! `b.local(.vec(scalar, 2), ...)` slot makes tiles composable across loops and
+//! branches while compiling directly to `air.simdgroup_matrix_8x8_*` registers.
+
+const std = @import("std");
+
+const builder = @import("builder.zig");
+const fragment = @import("fragment.zig");
+const Builder = builder.Builder;
+const Scalar = builder.Scalar;
+const Type = builder.Type;
+const Value = builder.Value;
+
+/// Per-lane coordinates inside an `8x8` `simdgroup_matrix` fragment: each
+/// lane owns `(row, col)` and `(row, col + 1)`.
+pub const Coord = fragment.Coord(2);
+
+pub const LoadOpts = struct {
+    transpose: bool = false,
+};
+
+/// A simdgroup-resident tile of `tile_rows x tile_cols` `8x8`
+/// `simdgroup_matrix` fragments (`(tile_rows * 8) x (tile_cols * 8)` elements).
+pub fn Tile(comptime scalar: Scalar, comptime tile_rows: usize, comptime tile_cols: usize) type {
+    comptime {
+        if (!scalar.isFloat()) @compileError("dsl/metal/steel: Tile requires a float scalar (.half, .bfloat, or .float)");
+        if (tile_rows == 0 or tile_cols == 0) @compileError("dsl/metal/steel: Tile dimensions must be > 0");
+    }
+
+    return struct {
+        const Self = @This();
+
+        pub const elem_scalar: Scalar = scalar;
+        pub const vec2_type: Type = .vec(scalar, 2);
+        pub const frag_rows: usize = 8;
+        pub const frag_cols: usize = 8;
+        pub const rows_per_tile: usize = tile_rows;
+        pub const cols_per_tile: usize = tile_cols;
+
+        frags: [tile_rows][tile_cols]Value,
+
+        pub fn initZero(b: *Builder) Self {
+            return init(b, b.constant(vec2_type, 0));
+        }
+
+        pub fn initUndefined(b: *Builder) Self {
+            return init(b, null);
+        }
+
+        fn init(b: *Builder, value: anytype) Self {
+            var self: Self = undefined;
+            for (&self.frags) |*row| {
+                for (row) |*slot| slot.* = b.local(vec2_type, value);
+            }
+            return self;
+        }
+
+        pub fn clear(self: Self) void {
+            const b = self.frags[0][0].kernel orelse @panic("dsl/metal/steel: tile has no builder");
+            const zero = b.constant(vec2_type, 0);
+            for (self.frags) |row| {
+                for (row) |slot| slot.assign(zero);
+            }
+        }
+
+        pub fn getFrag(self: Self, comptime tr: usize, comptime tc: usize) Value {
+            return self.frags[tr][tc].rvalue();
+        }
+
+        pub fn setFrag(self: Self, comptime tr: usize, comptime tc: usize, val: Value) void {
+            self.frags[tr][tc].assign(val);
+        }
+
+        /// Loads the full `(tile_rows * 8) x (tile_cols * 8)` tile from `src_ptr`
+        /// with row stride `stride_row` via `simdgroup_load`. When `opts.transpose`
+        /// is true, loads the transposed `(tile_cols * 8) x (tile_rows * 8)`
+        /// source matrix so fragment `(tr, tc)` holds the transposed `8x8` block.
+        pub fn load(self: Self, b: *Builder, src_ptr: Value, stride_row: anytype, comptime opts: LoadOpts) void {
+            const base_ptr = src_ptr.rvalue();
+            const src_t = base_ptr.pointer().pointee;
+            if (src_t.isVector()) std.debug.panic("dsl/metal/steel: load expects a scalar pointer, got {s}", .{src_t.name()});
+            const stride = b.lift(stride_row);
+
+            inline for (0..tile_rows) |tr| {
+                inline for (0..tile_cols) |tc| {
+                    const src_r: comptime_int = if (opts.transpose) tc * frag_cols else tr * frag_rows;
+                    const src_c: comptime_int = if (opts.transpose) tr * frag_rows else tc * frag_cols;
+                    var p = if (src_r == 0) base_ptr else base_ptr.add(stride.mul(src_r));
+                    if (src_c != 0) p = p.add(src_c);
+                    const m = b.simdgroupLoad(p, stride, .{ .transpose = opts.transpose });
+                    self.frags[tr][tc].assign(m.threadElements());
+                }
+            }
+        }
+
+        /// Stores the full `(tile_rows * 8) x (tile_cols * 8)` tile to `dst_ptr`
+        /// with row stride `stride_row` via `simdgroup_store`.
+        pub fn store(self: Self, b: *Builder, dst_ptr: Value, stride_row: anytype) void {
+            const base_ptr = dst_ptr.rvalue();
+            const dst_t = base_ptr.pointer().pointee;
+            if (dst_t.isVector()) std.debug.panic("dsl/metal/steel: store expects a scalar pointer, got {s}", .{dst_t.name()});
+            const stride = b.lift(stride_row);
+
+            inline for (0..tile_rows) |tr| {
+                inline for (0..tile_cols) |tc| {
+                    const dst_r: comptime_int = tr * frag_rows;
+                    const dst_c: comptime_int = tc * frag_cols;
+                    var p = if (dst_r == 0) base_ptr else base_ptr.add(stride.mul(dst_r));
+                    if (dst_c != 0) p = p.add(dst_c);
+                    b.simdgroupStore(b.matrix(dst_t.scalar, self.frags[tr][tc].rvalue()), p, stride, .{});
+                }
+            }
+        }
+
+        pub fn scale(self: Self, b: *Builder, factor: anytype) void {
+            const f = b.convert(b.lift(factor), vec2_type);
+            for (self.frags) |row| {
+                for (row) |slot| slot.assign(slot.rvalue().mul(f));
+            }
+        }
+
+        /// Tile multiply-accumulate: `c_tile += a_tile @ b_tile`. A transposed
+        /// operand is transposed by `load(..., .{ .transpose = true })`.
+        pub fn matmulAccum(c_tile: Self, b: *Builder, a_tile: anytype, b_tile: anytype) void {
+            const ATile = @TypeOf(a_tile);
+            const BTile = @TypeOf(b_tile);
+            const TM = tile_rows;
+            const TN = tile_cols;
+            const TK = BTile.rows_per_tile;
+            comptime {
+                if (ATile.rows_per_tile != TM) @compileError("dsl/metal/steel: matmulAccum M dimensions do not match");
+                if (BTile.cols_per_tile != TN) @compileError("dsl/metal/steel: matmulAccum N dimensions do not match");
+                if (ATile.cols_per_tile != TK) @compileError("dsl/metal/steel: matmulAccum K dimensions do not match");
+            }
+
+            inline for (0..TK) |kk| {
+                var ma: [TM]Value = undefined;
+                inline for (0..TM) |mm| {
+                    ma[mm] = b.matrix(ATile.elem_scalar, a_tile.getFrag(mm, kk));
+                }
+                inline for (0..TN) |nn| {
+                    const mb = b.matrix(BTile.elem_scalar, b_tile.getFrag(kk, nn));
+                    inline for (0..TM) |mm| {
+                        const mc = b.matrix(scalar, c_tile.getFrag(mm, nn));
+                        c_tile.setFrag(mm, nn, b.simdgroupMultiplyAccumulate(ma[mm], mb, mc).threadElements());
+                    }
+                }
+            }
+        }
+    };
+}
