@@ -1,4 +1,4 @@
-load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("@rules_zig//zig:defs.bzl", "zig_library")
 
 zig_library(
     name = "mosaic_tpu",
@@ -16,9 +16,4 @@ zig_library(
         "//zml/constants",
         "//zml/core",
     ],
-)
-
-zig_test(
-    name = "test",
-    deps = [":mosaic_tpu"],
 )

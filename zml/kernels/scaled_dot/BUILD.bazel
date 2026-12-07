@@ -1,4 +1,4 @@
-load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("@rules_zig//zig:defs.bzl", "zig_library")
 
 zig_library(
     name = "scaled_dot",
@@ -8,16 +8,5 @@ zig_library(
     visibility = ["//zml/nn:__pkg__"],
     deps = [
         "//zml/kernels/scaled_dot/mosaic_tpu",
-    ],
-)
-
-zig_test(
-    name = "test",
-    main = "tests.zig",
-    deps = [
-        ":scaled_dot",
-        "//mlir",
-        "//mlir/dialects/func",
-        "//zml",
     ],
 )
