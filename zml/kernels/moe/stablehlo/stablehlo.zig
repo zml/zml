@@ -25,7 +25,12 @@ pub fn gelu(x: Tensor) Tensor {
 }
 
 fn expandScales(scales: Tensor, shape: Shape) Tensor {
-    if (scales.count() == 1) return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
+    if (scales.count() == 1)
+        return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
+
+    if (scales.rank() == 1 and scales.count() > 1)
+        return scales.convert(.f32).broad(shape);
+
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
     var result = scales.convert(.f32);
     for (0..shape.rank()) |axis| {
@@ -48,10 +53,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
     }
     const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
 
-    const expanded = if (q.scheme == .fp8_per_tensor and weight.rank() == 3 and scales.rank() == 1 and scales.count() > 1) blk: {
-        stdx.debug.assert(scales.dim(0) == weight.dim(.expert), "reference FP8 weight scales must contain one value per expert, got {f} for {f}", .{ scales.shape(), weight.shape() });
-        break :blk scales.convert(.f32).withTags(.{.expert}).broad(weight.shape());
-    } else expandScales(scales, weight.shape());
+    const expanded = expandScales(scales, weight.shape());
 
     var result = weight.convert(.f32).mul(expanded);
     if (q.global_scale) |scale| result = result.mul(scale.asMultiplier().broad(result.shape()));
