@@ -1,6 +1,8 @@
 const std = @import("std");
 
 const air = @import("mlir/dialects/air");
+pub const Builtin = air.Builtin;
+pub const AddressSpace = air.AddressSpace;
 const arith = @import("mlir/dialects/arith");
 const cf = @import("mlir/dialects/cf");
 const common = @import("dsl/common/builder");
@@ -10,12 +12,10 @@ const mlir = @import("mlir");
 const vector = @import("mlir/dialects/vector");
 
 pub const types = @import("types.zig");
-
 pub const Scalar = types.Scalar;
 pub const Type = types.Type;
 pub const Struct = types.Struct;
 pub const StructField = types.StructField;
-pub const Builtin = air.Builtin;
 
 pub fn registerDialects(registry: *mlir.DialectRegistry) void {
     inline for (.{ air, arith, cf, func, llvm, vector }) |dialect| dialect.registerDialect(registry);
@@ -28,8 +28,6 @@ test {
     std.testing.refAllDecls(Builder);
     std.testing.refAllDecls(Value);
 }
-
-pub const AddressSpace = air.AddressSpace;
 
 /// `mem_flags`: `.mem_threadgroup`, or `.{ .device = true, .threadgroup = true }`
 /// for `mem_device | mem_threadgroup`.
@@ -849,7 +847,7 @@ pub const Builder = struct {
             .location = location,
             .verify = false,
         }).appendTo(self.module.body());
-        self.body = block.parentRegion();
+        self.body = block.parentRegion() orelse @panic("Cannot initialize the Metal kernel body: the entry block has no parent region");
         self.insert = block;
 
         var out: common.NamedArgs(@TypeOf(spec), Value) = undefined;

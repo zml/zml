@@ -4,16 +4,14 @@ const std = @import("std");
 const constants = @import("zml/constants");
 const meta = @import("zml/meta");
 const mlir = @import("mlir");
+const quantization = @import("zml/quantization");
+pub const Quantization = quantization.Quantization;
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
-const quantization = @import("zml/quantization");
-
 const DataType = zml.DataType;
 const mlirx = zml.mlir;
 const ops = zml.ops;
-pub const Quantization = quantization.Quantization;
 const Shape = zml.Shape;
 const Slice = zml.Slice;
 const Tensor = zml.Tensor;
@@ -1460,7 +1458,7 @@ test resizeBilinear {
         const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .f16));
         const y = resizeBilinear(x, resizing, .{});
         try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-        try std.testing.expect(y.value().owner().verify());
+        try std.testing.expect(y.value().owner().?.verify());
     }
 }
 
@@ -1527,7 +1525,7 @@ test resizeBicubic {
         const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .f16));
         const y = resizeBicubic(x, resizing, .{});
         try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-        try std.testing.expect(y.value().owner().verify());
+        try std.testing.expect(y.value().owner().?.verify());
     }
 }
 

@@ -23,7 +23,7 @@ pub const Client = opaque {
         };
 
         const cloned_op = module.operation().clone();
-        var cloned_module = mlir.Module.fromOperation(cloned_op);
+        var cloned_module = mlir.Module.fromOperation(cloned_op) orelse @panic("Cannot compile the model: the cloned MLIR operation is not a module");
         defer cloned_module.deinit();
 
         var serialized_buffer: std.Io.Writer.Allocating = try .initCapacity(allocator, 4096);
