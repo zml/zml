@@ -112,10 +112,17 @@ fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: 
         padded_group_ends.slice(.expert, .{ .end = num_groups - 1 }),
     }, .expert);
 
+    const local_routes = expert_ids_sorted.cmp(.LT, Tensor.scalar(num_groups, .i32));
+    const safe_ids = expert_ids_sorted.mask(local_routes, 0);
     const logical_positions = Tensor.arange(.{ .end = rows.dim(.token) }, .i32).withTags(.{.token});
-    const group_start_per_token = group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_group_start_per_token = padded_group_starts.gather(.{ .expert = expert_ids_sorted }, .{});
-    const padded_positions = logical_positions.sub(group_start_per_token).add(padded_group_start_per_token).withTags(.{.token});
+    const group_start_per_token = group_starts.gather(.{ .expert = safe_ids }, .{});
+    const padded_group_start_per_token = padded_group_starts.gather(.{ .expert = safe_ids }, .{});
+    // Inactive routes sort last and scatter out of bounds, so they neither shift
+    // the real groups nor read expert weights in either grouped GEMM.
+    const padded_positions = local_routes.select(
+        logical_positions.sub(group_start_per_token).add(padded_group_start_per_token).withTags(.{.token}),
+        logical_positions.addConstant(max_padded_rows),
+    );
 
     const padded = Tensor.zeroes(rows.shape().setDim(.token, max_padded_rows))
         .scatterSlices(
@@ -127,7 +134,7 @@ fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: 
     return .{
         .rows = padded,
         .group_sizes = padded_group_sizes,
-        .positions = padded_positions,
+        .positions = padded_positions.mask(local_routes, 0),
     };
 }
 
@@ -224,7 +231,6 @@ pub fn fusedExperts(
     opts: GlobalOptions,
 ) zml.Tensor {
     validateOptions(opts);
-    const expert_map_ = routing.expertMap();
 
     const tokens = hidden_states.dim(.t);
     const hidden = hidden_states.reshape(.{ .token = tokens, .in = hidden_states.dim(.d) });
@@ -234,27 +240,15 @@ pub fn fusedExperts(
     const weights = routing.weights.reshape(.{ .token = tokens, .topk = routing.weights.dim(.topk) });
     const ids = routing.ids.reshape(.{ .token = tokens, .topk = routing.ids.dim(.topk) });
 
-    const num_experts = routing.global_num_experts;
-    if (expert_map_) |expert_map| {
-        if (expert_map.dtype() != .i32) stdx.debug.panic("expert_map must be of dtype i32, got {}", .{expert_map.dtype()});
-        if (expert_map.rank() != 1 or expert_map.dim(.expert) != num_experts) stdx.debug.panic("expert_map must be a 1D tensor of length num_experts, got shape {}", .{expert_map.shape()});
-    }
-
-    const flat_ids_global = ids.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
+    const local_ids = routing.localIds().reshape(ids.shape());
+    const flat_ids = local_ids.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
     const flat_weights = weights.transpose(.{ .topk, .token }).flatten().withTags(.{.route});
-
-    const flat_ids_local, const local_route_mask = if (expert_map_) |expert_map| blk: {
-        const mapped = expert_map.gather(.{ .expert = flat_ids_global }, .{}).withTags(.{.route});
-        const route_mask = mapped.cmp(.GE, Tensor.scalar(0, .i32).broad(mapped.shape()));
-        const safe_ids = route_mask.select(mapped, Tensor.zeroes(mapped.shape()));
-        break :blk .{ safe_ids, route_mask };
-    } else .{
-        flat_ids_global,
-        Tensor.scalar(true, .bool).broad(flat_ids_global.shape()),
-    };
+    const local_route_mask = flat_ids.cmp(.GE, Tensor.scalar(0, .i32));
+    // This sentinel is excluded from the histogram and sorts after every local expert.
+    const flat_ids_local = flat_ids.mask(local_route_mask, gate_up.dim(.expert));
 
     const sorted_route = flat_ids_local.argsort(.route, .{ .descending = false }).rename(.{ .route = .perm });
-    const hidden_sorted = if (expert_map_ != null)
+    const hidden_sorted = if (routing.expert_start != null)
         permuteSmallBatch(hidden, sorted_route, ids.dim(.topk))
     else blk: {
         // If not sharded, we can save the sort + gather by just repeating the hidden states for each expert and gathering with the sorted route
@@ -263,11 +257,7 @@ pub fn fusedExperts(
     };
     const expert_ids_sorted = flat_ids_local.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
     const local_route_mask_sorted = local_route_mask.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
-    const sorted_weights = flat_weights.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
-    const router_weights_sorted = local_route_mask_sorted.select(
-        sorted_weights,
-        Tensor.zeroes(sorted_weights.shape()),
-    );
+    const router_weights_sorted = flat_weights.gather(.{ .route = sorted_route }, .{}).rename(.{ .perm = .token });
 
     const group_sizes = histogramCounts(flat_ids_local, gate_up.dim(.expert));
     const tile_m: i64 = 128;
@@ -294,11 +284,13 @@ pub fn fusedExperts(
         down_out = down_out.add(bias_per_token);
     }
 
-    const weighted = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
+    const weighted = down_out.convert(.f32)
+        .mul(router_weights_sorted.convert(.f32).broad(down_out.shape()))
+        .mask(local_route_mask_sorted, 0);
 
     const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
     const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
     const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = hidden.dim(.token), .out = down.dim(.out) });
     const combined = restored.sum(.topk).squeeze(.topk);
-    return combined.reshape(.{ .t = tokens, .d = down.dim(.out) });
+    return combined.convert(hidden.dtype()).reshape(.{ .t = tokens, .d = down.dim(.out) });
 }
