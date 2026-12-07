@@ -84,8 +84,7 @@ pub fn main(init: std.process.Init) !void {
     );
 
     // Bigger blocks from `model`.
-    try ctx.testLayer(PreprocessorTargetsSeriesTest{}, "preprocessor_targets", {});
-    try ctx.testLayer(PreprocessorRowsTest{}, "preprocessor_rows", {});
+    try ctx.testLayer(PreProcessorTest{}, "preprocessor_rows", {});
     try ctx.testLayer(PatchBuilderTest{ .inner = loaded.loaded.inner.patch_builder }, "model.patch_builder", {});
     try ctx.testLayer(
         PatchRepresentationTest{ .inner = loaded.loaded.inner.representation },
@@ -223,17 +222,12 @@ const AttentionTest = struct {
     }
 };
 
-const PreprocessorTargetsSeriesTest = struct {
-    pub fn forward(_: PreprocessorTargetsSeriesTest, targets: Tensor) model.PreProcessor.TargetsSeries {
-        return .make(targets.withTags(.{ .batch, .variate, .time }));
-    }
-};
-
-const PreprocessorRowsTest = struct {
-    pub fn forward(_: PreprocessorRowsTest, values: Tensor, mask: Tensor) model.PreProcessor.Rows {
-        return .make(.{
-            .values = values.withTags(.{ .batch, .variate, .time }),
-            .mask = mask.withTags(.{ .batch, .variate, .time }),
+const PreProcessorTest = struct {
+    pub fn forward(_: PreProcessorTest, values: Tensor, roles: Tensor, groups: Tensor) model.PreProcessor.Rows {
+        return model.PreProcessor.forward(.{
+            .values = values.withTags(.{ .row, .time }),
+            .roles = roles.withTags(.{.row}),
+            .groups = groups.withTags(.{.row}),
         });
     }
 };
@@ -247,7 +241,7 @@ const PatchBuilderTest = struct {
             .mask = mask.withTags(.{ .row, .time }),
             // Unused by the scaler.
             .roles = undefined,
-            .group = undefined,
+            .groups = undefined,
         });
     }
 };
@@ -344,7 +338,7 @@ const HorizonReframerTest = struct {
         const is_target = target_rows.withTags(.{.row});
         const roles = is_target.select(
             model.Role.target.intoTensor().broad(is_target.shape()),
-            model.Role.past_covariate.intoTensor().broad(is_target.shape()),
+            model.Role.past_cov.intoTensor().broad(is_target.shape()),
         );
         return self.inner.forward(
             quantiles.withTags(.{ .row, .time, .quantile }),
@@ -353,7 +347,7 @@ const HorizonReframerTest = struct {
                 .mask = mask.withTags(.{ .row, .time }),
                 .roles = roles,
                 // Unused by the reframer.
-                .group = .zeroes(roles.shape()),
+                .groups = .zeroes(roles.shape()),
             },
             .{
                 .locations = loc.withTags(.{ .row, .token }),
