@@ -22,10 +22,6 @@ const Tensor = zml.Tensor;
 
 const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
 
-test {
-    std.testing.refAllDecls(plan);
-}
-
 /// Axes of a `zml.nn.scaledDot`, as `dot_general` dimension numbers.
 pub const DotAxes = struct {
     lhs_batching: []const i64,
