@@ -205,6 +205,15 @@ pub fn mapAlloc(comptime cb: anytype, allocator: std.mem.Allocator, ctx: FnParam
 
     if (@sizeOf(ToStruct) == 0) return;
 
+    // bounded array support (like visit): only map the used items.
+    if (@typeInfo(FromStruct) == .@"struct" and @hasDecl(FromStruct, "constSlice") and @hasDecl(FromStruct, "slice")) {
+        to.len = from.len;
+        for (from.constSlice(), to.slice()) |f, *t| {
+            try mapAlloc(cb, allocator, ctx, f, t);
+        }
+        return;
+    }
+
     switch (type_info_to) {
         .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |field_name, Field, field_attrs| {
             if (field_attrs.@"comptime" or @sizeOf(Field) == 0) continue;
