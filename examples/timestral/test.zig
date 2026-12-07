@@ -38,15 +38,21 @@ pub fn main(init: std.process.Init) !void {
     const platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
 
-    var loaded: TestModel = undefined;
-    try loaded.init(allocator, io, platform, args.model);
-    defer loaded.deinit(allocator);
-
     var activation_registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.activations);
     defer activation_registry.deinit();
 
     var activation_store: zml.io.TensorStore = .fromRegistry(allocator, &activation_registry, &.{platform.replicated_mesh});
     defer activation_store.deinit();
+
+    // Forecast steps of the reference run: time dimension of the model output `(row, time, quantile)`.
+    const forecast_steps: u32 = blk: {
+        const out = activation_store.getShape("quantile_reframer.out.0") orelse return error.NotFound;
+        break :blk @intCast(out.dim(1));
+    };
+
+    var loaded: TestModel = undefined;
+    try loaded.init(allocator, io, platform, args.model, forecast_steps);
+    defer loaded.deinit(allocator);
 
     const ctx: TestContext = .{
         .allocator = allocator,
@@ -57,68 +63,68 @@ pub fn main(init: std.process.Init) !void {
 
     // Individual layers.
     try ctx.testLayer(
-        SinCosRopeTest{ .inner = loaded.loaded.inner.transformer.rope },
+        SinCosRopeTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.rope },
         "model.transformer.rope",
         {},
     );
     try ctx.testLayer(
-        RmsNormTest{ .inner = loaded.loaded.inner.transformer.out_norm },
+        RmsNormTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.out_norm },
         "model.transformer.out_norm",
-        .{ .inner = loaded.weights.transformer.out_norm },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.out_norm },
     );
     try ctx.testLayer(
-        FusedSwiGluTest{ .inner = loaded.loaded.inner.transformer.layers[0].mlp },
+        FusedSwiGluTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[0].mlp },
         "model.transformer.layers.0.mlp",
-        .{ .inner = loaded.weights.transformer.layers[0].mlp },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.layers[0].mlp },
     );
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.loaded.inner.transformer.layers[0].attns.get(0).attention, .is_time = true },
+        AttentionTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[0].attns.get(0).attention, .is_time = true },
         "model.transformer.layers.0.attns.0",
-        .{ .inner = loaded.weights.transformer.layers[0].attns.get(0).attention },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.layers[0].attns.get(0).attention },
     );
     // Layer 3 is `time_variate`: attention 1 is the variate one.
     try ctx.testLayer(
-        AttentionTest{ .inner = loaded.loaded.inner.transformer.layers[3].attns.get(1).attention, .is_time = false },
+        AttentionTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[3].attns.get(1).attention, .is_time = false },
         "model.transformer.layers.3.attns.1",
-        .{ .inner = loaded.weights.transformer.layers[3].attns.get(1).attention },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.layers[3].attns.get(1).attention },
     );
 
     // Bigger blocks from `model`.
     try ctx.testLayer(PreProcessorTest{}, "preprocessor_rows", {});
-    try ctx.testLayer(PatchBuilderTest{ .inner = loaded.loaded.inner.patch_builder }, "model.patch_builder", {});
+    try ctx.testLayer(PatchBuilderTest{ .inner = loaded.loaded.inner.autoregressor.model.patch_builder }, "model.patch_builder", {});
     try ctx.testLayer(
-        PatchRepresentationTest{ .inner = loaded.loaded.inner.representation },
+        PatchRepresentationTest{ .inner = loaded.loaded.inner.autoregressor.model.representation },
         "model.patch_representation",
-        .{ .inner = loaded.weights.representation },
+        .{ .inner = loaded.weights.autoregressor.model.representation },
     );
     try ctx.testLayer(
-        AttentionPlannerTest{ .inner = loaded.loaded.inner.attn_planner },
+        AttentionPlannerTest{ .inner = loaded.loaded.inner.autoregressor.model.attn_planner },
         "model.attn_planner",
         {},
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.loaded.inner.transformer.layers[0] },
+        TransformerBlockTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[0] },
         "model.transformer.layers.0",
-        .{ .inner = loaded.weights.transformer.layers[0] },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.layers[0] },
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.loaded.inner.transformer.layers[3] },
+        TransformerBlockTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[3] },
         "model.transformer.layers.3",
-        .{ .inner = loaded.weights.transformer.layers[3] },
+        .{ .inner = loaded.weights.autoregressor.model.transformer.layers[3] },
     );
     try ctx.testLayer(
-        TransformerTest{ .inner = loaded.loaded.inner.transformer },
+        TransformerTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer },
         "model.transformer",
-        .{ .inner = loaded.weights.transformer },
+        .{ .inner = loaded.weights.autoregressor.model.transformer },
     );
     try ctx.testLayer(
-        QuantileHeadTest{ .inner = loaded.loaded.inner.head },
+        QuantileHeadTest{ .inner = loaded.loaded.inner.autoregressor.model.head },
         "model.head",
-        .{ .inner = loaded.weights.head },
+        .{ .inner = loaded.weights.autoregressor.model.head },
     );
-    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.loaded.inner.patch_builder }, "model.quantile_denorm", {});
+    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.loaded.inner.autoregressor.model.patch_builder }, "model.quantile_denorm", {});
     try ctx.testLayer(
-        HorizonReframerTest{ .inner = loaded.loaded.inner.reframer },
+        HorizonReframerTest{ .inner = loaded.loaded.inner.autoregressor.model.reframer },
         "quantile_reframer",
         {},
     );
@@ -151,11 +157,11 @@ const TestContext = struct {
 const TestModel = struct {
     registry: zml.safetensors.TensorRegistry,
     store: zml.io.TensorStore,
-    loaded: model.LoadedModel,
+    loaded: model.LoadedForecaster,
     weights: model.Buffers,
 
     /// Initialized in place because `store` keeps a pointer to `registry`.
-    fn init(self: *TestModel, allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !void {
+    fn init(self: *TestModel, allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8, forecast_steps: u32) !void {
         var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
         defer dir.close(io);
 
@@ -165,7 +171,7 @@ const TestModel = struct {
         self.store = .fromRegistry(allocator, &self.registry, &.{platform.replicated_mesh});
         errdefer self.store.deinit();
 
-        self.loaded = try .init(allocator, io, dir, self.store.view());
+        self.loaded = try .init(allocator, io, dir, self.store.view(), forecast_steps);
         errdefer self.loaded.deinit(allocator);
 
         self.weights = try self.loaded.loadBuffers(allocator, io, platform, &self.store);
@@ -223,12 +229,14 @@ const AttentionTest = struct {
 };
 
 const PreProcessorTest = struct {
-    pub fn forward(_: PreProcessorTest, values: Tensor, roles: Tensor, groups: Tensor) model.PreProcessor.Rows {
-        return model.PreProcessor.forward(.{
-            .values = values.withTags(.{ .row, .time }),
-            .roles = roles.withTags(.{.row}),
-            .groups = groups.withTags(.{.row}),
-        });
+    pub fn forward(_: PreProcessorTest, values: Tensor, roles: Tensor, groups: Tensor) model.Model.Inputs {
+        return .{
+            .series = model.PreProcessor.forward(values.withTags(.{ .row, .time })),
+            .ragged = .{
+                .groups = groups.withTags(.{.row}),
+                .roles = roles.withTags(.{.row}),
+            },
+        };
     }
 };
 
@@ -239,9 +247,6 @@ const PatchBuilderTest = struct {
         return self.inner.forward(.{
             .values = values.withTags(.{ .row, .time }),
             .mask = mask.withTags(.{ .row, .time }),
-            // Unused by the scaler.
-            .roles = undefined,
-            .groups = undefined,
         });
     }
 };
@@ -343,11 +348,15 @@ const HorizonReframerTest = struct {
         return self.inner.forward(
             quantiles.withTags(.{ .row, .time, .quantile }),
             .{
-                .values = context.withTags(.{ .row, .time }),
-                .mask = mask.withTags(.{ .row, .time }),
-                .roles = roles,
-                // Unused by the reframer.
-                .groups = .zeroes(roles.shape()),
+                .series = .{
+                    .values = context.withTags(.{ .row, .time }),
+                    .mask = mask.withTags(.{ .row, .time }),
+                },
+                .ragged = .{
+                    .roles = roles,
+                    // Unused by the reframer.
+                    .groups = .zeroes(roles.shape()),
+                },
             },
             .{
                 .locations = loc.withTags(.{ .row, .token }),

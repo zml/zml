@@ -83,21 +83,28 @@ pub const Role = enum(u8) {
     }
 };
 
-// TODO we will need to merge all inputs into one (with roles) to handle fixed shape.
-// TODO Use extra batch dimension for symetric averaging.
-// TODO missing left pad_to_patch when not a multiple of 32
+pub const MaskedTensor = struct {
+    values: Tensor,
+    mask: Tensor,
+};
 
-/// Preprocessed inputs with variates and batch reshaped in a single dimension.
+pub const RaggedIndices = struct {
+    /// Increasing indices in the batch.
+    groups: Tensor,
+    /// Type of the time series covariate (target, past only, or known future).
+    /// Increasing within each group.
+    roles: Tensor,
+};
+
+/// User inputs with variates and batch reshaped in a single dimension.
 ///
 /// Individual times series are flushed right in the `values` buffer and missing
 /// values (including the initial padding) is filled with `NaN`.
 pub const RaggedInputs = struct {
     /// Time series and covariate values, shape `{.row, .time}`.
     values: zml.Tensor,
-    /// Type of the time series covariate (target, past only, or known future), shape `{.row}`.
-    roles: zml.Tensor,
-    /// Index in the batch, shape `{.row}`.
-    groups: zml.Tensor,
+    /// Indices for folded batch and variate dimensions, shape `{.row}`.
+    ragged: RaggedIndices,
 
     pub fn make(targets: Tensor) RaggedInputs {
         assertTags(targets, .{ .batch, .variate, .time });
@@ -125,39 +132,15 @@ pub const RaggedInputs = struct {
 
 /// Handle user input and computes mask, roles, and batch id.
 pub const PreProcessor = struct {
-    /// Preprocessed inputs with variates and batch reshaped in a single dimension.
-    pub const Rows = struct {
-        /// Time series and covariate values, shape `{.row, .time}`.
-        values: Tensor,
-        /// Validity mask, false where original data was non-finite, shape `{.row, .time}`.
-        mask: Tensor,
-        /// Type of the time series covariate (target, past only, or known future), shape `{.row}`.
-        roles: Tensor,
-        /// Index in the batch, shape `{.row}`.
-        groups: Tensor,
+    pub fn forward(series: Tensor) MaskedTensor {
+        assertTags(series, .{ .row, .time });
 
-        pub fn rowCount(self: Rows) i64 {
-            return self.values.dim(.row);
-        }
-
-        pub fn timeSteps(self: Rows) i64 {
-            return self.values.dim(.time);
-        }
-    };
-
-    pub fn forward(inputs: RaggedInputs) Rows {
-        assertTags(inputs.values, .{ .row, .time });
-        assertTags(inputs.roles, .{.row});
-        assertTags(inputs.groups, .{.row});
-
-        const mask = inputs.values.isFinite(); // Exclude NaN and inf
-        const values = ffillMissing(inputs.values, mask, 0.0, .time);
+        const mask = series.isFinite(); // Exclude NaN and inf
+        const values = ffillMissing(series, mask, 0.0, .time);
 
         return .{
             .values = assertedTags(values, .{ .row, .time }),
             .mask = assertedTags(mask, .{ .row, .time }),
-            .roles = assertedTags(inputs.roles, .{.row}),
-            .groups = assertedTags(inputs.groups, .{.row}),
         };
     }
 
@@ -183,22 +166,6 @@ pub const PreProcessor = struct {
             .{ .indices_are_sorted = true },
         ).renameTag(._gather_axis, vals.shape().tag(ax));
     }
-
-    pub fn make(inputs: RaggedInputs) Rows {
-        assertTags(inputs.values, .{ .row, .time });
-        assertTags(inputs.roles, .{.row});
-        assertTags(inputs.groups, .{.row});
-
-        const mask = inputs.values.isFinite(); // Exclude NaN and inf
-        const values = ffillMissing(inputs.values, mask, 0.0, .time);
-
-        return .{
-            .values = assertedTags(values, .{ .row, .time }),
-            .mask = assertedTags(mask, .{ .row, .time }),
-            .roles = assertedTags(inputs.roles, .{.row}),
-            .groups = assertedTags(inputs.groups, .{.row}),
-        };
-    }
 };
 
 /// Splits rows over a time horizon into patches of `patch_size` dimensions.
@@ -217,26 +184,21 @@ pub const PatchBuilder = struct {
 
     options: Options,
 
-    pub const PatchRows = struct {
-        /// Scaled values split in patches, shape `{.row, .token, .patch_time}`.
-        values: Tensor,
-        /// Validity mask split in patches, shape `{.row, .token, .patch_time}`.
-        mask: Tensor,
-    };
-
     pub const Output = struct {
-        rows: PatchRows,
+        /// Scaled values split in patches, shape `{.row, .token, .patch_time}`.
+        rows: MaskedTensor,
+        /// Scales and offsets used to normalized.
         stats: scaling.LocationScales,
     };
 
     /// Scale input time series patch-wise.
     ///
     /// Input and output rows are in shape `{.row, .time}`.
-    pub fn forward(self: PatchBuilder, rows: PreProcessor.Rows) Output {
+    pub fn forward(self: PatchBuilder, rows: MaskedTensor) Output {
         assertTags(rows.values, .{ .row, .time });
         assertTags(rows.mask, .{ .row, .time });
         stdx.debug.assert(
-            @rem(rows.timeSteps(), self.options.patch_size) == 0,
+            @rem(rows.values.dim(.time), self.options.patch_size) == 0,
             "Time steps is not an multiple of the patch_size",
             .{},
         );
@@ -317,11 +279,11 @@ pub const PatchRepresentation = struct {
     }
 
     /// Embed `{.row, .time}` rows into `{.row, .token, .hidden}` patch tokens.
-    pub fn forward(self: *const PatchRepresentation, rows: PatchBuilder.PatchRows) Tensor {
-        assertTags(rows.values, .{ .row, .token, .patch_time });
-        assertTags(rows.mask, .{ .row, .token, .patch_time });
-        const dtype = rows.values.dtype();
-        const x: Tensor = .concatenate(&[_]Tensor{ rows.values, rows.mask.not().convert(dtype) }, .patch_time);
+    pub fn forward(self: *const PatchRepresentation, in: MaskedTensor) Tensor {
+        assertTags(in.values, .{ .row, .token, .patch_time });
+        assertTags(in.mask, .{ .row, .token, .patch_time });
+        const dtype = in.values.dtype();
+        const x: Tensor = .concatenate(&[_]Tensor{ in.values, in.mask.not().convert(dtype) }, .patch_time);
         const out = self.patch_proj.forward(x.renameTag(.patch_time, .in)).renameTag(.out, .hidden);
         return assertedTags(out, .{ .row, .token, .hidden });
     }
@@ -557,17 +519,17 @@ pub const HorizonReframer = struct {
     pub fn forward(
         self: HorizonReframer,
         quantiles: Tensor,
-        rows: PreProcessor.Rows,
+        in: Model.Inputs,
         stats: scaling.LocationScales,
     ) Tensor {
-        assertTags(rows.values, .{ .row, .time });
-        assertTags(rows.mask, .{ .row, .time });
+        assertTags(in.series.values, .{ .row, .time });
+        assertTags(in.series.mask, .{ .row, .time });
         assertTags(quantiles, .{ .row, .time, .quantile });
-        assertTags(rows.roles, .{.row});
+        assertTags(in.ragged.roles, .{.row});
         assertTags(stats.locations, .{ .row, .token });
         assertTags(stats.scales, .{ .row, .token });
 
-        const target_rows = Role.target.selectIn(rows.roles);
+        const target_rows = Role.target.selectIn(in.ragged.roles);
 
         const loc0 = stats.locations.slice(.token, .single(-1));
         assertTags(loc0, .{.row});
@@ -586,7 +548,12 @@ pub const HorizonReframer = struct {
         };
         assertTags(sinh_median, .{ .row, .token, .patch_time });
 
-        const stats_j = scaling.advancingBlockFrames(rows.values, rows.mask, sinh_median, self.options.minimum_scale)
+        const stats_j = scaling.advancingBlockFrames(
+            in.series.values,
+            in.series.mask,
+            sinh_median,
+            self.options.minimum_scale,
+        )
             .convert(quantiles.dtype());
         assertTags(stats_j.locations, .{ .row, .token });
         assertTags(stats_j.scales, .{ .row, .token });
@@ -619,50 +586,23 @@ pub const HorizonReframer = struct {
     }
 };
 
-pub const PostProcessor = struct {
-    pub const Output = struct {
-        /// Post processed quantiles meant for the user.
-        quantiles: Tensor,
-        /// Feedback to pass to continue the autoregressive loop
-        feedback: Tensor,
-    };
-
+pub const FeedbackBuilder = struct {
     pub const Options = struct {
         median_index: u32,
-        stats: scaling.CausalStatsOptions,
-        // TODO should these be set separately for every element in the batch?
-        quantile_real_cap_k: f32 = 1e4,
-        clip_nonnegative: bool = true,
         extreme_value_threshold: f32 = 1e30,
     };
 
     options: Options,
 
-    pub fn forward(self: PostProcessor, quantiles: Tensor, rows: PreProcessor.Rows) Output {
-        // Perhaps there should be a step / bastraction for that
-        // TODO must select target rows only
-        var qtls = quantiles;
-        if (self.options.quantile_real_cap_k > 0) {
-            qtls = self.capQuantiles(quantiles, rows);
-        }
-        // TODO handle symetric averaging here
-        // In practice: twice the cost for better precision: in benchmarks, not server?
-
-        if (self.options.clip_nonnegative) {
-            qtls = clipNonNegative(quantiles, rows);
-        }
-
+    pub fn forward(self: FeedbackBuilder, quantiles: Tensor) Tensor {
         // TODO must fill other roles
         const medians = quantiles.slice(.quantile, .single(self.options.median_index));
         const feedback = self.zeroExtremeValues(medians);
 
-        return .{
-            .quantiles = assertedTags(qtls, .{ .row, .time, .quantile }),
-            .feedback = assertedTags(feedback, .{ .row, .time }),
-        };
+        return assertedTags(feedback, .{ .row, .time });
     }
 
-    fn zeroExtremeValues(self: PostProcessor, x: Tensor) Tensor {
+    fn zeroExtremeValues(self: FeedbackBuilder, x: Tensor) Tensor {
         const threshold: Tensor = .scalar(self.options.extreme_value_threshold, x.dtype());
         const zero: Tensor = .scalar(0, x.dtype());
 
@@ -670,79 +610,23 @@ pub const PostProcessor = struct {
         const to_keep: Tensor = .logical(in_threshold, .AND, x.isFinite());
         return to_keep.select(x, zero);
     }
-
-    /// Clamp to a minimum of zeros series whose observed context is non-negative.
-    ///
-    /// Context must also have at least one observation (similar to author implementation),
-    /// though in practice a series with no observation is pure junk.
-    /// Other rows are left untouched.
-    ///
-    /// Contrary to the author implementation, this is done on forward filled preprocessed
-    /// inputs, so the mask is not applied to check filter out negatives in
-    /// unobserved positions.
-    fn clipNonNegative(quantiles: Tensor, rows: PreProcessor.Rows) Tensor {
-        assertTags(quantiles, .{ .row, .time, .quantile });
-        assertTags(rows.values, .{ .row, .time });
-        assertTags(rows.mask, .{ .row, .time });
-
-        const zero: Tensor = .constant(quantiles.dtype().zero());
-
-        // Values are forward filled (leading gaps are 0), so no mask needed here.
-        const all_nonneg = Tensor.cmp(rows.values, .GE, zero).all(.time);
-        const any_obs = rows.mask.any(.time);
-        const eligible: Tensor = .logical(any_obs, .AND, all_nonneg);
-
-        const clipped = quantiles.clampMin(zero);
-        const out = eligible.broad(quantiles.shape()).select(clipped, quantiles);
-        return assertedTags(out, .{ .row, .time, .quantile });
-    }
-
-    /// Clamp quantiles around the range of each row's observed context.
-    ///
-    /// The bounds are the observed minimum and maximum of the context (0 when nothing is
-    /// observed), widened by the causal scale at the last time step multiplied by
-    /// `quantile_real_cap_k`.
-    /// Guards against forecasts exploding far outside the data range.
-    fn capQuantiles(self: PostProcessor, quantiles: Tensor, rows: PreProcessor.Rows) Tensor {
-        assertTags(quantiles, .{ .row, .time, .quantile });
-        assertTags(rows.values, .{ .row, .time });
-        assertTags(rows.mask, .{ .row, .time });
-
-        const dtype = rows.values.dtype();
-        const pos_inf: Tensor = .constant(dtype.maxValue());
-        const neg_inf: Tensor = .constant(dtype.minValue());
-        const zero: Tensor = .constant(dtype.zero());
-
-        // Observed context extrema, `{.row, .time = 1}`; non-finite (no observation) becomes 0.
-        const ctx_max: Tensor = t: {
-            const max = rows.mask.select(rows.values, neg_inf).max(.time);
-            break :t max.isFinite().select(max, zero);
-        };
-        const ctx_min: Tensor = t: {
-            const min = rows.mask.select(rows.values, pos_inf).min(.time);
-            break :t min.isFinite().select(min, zero);
-        };
-
-        // Causal scale at the last time step, `{.row, .time = 1}`.
-        const stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time);
-        const anchor_scale = stats.scales.slice(.time, .{ .start = -1 })
-            .scale(self.options.quantile_real_cap_k);
-
-        const lo = Tensor.sub(ctx_min, anchor_scale).broad(quantiles.shape());
-        const hi = Tensor.add(ctx_max, anchor_scale).broad(quantiles.shape());
-        const out = quantiles.clamp(lo, hi);
-        return assertedTags(out, .{ .row, .time, .quantile });
-    }
 };
 
 pub const Model = struct {
+    /// Preprocessed inputs with variates and batch reshaped in a single dimension.
+    pub const Inputs = struct {
+        /// Masked time series and covariate values, shape `{.row, .time}`.
+        series: MaskedTensor,
+        /// Indices for original variates and batch indices, shape `{.row}`.
+        ragged: RaggedIndices,
+    };
+
     patch_builder: PatchBuilder,
     representation: PatchRepresentation,
     attn_planner: AttentionPlanner,
     transformer: Transformer,
     head: QuantileHead,
     reframer: HorizonReframer,
-    post_processor: PostProcessor,
 
     pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
         const stats_options = config.pick(scaling.CausalStatsOptions);
@@ -764,10 +648,6 @@ pub const Model = struct {
             ),
             .head = .init(store.withPrefix("head"), config.pick(QuantileHead.Options)),
             .reframer = .init(config.pick(HorizonReframer.Options)),
-            .post_processor = .{ .options = .{
-                .stats = stats_options,
-                .median_index = config.medianIndex(),
-            } },
         };
     }
 
@@ -781,10 +661,8 @@ pub const Model = struct {
         QuantileHead.unloadBuffers(&buf.head);
     }
 
-    pub fn forward(self: Model, inputs: RaggedInputs) PostProcessor.Output {
-        // Tokens for past time steps
-        const preprocessed = PreProcessor.forward(inputs);
-        const patches = self.patch_builder.forward(preprocessed);
+    pub fn forward(self: Model, in: Inputs) Tensor {
+        const patches = self.patch_builder.forward(in.series);
         const x_enc = self.representation.forward(patches.rows);
         assertTags(x_enc, .{ .row, .token, .hidden });
 
@@ -797,7 +675,7 @@ pub const Model = struct {
         const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
         const attn_plan = self.attn_planner.forward(
             patches.rows.mask,
-            preprocessed.groups,
+            in.ragged.groups,
         );
         const h = self.transformer.forward(x, attn_plan);
         assertTags(h, .{ .row, .token, .hidden });
@@ -811,64 +689,322 @@ pub const Model = struct {
         assertTags(denorm, .{ .row, .time, .quantile });
 
         // Reframe quantile logits in their own frame and converts gaps to median to quantiles.
-        const quantiles = self.reframer.forward(denorm, preprocessed, patches.stats);
+        const quantiles = self.reframer.forward(denorm, in, patches.stats);
         assertTags(quantiles, .{ .row, .time, .quantile });
 
-        // Split quantile post processing depending if they are intended for the user or autoregressed
-        const out = self.post_processor.forward(quantiles, preprocessed);
+        return quantiles;
+    }
 
-        return out;
+    pub fn quantileCount(self: Model) u32 {
+        return @intCast(self.head.opts.quantile_knots.len);
     }
 };
 
-pub const Buffers = zml.Bufferized(Model);
+pub const AutoRegressor = struct {
+    const While = @This();
 
-pub const LoadedModel = struct {
-    inner: Model,
+    pub const Options = struct {
+        patch_size: u32,
+        block_size: u32,
+        forecast_steps: u32,
+    };
+
+    pub const State = struct {
+        /// The inputs for the next run of the model (mix user and autoregressive data).
+        inputs: Model.Inputs,
+        // Filled quantile output of the model for each finished iteration.
+        outputs: Tensor,
+        // A 0D tensor with the current decoding iteration.
+        iter: Tensor,
+    };
+
+    model: Model,
+    feedback_builder: FeedbackBuilder,
+    options: Options,
+
+    pub fn deinit(self: AutoRegressor, allocator: std.mem.Allocator) void {
+        self.model.deinit(allocator);
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(AutoRegressor), allocator: std.mem.Allocator) void {
+        Model.unloadBuffers(&buf.model, allocator);
+    }
+
+    // TODO
+    // pub const init() AutoRegressor {}
+
+    pub fn cond(self: While, state: State) zml.Tensor {
+        return .cmp(state.iter, .LT, .scalar(self.iterCount(), state.iter.dtype()));
+    }
+
+    pub fn body(self: While, state: State) State {
+        // Tokens for past time steps, from user preprocessing or autoregressive feedback
+        assertTags(state.inputs.series.values, .{ .row, .time });
+        assertTags(state.inputs.series.mask, .{ .row, .time });
+
+        // Quantile logits in the time domain
+        const quantiles = self.model.forward(state.inputs);
+        assertTags(quantiles, .{ .row, .time, .quantile });
+
+        const feedback = self.feedback_builder.forward(quantiles);
+
+        const values: Tensor = t: {
+            const old = state.inputs.series.values.slice(.time, .{ .start = self.iterSize() });
+            break :t .concatenate(&.{ old, feedback }, .time);
+        };
+        const mask: Tensor = t: {
+            const old = state.inputs.series.mask.slice(.time, .{ .start = self.iterSize() });
+            const new = Tensor.scalar(1, .bool).broad(feedback.shape());
+            break :t .concatenate(&.{ old, new }, .time);
+        };
+
+        const outputs: Tensor = t: {
+            const offset = state.iter.scale(self.iterSize());
+            break :t state.outputs.dynamicUpdateSlice(.{ .time = offset }, quantiles);
+        };
+
+        return .{
+            .inputs = .{
+                .series = .{
+                    .values = values,
+                    .mask = mask,
+                },
+                .ragged = state.inputs.ragged,
+            },
+            .outputs = outputs,
+            .iter = .add(state.iter, .scalar(1, state.iter.dtype())),
+        };
+    }
+
+    /// Number of time steps in one iteration.
+    pub fn iterSize(self: While) u32 {
+        return self.options.block_size * self.options.patch_size;
+    }
+
+    /// Number of iterations this autoregressor will perform.
+    pub fn iterCount(self: While) u32 {
+        std.debug.assert(self.options.forecast_steps % self.iterSize() == 0);
+        return self.options.forecast_steps / self.iterSize();
+    }
+
+    pub fn initialState(self: While, inputs: Model.Inputs) State {
+        const step_count = self.iterCount() * self.iterSize();
+        const in_shape = inputs.series.values.shape();
+        const n_quantiles = self.model.quantileCount();
+        const out_shape: zml.Shape = .init(
+            .{ .row = in_shape.dim(.row), .time = step_count, .quantile = n_quantiles },
+            in_shape.dtype(),
+        );
+        return .{
+            .inputs = inputs,
+            .outputs = .zeroes(out_shape),
+            .iter = .scalar(0, .u32),
+        };
+    }
+};
+
+pub const PostProcessor = struct {
+    pub const Options = struct {
+        median_index: u32,
+        stats: scaling.CausalStatsOptions,
+        // TODO should these be set separately for every element in the batch?
+        quantile_real_cap_k: f32 = 1e4,
+        clip_nonnegative: bool = true,
+    };
+
+    options: Options,
+
+    pub fn forward(self: PostProcessor, quantiles: Tensor, inputs: MaskedTensor) Tensor {
+        // Perhaps there should be a step / bastraction for that
+        // TODO must select target rows only
+        var qtls = quantiles;
+        if (self.options.quantile_real_cap_k > 0) {
+            qtls = self.capQuantiles(quantiles, inputs);
+        }
+        // TODO should we handle symetric averaging here
+        // In practice: twice the cost for better precision: in benchmarks, not server?
+
+        if (self.options.clip_nonnegative) {
+            qtls = clipNonNegative(quantiles, inputs);
+        }
+
+        return assertedTags(qtls, .{ .row, .time, .quantile });
+    }
+
+    /// Clamp to a minimum of zeros series whose observed context is non-negative.
+    ///
+    /// Context must also have at least one observation (similar to author implementation),
+    /// though in practice a series with no observation is pure junk.
+    /// Other rows are left untouched.
+    ///
+    /// Contrary to the author implementation, this is done on forward filled preprocessed
+    /// inputs, so the mask is not applied to check filter out negatives in
+    /// unobserved positions.
+    fn clipNonNegative(quantiles: Tensor, inputs: MaskedTensor) Tensor {
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(inputs.values, .{ .row, .time });
+        assertTags(inputs.mask, .{ .row, .time });
+
+        const zero: Tensor = .constant(quantiles.dtype().zero());
+
+        // Values are forward filled (leading gaps are 0), so no mask needed here.
+        const all_nonneg = Tensor.cmp(inputs.values, .GE, zero).all(.time);
+        const any_obs = inputs.mask.any(.time);
+        const eligible: Tensor = .logical(any_obs, .AND, all_nonneg);
+
+        const clipped = quantiles.clampMin(zero);
+        const out = eligible.broad(quantiles.shape()).select(clipped, quantiles);
+        return assertedTags(out, .{ .row, .time, .quantile });
+    }
+
+    /// Clamp quantiles around the range of each row's observed context.
+    ///
+    /// The bounds are the observed minimum and maximum of the context (0 when nothing is
+    /// observed), widened by the causal scale at the last time step multiplied by
+    /// `quantile_real_cap_k`.
+    /// Guards against forecasts exploding far outside the data range.
+    fn capQuantiles(self: PostProcessor, quantiles: Tensor, inputs: MaskedTensor) Tensor {
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(inputs.values, .{ .row, .time });
+        assertTags(inputs.mask, .{ .row, .time });
+
+        const dtype = inputs.values.dtype();
+        const pos_inf: Tensor = .constant(dtype.maxValue());
+        const neg_inf: Tensor = .constant(dtype.minValue());
+        const zero: Tensor = .constant(dtype.zero());
+
+        // Observed context extrema, `{.row, .time = 1}`; non-finite (no observation) becomes 0.
+        const ctx_max: Tensor = t: {
+            const max = inputs.mask.select(inputs.values, neg_inf).max(.time);
+            break :t max.isFinite().select(max, zero);
+        };
+        const ctx_min: Tensor = t: {
+            const min = inputs.mask.select(inputs.values, pos_inf).min(.time);
+            break :t min.isFinite().select(min, zero);
+        };
+
+        // Causal scale at the last time step, `{.row, .time = 1}`.
+        const stats = scaling.computeCausalStatistics(inputs.values, inputs.mask, self.options.stats, .time);
+        const anchor_scale = stats.scales.slice(.time, .{ .start = -1 })
+            .scale(self.options.quantile_real_cap_k);
+
+        const lo = Tensor.sub(ctx_min, anchor_scale).broad(quantiles.shape());
+        const hi = Tensor.add(ctx_max, anchor_scale).broad(quantiles.shape());
+        const out = quantiles.clamp(lo, hi);
+        return assertedTags(out, .{ .row, .time, .quantile });
+    }
+};
+
+pub const Forecaster = struct {
+    autoregressor: AutoRegressor,
+    post_processor: PostProcessor,
+    /// Number of time steps to forecast.
+    forecast_steps: u32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        store: zml.io.TensorStore.View,
+        config: Config,
+        forecast_steps: u32,
+    ) Forecaster {
+        return .{
+            .post_processor = .{
+                .options = .{
+                    .stats = config.pick(scaling.CausalStatsOptions),
+                    .median_index = config.medianIndex(),
+                },
+            },
+            .autoregressor = .{
+                .model = .init(allocator, store, config),
+                .feedback_builder = .{ .options = config.pick(FeedbackBuilder.Options) },
+                .options = .{
+                    .block_size = config.block_size,
+                    .patch_size = config.patch_size,
+                    .forecast_steps = forecast_steps,
+                },
+            },
+            .forecast_steps = forecast_steps,
+        };
+    }
+
+    pub fn deinit(self: Forecaster, allocator: std.mem.Allocator) void {
+        self.autoregressor.deinit(allocator);
+    }
+
+    pub fn unloadBuffers(buf: *zml.Bufferized(Forecaster), allocator: std.mem.Allocator) void {
+        AutoRegressor.unloadBuffers(&buf.autoregressor, allocator);
+    }
+
+    pub fn forward(self: Forecaster, in: RaggedInputs) Tensor {
+        assertTags(in.values, .{ .row, .time });
+        assertTags(in.ragged.roles, .{.row});
+        assertTags(in.ragged.groups, .{.row});
+
+        const preprocessed = PreProcessor.forward(in.values);
+        const state = zml.ops.while_(
+            AutoRegressor,
+            self.autoregressor,
+            self.autoregressor.initialState(.{ .series = preprocessed, .ragged = in.ragged }),
+        );
+        const quantiles = self.post_processor.forward(state.outputs, preprocessed);
+
+        return assertedTags(quantiles, .{ .row, .time, .quantile });
+    }
+};
+
+pub const Buffers = zml.Bufferized(Forecaster);
+
+pub const LoadedForecaster = struct {
+    inner: Forecaster,
     parsed_config: std.json.Parsed(Config),
 
+    /// `forecast_steps` defaults to four blocks: `4 * block_size * patch_size`.
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
         repo: std.Io.Dir,
         store: zml.io.TensorStore.View,
-    ) !LoadedModel {
+        forecast_steps: ?u32,
+    ) !LoadedForecaster {
         const parsed_config = try parseConfig(Config, allocator, io, repo);
         errdefer parsed_config.deinit();
 
+        const config = parsed_config.value;
+        const steps = forecast_steps orelse 4 * config.block_size * config.patch_size;
+
         return .{
-            .inner = .init(allocator, store, parsed_config.value),
+            .inner = .init(allocator, store, config, steps),
             .parsed_config = parsed_config,
         };
     }
 
-    pub fn deinit(self: *LoadedModel, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *LoadedForecaster, allocator: std.mem.Allocator) void {
         self.inner.deinit(allocator);
         self.parsed_config.deinit();
     }
 
     pub fn loadBuffers(
-        self: *const LoadedModel,
+        self: *const LoadedForecaster,
         allocator: std.mem.Allocator,
         io: std.Io,
         platform: *const zml.Platform,
         store: *zml.io.TensorStore,
     ) !Buffers {
-        var buffers = try zml.mem.bufferize(allocator, Model, &self.inner);
+        var buffers = try zml.mem.bufferize(allocator, Forecaster, &self.inner);
         errdefer self.unloadBuffers(&buffers, allocator);
 
         var loader: zml.io.Loader = try .init(allocator, platform, .default);
         defer loader.deinit();
 
-        try loader.load(io, Model, &self.inner, &buffers, store, .{});
+        try loader.load(io, Forecaster, &self.inner, &buffers, store, .{});
         try loader.await(io);
 
         return buffers;
     }
 
-    pub fn unloadBuffers(self: *const LoadedModel, buffers: *Buffers, allocator: std.mem.Allocator) void {
+    pub fn unloadBuffers(self: *const LoadedForecaster, buffers: *Buffers, allocator: std.mem.Allocator) void {
         _ = self;
-        Model.unloadBuffers(buffers, allocator);
+        Forecaster.unloadBuffers(buffers, allocator);
     }
 
     fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
