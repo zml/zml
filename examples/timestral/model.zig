@@ -825,7 +825,7 @@ pub const PostProcessor = struct {
         // In practice: twice the cost for better precision: in benchmarks, not server?
 
         if (self.options.clip_nonnegative) {
-            qtls = clipNonNegative(quantiles, inputs);
+            qtls = clipNonNegative(qtls, inputs);
         }
 
         return assertedTags(qtls, .{ .row, .time, .quantile });
