@@ -45,23 +45,23 @@ pub const HostTimeSeries = struct {
     /// Role of the last inserted row cached locally.
     _last_role: u8 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, inputs: RaggedInputs) !HostTimeSeries {
-        assertTags(inputs.values, .{ .row, .time });
-        assertDtype(inputs.values, .f32);
-        assertDimsFitU32(inputs.values);
-        const values: zml.Slice = try .alloc(allocator, inputs.values.shape());
+    pub fn init(allocator: std.mem.Allocator, in: RaggedInputs) !HostTimeSeries {
+        assertTags(in.values, .{ .row, .time });
+        assertDtype(in.values, .f32);
+        assertDimsFitU32(in.values);
+        const values: zml.Slice = try .alloc(allocator, in.values.shape());
         errdefer values.free(allocator);
 
-        assertTags(inputs.groups, .{.row});
-        assertDtype(inputs.groups, .u32);
-        assertDimsFitU32(inputs.groups);
-        const groups: zml.Slice = try .alloc(allocator, inputs.groups.shape());
+        assertTags(in.ragged.groups, .{.row});
+        assertDtype(in.ragged.groups, .u32);
+        assertDimsFitU32(in.ragged.groups);
+        const groups: zml.Slice = try .alloc(allocator, in.ragged.groups.shape());
         errdefer groups.free(allocator);
 
-        assertTags(inputs.roles, .{.row});
-        assertDtype(inputs.roles, .u8);
-        assertDimsFitU32(inputs.roles);
-        const roles: zml.Slice = try .alloc(allocator, inputs.roles.shape());
+        assertTags(in.ragged.roles, .{.row});
+        assertDtype(in.ragged.roles, .u8);
+        assertDimsFitU32(in.ragged.roles);
+        const roles: zml.Slice = try .alloc(allocator, in.ragged.roles.shape());
         errdefer roles.free(allocator);
 
         var out = HostTimeSeries{ ._values = values, ._groups = groups, ._roles = roles };
@@ -160,7 +160,7 @@ pub const HostTimeSeries = struct {
         var roles: zml.Buffer = try .fromSlice(io, platform, self._roles);
         errdefer roles.deinit();
         const groups: zml.Buffer = try .fromSlice(io, platform, self._groups);
-        return .{ .values = values, .roles = roles, .groups = groups };
+        return .{ .values = values, .ragged = .{ .roles = roles, .groups = groups } };
     }
 
     fn checkInvariant(self: *HostTimeSeries, role: Role, group: u32) !void {
