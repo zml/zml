@@ -781,12 +781,9 @@ pub const Model = struct {
         QuantileHead.unloadBuffers(&buf.head);
     }
 
-    pub fn forward(self: Model, targets: Tensor) PostProcessor.Output {
+    pub fn forward(self: Model, inputs: RaggedInputs) PostProcessor.Output {
         // Tokens for past time steps
-        assertTags(targets, .{ .batch, .variate, .time });
-        const ragged = RaggedInputs.make(targets);
-
-        const preprocessed = PreProcessor.forward(ragged);
+        const preprocessed = PreProcessor.forward(inputs);
         const patches = self.patch_builder.forward(preprocessed);
         const x_enc = self.representation.forward(patches.rows);
         assertTags(x_enc, .{ .row, .token, .hidden });
