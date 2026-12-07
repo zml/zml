@@ -1,88 +1,160 @@
-const std = @import("std");
+//! Metal MoE backend written with `zml.kernel.metal`, for BF16/F16/F32, FP8 block-128, MXFP8
+//! and NVFP4 experts. One token, few routes, or more than 512 experts run a per-route GEMV.
+//! Otherwise a single-threadgroup argsort (at most 512 experts) groups the routes by expert for
+//! a grouped GEMV, or for a tiled matmul (NAX on M5 and later, Steel before) from 128 routes
+//! once each expert averages 4.
 
-const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const stdx = @import("stdx");
-const unpackedWeight = @import("zml/kernels/moe/weights").unpackedWeight;
 const zml = @import("zml/core");
+const metal = zml.kernel.metal;
 const Tensor = zml.Tensor;
 
-const grouped_gemv = @import("grouped_gemv.zig");
+const common = @import("common.zig");
+const gemv = @import("gemv.zig");
+const qmm = @import("qmm.zig");
+const routing_k = @import("routing.zig");
 
-const log = std.log.scoped(.@"zml/moe/metal");
+const ActCfg = common.ActCfg;
+const MoeKernelParams = common.MoeKernelParams;
+const QuantMode = common.QuantMode;
 
 test {
-    _ = grouped_gemv;
+    _ = routing_k;
+    _ = gemv;
+    _ = qmm;
 }
 
-const QuantMode = enum { none, fp8, mxfp8, nvfp4 };
-
-/// Metal kernels run NVFP4, MXFP8 and FP8 experts with 128x128 block scales;
-/// `Backend.auto` rejects the other formats.
 fn quantMode(scheme: ?Quantization.Scheme) QuantMode {
     const s = scheme orelse return .none;
     return switch (s) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
-        .fp8_block128 => .fp8,
+        .fp8_block128 => .fp8_block128,
         .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => stdx.debug.panic("metal backend does not support {s} experts", .{@tagName(s)}),
     };
 }
 
-fn moeGemm(
-    x_rows: Tensor,
-    w: Tensor,
-    scale: ?Tensor,
-    expert_ids: Tensor,
-    out_shape: zml.Shape,
-    mode: QuantMode,
-) Tensor {
-    const side: zml.ops.CustomCallOptions = .{ .has_side_effect = false };
+fn unsortedSimdgroups(mode: QuantMode, act_dtype: zml.DataType) u32 {
     return switch (mode) {
-        .none => zml.ops.customCall("__metal$moe_gemm", .{ x_rows, w, expert_ids }, .{out_shape}, .{}, side),
-        .fp8 => zml.ops.customCall("__metal$moe_gemm$f8", .{ x_rows, w, scale.?, expert_ids }, .{out_shape}, .{}, side),
-        .nvfp4 => zml.ops.customCall("__metal$moe_gemm$f4", .{ x_rows, w, scale.?, expert_ids }, .{out_shape}, .{}, side),
-        // Only the grouped kernel runs MXFP8.
-        .mxfp8 => unreachable,
+        .none => if (act_dtype == .f32) 4 else 8,
+        .fp8_block128, .mxfp8 => 8,
+        .nvfp4 => 4,
     };
 }
 
-/// Multiplies each route's output in FP32 by its expert's global scale. Gate/up scales may hold
-/// one value per projection, `{.expert, .proj = 2}`, for the halves of the concatenated output.
-fn applyGlobalScale(output: Tensor, global_scale: ?Tensor, expert_ids: Tensor) Tensor {
-    const scale = global_scale orelse return output.convert(.f32);
-    stdx.debug.assert(scale.dtype() == .f32 and (scale.rank() == 1 or (scale.rank() == 2 and scale.dim(.proj) == 2)), "metal backend expected an f32 global scale {{.expert}} or {{.expert, .proj = 2}}, got {f}", .{scale.shape()});
+fn ceilDivU32(num: i64, den: i64) u32 {
+    return @intCast(@divTrunc(num + den - 1, den));
+}
 
-    var selected = scale.gather(.{ .expert = expert_ids }, .{});
-    if (scale.rank() == 2) {
+/// Ensures FP4 weights are packed bytes `[E, N, K/2]` u8 and FP8 weights are u8,
+/// avoiding unnecessary unpack/repack when checkpoints are already packed u8.
+fn prepareWeightBytes(linear: nn.Linear, mode: QuantMode) Tensor {
+    const w = linear.weight;
+    return switch (mode) {
+        .none => w,
+        .fp8_block128, .mxfp8 => blk: {
+            stdx.debug.assert(w.dtype() == .f8e4m3fn, "metal moe fp8 expected f8e4m3fn weight, got {}", .{w.dtype()});
+            break :blk w.bitCast(.u8);
+        },
+        .nvfp4 => if (w.dtype() == .u8)
+            w
+        else blk: {
+            stdx.debug.assert(w.dtype() == .f4e2m1, "metal moe fp4 expected u8 or f4e2m1 weight, got {}", .{w.dtype()});
+            break :blk w.reshape(.{ w.dim(0), w.dim(1), @divExact(w.dim(2), 2), 2 }).bitCast(.u8);
+        },
+    };
+}
+
+const PreparedScale = struct {
+    tensor: ?Tensor,
+    is_f32: bool,
+};
+
+fn prepareScale(linear: nn.Linear, mode: QuantMode, k: i64) PreparedScale {
+    const q = linear.quantization orelse return .{ .tensor = null, .is_f32 = false };
+    const s = q.scales;
+    return switch (mode) {
+        .none => .{ .tensor = null, .is_f32 = false },
+        .nvfp4, .mxfp8 => blk: {
+            const group: i64 = if (mode == .nvfp4) 16 else 32;
+            stdx.debug.assert(s.dim(2) * group == k, "metal moe expected one {s} scale per {} of {} columns, got {f}", .{ @tagName(mode), group, k, s.shape() });
+            break :blk .{ .tensor = s.bitCast(.u8), .is_f32 = false };
+        },
+        .fp8_block128 => switch (s.dtype()) {
+            .bf16 => .{ .tensor = s, .is_f32 = false },
+            .f32 => .{ .tensor = s, .is_f32 = true },
+            else => .{ .tensor = s.convert(.f32), .is_f32 = true },
+        },
+    };
+}
+
+/// A global scale as the kernels read it, `[E]` or `[E, 2]`, and how they apply it.
+const PreparedGlobalScale = struct {
+    tensor: Tensor,
+    cfg: common.GlobalScale,
+};
+
+fn prepareGlobalScale(linear: nn.Linear, num_experts: i64) ?PreparedGlobalScale {
+    const gs = (linear.quantization orelse return null).global_scale orelse return null;
+    const s = gs.value.convert(.f32);
+    const flat = if (s.shape().count() == 1) s.asScalar() else s;
+    if (flat.rank() == 0) {
+        return .{ .tensor = flat.broad(zml.Shape.init(.{num_experts}, .f32)), .cfg = .{ .op = gs.operation } };
+    }
+    if (flat.rank() == 1) {
+        stdx.debug.assert(flat.dim(0) == num_experts, "metal moe global_scale expected length {}, got {f}", .{ num_experts, flat.shape() });
+        return .{ .tensor = flat, .cfg = .{ .op = gs.operation } };
+    }
+    stdx.debug.assert(flat.rank() == 2 and flat.dim(0) == num_experts and flat.dim(1) == 2, "metal moe expected global_scale [E] or [E, 2], got {f}", .{flat.shape()});
+    return .{ .tensor = flat, .cfg = .{ .op = gs.operation, .pair = true } };
+}
+
+fn applyGlobalScaleHlo(output: Tensor, linear: nn.Linear, expert_ids: Tensor) Tensor {
+    const out = output.convert(.f32);
+    const gs = (linear.quantization orelse return out).global_scale orelse return out;
+    const scale = gs.asMultiplier();
+    if (scale.rank() == 0) return out.mul(scale.broad(out.shape()));
+    const pair = scale.rank() == 2;
+    const safe_ids = expert_ids.maximum(.scalar(0, .i32));
+    const tagged_scale = if (pair) scale.withTags(.{ .expert, .proj }) else scale.withTags(.{.expert});
+    var selected = tagged_scale.gather(.{ .expert = safe_ids }, .{});
+    if (pair) {
         const mid = @divExact(output.dim(.out), 2);
         selected = selected.appendAxes(.{.mid})
             .broad(zml.Shape.init(.{ .r = output.dim(.r), .proj = 2, .mid = mid }, .f32))
             .merge(.{ .out = .{ .proj, .mid } });
     }
-    return output.convert(.f32).mul(selected.broad(output.shape().withDtype(.f32)));
+    return out.mul(selected.broad(out.shape()));
 }
 
 /// The activations Triton multiplies, in BF16, which holds them exactly.
-fn emulateInput(x: Tensor, axis: anytype, mode: QuantMode, opts: GlobalOptions) Tensor {
-    // Triton rounds activations to BF16 before quantizing; the barrier keeps that rounding.
+fn emulateInput(x: Tensor, axis: anytype, mode: QuantMode, linear: nn.Linear, opts: GlobalOptions) Tensor {
     const rows = (if (x.dtype() == .bf16) x else x.convert(.bf16).optimizationBarrier()).convert(.f32);
     const values = switch (mode) {
-        .nvfp4 => emulateNvfp4(rows, axis, opts.nvfp4_input_scale),
+        .nvfp4 => emulateNvfp4(rows, axis, if (linear.quantization) |q| q.input_scale else null, opts.nvfp4_input_scale),
         .mxfp8 => emulateMxfp8(rows, axis),
-        .none, .fp8 => unreachable,
+        else => unreachable,
     };
     return values.convert(.bf16);
 }
 
-/// NVFP4 rows: each row is divided by a power of two, and each block of 16 gets an E4M3 scale
-/// and E2M1 values. Rounding uses tensor math, which fuses better than FP8 and FP4 conversions
-/// and avoids FP4 vector stores Metal cannot emit for every shape.
-fn emulateNvfp4(rows: Tensor, axis: anytype, strategy: quantization.Nvfp4QuantizationStrategy) Tensor {
+fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale, strategy: quantization.Nvfp4QuantizationStrategy) Tensor {
+    if (strategy == .largest_maps_to_six) {
+        if (input_scale) |gs| {
+            const global = gs.asMultiplier().asScalar();
+            const blocks = rows.div(global).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
+            const scale = blocks.abs().max(.blk).scale(1.0 / 6.0)
+                .minimum(.scalar(448, .f32))
+                .convert(.f8e4m3fn).optimizationBarrier().convert(.f32).broad(blocks.shape());
+            const divisor = scale.cmp(.NE, .scalar(0, .f32)).select(scale, Tensor.scalar(1, .f32).broad(scale.shape()));
+            return quantization.roundE2m1(blocks.div(divisor)).mul(scale).reshape(rows.shape()).mul(global);
+        }
+    }
     const row_scale = quantization.nvfp4RowScale(rows, axis).broad(rows.shape());
     const blocks = rows.div(row_scale).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
     const six = nvfp4Candidate(blocks, 6);
@@ -90,14 +162,12 @@ fn emulateNvfp4(rows: Tensor, axis: anytype, strategy: quantization.Nvfp4Quantiz
         .largest_maps_to_six => six.values,
         .best_of_four_or_six => blk: {
             const four = nvfp4Candidate(blocks, 4);
-            // Ties keep amax/6.
             break :blk four.err.cmp(.LT, six.err).broad(blocks.shape().withDtype(.bool)).select(four.values, six.values);
         },
     };
     return values.reshape(rows.shape()).mul(row_scale);
 }
 
-/// Dequantized blocks whose largest magnitude maps to `value_max`, and each block's absolute error.
 fn nvfp4Candidate(blocks: Tensor, value_max: f32) struct { values: Tensor, err: Tensor } {
     const amax = blocks.abs().max(.blk).scale(1.0 / value_max);
     const scale = quantization.roundE4m3Normal(amax.clamp(.scalar(0x1p-6, .f32), .scalar(448, .f32))).broad(blocks.shape());
@@ -105,52 +175,232 @@ fn nvfp4Candidate(blocks: Tensor, value_max: f32) struct { values: Tensor, err: 
     return .{ .values = values, .err = values.sub(blocks).abs().sum(.blk) };
 }
 
-/// MXFP8 rows: blocks of 32 with a power-of-two scale and E4M3 values.
 fn emulateMxfp8(rows: Tensor, axis: anytype) Tensor {
     const blocks = rows.splitAxis(axis, .{ .sc = -1, .blk = quantization.mx_block_size });
     const scale = quantization.ceilPowerOfTwo(blocks.abs().max(.blk).maximum(.scalar(1e-10, .f32)).scale(1.0 / 448.0)).broad(blocks.shape());
-    // Dividing by a power of two is exact; the barrier keeps the E4M3 rounding.
     const values = blocks.div(scale).clamp(.scalar(-448, .f32), .scalar(448, .f32)).convert(.f8e4m3fn).optimizationBarrier().convert(.f32);
     return values.mul(scale).reshape(rows.shape());
 }
 
-/// Whether packed NVFP4 experts run the grouped kernel rather than the plugin's. On an M3 Max
-/// the plugin's per-route kernel over sorted routes is as fast up to 64 routes and its Steel
-/// GEMM is faster from 2048; in between the grouped kernel wins (16 tokens over 48 experts:
-/// 0.73 vs 0.86 ms per layer, 64 tokens over 128 experts: 2.4 vs 4.3 ms).
-fn groupedNvfp4(routes: i64) bool {
-    return routes >= 128 and routes <= 1024;
-}
+/// What every launch of one MoE layer shares.
+const Layer = struct {
+    routes: Tensor,
+    route_weights: Tensor,
+    mode: QuantMode,
+    act_dtype: zml.DataType,
+    num_tokens: i64,
+    topk: i64,
+    num_experts: i64,
+    opts: GlobalOptions,
 
-/// The projection of routes sorted by expert: each expert's quantized weights are read once
-/// and applied to all its routes.
-fn grouped(x_rows: Tensor, linear: nn.Linear, sorted_ids: Tensor, out_shape: zml.Shape, format: grouped_gemv.Format) Tensor {
-    // Four routes per pass keep the accumulators in registers; wider loads help from 16 tokens.
-    const cfg: grouped_gemv.GroupedGemv.Cfg = .{ .format = format, .rows = 4, .columns = 4, .words = 2 };
-    const n = linear.weight.dim(1);
-    const routes = sorted_ids.dim(.r);
-    const launch = grouped_gemv.GroupedGemv.launch(cfg, n, routes, 2);
-    return grouped_gemv.GroupedGemv.Kernel.call(.{
-        .x = x_rows,
-        .w = linear.weight.bitCast(.u8),
-        .scales = linear.quantization.?.scales.bitCast(.u8),
-        .ids = sorted_ids,
-    }, .{ .out = out_shape }, .{
-        .cfg = cfg,
-        .grid = launch.grid,
-        .threadgroup = launch.threadgroup,
-        .constants = .{
-            .k = .of(@as(i32, @intCast(x_rows.dim(1)))),
-            .n = .of(@as(i32, @intCast(n))),
-            .routes = .of(@as(i32, @intCast(routes))),
+    fn params(self: Layer, k: i64, n: i64) MoeKernelParams {
+        return .{
+            .r = @intCast(self.routes.dim(.r)),
+            .k = @intCast(k),
+            .n = @intCast(n),
+            .e = @intCast(self.num_experts),
+            .topk = @intCast(self.topk),
+            .num_tokens = @intCast(self.num_tokens),
+        };
+    }
+
+    /// Activates gate-up rows in HLO and quantizes them like the down projection's input.
+    fn hloActivate(self: Layer, gu_out: Tensor, expert_ids: Tensor, route_weights: Tensor, gate_up: nn.Linear, down: nn.Linear) Tensor {
+        var activated = self.opts.activation.applyActivation(applyGlobalScaleHlo(gu_out, gate_up, expert_ids), .concatenated);
+        if (self.opts.routing_weight_placement == .before_down) {
+            activated = activated.mul(route_weights.broad(activated.shape()));
+        }
+        return emulateInput(activated, .out, self.mode, down, self.opts);
+    }
+};
+
+/// One GEMV or QMM launch; absent scales bind a placeholder input the kernel does not read.
+const ProjSpec = struct {
+    x: Tensor,
+    w: Tensor,
+    scale: ?Tensor,
+    gu_gscale: ?Tensor = null,
+    dn_gscale: ?Tensor = null,
+    act: ActCfg,
+    proj: common.Projection,
+    out_shape: zml.Shape,
+    params: MoeKernelParams,
+};
+
+const ArgsortTilesResult = struct {
+    order: Tensor,
+    tile_table: Tensor,
+    max_tiles: u32,
+};
+
+fn runArgsortTiles(layer: Layer, bm: u32) ArgsortTilesResult {
+    const num_routes = layer.routes.dim(.r);
+    const num_experts = layer.num_experts;
+    const max_tiles: u32 = @intCast(@max(1, if (bm == 0)
+        @min(num_experts, num_routes)
+    else
+        @min(num_routes, num_experts + @divTrunc(num_routes + bm - 1, bm))));
+
+    const out = routing_k.ArgsortTiles.Kernel.call(
+        .{ .expert_ids = layer.routes },
+        .{
+            .order = zml.Shape.init(.{ .r = num_routes }, .i32),
+            .tile_table = zml.Shape.init(.{ .tile = max_tiles, .field = 4 }, .i32),
         },
-    }).out;
+        .{
+            .cfg = .{},
+            .grid = .{ 1, 1, 1 },
+            .threadgroup = .{ 256, 1, 1 },
+            .threadgroup_memory = routing_k.ArgsortTiles.threadgroup_memory,
+            .constants = .{
+                .num_routes = .of(@as(i32, @intCast(num_routes))),
+                .num_experts = .of(@as(i32, @intCast(num_experts))),
+                .tile_rows = .of(@as(i32, @intCast(bm))),
+                .max_tiles = .of(@as(i32, @intCast(max_tiles))),
+            },
+        },
+    );
+    return .{ .order = out.order, .tile_table = out.tile_table, .max_tiles = max_tiles };
 }
 
-/// The rows of `x` along `.r` in `order`.
-fn permute(x: Tensor, order: Tensor) Tensor {
-    return x.gather(.{ .r = order.withTags(.{.sorted}) }, .{}).rename(.{ .sorted = .r });
+fn runReduceTopK(layer: Layer, down_out_f32: Tensor, d: i64) Tensor {
+    const vec_cols = ceilDivU32(d, 4);
+    const tg_x: u32 = @min(vec_cols, 128);
+    const out_shape = zml.Shape.init(.{ .t = layer.num_tokens, .d = d }, layer.act_dtype);
+    return routing_k.ReduceTopK.Kernel.call(
+        .{ .down_out = down_out_f32, .expert_ids = layer.routes },
+        .{ .out = out_shape },
+        .{
+            .cfg = .{ .out_scalar = metal.from(layer.act_dtype).scalar },
+            .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(layer.num_tokens), 1 },
+            .threadgroup = .{ tg_x, 1, 1 },
+            .constants = .{
+                .num_tokens = .of(@as(i32, @intCast(layer.num_tokens))),
+                .topk = .of(@as(i32, @intCast(layer.topk))),
+                .width = .of(@as(i32, @intCast(d))),
+                .num_experts = .of(@as(i32, @intCast(layer.num_experts))),
+            },
+        },
+    ).out;
 }
+
+/// `order` maps sorted rows of `gu_out` to routes; without it rows are routes.
+fn runActivate(layer: Layer, gu_out: Tensor, order: ?Tensor, gu_gscale: ?PreparedGlobalScale, intermediate: i64) Tensor {
+    const num_routes = layer.routes.dim(.r);
+    const vec_cols = ceilDivU32(intermediate, 4);
+    const tg_x: u32 = @min(vec_cols, 128);
+    const out_shape = zml.Shape.init(.{ .r = num_routes, .out = intermediate }, layer.act_dtype);
+    const act: ActCfg = .{
+        .activation = layer.opts.activation,
+        .gu_gscale = if (gu_gscale) |g| g.cfg else null,
+        .rw = layer.opts.routing_weight_placement,
+    };
+    return routing_k.Activate.Kernel.call(
+        .{
+            .gu_out = gu_out,
+            .expert_ids = layer.routes,
+            .order = order orelse layer.routes,
+            .route_weights = layer.route_weights,
+            .gu_gscale = if (gu_gscale) |g| g.tensor else layer.route_weights,
+        },
+        .{ .out = out_shape },
+        .{
+            .cfg = .{ .act_scalar = metal.from(layer.act_dtype).scalar, .act = act, .use_order = order != null },
+            .grid = .{ ceilDivU32(vec_cols, tg_x), @intCast(num_routes), 1 },
+            .threadgroup = .{ tg_x, 1, 1 },
+            .constants = .{
+                .num_routes = .of(@as(i32, @intCast(num_routes))),
+                .width = .of(@as(i32, @intCast(intermediate))),
+                .num_experts = .of(@as(i32, @intCast(layer.num_experts))),
+            },
+        },
+    ).out;
+}
+
+fn launchUnsortedGemv(layer: Layer, spec: ProjSpec, comptime fused_down_reduce: bool) Tensor {
+    const K = if (fused_down_reduce) gemv.DownReduceGemv.Kernel else gemv.UnsortedGemv.Kernel;
+    const sg: u32 = if (fused_down_reduce) 2 else unsortedSimdgroups(layer.mode, layer.act_dtype);
+    const grid_y: u32 = if (fused_down_reduce) @intCast(spec.params.num_tokens) else @intCast(spec.params.r);
+    return K.call(
+        .{
+            .x = spec.x,
+            .w = spec.w,
+            .scale = spec.scale orelse spec.x,
+            .expert_ids = layer.routes,
+            .route_weights = layer.route_weights,
+            .gu_gscale = spec.gu_gscale orelse layer.route_weights,
+            .dn_gscale = spec.dn_gscale orelse layer.route_weights,
+        },
+        .{ .out = spec.out_shape },
+        .{
+            .cfg = .{ .mode = layer.mode, .act_scalar = metal.from(layer.act_dtype).scalar, .act = spec.act, .proj = spec.proj },
+            .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), grid_y, 1 },
+            .threadgroup = .{ sg * 32, 1, 1 },
+            .constants = .{ .p = .of(spec.params) },
+        },
+    ).out;
+}
+
+fn launchGroupedGemv(layer: Layer, plan: ArgsortTilesResult, spec: ProjSpec) Tensor {
+    const sg: u32 = 4;
+    return gemv.GroupedGemv.Kernel.call(
+        .{
+            .x = spec.x,
+            .w = spec.w,
+            .scale = spec.scale orelse spec.x,
+            .order = plan.order,
+            .tile_table = plan.tile_table,
+            .route_weights = layer.route_weights,
+            .gu_gscale = spec.gu_gscale orelse layer.route_weights,
+            .dn_gscale = spec.dn_gscale orelse layer.route_weights,
+        },
+        .{ .out = spec.out_shape },
+        .{
+            .cfg = .{ .mode = layer.mode, .act_scalar = metal.from(layer.act_dtype).scalar, .act = spec.act, .proj = spec.proj },
+            .grid = .{ ceilDivU32(spec.params.n, @as(i64, sg) * 4), plan.max_tiles, 1 },
+            .threadgroup = .{ sg * 32, 1, 1 },
+            .constants = .{ .p = .of(spec.params) },
+        },
+    ).out;
+}
+
+fn launchQmm(comptime tier: qmm.Tier, layer: Layer, plan: ArgsortTilesResult, bm: u32, spec: ProjSpec) Tensor {
+    const act_sc = metal.from(layer.act_dtype).scalar;
+    const geo: qmm.Geometry = .init(tier, act_sc, bm);
+    return qmm.Qmm(tier).Kernel.call(
+        .{
+            .x = spec.x,
+            .w = spec.w,
+            .scale = spec.scale orelse spec.x,
+            .order = plan.order,
+            .tile_table = plan.tile_table,
+            .route_weights = layer.route_weights,
+            .dn_gscale = spec.dn_gscale orelse layer.route_weights,
+        },
+        .{ .out = spec.out_shape },
+        .{
+            .cfg = .{ .mode = layer.mode, .act_scalar = act_sc, .act = spec.act, .proj = spec.proj, .bm = bm },
+            .grid = .{ ceilDivU32(spec.params.n, geo.bn), plan.max_tiles, 1 },
+            .threadgroup = .{ geo.threads(), 1, 1 },
+            .threadgroup_memory = geo.memory(),
+            .constants = .{ .p = .of(spec.params) },
+        },
+    ).out;
+}
+
+/// Expert-sorted routes, run by the grouped GEMV or, with a tier and tile size, by the tiled matmul.
+const SortedPlan = struct {
+    tiles: ArgsortTilesResult,
+    qmm: ?struct { tier: qmm.Tier, bm: u32 },
+
+    fn launch(self: SortedPlan, layer: Layer, spec: ProjSpec) Tensor {
+        const cfg = self.qmm orelse return launchGroupedGemv(layer, self.tiles, spec);
+        return switch (cfg.tier) {
+            .steel => launchQmm(.steel, layer, self.tiles, cfg.bm, spec),
+            .nax => launchQmm(.nax, layer, self.tiles, cfg.bm, spec),
+        };
+    }
+};
 
 pub fn fusedExperts(
     hidden_states: zml.Tensor,
@@ -162,41 +412,43 @@ pub fn fusedExperts(
     stdx.debug.assert(gate_up_.bias == null, "metal backend doesn't support gate_up bias", .{});
     stdx.debug.assert(down_.bias == null, "metal backend doesn't support down bias", .{});
     stdx.debug.assert(opts.normalize.per_route_after_down == null, "metal backend does not support normalize.per_route_after_down", .{});
+    if (opts.activation == .swiglu) stdx.debug.assert(opts.activation.swiglu.scale == null, "metal moe backend doesn't support swiglu scale", .{});
 
-    const gate_up_scales: ?zml.Tensor = if (gate_up_.quantization) |q| q.scales else null;
-    const gate_up_global_scale: ?zml.Tensor = if (gate_up_.quantization) |q| (if (q.global_scale) |scale| scale.asMultiplier() else null) else null;
-
-    const down_scales: ?zml.Tensor = if (down_.quantization) |q| q.scales else null;
-    const down_global_scale: ?zml.Tensor = if (down_.quantization) |q| (if (q.global_scale) |scale| scale.asMultiplier() else null) else null;
-
-    const gate_up = unpackedWeight(gate_up_);
-    const down = unpackedWeight(down_);
-    stdx.debug.assert(gate_up.dtype() == down.dtype(), "metal backend expected gate_up and down data type to match, got {} and {}", .{ gate_up.dtype(), down.dtype() });
     const mode = quantMode(gate_up_.quantizationScheme());
+    const down_mode = quantMode(down_.quantizationScheme());
+    stdx.debug.assert(mode == down_mode, "metal backend expected gate_up and down quantization to match, got {} and {}", .{ mode, down_mode });
+
+    const d = hidden_states.dim(.d);
+    const num_tokens = hidden_states.dim(.t);
+    const topk = routing.ids.dim(.topk);
+    const num_routes = num_tokens * topk;
+    const gate_up_n = gate_up_.weight.dim(1);
+    const intermediate = @divExact(gate_up_n, opts.activation.widthDivisor());
+    const out_d = down_.weight.dim(1);
+    stdx.debug.assert(@rem(d, 4) == 0 and @rem(intermediate, 4) == 0 and @rem(out_d, 4) == 0, "metal moe expected widths that are multiples of 4, got {}, {} and {}", .{ d, intermediate, out_d });
+
+    const num_experts = gate_up_.weight.dim(0);
+    const gate_up_w = prepareWeightBytes(gate_up_, mode);
+    const down_w = prepareWeightBytes(down_, mode);
+    const gate_up_scale = prepareScale(gate_up_, mode, d);
+    const down_scale = prepareScale(down_, mode, intermediate);
+    const gate_up_gscale = prepareGlobalScale(gate_up_, num_experts);
+    const down_gscale = prepareGlobalScale(down_, num_experts);
+    stdx.debug.assert(down_gscale == null or !down_gscale.?.cfg.pair, "metal moe expected a scalar or [E] down global_scale", .{});
+
     switch (mode) {
         .none => {
-            stdx.debug.assert(gate_up_scales == null and down_scales == null, "metal backend expected gate_up and down scale to be null when the weights are not quantized", .{});
-            stdx.debug.assert(gate_up_global_scale == null and down_global_scale == null, "metal backend expected gate_up and down global scale to be null when the weights are not quantized", .{});
-            const is_hidden_states_valid_dtype = switch (hidden_states.dtype()) {
+            stdx.debug.assert(gate_up_scale.tensor == null and down_scale.tensor == null, "metal backend expected scales to be null for unquantized weights", .{});
+            stdx.debug.assert(gate_up_gscale == null and down_gscale == null, "metal backend expected global scales to be null for unquantized weights", .{});
+            const is_valid = switch (hidden_states.dtype()) {
                 .bf16, .f16, .f32 => true,
                 else => false,
             };
-            stdx.debug.assert(is_hidden_states_valid_dtype, "metal backend expected hidden_states data type to be bf16, f16 or f32, got {}", .{hidden_states.dtype()});
+            stdx.debug.assert(is_valid, "metal backend expected hidden_states dtype bf16/f16/f32, got {}", .{hidden_states.dtype()});
         },
-        .fp8 => {
-            stdx.debug.assert(gate_up_scales != null and down_scales != null, "metal backend expected gate_up and down scale to be non null", .{});
-            stdx.debug.assert(gate_up_global_scale == null and down_global_scale == null, "metal backend expected gate_up and down global scale to be null", .{});
-            stdx.debug.assert(hidden_states.dtype() == .bf16, "metal backend expected hidden_states data type to be bf16, got {}", .{hidden_states.dtype()});
-        },
-        .mxfp8 => {
-            stdx.debug.assert(gate_up_scales != null and down_scales != null, "metal backend expected gate_up and down scale to be non null", .{});
-            stdx.debug.assert(gate_up_global_scale == null and down_global_scale == null, "metal backend expected gate_up and down global scale to be null", .{});
-            stdx.debug.assert(hidden_states.dtype() == .bf16, "metal backend expected hidden_states data type to be bf16, got {}", .{hidden_states.dtype()});
-        },
-        .nvfp4 => {
-            stdx.debug.assert(gate_up_scales != null and down_scales != null, "metal backend expected gate_up and down scale to be non null", .{});
-            stdx.debug.assert(gate_up_scales.?.dtype() == .f8e4m3fn and down_scales.?.dtype() == .f8e4m3fn, "metal backend expected gate_up and down scale data type to be f8e4m3fn, got {} and {}", .{ gate_up_scales.?.dtype(), down_scales.?.dtype() });
-            stdx.debug.assert(hidden_states.dtype() == .bf16, "metal backend expected hidden_states data type to be bf16, got {}", .{hidden_states.dtype()});
+        .fp8_block128, .mxfp8, .nvfp4 => {
+            stdx.debug.assert(gate_up_scale.tensor != null and down_scale.tensor != null, "metal backend expected quantized weight scales to be non-null", .{});
+            stdx.debug.assert(hidden_states.dtype() == .bf16, "metal backend expected bf16 hidden_states for quantized experts, got {}", .{hidden_states.dtype()});
         },
     }
 
@@ -204,76 +456,122 @@ pub fn fusedExperts(
         .bf16, .f16, .f32 => true,
         else => false,
     };
-    stdx.debug.assert(is_topk_weights_valid_dtype, "metal backend expected topk_weights data type to be bf16, f16 or f32, got {}", .{routing.weights.dtype()});
-    stdx.debug.assert(routing.ids.dtype() == .i32, "metal backend expected topk_ids data type to be i32, got {}", .{routing.ids.dtype()});
-
-    const d = hidden_states.dim(.d);
-    const num_tokens = hidden_states.dim(.t);
-    const topk = routing.ids.dim(.topk);
-    const num_routes = num_tokens * topk;
+    stdx.debug.assert(is_topk_weights_valid_dtype, "metal backend expected topk_weights dtype bf16/f16/f32, got {}", .{routing.weights.dtype()});
+    stdx.debug.assert(routing.ids.dtype() == .i32, "metal backend expected topk_ids dtype i32, got {}", .{routing.ids.dtype()});
 
     const act_dtype: zml.DataType = switch (mode) {
         .none => hidden_states.dtype(),
-        .fp8, .mxfp8, .nvfp4 => .bf16,
+        else => .bf16,
     };
-
-    // Metal emulates the NVFP4 and MXFP8 activations Triton multiplies; FP8 experts keep BF16 activations.
     const quantize_input = opts.quantize_input and switch (mode) {
         .nvfp4, .mxfp8 => true,
-        .none, .fp8 => false,
+        else => false,
     };
 
-    // The grouped kernel reads each expert's weights once. It runs MXFP8 experts, which the
-    // plugin has no kernel for, and packed NVFP4 experts where it is faster.
-    const format: ?grouped_gemv.Format = switch (mode) {
-        .mxfp8 => .mxfp8,
-        .nvfp4 => if (gate_up_.weight.dtype() == .u8 and down_.weight.dtype() == .u8 and groupedNvfp4(num_routes)) .nvfp4 else null,
-        .none, .fp8 => null,
+    const layer: Layer = .{
+        .routes = routing.ids.reshape(.{ .token = num_tokens, .topk = topk }).withTags(.{ .token, .topk })
+            .merge(.{ .r = .{ .token, .topk } }).convert(.i32),
+        .route_weights = routing.weights.reshape(.{ .token = num_tokens, .topk = topk }).withTags(.{ .token, .topk })
+            .merge(.{ .r = .{ .token, .topk } }).convert(.f32),
+        .mode = mode,
+        .act_dtype = act_dtype,
+        .num_tokens = num_tokens,
+        .topk = topk,
+        .num_experts = num_experts,
+        .opts = opts,
     };
+    const rw = opts.routing_weight_placement;
 
-    // Routes sorted by expert run each expert's rows back to back, so the per-route kernel
-    // finds the expert's weights in cache: 30% faster for 16 tokens.
-    const routes = routing.ids.reshape(.{ .token = num_tokens, .topk = topk }).withTags(.{ .token, .topk })
-        .merge(.{ .r = .{ .token, .topk } }).convert(.i32);
-    const route_weights = routing.weights.reshape(.{ .token = num_tokens, .topk = topk }).withTags(.{ .token, .topk })
-        .merge(.{ .r = .{ .token, .topk } }).convert(.f32);
-    const order = routes.argsort(.r, .{});
-    const sorted_ids = permute(routes, order);
-    const weights = permute(route_weights, order);
-
-    // Routes without an expert (negative ids) are masked out of the sum. The NVFP4 and grouped
-    // kernels skip them; the BF16 and FP8 kernels need a valid expert.
-    const has_expert = sorted_ids.cmp(.GE, .scalar(0, .i32));
-    const expert_ids = switch (mode) {
-        .nvfp4, .mxfp8 => sorted_ids,
-        .none, .fp8 => sorted_ids.maximum(.scalar(0, .i32)),
-    };
-
-    // Tokens are quantized once, before each route copies its own.
     const hidden = hidden_states.reshape(.{ .token = num_tokens, .d = d }).withTags(.{ .token, .d });
-    const tokens = if (quantize_input) emulateInput(hidden, .d, mode, opts) else hidden.convert(act_dtype);
-    const gate_up_input = tokens.gather(.{ .token = order.divByConst(topk).withTags(.{.r}) }, .{});
+    const gu_spec: ProjSpec = .{
+        .x = if (quantize_input) emulateInput(hidden, .d, mode, gate_up_, opts) else hidden.convert(act_dtype),
+        .w = gate_up_w,
+        .scale = gate_up_scale.tensor,
+        .act = .{ .scale_f32 = gate_up_scale.is_f32 },
+        .proj = .gate_up,
+        .out_shape = zml.Shape.init(.{ .r = num_routes, .out = gate_up_n }, act_dtype),
+        .params = layer.params(d, gate_up_n),
+    };
+    const down_f32_shape = zml.Shape.init(.{ .r = num_routes, .d = out_d }, .f32);
 
-    const gate_up_shape = zml.Shape.init(.{ .r = num_routes, .out = gate_up.dim(.dout) }, act_dtype);
-    const gate_up_out = applyGlobalScale(if (format) |f|
-        grouped(gate_up_input, gate_up_, sorted_ids, gate_up_shape, f)
-    else
-        moeGemm(gate_up_input, gate_up, gate_up_scales, expert_ids, gate_up_shape, mode), gate_up_global_scale, expert_ids);
-    var activated = opts.activation.applyActivation(gate_up_out, .concatenated);
-    if (opts.routing_weight_placement == .before_down) activated = activated.mul(weights.broad(activated.shape()));
-    const down_input = if (quantize_input) emulateInput(activated, .out, mode, opts) else activated.convert(act_dtype);
+    if (num_tokens == 1 or num_routes <= 16 or num_experts > 512) {
+        const gu_out = launchUnsortedGemv(layer, gu_spec, false);
 
-    const down_shape = zml.Shape.init(.{ .r = num_routes, .d = down.dim(.d) }, act_dtype);
-    var down_out = applyGlobalScale(if (format) |f|
-        grouped(down_input, down_, sorted_ids, down_shape, f)
-    else
-        moeGemm(down_input, down, down_scales, expert_ids, down_shape, mode), down_global_scale, expert_ids);
-    if (opts.routing_weight_placement == .after_down) down_out = down_out.mul(weights.broad(down_out.shape()));
-    down_out = down_out.mask(has_expert, 0);
+        const use_fused_down_reduce = (num_tokens <= 2 and topk <= 16);
+        const pre_activate = !use_fused_down_reduce and (num_routes >= 32);
 
-    // Back to token-major routes to sum each token's experts.
-    const combined = permute(down_out, order.argsort(.r, .{})).splitAxis(.r, .{ .token = num_tokens, .topk = topk })
-        .sum(.topk).squeeze(.topk).convert(act_dtype);
+        const down_input = if (quantize_input)
+            layer.hloActivate(gu_out, layer.routes, layer.route_weights, gate_up_, down_)
+        else if (pre_activate)
+            runActivate(layer, gu_out, null, gate_up_gscale, intermediate)
+        else
+            gu_out;
 
-    return combined.reshape(.{ .t = num_tokens, .d = down.dim(.d) });
+        const down_pre_done = quantize_input or pre_activate;
+        const gu_gscale = if (down_pre_done) null else gate_up_gscale;
+        const down_spec: ProjSpec = .{
+            .x = down_input,
+            .w = down_w,
+            .scale = down_scale.tensor,
+            .gu_gscale = if (gu_gscale) |g| g.tensor else null,
+            .dn_gscale = if (down_gscale) |g| g.tensor else null,
+            .act = .{
+                .activation = if (down_pre_done) null else opts.activation,
+                .gu_gscale = if (gu_gscale) |g| g.cfg else null,
+                .dn_gscale = if (down_gscale) |g| g.cfg else null,
+                .rw = if (down_pre_done and rw == .before_down) null else rw,
+                .scale_f32 = down_scale.is_f32,
+            },
+            .proj = .down,
+            .out_shape = if (use_fused_down_reduce) zml.Shape.init(.{ .t = num_tokens, .d = out_d }, act_dtype) else down_f32_shape,
+            .params = layer.params(intermediate, out_d),
+        };
+
+        if (use_fused_down_reduce) {
+            return launchUnsortedGemv(layer, down_spec, true);
+        }
+        return runReduceTopK(layer, launchUnsortedGemv(layer, down_spec, false), out_d);
+    }
+
+    const sorted_plan: SortedPlan = blk: {
+        const avg_r = @divTrunc(num_routes, num_experts);
+        if (!(num_routes >= 128 and avg_r >= 4)) {
+            break :blk .{ .tiles = runArgsortTiles(layer, 0), .qmm = null };
+        }
+        const use_nax = act_dtype != .f32 and zml.platform.metal.hasNax(zml.Compiler.current().platform);
+        const bm: u32 = if (use_nax)
+            (if (avg_r >= 40) 64 else 32)
+        else
+            (if (avg_r >= 24) 32 else 16);
+        break :blk .{
+            .tiles = runArgsortTiles(layer, bm),
+            .qmm = .{ .tier = if (use_nax) .nax else .steel, .bm = bm },
+        };
+    };
+
+    const gu_out = sorted_plan.launch(layer, gu_spec);
+    const order = sorted_plan.tiles.order;
+
+    const down_input = if (quantize_input) blk: {
+        const sorted = order.withTags(.{.sorted});
+        const sorted_ids = layer.routes.gather(.{ .r = sorted }, .{}).rename(.{ .sorted = .r });
+        const sorted_rw = layer.route_weights.gather(.{ .r = sorted }, .{}).rename(.{ .sorted = .r });
+        break :blk layer.hloActivate(gu_out, sorted_ids, sorted_rw, gate_up_, down_);
+    } else runActivate(layer, gu_out, order, gate_up_gscale, intermediate);
+
+    const down_f32 = sorted_plan.launch(layer, .{
+        .x = down_input,
+        .w = down_w,
+        .scale = down_scale.tensor,
+        .dn_gscale = if (down_gscale) |g| g.tensor else null,
+        .act = .{
+            .dn_gscale = if (down_gscale) |g| g.cfg else null,
+            .rw = if (rw == .before_down) null else rw,
+            .scale_f32 = down_scale.is_f32,
+        },
+        .proj = .down,
+        .out_shape = down_f32_shape,
+        .params = layer.params(intermediate, out_d),
+    });
+    return runReduceTopK(layer, down_f32, out_d);
 }

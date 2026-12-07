@@ -20,6 +20,8 @@ const Case = struct {
     placement: Placement = .after_down,
     bias: bool = false,
     non_unit_scales: bool = false,
+    /// FP8 block scales in BF16 rather than F32.
+    bf16_scales: bool = false,
     tokens: i64 = 1,
     topk: i64 = 1,
     width: i64 = 128,
@@ -28,6 +30,7 @@ const Case = struct {
     unrouted: bool = false,
     /// Normalize the down projection of every route with an RMS norm of this scale.
     per_route_norm: ?NormCase = null,
+    large_inputs: bool = false,
     expert_mesh: *const zml.Mesh,
 
     fn inputShape(c: Case) Shape {
@@ -50,7 +53,10 @@ const Case = struct {
         switch (c.activation_dtype) {
             inline .bf16, .f16, .f32 => |dtype| {
                 for (host.items(dtype.toZigType()), 0..) |*value, i| {
-                    const f = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 128) % 23)) - 11)) / 32;
+                    const f = if (c.large_inputs)
+                        @as(f32, @floatFromInt(25 + i % 26)) * @as(f32, if (i % 2 == 0) 1 else -1)
+                    else
+                        @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 128) % 23)) - 11)) / 32;
                     value.* = if (dtype == .bf16) .fromF32(f) else @floatCast(f);
                 }
             },
@@ -69,12 +75,27 @@ const Case = struct {
 
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
-        try zml.testing.expectClose(io, output.expected, output.actual, .{
+        var tolerance: zml.testing.CompareOpts = .{
             // Share the NVFP4 comparison budget across CUDA backends.
             .absolute_tolerance = if (c.scheme == .nvfp4) 0.078125 else 0.015625,
             .relative_tolerance = 0.02,
             .minimum_close_fraction = 1,
-        });
+        };
+        if (c.large_inputs) {
+            const expected = try output.expected.toSliceAlloc(allocator, io);
+            defer expected.free(allocator);
+            var max_abs: f32 = 0;
+            switch (expected.dtype()) {
+                inline .bf16, .f16, .f32 => |dtype| {
+                    for (expected.constItems(dtype.toZigType())) |value| max_abs = @max(max_abs, @abs(zml.floats.floatCast(f32, value)));
+                },
+                else => unreachable,
+            }
+            try std.testing.expect(max_abs > 10);
+            tolerance.absolute_tolerance = @max(1, 0.02 * max_abs);
+            tolerance.relative_tolerance = 0.03;
+        }
+        try zml.testing.expectClose(io, output.expected, output.actual, tolerance);
     }
 };
 
@@ -174,6 +195,12 @@ fn makeExpertFixture(c: Case) ExpertFixture {
                     .remainder(Tensor.scalar(2, .i32)).addConstant(1).convert(.f32).withTags(.{.expert}),
                 .operation = .divide,
             };
+        }
+    }
+    if (c.bf16_scales) {
+        for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }) |projection| {
+            const q = &projection.quantization.?;
+            q.scales = q.scales.convert(.bf16);
         }
     }
     return fixture;
@@ -418,6 +445,8 @@ const FixtureShape = struct {
     experts: i64 = 8,
     /// Every third route selects no expert.
     unrouted: bool = false,
+    /// Inputs of magnitude 25 to 50 with alternating signs, and output tolerances scaled to them.
+    large_inputs: bool = false,
 };
 
 // Every option combination runs with 1, 17, and 34 flattened tokens.
@@ -439,6 +468,7 @@ const specialized_shapes_cute = [_]FixtureShape{
 
 const Format = struct {
     non_unit_scales: bool = false,
+    bf16_scales: bool = false,
     scheme: ?zml.Quantization.Scheme = null,
     activation_dtype: zml.DataType = .bf16,
 };
@@ -481,6 +511,7 @@ const Matrix = struct {
             .scheme = format.scheme,
             .activation_dtype = format.activation_dtype,
             .non_unit_scales = format.non_unit_scales,
+            .bf16_scales = format.bf16_scales,
             .quantize_input = quantize_input,
             .placement = placement,
             .bias = bias,
@@ -491,6 +522,7 @@ const Matrix = struct {
             .experts = shape.experts,
             .unrouted = shape.unrouted,
             .per_route_norm = norm,
+            .large_inputs = shape.large_inputs,
             .expert_mesh = expert_mesh,
         };
     }
@@ -1006,8 +1038,7 @@ test "Metal compatibility matrix" {
         .activations = &all_activations,
     }, .{});
 
-    // Emulated NVFP4 and MXFP8 activations, routing before down, routes without an expert,
-    // and the grouped GEMV, which packed NVFP4 experts run from 128 routes.
+    // Emulated NVFP4 and MXFP8 activations, routing before down, and routes without an expert.
     try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
         .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp8 } },
         .activations = &.{
@@ -1021,6 +1052,73 @@ test "Metal compatibility matrix" {
             .{ .tokens = 17, .topk = 2, .unrouted = true },
             .{ .tokens = 16, .topk = 8, .width = 256, .intermediate = 256 },
             .{ .tokens = 16, .topk = 8, .width = 256, .intermediate = 256, .unrouted = true },
+        },
+    }, .{});
+
+    // Batches past the fused decode GEMV, and tiled matmuls at both tile sizes for every format.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{
+            .{},
+            .{ .activation_dtype = .f16 },
+            .{ .activation_dtype = .f32 },
+            .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .fp8_block128 },
+        },
+        .activations = &.{.{ .swiglu = .{} }},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 6, .topk = 2, .unrouted = true },
+            .{ .tokens = 16, .topk = 8 },
+            .{ .tokens = 48, .topk = 8, .unrouted = true },
+        },
+    }, .{});
+
+    // Widths that are not a multiple of any tile, and NVFP4 global scales other than one, on every path.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 }, .{ .scheme = .nvfp4 }, .{ .scheme = .nvfp4, .non_unit_scales = true } },
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 80 },
+            .{ .tokens = 6, .topk = 2, .width = 160, .intermediate = 80 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 80 },
+            .{ .tokens = 16, .topk = 8, .width = 160, .intermediate = 80 },
+        },
+    }, .{});
+
+    // Widths that are multiples of 4 but not 8 (exercises unaligned vectorized GEMV + tail
+    // and partial-tile QMM bounds).
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f16 } },
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 132, .intermediate = 68 },
+            .{ .tokens = 6, .topk = 2, .width = 132, .intermediate = 68 },
+            .{ .tokens = 17, .topk = 2, .width = 132, .intermediate = 68 },
+            .{ .tokens = 16, .topk = 8, .width = 132, .intermediate = 68 },
+        },
+    }, .{});
+
+    // FP8 block scales stored in BF16 on the decode, grouped and tiled paths.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .fp8_block128, .bf16_scales = true }},
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4 },
+            .{ .tokens = 6, .topk = 2 },
+            .{ .tokens = 17, .topk = 2 },
+            .{ .tokens = 16, .topk = 8 },
+            .{ .tokens = 48, .topk = 8 },
+        },
+    }, .{});
+
+    // Gates past the tanh GELU clamp, which keeps fast-math exp finite, in the decode GEMV and in moe_activate.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{.geglu_tanh},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .large_inputs = true },
+            .{ .tokens = 35, .topk = 4, .large_inputs = true },
         },
     }, .{});
 }
