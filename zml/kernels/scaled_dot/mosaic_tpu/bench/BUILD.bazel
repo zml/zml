@@ -1,0 +1,11 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary")
+
+zig_binary(
+    name = "bench",
+    main = "bench.zig",
+    tags = ["manual"],
+    deps = [
+        "//zml",
+        "//zml/kernels/scaled_dot/mosaic_tpu",
+    ],
+)
