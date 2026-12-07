@@ -1779,6 +1779,8 @@ pub const Ffi = extern struct {
         const result = self.inner.register_handler.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             log.err("registerFfi error: {s}", .{pjrt_error.getMessage(api)});
             return pjrt_error.getCode(api).toApiError();
         }
@@ -1794,6 +1796,8 @@ pub const Ffi = extern struct {
         const result = self.inner.type_register.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             return pjrt_error.getCode(api).toApiError();
         }
 
@@ -1808,6 +1812,8 @@ pub const Ffi = extern struct {
         const result = self.inner.user_data_add.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             log.err("addUserData error: {s}", .{pjrt_error.getMessage(api)});
             return pjrt_error.getCode(api).toApiError();
         }
@@ -1815,11 +1821,36 @@ pub const Ffi = extern struct {
 };
 
 pub const Profiler = struct {
-    pjrt_api: *const Api,
     api: *const c.PLUGIN_Profiler_Api,
     inner: *c.PLUGIN_Profiler,
 
-    pub fn init(api_: *const Api, prof_ext: *const c.PJRT_Profiler_Extension, options_pb: []const u8) ApiError!Profiler {
+    fn destroyError(api: *const c.PLUGIN_Profiler_Api, err: *c.PLUGIN_Profiler_Error) void {
+        var args: c.PLUGIN_Profiler_Error_Destroy_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Error_Destroy_Args),
+            .priv = null,
+            .@"error" = err,
+        };
+        api.error_destroy.?(&args);
+    }
+
+    fn toApiError(api: *const c.PLUGIN_Profiler_Api, err: *c.PLUGIN_Profiler_Error) ApiError {
+        var args: c.PLUGIN_Profiler_Error_GetCode_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Error_GetCode_Args),
+            .priv = null,
+            .@"error" = err,
+            .code = 0,
+        };
+
+        if (api.error_get_code.?(&args)) |code_err| {
+            destroyError(api, code_err);
+            return error.Unknown;
+        }
+
+        const code = std.enums.fromInt(ErrorCode, args.code) orelse .unknown;
+        return code.toApiError();
+    }
+
+    pub fn init(_: *const Api, prof_ext: *const c.PJRT_Profiler_Extension, options_pb: []const u8) ApiError!Profiler {
         var args: c.PLUGIN_Profiler_Create_Args = .{
             .struct_size = meta.structSize(c.PLUGIN_Profiler_Create_Args),
             .options = options_pb.ptr,
@@ -1829,15 +1860,25 @@ pub const Profiler = struct {
 
         const profiler_api: *const c.PLUGIN_Profiler_Api = @ptrCast(prof_ext.profiler_api);
         if (profiler_api.create.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(api_).toApiError();
+            defer destroyError(profiler_api, err);
+            return toApiError(profiler_api, err);
         }
 
         return .{
-            .pjrt_api = api_,
             .api = profiler_api,
             .inner = args.profiler.?,
         };
+    }
+
+    pub fn deinit(self: Profiler) void {
+        var args: c.PLUGIN_Profiler_Destroy_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Destroy_Args),
+            .profiler = self.inner,
+        };
+        if (self.api.destroy.?(&args)) |err| {
+            defer destroyError(self.api, err);
+            log.warn("Profiler destruction failed: {}", .{toApiError(self.api, err)});
+        }
     }
 
     pub fn start(self: *Profiler) ApiError!void {
@@ -1847,8 +1888,8 @@ pub const Profiler = struct {
         };
 
         if (self.api.start.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
     }
 
@@ -1859,8 +1900,8 @@ pub const Profiler = struct {
         };
 
         if (self.api.stop.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
     }
 
@@ -1873,10 +1914,12 @@ pub const Profiler = struct {
         };
 
         if (self.api.collect_data.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
 
+        // Some plugins return a buffer owned by the profiler instead of only its size.
+        // Copy it before the profiler is destroyed, which also releases that buffer.
         if (args.buffer != null) {
             var data = args.buffer[0..args.buffer_size_in_bytes];
             if (data.len > 0 and data[data.len - 1] == 0) {
@@ -1888,12 +1931,12 @@ pub const Profiler = struct {
         if (args.buffer_size_in_bytes == 0) return &[_]u8{};
 
         const buffer = try allocator.alloc(u8, args.buffer_size_in_bytes);
-        errdefer allocator.free(buffer);
+        defer allocator.free(buffer);
 
         args.buffer = buffer.ptr;
         if (self.api.collect_data.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
 
         // Trim trailing null byte logic
@@ -1902,9 +1945,6 @@ pub const Profiler = struct {
             data = data[0 .. data.len - 1];
         }
 
-        const pb = try allocator.dupe(u8, data);
-        allocator.free(buffer);
-
-        return pb;
+        return allocator.dupe(u8, data);
     }
 };
