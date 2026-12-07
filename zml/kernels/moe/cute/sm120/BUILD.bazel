@@ -1,0 +1,9 @@
+package(default_visibility = ["//zml/kernels/moe/cute:__pkg__"])
+
+filegroup(
+    name = "sm120",
+    srcs = [
+        "moe.zig",
+        "persistent_nvfp4.zig",
+    ],
+)
