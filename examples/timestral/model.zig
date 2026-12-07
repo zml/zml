@@ -66,9 +66,12 @@ pub const Config = struct {
 };
 
 pub const Role = enum(u8) {
+    /// A time serie variable to predict.
     target = 0,
-    past_covariate = 1,
-    know_covariate = 2,
+    /// A time serie covariate known only in the past.
+    past_cov = 1,
+    /// A time serie covariate known in the past and future (in the prediction horizon).
+    know_fut_cov = 2,
 
     pub fn intoTensor(self: Role) Tensor {
         return .scalar(@backingInt(self), .u8);
@@ -84,75 +87,54 @@ pub const Role = enum(u8) {
 // TODO Use extra batch dimension for symetric averaging.
 // TODO missing left pad_to_patch when not a multiple of 32
 
+/// Preprocessed inputs with variates and batch reshaped in a single dimension.
+///
+/// Individual times series are flushed right in the `values` buffer and missing
+/// values (including the initial padding) is filled with `NaN`.
+pub const RaggedInputs = struct {
+    /// Time series and covariate values, shape `{.row, .time}`.
+    values: zml.Tensor,
+    /// Type of the time series covariate (target, past only, or known future), shape `{.row}`.
+    roles: zml.Tensor,
+    /// Index in the batch, shape `{.row}`.
+    groups: zml.Tensor,
+
+    pub fn make(targets: Tensor) RaggedInputs {
+        assertTags(targets, .{ .batch, .variate, .time });
+
+        const n_batch = targets.dim(.batch);
+        const n_variates = targets.dim(.variate);
+
+        const roles = Role.target.intoTensor()
+            .broad(.init(.{ .batch = n_batch, .variate = n_variates }, .u8));
+        const groups = Tensor.arange(.{ .end = n_batch }, .u32)
+            .withTags(.{.batch})
+            .broad(roles.shape().withDtype(.u32));
+
+        return .{
+            .values = assertedTags(asRows(targets), .{ .row, .time }),
+            .roles = assertedTags(asRows(roles), .{.row}),
+            .groups = assertedTags(asRows(groups), .{.row}),
+        };
+    }
+
+    fn asRows(x: Tensor) Tensor {
+        return x.merge(.{ .row = .{ .batch, .variate } });
+    }
+};
+
 /// Handle user input and computes mask, roles, and batch id.
 pub const PreProcessor = struct {
-    /// Series whose dimensions are predicted, with shape `{.batch, variate, .time}`.
-    pub const TargetsSeries = struct {
-        /// Values with non-finite entries replaced with 0, shape `{.batch, .variate, .time}`.
-        values: Tensor,
-        /// Validity mask, false where original data was non-finite, shape `{.batch, .variate, .time}`.
-        mask: Tensor,
-
-        /// Compute mask from infinite and NaN data and replace missing values.
-        ///
-        /// Input tensor with dimensions {.batch, .variate, .time}
-        pub fn make(targets: Tensor) TargetsSeries {
-            assertTags(targets, .{ .batch, .variate, .time });
-
-            const mask = targets.isFinite(); // exclude NaN and inf
-            const values = mask.select(targets, .scalar(0, targets.dtype()));
-
-            return .{
-                .values = assertedTags(values, .{ .batch, .variate, .time }),
-                .mask = assertedTags(mask, .{ .batch, .variate, .time }),
-            };
-        }
-
-        pub fn batchSize(self: TargetsSeries) i64 {
-            return self.values.dim(.batch);
-        }
-
-        pub fn variateCount(self: TargetsSeries) i64 {
-            return self.values.dim(.variate);
-        }
-
-        pub fn timeSteps(self: TargetsSeries) i64 {
-            return self.values.dim(.time);
-        }
-    };
-
     /// Preprocessed inputs with variates and batch reshaped in a single dimension.
     pub const Rows = struct {
         /// Time series and covariate values, shape `{.row, .time}`.
         values: Tensor,
-        /// Validity mask, shape `{.row, .time}`.
+        /// Validity mask, false where original data was non-finite, shape `{.row, .time}`.
         mask: Tensor,
         /// Type of the time series covariate (target, past only, or known future), shape `{.row}`.
         roles: Tensor,
         /// Index in the batch, shape `{.row}`.
-        group: Tensor,
-
-        pub fn make(targets: TargetsSeries) Rows {
-            assertTags(targets.values, .{ .batch, .variate, .time });
-            assertTags(targets.mask, .{ .batch, .variate, .time });
-
-            const n_batch = targets.batchSize();
-            const n_variate = targets.variateCount();
-
-            const values = ffillMissing(targets.values, targets.mask, .time);
-            const roles = Role.target.intoTensor()
-                .broad(.init(.{ .batch = n_batch, .variate = n_variate }, .u8));
-            const group = Tensor.arange(.{ .end = n_batch }, .u32)
-                .withTags(.{.batch})
-                .broad(roles.shape().withDtype(.u32));
-
-            return .{
-                .values = assertedTags(asRows(values), .{ .row, .time }),
-                .mask = assertedTags(asRows(targets.mask), .{ .row, .time }),
-                .roles = assertedTags(asRows(roles), .{.row}),
-                .group = assertedTags(asRows(group), .{.row}),
-            };
-        }
+        groups: Tensor,
 
         pub fn rowCount(self: Rows) i64 {
             return self.values.dim(.row);
@@ -161,39 +143,61 @@ pub const PreProcessor = struct {
         pub fn timeSteps(self: Rows) i64 {
             return self.values.dim(.time);
         }
-
-        fn asRows(x: Tensor) Tensor {
-            return x.merge(.{ .row = .{ .batch, .variate } });
-        }
-
-        /// Forward-fill unobserved positions.
-        /// Leading unobserved positions are forward filled with the unobserved value.
-        fn ffillMissing(inputs: Tensor, mask: Tensor, axis: anytype) Tensor {
-            // A tensor like inputs with an arange across axis.
-            // We replaced the masked indices with preceding non masked index.
-            var idx = Tensor.iota(inputs.shape(), axis);
-            idx = mask.select(idx, .scalar(0, idx.dtype()));
-            idx = idx.cumulativeMax(axis);
-
-            // Gather indices to forward fill masked values.
-            const ax = inputs.axis(axis);
-            return zml.ops.gather(
-                inputs,
-                &.{ax},
-                &.{idx.renameTag(ax, ._gather_axis)}, // gathered axis must not share its tag with inputs
-                .{ .indices_are_sorted = true },
-            ).renameTag(._gather_axis, inputs.shape().tag(ax));
-        }
     };
 
-    pub fn forward(targets: Tensor) Rows {
-        assertTags(targets, .{ .batch, .variate, .time });
-        const out: Rows = .make(.make(targets));
-        assertTags(out.values, .{ .row, .time });
-        assertTags(out.mask, .{ .row, .time });
-        assertTags(out.roles, .{.row});
-        assertTags(out.group, .{.row});
-        return out;
+    pub fn forward(inputs: RaggedInputs) Rows {
+        assertTags(inputs.values, .{ .row, .time });
+        assertTags(inputs.roles, .{.row});
+        assertTags(inputs.groups, .{.row});
+
+        const mask = inputs.values.isFinite(); // Exclude NaN and inf
+        const values = ffillMissing(inputs.values, mask, 0.0, .time);
+
+        return .{
+            .values = assertedTags(values, .{ .row, .time }),
+            .mask = assertedTags(mask, .{ .row, .time }),
+            .roles = assertedTags(inputs.roles, .{.row}),
+            .groups = assertedTags(inputs.groups, .{.row}),
+        };
+    }
+
+    /// Forward-fill unobserved positions.
+    ///
+    /// Leading unobserved positions are filled with the desired value.
+    fn ffillMissing(inputs: Tensor, mask: Tensor, leading_val: f32, axis: anytype) Tensor {
+        // Mask fill so that leading unobserved values have the correct value
+        const vals = mask.select(inputs, .scalar(leading_val, inputs.dtype()));
+
+        // A tensor like inputs with an arange across axis.
+        // We replaced the masked indices with preceding non masked index.
+        var idx = Tensor.iota(vals.shape(), axis);
+        idx = mask.select(idx, .scalar(0, idx.dtype()));
+        idx = idx.cumulativeMax(axis);
+
+        // Gather indices to forward fill masked values.
+        const ax = vals.axis(axis);
+        return zml.ops.gather(
+            vals,
+            &.{ax},
+            &.{idx.renameTag(ax, ._gather_axis)}, // gathered axis must not share its tag with inputs
+            .{ .indices_are_sorted = true },
+        ).renameTag(._gather_axis, vals.shape().tag(ax));
+    }
+
+    pub fn make(inputs: RaggedInputs) Rows {
+        assertTags(inputs.values, .{ .row, .time });
+        assertTags(inputs.roles, .{.row});
+        assertTags(inputs.groups, .{.row});
+
+        const mask = inputs.values.isFinite(); // Exclude NaN and inf
+        const values = ffillMissing(inputs.values, mask, 0.0, .time);
+
+        return .{
+            .values = assertedTags(values, .{ .row, .time }),
+            .mask = assertedTags(mask, .{ .row, .time }),
+            .roles = assertedTags(inputs.roles, .{.row}),
+            .groups = assertedTags(inputs.groups, .{.row}),
+        };
     }
 };
 
@@ -780,7 +784,9 @@ pub const Model = struct {
     pub fn forward(self: Model, targets: Tensor) PostProcessor.Output {
         // Tokens for past time steps
         assertTags(targets, .{ .batch, .variate, .time });
-        const preprocessed = PreProcessor.forward(targets);
+        const ragged = RaggedInputs.make(targets);
+
+        const preprocessed = PreProcessor.forward(ragged);
         const patches = self.patch_builder.forward(preprocessed);
         const x_enc = self.representation.forward(patches.rows);
         assertTags(x_enc, .{ .row, .token, .hidden });
@@ -794,7 +800,7 @@ pub const Model = struct {
         const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
         const attn_plan = self.attn_planner.forward(
             patches.rows.mask,
-            preprocessed.group,
+            preprocessed.groups,
         );
         const h = self.transformer.forward(x, attn_plan);
         assertTags(h, .{ .row, .token, .hidden });
