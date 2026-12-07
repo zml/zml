@@ -12,9 +12,10 @@ const Args = struct {
     output: ?[]const u8 = null,
     max_context: ?u32 = null,
     ragged_batch_size: u32 = 32,
+    forecast_steps: ?u32 = null,
 
     pub const help =
-        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>]
+        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>] [--forecast-steps=<n>]
         \\
         \\ Run Timestral forecasting.
         \\
@@ -24,6 +25,7 @@ const Args = struct {
         \\   --output=<path>   Safetensors file to write the `inputs` and `outputs` tensors to.
         \\   --max-context=<n>        Maximum time steps per series (default: model context length).
         \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: 32).
+        \\   --forecast-steps=<n>     Time steps to forecast (default: 4 * block_size * patch_size).
         \\
     ;
 };
@@ -45,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    var forecaster: model.LoadedModel = try .init(allocator, io, model_dir, store.view());
+    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), args.forecast_steps);
     defer forecaster.deinit(allocator);
 
     var buffers = try forecaster.loadBuffers(allocator, io, platform, &store);
@@ -57,8 +59,10 @@ pub fn main(init: std.process.Init) !void {
 
     const ragged: model.RaggedInputs = .{
         .values = .fromShape(.init(.{ .row = args.ragged_batch_size, .time = max_context }, .f32)),
-        .roles = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u8)),
-        .groups = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u32)),
+        .ragged = .{
+            .roles = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u8)),
+            .groups = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u32)),
+        },
     };
 
     var series: session.HostTimeSeries = try .init(allocator, ragged);
@@ -71,8 +75,8 @@ pub fn main(init: std.process.Init) !void {
 
     var input_buffers = try series.toBuffers(io, platform);
     defer input_buffers.values.deinit();
-    defer input_buffers.roles.deinit();
-    defer input_buffers.groups.deinit();
+    defer input_buffers.ragged.roles.deinit();
+    defer input_buffers.ragged.groups.deinit();
 
     var exe_args = try executable.args(allocator);
     defer exe_args.deinit(allocator);
@@ -83,11 +87,10 @@ pub fn main(init: std.process.Init) !void {
     exe_args.set(.{ buffers, input_buffers });
 
     executable.call(io, exe_args, &results, .{});
-    var result = results.get(zml.Bufferized(model.PostProcessor.Output));
-    defer result.quantiles.deinit();
-    defer result.feedback.deinit();
+    var result = results.get(zml.Bufferized(zml.Tensor));
+    defer result.deinit();
 
-    const quantiles_slice = try result.quantiles.toSliceAlloc(allocator, io);
+    const quantiles_slice = try result.toSliceAlloc(allocator, io);
     defer quantiles_slice.free(allocator);
 
     std.debug.print(
