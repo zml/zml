@@ -4439,7 +4439,7 @@ pub const Tensor = struct {
     /// For each vector in the input tensor,
     /// creates a diagonal-matrix where diagonal values are set to the vector values.
     pub fn toDiagonal(self: Tensor, axis_: anytype, new_tags: [2]@EnumLiteral()) Tensor {
-        stdx.debug.assert(self.rank() < constants.MAX_RANK - 1, "toDiagonal expects input up to {d} rank, got {f}", .{ constants.MAX_RANK - 1, self });
+        stdx.debug.assert(self.rank() < constants.MAX_RANK, "toDiagonal expects input up to {d} rank, got {f}", .{ constants.MAX_RANK - 1, self });
         const a = self.axis(axis_);
         const d = self.dim(a);
         const p = self.shape()._sharding.partition.get(a);
@@ -4488,6 +4488,33 @@ pub const Tensor = struct {
                 .{ .{ 3, 0 }, .{ 0, 4 } },
             },
             try res.getValue([2][2][2]u8, std.testing.io),
+        );
+    }
+
+    test "toDiagonal on rank 7 input" {
+        const zml = @import("core.zig");
+        const platform = zml.testing.env();
+
+        const Local = struct {
+            pub fn _toDiag(input: Tensor) Tensor {
+                return input.toDiagonal(-1, .{ .x, .y });
+            }
+        };
+
+        const x: Tensor = .init(.{ 1, 1, 1, 1, 1, 1, 2 }, .u8);
+        var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Local._toDiag, .{x}, platform, .{});
+        defer exe.deinit();
+
+        var x_buffer: zml.Buffer = try .fromBytes(std.testing.io, platform, x.shape(), &[_]u8{ 1, 2 });
+        defer x_buffer.deinit();
+
+        var res = try exe.eval(std.testing.allocator, std.testing.io, .{x_buffer});
+        defer res.deinit();
+
+        try std.testing.expectEqual(constants.MAX_RANK, res.shape().rank());
+        try std.testing.expectEqual(
+            [1][1][1][1][1][1][2][2]u8{.{.{.{.{.{.{ .{ 1, 0 }, .{ 0, 2 } }}}}}}},
+            try res.getValue([1][1][1][1][1][1][2][2]u8, std.testing.io),
         );
     }
 

@@ -591,7 +591,7 @@ pub const Shape = struct {
     }
 
     pub fn insertTag(self: Shape, axis_: anytype, d: i64, tag_: anytype) Shape {
-        stdx.debug.assert(self.rank() < constants.MAX_RANK - 1, "Can't insert new axis in {f}, it's already at max rank.", .{self});
+        stdx.debug.assert(self.rank() < constants.MAX_RANK, "Can't insert new axis in {f}, it's already at max rank.", .{self});
 
         const ax = if (@TypeOf(axis_) == @EnumLiteral() and axis_ == .last)
             self.rank()
@@ -604,6 +604,13 @@ pub const Shape = struct {
         res._sharding = res._sharding.insert(ax, .replicated);
 
         return res;
+    }
+
+    test insertTag {
+        const res = Shape.init(.{ 1, 2, 3, 4, 5, 6, 7 }, .f32).insertTag(.last, 8, .h);
+        try testing.expectEqual(constants.MAX_RANK, res.rank());
+        try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, res.dims());
+        try testing.expectEqual(7, res.axis(.h));
     }
 
     pub fn append(self: Shape, v: anytype) Shape {
