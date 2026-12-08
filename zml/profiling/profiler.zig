@@ -157,6 +157,7 @@ pub const Profiler = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, inner: ?pjrt.Profiler, options: ProfilerOptions) !Profiler {
+        errdefer if (inner) |value| value.deinit();
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
 
@@ -190,6 +191,8 @@ pub const Profiler = struct {
     }
 
     pub fn deinit(self: *Profiler) void {
+        if (self.inner) |inner| inner.deinit();
+        self.inner = null;
         self.allocator.free(self.profile.protobuf_path);
         self.allocator.free(self.profile.perfetto_path);
         self.allocator.free(self.session_dir);
@@ -202,6 +205,7 @@ pub const Profiler = struct {
 
         if (shouldSkipPjrtProfiler()) {
             log.warn("Detected SKIP_PJRT_PROFILER=true; disabling nested backend profiling and keeping local host tracing only.", .{});
+            if (self.inner) |inner| inner.deinit();
             self.inner = null;
         } else if (self.inner) |*inner| {
             inner.start() catch |err| {
@@ -209,6 +213,7 @@ pub const Profiler = struct {
                     return err;
                 }
                 log.warn("Profiler backend failed to start; continuing with local host tracing only: {}", .{err});
+                inner.deinit();
                 self.inner = null;
             };
         }
@@ -226,6 +231,7 @@ pub const Profiler = struct {
 
         const protobuf = if (self.inner) |saved_inner| blk: {
             var inner = saved_inner;
+            defer inner.deinit();
             self.inner = null;
             try inner.stop();
             break :blk try inner.collectData(self.arena.allocator());
