@@ -366,7 +366,10 @@ fn nvfp4Error(candidate: Nvfp4Candidate, grouped: Tensor) Tensor {
 }
 
 fn supportsNvfp4InputQuantization(platform: *const Platform) bool {
-    return if (platform_mod.cuda.computeCapability(platform)) |cc| cc.atLeast(.{ .major = 10, .minor = 0 }) else false;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| cuda.arch.major() >= 10,
+        .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => false,
+    };
 }
 
 fn isPackedFp4(scheme: ?Quantization.Scheme, weight_dtype: DataType) bool {
