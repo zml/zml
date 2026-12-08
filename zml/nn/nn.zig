@@ -291,45 +291,44 @@ test "block128 scaled dot layouts" {
         .{ .{ .k = 128 }, .{ .n = 128, .k = 128 } },
         .{ .{ .m = 3, .k = 256 }, .{ .p = 2, .k = 256, .n = 128 } },
         .{ .{ .m = 3, .k = 128 }, .{ .n = 64, .k = 128 } },
-    }) |layout| {
-        if (!(@hasField(@TypeOf(layout[1]), "p") and platform.target == .tpu)) {
-            inline for (.{ DataType.f32, DataType.bf16 }) |scale_dtype| {
-                inline for (.{ false, true }) |prequantized| {
-                    const x: Tensor = .init(layout[0], .bf16);
-                    const w: Tensor = .init(layout[1], .bf16);
-                    const scales: Tensor = .init(w.shape().setDim(.n, std.math.divCeil(i64, w.dim(.n), 128) catch unreachable).setDim(.k, @divExact(w.dim(.k), 128)).withDtype(scale_dtype), scale_dtype);
-                    var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales, dtype, prequantized }, .{});
-                    defer exe.deinit();
-                    try zml.testing.expectEqualShapes(exe.output_shapes[1], exe.output_shapes[0]);
-                    var buffers: [3]zml.Buffer = undefined;
-                    var initialized: usize = 0;
-                    defer for (buffers[0..initialized]) |*buffer| buffer.deinit();
-                    for ([_]Shape{ x.shape(), w.shape(), scales.shape() }, 0..) |shape, i| {
-                        const slice = try Slice.alloc(allocator, shape);
-                        defer slice.free(allocator);
-                        for (0..shape.count()) |j| {
-                            const value: f32 = if (i == 2) @as(f32, @floatFromInt(1 + (j * 3 + j / 4) % 7)) / 16 else @as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + j / 256) % 13)) - 6)) / 4;
-                            if (shape.dtype() == .f32) {
-                                slice.items(f32)[j] = value;
-                            } else {
-                                slice.items(zml.floats.BFloat16)[j] = .fromF32(value);
-                            }
+    }) |layout| layout_blk: {
+        if (@hasField(@TypeOf(layout[1]), "p") and platform.target == .tpu) break :layout_blk;
+        inline for (.{ DataType.f32, DataType.bf16 }) |scale_dtype| {
+            inline for (.{ false, true }) |prequantized| {
+                const x: Tensor = .init(layout[0], .bf16);
+                const w: Tensor = .init(layout[1], .bf16);
+                const scales: Tensor = .init(w.shape().setDim(.n, std.math.divCeil(i64, w.dim(.n), 128) catch unreachable).setDim(.k, @divExact(w.dim(.k), 128)).withDtype(scale_dtype), scale_dtype);
+                var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales, dtype, prequantized }, .{});
+                defer exe.deinit();
+                try zml.testing.expectEqualShapes(exe.output_shapes[1], exe.output_shapes[0]);
+                var buffers: [3]zml.Buffer = undefined;
+                var initialized: usize = 0;
+                defer for (buffers[0..initialized]) |*buffer| buffer.deinit();
+                for ([_]Shape{ x.shape(), w.shape(), scales.shape() }, 0..) |shape, i| {
+                    const slice = try Slice.alloc(allocator, shape);
+                    defer slice.free(allocator);
+                    for (0..shape.count()) |j| {
+                        const value: f32 = if (i == 2) @as(f32, @floatFromInt(1 + (j * 3 + j / 4) % 7)) / 16 else @as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + j / 256) % 13)) - 6)) / 4;
+                        if (shape.dtype() == .f32) {
+                            slice.items(f32)[j] = value;
+                        } else {
+                            slice.items(zml.floats.BFloat16)[j] = .fromF32(value);
                         }
-                        buffers[i] = try zml.Buffer.fromSlice(io, platform, slice);
-                        initialized += 1;
                     }
-                    var output: zml.Bufferized(Local.Outputs) = undefined;
-                    var runner = try exe.runner(allocator);
-                    defer runner.deinit(allocator);
-                    runner.run(io, .{ buffers[0], buffers[1], buffers[2] }, .{&output}, .{ .wait = true });
-                    defer zml.Buffer.deinitAll(Local.Outputs, &output);
-                    var expected = try output.expected.toSliceAlloc(allocator, io);
-                    defer expected.free(allocator);
-                    try zml.testing.expectClose(io, expected, output.actual, .{ .absolute_tolerance = 0.125, .relative_tolerance = 0.02 });
-                    var linear_expected = try output.linear_expected.toSliceAlloc(allocator, io);
-                    defer linear_expected.free(allocator);
-                    try zml.testing.expectClose(io, linear_expected, output.linear, .{ .absolute_tolerance = 0.125, .relative_tolerance = 0.02 });
+                    buffers[i] = try zml.Buffer.fromSlice(io, platform, slice);
+                    initialized += 1;
                 }
+                var output: zml.Bufferized(Local.Outputs) = undefined;
+                var runner = try exe.runner(allocator);
+                defer runner.deinit(allocator);
+                runner.run(io, .{ buffers[0], buffers[1], buffers[2] }, .{&output}, .{ .wait = true });
+                defer zml.Buffer.deinitAll(Local.Outputs, &output);
+                var expected = try output.expected.toSliceAlloc(allocator, io);
+                defer expected.free(allocator);
+                try zml.testing.expectClose(io, expected, output.actual, .{ .absolute_tolerance = 0.125, .relative_tolerance = 0.02 });
+                var linear_expected = try output.linear_expected.toSliceAlloc(allocator, io);
+                defer linear_expected.free(allocator);
+                try zml.testing.expectClose(io, linear_expected, output.linear, .{ .absolute_tolerance = 0.125, .relative_tolerance = 0.02 });
             }
         }
     }
