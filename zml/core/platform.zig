@@ -2,7 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const c = @import("c");
+pub const Capabilities = @import("platforms").Capabilities;
 const constants = @import("zml/constants");
+const cuda = @import("platforms/cuda");
 const pjrt = @import("pjrt");
 const profiler_ = @import("zml/profiling").profiler;
 const stdx = @import("stdx");
@@ -127,18 +129,30 @@ pub const Device = struct {
     platform: *const Platform,
     pjrt_device: *const pjrt.Device,
     pjrt_desc: *const pjrt.DeviceDescription,
+    capabilities: Capabilities,
     addressable_memories: []*const Memory,
     memory_by_kind: std.EnumArray(Memory.Kind, ?*const Memory),
 
-    fn init(allocator: std.mem.Allocator, pjrt_device_: *const pjrt.Device, platform: *const Platform) !Device {
-        const pjrt_addressable_memories = pjrt_device_.addressableMemories(platform.pjrt_api);
+    fn init(allocator: std.mem.Allocator, pjrt_device: *const pjrt.Device, platform: *const Platform) !Device {
+        const description = pjrt_device.getDescription(platform.pjrt_api);
+        const capabilities = queryDeviceCapabilities(platform, pjrt_device, description) catch |err| {
+            log.err("Could not detect the compute capability of {s} device {d} ({s})", .{
+                @tagName(platform.target),
+                description.id(platform.pjrt_api),
+                description.kind(platform.pjrt_api),
+            });
+            return err;
+        };
+
+        const pjrt_addressable_memories = pjrt_device.addressableMemories(platform.pjrt_api);
         const addressable_memories = try allocator.alloc(*const Memory, pjrt_addressable_memories.len);
+        errdefer allocator.free(addressable_memories);
         for (pjrt_addressable_memories, addressable_memories) |pjrt_memory, *addressable_memory| {
             addressable_memory.* = platform.memoryFromPjrt(pjrt_memory);
         }
 
         // Cache memory lookups since they are expensive
-        const default_memory: *const Memory = resolveDefaultMemory(pjrt_device_, platform, addressable_memories);
+        const default_memory: *const Memory = resolveDefaultMemory(pjrt_device, platform, addressable_memories);
         const memory_by_kind: std.EnumArray(Memory.Kind, ?*const Memory) = .init(.{
             .default = default_memory,
             .device = resolveMemory(addressable_memories, .device),
@@ -148,8 +162,9 @@ pub const Device = struct {
 
         return .{
             .platform = platform,
-            .pjrt_device = pjrt_device_,
-            .pjrt_desc = pjrt_device_.getDescription(platform.pjrt_api),
+            .pjrt_device = pjrt_device,
+            .pjrt_desc = description,
+            .capabilities = capabilities,
             .addressable_memories = addressable_memories,
             .memory_by_kind = memory_by_kind,
         };
@@ -187,7 +202,7 @@ pub const Device = struct {
     }
 
     pub fn localHardwareId(self: Device) i32 {
-        return @intCast(self.pjrt_device.localHardwareId(self.platform.pjrt_api));
+        return self.pjrt_device.localHardwareId(self.platform.pjrt_api);
     }
 
     pub fn kind(self: Device) []const u8 {
@@ -230,6 +245,26 @@ pub const Device = struct {
         return self.memory_by_kind.values[@backingInt(memory_kind)];
     }
 };
+
+fn mergeDevicesCapabilities(devices: []const Device) !Capabilities {
+    if (devices.len == 0) return error.MissingDevices;
+    var common = devices[0].capabilities;
+    for (devices[1..]) |device| {
+        common = try common.merge(device.capabilities);
+    }
+    return common;
+}
+
+fn queryDeviceCapabilities(
+    platform: *const Platform,
+    device: *const pjrt.Device,
+    description: *const pjrt.DeviceDescription,
+) error{UnsupportedArchitecture}!Capabilities {
+    return switch (platform.target) {
+        .cuda => .{ .cuda = try cuda.queryCapabilities(platform.pjrt_api, device, description) },
+        inline else => |backend| @unionInit(Capabilities, @tagName(backend), {}),
+    };
+}
 
 fn platformDeviceSortId(target: Target, device: Device) usize {
     return switch (target) {
@@ -306,6 +341,8 @@ pub const Platform = struct {
     pjrt_client: *pjrt.Client,
     state: State,
     devices: []const Device,
+    /// Common compute capability and conservative hardware properties across all devices.
+    capabilities: Capabilities,
     memories: []const Memory,
     physical_mesh: zml.Sharding.PhysicalMesh,
     meshes: std.StringArrayHashMapUnmanaged(*const zml.Mesh),
@@ -354,6 +391,7 @@ pub const Platform = struct {
                 .replicated_mesh = undefined,
                 // set below
                 .devices = undefined,
+                .capabilities = undefined,
                 .memories = undefined,
                 .physical_mesh = undefined,
                 .io_impl = options.io_impl,
@@ -379,6 +417,10 @@ pub const Platform = struct {
             for (pjrt_devices, devices) |pjrt_device, *platform_device| {
                 platform_device.* = try .init(arena, pjrt_device, platform);
             }
+            platform.capabilities = mergeDevicesCapabilities(devices) catch |err| {
+                log.err("Devices on the {s} platform must share the same compute capability", .{@tagName(target)});
+                return err;
+            };
             sortDevicesById(target, devices);
             for (memories) |*platform_memory| {
                 platform_memory.populateAddressableByDevices();
@@ -393,7 +435,7 @@ pub const Platform = struct {
 
         switch (target) {
             .cuda => {
-                cuda.initFlashinferCutlass(platform, io) catch |err| {
+                initFlashinferCutlass(platform, io) catch |err| {
                     log.warn("Failed to initialize Flashinfer CUTLASS MoE: {}", .{err});
                 };
             },
@@ -871,69 +913,28 @@ pub const CreateOptions = struct {
     }
 };
 
-// TODO(Corendos): Consider moving that in its own file if its size increase too much.
-pub const cuda = struct {
-    pub const ComputeCapability = struct {
-        major: u8,
-        minor: u8,
+fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
+    if (comptime !Target.cuda.isEnabled()) return error.UnsupportedPlatform;
+    const architecture = platform.capabilities.cuda.architecture;
 
-        pub fn parse(text: []const u8) ?ComputeCapability {
-            var parts = std.mem.splitScalar(u8, text, '.');
-            return .{
-                .major = std.fmt.parseInt(u8, parts.first(), 10) catch return null,
-                .minor = std.fmt.parseInt(u8, parts.next() orelse "0", 10) catch return null,
-            };
-        }
+    const allocator = platform.arena.allocator();
+    const runners = try allocator.create(flashinfer_cutlass_runtime.Runners);
+    errdefer allocator.destroy(runners);
 
-        pub fn eql(self: ComputeCapability, other: ComputeCapability) bool {
-            return self.major == other.major and self.minor == other.minor;
-        }
+    try flashinfer_cutlass_runtime.load(allocator, io, @backingInt(architecture));
 
-        pub fn atLeast(self: ComputeCapability, other: ComputeCapability) bool {
-            return self.major > other.major or (self.major == other.major and self.minor >= other.minor);
-        }
+    runners.* = .{};
+    errdefer runners.deinit();
 
-        pub fn sm(self: ComputeCapability) u16 {
-            return @as(u16, self.major) * 10 + self.minor;
-        }
-    };
+    try platform.registerFfi(.{
+        .name = flashinfer_cutlass_contract.name,
+        .handler = flashinfer_cutlass_runtime.handler,
+        .traits = .{ .command_buffer_compatible = true },
+        .platform_name = if (flashinfer_cutlass_contract.compute_on_host) "Host" else null,
+    });
 
-    pub fn computeCapability(platform: *const zml.Platform) ?ComputeCapability {
-        if (platform.target != .cuda) return null;
-        const devices = platform.pjrt_client.devices(platform.pjrt_api);
-        if (devices.len == 0) return null;
-
-        const attributes = devices[0].getDescription(platform.pjrt_api).attributes(platform.pjrt_api);
-        return for (attributes) |attr| {
-            if (std.mem.eql(u8, attr.name(), "compute_capability")) {
-                break ComputeCapability.parse(attr.value().string);
-            }
-        } else null;
-    }
-
-    fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
-        if (comptime !Target.cuda.isEnabled()) return error.UnsupportedPlatform;
-        const cc = computeCapability(platform) orelse return error.UnsupportedArchitecture;
-
-        const allocator = platform.arena.allocator();
-        const runners = try allocator.create(flashinfer_cutlass_runtime.Runners);
-        errdefer allocator.destroy(runners);
-
-        try flashinfer_cutlass_runtime.load(allocator, io, cc.sm());
-
-        runners.* = .{};
-        errdefer runners.deinit();
-
-        try platform.registerFfi(.{
-            .name = flashinfer_cutlass_contract.name,
-            .handler = flashinfer_cutlass_runtime.handler,
-            .traits = .{ .command_buffer_compatible = true },
-            .platform_name = if (flashinfer_cutlass_contract.compute_on_host) "Host" else null,
-        });
-
-        platform.state.cuda.flashinfer_cutlass_moe_runners = runners;
-    }
-};
+    platform.state.cuda.flashinfer_cutlass_moe_runners = runners;
+}
 
 pub const rocm = struct {
     pub const ComputeCapability = enum {
@@ -1444,4 +1445,32 @@ test "platform defaultMemoryLayout is boring" {
             },
         });
     }
+}
+
+test "platform capabilities require homogeneous compute capabilities" {
+    const first: Device = .{
+        .platform = undefined,
+        .pjrt_device = undefined,
+        .pjrt_desc = undefined,
+        .capabilities = .{ .cuda = .init(.sm90, .{ .multiprocessorCount = 132 }) },
+        .addressable_memories = &.{},
+        .memory_by_kind = .initFill(null),
+    };
+    var second = first;
+    second.capabilities.cuda = .init(.sm90, .{ .multiprocessorCount = 60, .sharedMemoryPerBlockOptinLimit = 99 * 1024 });
+    const common = try mergeDevicesCapabilities(&.{ first, second });
+    try std.testing.expectEqual(Capabilities.Cuda.Architecture.sm90, common.cuda.architecture);
+    try std.testing.expectEqual(60, common.cuda.properties.multiprocessorCount);
+    try std.testing.expectEqual(99 * 1024, common.cuda.limits.sharedMemoryPerBlockOptin);
+    try std.testing.expectError(error.MissingDevices, mergeDevicesCapabilities(&.{}));
+
+    second.capabilities.cuda = .init(.sm90, .{});
+    const partial = try mergeDevicesCapabilities(&.{ first, second });
+    try std.testing.expectEqual(null, partial.cuda.properties.multiprocessorCount);
+    try std.testing.expectEqualDeep(partial.cuda.architecture.limits(), partial.cuda.limits);
+    var sm100 = first;
+    sm100.capabilities.cuda = .init(.sm100, .{});
+    var sm103 = first;
+    sm103.capabilities.cuda = .init(.sm103, .{});
+    try std.testing.expectError(error.HeterogeneousDevices, mergeDevicesCapabilities(&.{ sm100, sm103, sm100 }));
 }

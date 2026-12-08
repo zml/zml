@@ -338,7 +338,13 @@ fn nvfp4Error(candidate: Nvfp4Candidate, grouped: Tensor) Tensor {
 }
 
 fn supportsNvfp4InputQuantization(platform: *const Platform) bool {
-    return if (platform_mod.cuda.computeCapability(platform)) |cc| cc.atLeast(.{ .major = 10, .minor = 0 }) else false;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.architecture) {
+            .sm100, .sm103 => true,
+            .sm75, .sm80, .sm86, .sm87, .sm88, .sm89, .sm90, .sm107, .sm110, .sm120, .sm121 => false,
+        },
+        .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => false,
+    };
 }
 
 fn isPackedFp4(scheme: ?Quantization.Scheme, weight_dtype: DataType) bool {
