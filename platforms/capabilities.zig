@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const cuda = @import("platforms/cuda");
+const rocm = @import("platforms/rocm");
 
 const Platform = @import("platforms.zig").Platform;
 
@@ -9,7 +10,7 @@ const Platform = @import("platforms.zig").Platform;
 pub const Capabilities = union(Platform) {
     cpu: void,
     cuda: cuda.Capabilities,
-    rocm: void,
+    rocm: rocm.Capabilities,
     tpu: void,
     neuron: void,
     oneapi: void,
@@ -17,12 +18,14 @@ pub const Capabilities = union(Platform) {
     furiosa: void,
 
     pub const Cuda = cuda.Capabilities;
+    pub const Rocm = rocm.Capabilities;
 
     pub fn merge(self: Capabilities, other: Capabilities) error{HeterogeneousDevices}!Capabilities {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return error.HeterogeneousDevices;
         return switch (self) {
             .cuda => |caps| .{ .cuda = caps.merge(other.cuda) orelse return error.HeterogeneousDevices },
-            .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => self,
+            .rocm => |caps| .{ .rocm = caps.merge(other.rocm) orelse return error.HeterogeneousDevices },
+            .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => self,
         };
     }
 };

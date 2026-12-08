@@ -63,9 +63,9 @@ pub const Backend = enum {
             .rocm => b: {
                 const s = scheme orelse break :b .triton;
                 break :b switch (s) {
-                    .mxfp4, .mxfp8 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
+                    .mxfp4, .mxfp8 => if (Backend.fly.isAvailable(platform)) .fly else .triton,
                     .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
-                    .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
+                    .nvfp4 => if (Backend.fly.isAvailable(platform)) .fly else .triton,
                 };
             },
             .oneapi => b: {
@@ -98,8 +98,8 @@ pub const Backend = enum {
             .stablehlo => true,
             .cute => cute.isAvailable(platform),
             .flashinfer_cutlass => flashinfer_cutlass.isAvailable(platform),
-            .fly => switch (platform.target) {
-                .rocm => zml.platform.rocm.computeCapability(platform) == .gfx942,
+            .fly => switch (platform.capabilities) {
+                .rocm => |rocm| rocm.compute == .gfx942,
                 else => false,
             },
             .triton => switch (platform.target) {
