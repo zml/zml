@@ -274,7 +274,7 @@ test "Backend.auto selects triton on oneAPI" {
         .pjrt_client = undefined,
         .state = zml.platform.State.init(.oneapi),
         .devices = &.{},
-        .capabilities = .oneapi,
+        .capabilities = .{ .oneapi = .init(.pvc, .{}) },
         .memories = &.{},
         .physical_mesh = undefined,
         .replicated_mesh = undefined,

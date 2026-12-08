@@ -5,6 +5,7 @@ const c = @import("c");
 pub const Capabilities = @import("platforms").Capabilities;
 const constants = @import("zml/constants");
 const cuda = @import("platforms/cuda");
+const oneapi = @import("platforms/oneapi");
 const pjrt = @import("pjrt");
 const profiler_ = @import("zml/profiling").profiler;
 const rocm = @import("platforms/rocm");
@@ -264,6 +265,7 @@ fn queryDeviceCapabilities(
     return switch (platform.target) {
         .cuda => .{ .cuda = try cuda.queryCapabilities(platform.pjrt_api, device, description) },
         .rocm => .{ .rocm = try rocm.queryCapabilities(platform.pjrt_api, device, description) },
+        .oneapi => .{ .oneapi = try oneapi.queryCapabilities(platform.pjrt_api, description) },
         inline else => |backend| @unionInit(Capabilities, @tagName(backend), {}),
     };
 }
