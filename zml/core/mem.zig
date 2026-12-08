@@ -41,12 +41,20 @@ pub const UninitializedBufferAllocator = struct {
     const Header = struct {
         buffer: *pjrt.Buffer,
 
+        fn payloadAlignment(alignment: Alignment) Alignment {
+            return alignment.max(.of(Header));
+        }
+
         fn backingLen(len: usize, alignment: Alignment) ?usize {
-            return std.mem.alignForward(usize, @sizeOf(Header) + len, alignment.toByteUnits());
+            return std.math.add(usize, @sizeOf(Header) + payloadAlignment(alignment).toByteUnits() - 1, len) catch null;
         }
 
         fn payloadAddress(backing_address: usize, alignment: Alignment) usize {
-            return backing_address + std.mem.alignForward(usize, @sizeOf(Header), alignment.toByteUnits());
+            return payloadAlignment(alignment).forward(backing_address + @sizeOf(Header));
+        }
+
+        fn fromPayload(payload: [*]u8) *Header {
+            return @ptrFromInt(@intFromPtr(payload) - @sizeOf(Header));
         }
     };
 
@@ -90,8 +98,9 @@ pub const UninitializedBufferAllocator = struct {
 
         const opaque_ptr: [*]u8 = @ptrCast(pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api) catch unreachable);
         const payload: [*]u8 = @ptrFromInt(Header.payloadAddress(@intFromPtr(opaque_ptr), alignment));
+        assert(@intFromPtr(payload) + len <= @intFromPtr(opaque_ptr) + total_len);
 
-        std.mem.bytesAsValue(Header, opaque_ptr).* = .{
+        Header.fromPayload(payload).* = .{
             .buffer = pjrt_buffer,
         };
 
@@ -99,11 +108,11 @@ pub const UninitializedBufferAllocator = struct {
     }
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ret_addr: usize) void {
+        _ = alignment;
         _ = ret_addr;
         const self: *UninitializedBufferAllocator = @ptrCast(@alignCast(ctx));
         const pjrt_api = self.memory.platform.pjrt_api;
-        const header: *Header = @ptrFromInt(std.mem.alignBackward(usize, @intFromPtr(buf.ptr) - @sizeOf(Header), alignment.toByteUnits()));
-        header.buffer.deinit(pjrt_api);
+        Header.fromPayload(buf.ptr).buffer.deinit(pjrt_api);
     }
 
     fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
