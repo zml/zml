@@ -9,3 +9,13 @@ copy_to_directory(
     add_directory_to_runfiles = True,
     visibility = ["//visibility:public"],
 )
+
+# Older plugin archives predate the ocloc manifest.
+filegroup(
+    name = "supported_devices",
+    srcs = glob(
+        ["supported_devices.json"],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
