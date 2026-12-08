@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), args.forecast_steps);
+    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), args.forecast_steps, model.hasF64(platform));
     defer forecaster.deinit(allocator);
 
     var buffers = try forecaster.loadBuffers(allocator, io, platform, &store);
@@ -86,16 +86,16 @@ pub fn main(init: std.process.Init) !void {
 
     exe_args.set(.{ buffers, input_buffers });
 
+    const start: std.Io.Timestamp = .now(io, .awake);
     executable.call(io, exe_args, &results, .{});
     var result = results.get(zml.Bufferized(zml.Tensor));
     defer result.deinit();
 
     const quantiles_slice = try result.toSliceAlloc(allocator, io);
     defer quantiles_slice.free(allocator);
-
     std.debug.print(
-        "\n\nThe result is {d}\n",
-        .{quantiles_slice},
+        "Inference took {f} (rows: {d}, context: {d}, horizon: {d})\n",
+        .{ start.untilNow(io, .awake), args.ragged_batch_size, max_context, forecaster.inner.forecast_steps },
     );
 
     if (args.output) |output| {
