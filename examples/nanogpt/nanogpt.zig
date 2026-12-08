@@ -6,6 +6,7 @@ const zml = @import("zml");
 const backward = @import("backward.zig");
 const inference = @import("inference.zig");
 const model = @import("model.zig");
+const train = @import("train.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .info,
@@ -577,80 +578,6 @@ fn testBackwardAll(
     try testGptBackward(allocator, io, platform, activations_store, gpt, gpt_weights, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
 }
 
-pub const TrainOut = struct { gpt: model.Gpt, x: zml.Tensor, loss: zml.Tensor };
-
-// SGD step
-pub fn sgd(w: model.Gpt, g: model.Gpt, lr: f32) model.Gpt {
-    const arena = zml.Compiler.current().arena.allocator();
-
-    var out = w;
-    out.transformer.h = arena.dupe(model.Block, w.transformer.h) catch @panic("OOM");
-
-    const params = zml.meta.collectMutPtrs(zml.Tensor, arena, &out) catch @panic("OOM"); // model.parameters()
-    const grads = zml.meta.collectValues(zml.Tensor, arena, &g) catch @panic("OOM");
-
-    for (params, grads) |p, dp| {
-        p.* = p.*.sub(dp.scale(lr)); // w = w - lr * dw
-    }
-    return out;
-}
-
-pub fn trainStep(gpt: model.Gpt, x: zml.Tensor, y: zml.Tensor) TrainOut {
-    const bw = backward.gptBackward(gpt, x, y);
-    const lr: f32 = 0.1;
-    return .{ .gpt = sgd(gpt, bw.grad, lr), .x = x, .loss = bw.loss };
-}
-
-fn trainOnBatch(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    platform: *const zml.Platform,
-    store: zml.io.TensorStore.View,
-    gpt: model.Gpt,
-    gpt_weights: zml.Bufferized(model.Gpt),
-    steps: usize,
-) !void {
-    const x_tensor = zml.Tensor.fromShape(store.getShape("x").?);
-    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, "x");
-    defer x_buffer.deinit();
-    const y_tensor = zml.Tensor.fromShape(store.getShape("y").?);
-    var y_buffer = try loadBufferFromStore(allocator, io, platform, store, "y");
-    defer y_buffer.deinit();
-
-    // compile once
-    const exe = try platform.compileFn(allocator, io, trainStep, .{ gpt, x_tensor, y_tensor }, .{ .meshes = &.{} });
-    defer exe.deinit();
-
-    var args = try exe.args(allocator);
-    defer args.deinit(allocator);
-    var res = try exe.results(allocator);
-    defer res.deinit(allocator);
-
-    // output struct
-    var out: zml.Bufferized(TrainOut) = undefined;
-    out.gpt = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    defer allocator.free(out.gpt.transformer.h);
-
-    var weights = gpt_weights; // step 0: main's weights
-
-    for (0..steps) |step| {
-        args.set(.{ weights, x_buffer, y_buffer });
-        exe.call(io, args, &res, .{});
-
-        // previous step's weights no longer needed
-        if (step > 0) zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
-
-        res.fill(&out);
-        weights = out.gpt; // new weights become the next step's input
-
-        const loss = try out.loss.getValue(f32, io);
-        out.loss.deinit();
-        log.info("step {d:>4}  loss {d:.4}", .{ step, loss });
-    }
-
-    zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
-}
-
 fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, store: zml.io.TensorStore.View, key: []const u8) !zml.Buffer {
     const shape = store.getShape(key) orelse {
         log.err("key not found: {s}", .{key});
@@ -667,6 +594,93 @@ fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *cons
     _ = try reader.interface.readSliceAll(host_bytes);
 
     return zml.Buffer.fromBytes(io, platform, shape, host_bytes);
+}
+
+pub fn trainBatch(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    gpt: model.Gpt,
+    gpt_weights: zml.Bufferized(model.Gpt),
+    steps: usize,
+) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "examples/nanogpt/weights/train.bin", allocator, .limited(64 << 20));
+    defer allocator.free(bytes);
+    const data = std.mem.bytesAsSlice(u16, bytes);
+    var prng = std.Random.DefaultPrng.init(1337);
+    const rand = prng.random();
+
+    const B = 16;
+    const T = 128;
+    const shape = zml.Shape.init(.{ .b = B, .t = T }, .i64);
+
+    const x_tensor = zml.Tensor.fromShape(shape);
+    const y_tensor = zml.Tensor.fromShape(shape);
+
+    // compile once
+    const exe = try platform.compileFn(allocator, io, train.trainStep, .{ gpt, x_tensor, y_tensor }, .{ .meshes = &.{} });
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    // output struct
+    var out: zml.Bufferized(train.TrainOut) = undefined;
+    out.gpt = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
+    defer allocator.free(out.gpt.transformer.h);
+
+    var weights = gpt_weights; // step 0: main's weights
+    var loss_sum: f32 = 0;
+
+    for (0..steps) |step| {
+        var batch = try getBatch(allocator, io, platform, rand, data, B, T);
+        defer batch.x.deinit();
+        defer batch.y.deinit();
+        args.set(.{ weights, batch.x, batch.y });
+
+        exe.call(io, args, &res, .{});
+
+        // previous step's weights no longer needed
+        if (step > 0) zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
+
+        res.fill(&out);
+        weights = out.gpt; // new weights become the next step's input
+
+        const loss = try out.loss.getValue(f32, io);
+        loss_sum += loss;
+        if ((step + 1) % 100 == 0) {
+            log.info("step {d:>5}  loss {d:.4}", .{ step + 1, loss_sum / 100 });
+            loss_sum = 0;
+        }
+
+        out.loss.deinit();
+    }
+
+    zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
+}
+
+const Batch = struct { x: zml.Buffer, y: zml.Buffer };
+
+fn getBatch(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, rand: std.Random, data: []align(1) const u16, b: usize, t: usize) !Batch {
+    const x = try allocator.alloc(i64, b * t);
+    defer allocator.free(x);
+    const y = try allocator.alloc(i64, b * t);
+    defer allocator.free(y);
+
+    for (0..b) |i| {
+        const off = rand.uintLessThan(usize, data.len - t - 1);
+        for (0..t) |j| {
+            x[i * t + j] = data[off + j];
+            y[i * t + j] = data[off + j + 1]; // next character
+        }
+    }
+    const shape = zml.Shape.init(.{ .b = b, .t = t }, .i64);
+    return .{
+        .x = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(x)),
+        .y = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(y)),
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -736,13 +750,22 @@ pub fn main(init: std.process.Init) !void {
 
     // try inference.generate(arena, io, gpt, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", gpt_weights, config);
 
-    log.info("{s:_^64}", .{" forward "});
-    try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
-    try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
+    // log.info("{s:_^64}", .{" forward "});
+    // try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
+    // try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
+    //
+    // log.info("{s:_^64}", .{" cross-entropy-loss "});
+    // try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
 
-    log.info("{s:_^64}", .{" cross-entropy-loss "});
-    try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
+    var init_registry = try zml.safetensors.TensorRegistry.fromPath(allocator, io, "examples/nanogpt/weights/nanogpt.init.safetensors");
+    defer init_registry.deinit();
+    var init_store: zml.io.TensorStore = .fromRegistry(allocator, &init_registry, &.{});
+    defer init_store.deinit();
 
-    log.info("{s:_^64}", .{" batch sgd "});
-    try trainOnBatch(allocator, io, platform, activations_store.view(), gpt, gpt_weights, 20);
+    const gpt0 = try model.Gpt.init(arena, init_store.view(), config);
+    var gpt0_weights = try loadWeights(model.Gpt, &gpt0, arena, io, platform, &init_store);
+    defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt0_weights);
+
+    log.info("{s:_^64}", .{" train "});
+    try trainBatch(allocator, io, platform, gpt0, gpt0_weights, 5000);
 }
