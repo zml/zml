@@ -40,6 +40,14 @@ pub const UninitializedBufferAllocator = struct {
 
     const Header = struct {
         buffer: *pjrt.Buffer,
+
+        fn backingLen(len: usize, alignment: Alignment) ?usize {
+            return std.mem.alignForward(usize, @sizeOf(Header) + len, alignment.toByteUnits());
+        }
+
+        fn payloadAddress(backing_address: usize, alignment: Alignment) usize {
+            return backing_address + std.mem.alignForward(usize, @sizeOf(Header), alignment.toByteUnits());
+        }
     };
 
     pub fn init(memory: *const Memory) UninitializedBufferAllocator {
@@ -65,7 +73,7 @@ pub const UninitializedBufferAllocator = struct {
         const pjrt_api = self.memory.platform.pjrt_api;
         const pjrt_client = self.memory.platform.pjrt_client;
 
-        const total_len = std.mem.alignForward(usize, @sizeOf(Header) + len, alignment.toByteUnits());
+        const total_len = Header.backingLen(len, alignment) orelse return null;
 
         const pjrt_buffer = pjrt_client.createUninitializedBuffer(pjrt_api, .{
             .dims = &.{@intCast(total_len)},
@@ -81,14 +89,13 @@ pub const UninitializedBufferAllocator = struct {
         }) catch return null;
 
         const opaque_ptr: [*]u8 = @ptrCast(pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api) catch unreachable);
-        const data_with_header: []u8 = opaque_ptr[0..total_len];
+        const payload: [*]u8 = @ptrFromInt(Header.payloadAddress(@intFromPtr(opaque_ptr), alignment));
 
-        const header = std.mem.bytesAsValue(Header, opaque_ptr);
-        header.* = .{
+        std.mem.bytesAsValue(Header, opaque_ptr).* = .{
             .buffer = pjrt_buffer,
         };
-        const offset = std.mem.alignForward(usize, @sizeOf(Header), alignment.toByteUnits());
-        return @ptrCast(data_with_header[offset..]);
+
+        return payload;
     }
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ret_addr: usize) void {
@@ -386,6 +393,18 @@ pub inline fn bufferize(allocator: std.mem.Allocator, comptime ModelType: type, 
     var bufferized: Bufferized(ModelType) = undefined;
     try bufferizeInner(allocator, model.*, &bufferized);
     return bufferized;
+}
+
+test "UninitializedBufferAllocator payload fits and is aligned" {
+    const Header = UninitializedBufferAllocator.Header;
+
+    // 56 bytes at 64-byte alignment used to land entirely past the backing buffer.
+    const backing_address: usize = 0x10000;
+    const payload_address = Header.payloadAddress(backing_address, .@"64");
+    try std.testing.expect(payload_address + 56 <= backing_address + Header.backingLen(56, .@"64").?);
+
+    // A less-aligned PJRT base used to yield a misaligned payload.
+    try std.testing.expect(Alignment.@"64".check(Header.payloadAddress(backing_address + 16, .@"64")));
 }
 
 test "bufferize handles arrays" {
