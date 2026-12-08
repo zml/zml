@@ -499,13 +499,13 @@ pub fn compileInternal(
     // This is NOT compatible with std.Io.Evented.
     // It is compatible with zio, hence the blockInPlace above.
 
-    var span = b: {
+    var span: tracer.Span = span: {
         const span_name = try tracer.formatSpanName(allocator, "zml.module.compile", .{
             .program_name = opts.program_name,
             .arg_count = args.len,
         });
         defer allocator.free(span_name);
-        break :b tracer.Span.start(span_name);
+        break :span .start(span_name);
     };
     defer span.end();
 
