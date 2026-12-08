@@ -129,6 +129,7 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k_cache: zml.Tensor
                 .sliding_window = sliding_window,
                 .has_window = sliding_window >= 0,
                 .scale = scale,
+                .is_prefill = parameters.options_.is_prefill,
                 .max_seqlen_q = parameters.options_.max_seqlen_q,
                 .total_q_tokens = @intCast(qh.dim(0)),
                 .num_heads = @intCast(qh.dim(1)),
@@ -170,6 +171,7 @@ const Ctx = struct {
     sliding_window: i32,
     has_window: bool,
     scale: f32,
+    is_prefill: bool,
     /// Maximum query tokens per sequence; picks the NAX query tile.
     max_seqlen_q: usize,
     total_q_tokens: i32,
@@ -191,7 +193,8 @@ fn dispatch(ctx: Ctx) zml.Tensor {
         32, 64, 128, 256, 512 => true,
         else => false,
     };
-    const is_single_tok_decode = ctx.causal and ctx.total_q_tokens == ctx.num_seqs and decode_head_dim;
+    const is_single_tok_decode = ctx.causal and decode_head_dim and
+        (ctx.total_q_tokens == ctx.num_seqs or (!ctx.is_prefill and ctx.max_seqlen_q == 1));
 
     if (is_single_tok_decode) {
         const kv_capacity = ctx.max_blocks * ctx.block_size;

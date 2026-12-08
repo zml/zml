@@ -14,6 +14,8 @@ const num_pages: usize = 64;
 const Case = struct {
     batch_size: usize,
     q_per_seq: usize = 1,
+    /// Total query rows when padded past `batch_size * q_per_seq`.
+    total_q: ?usize = null,
     /// Sequences with tokens, the rest are padding; all of them when null.
     active_seqs: ?usize = null,
     hkv: usize = 2,
@@ -31,6 +33,9 @@ const cases = [_]Case{
     .{ .batch_size = 16, .hg = 8, .hd = 512 },
     .{ .batch_size = 16, .hkv = 4, .hg = 4, .hd = 128, .dt = .f16 },
     .{ .batch_size = 4, .hkv = 4, .hg = 1, .hd = 128 },
+    // Padded decode-only step (`total_q > batch_size`) stays on the decode kernels.
+    .{ .batch_size = 4, .total_q = 8, .hg = 4, .hd = 128 },
+    .{ .batch_size = 4, .total_q = 8, .hg = 1, .hd = 128 },
     // A 32-position chunk crossing a page boundary (keep max seq_len <= 192 so StableHLO's bf16 mask iota stays exact).
     .{ .batch_size = 16, .hg = 1, .hd = 64, .page_size = 48, .blocks = 4 },
     // Prefill across head dims 32 to 512 in bf16 and f16.
@@ -69,7 +74,7 @@ test "metal paged attention matches stablehlo reference" {
     const meshes: []const *const zml.Mesh = &.{ platform.replicated_mesh, zml.testing.tpMesh() };
 
     for (cases, 0..) |c, ci| {
-        const total_q = c.batch_size * c.q_per_seq;
+        const total_q = c.total_q orelse c.batch_size * c.q_per_seq;
         const q_shape: zml.Shape = .init(.{ .b = total_q, .hkv = c.hkv, .hg = c.hg, .hd = c.hd }, c.dt);
         const kv_shape: zml.Shape = .init(.{ .page = num_pages, .k_chunk = c.page_size, .hkv = c.hkv, .hd = c.hd }, c.dt);
 
