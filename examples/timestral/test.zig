@@ -44,9 +44,9 @@ pub fn main(init: std.process.Init) !void {
     var activation_store: zml.io.TensorStore = .fromRegistry(allocator, &activation_registry, &.{platform.replicated_mesh});
     defer activation_store.deinit();
 
-    // Forecast steps of the reference run: time dimension of the model output `(row, time, quantile)`.
+    // Forecast steps of the reference run: time dimension of the forecaster output `(row, time, quantile)`.
     const forecast_steps: u32 = blk: {
-        const out = activation_store.getShape("quantile_reframer.out.0") orelse return error.NotFound;
+        const out = activation_store.getShape("forecaster.out.0") orelse return error.NotFound;
         break :blk @intCast(out.dim(1));
     };
 
@@ -122,11 +122,22 @@ pub fn main(init: std.process.Init) !void {
         "model.head",
         .{ .inner = loaded.weights.autoregressor.model.head },
     );
-    try ctx.testLayer(QuantileDenormTest{ .inner = loaded.loaded.inner.autoregressor.model.patch_builder }, "model.quantile_denorm", {});
+    try ctx.testLayer(
+        QuantileDenormTest{ .inner = loaded.loaded.inner.autoregressor.model.patch_builder },
+        "model.quantile_denorm",
+        {},
+    );
     try ctx.testLayer(
         HorizonReframerTest{ .inner = loaded.loaded.inner.autoregressor.model.reframer },
         "quantile_reframer",
         {},
+    );
+
+    // Full model.
+    try ctx.testLayer(
+        ForecasterTest{ .inner = loaded.loaded.inner },
+        "forecaster",
+        .{ .inner = loaded.weights },
     );
 }
 
@@ -363,5 +374,20 @@ const HorizonReframerTest = struct {
                 .scales = scale.withTags(.{ .row, .token }),
             },
         );
+    }
+};
+
+const ForecasterTest = struct {
+    inner: model.Forecaster,
+
+    /// Ragged rows `(R, T)` with missing values as NaN. Returns quantiles `(R, H, Q)`.
+    pub fn forward(self: ForecasterTest, values: Tensor, groups: Tensor, roles: Tensor) Tensor {
+        return self.inner.forward(.{
+            .values = values.withTags(.{ .row, .time }),
+            .ragged = .{
+                .groups = groups.withTags(.{.row}),
+                .roles = roles.withTags(.{.row}),
+            },
+        });
     }
 };
