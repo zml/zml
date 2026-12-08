@@ -142,12 +142,7 @@ fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Co
             tile_size = 64;
             num_warps = 32;
         }
-        var shared_bytes: usize = std.math.maxInt(usize);
-        for (platform.devices) |device| {
-            const limit = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin") orelse
-                stdx.debug.panic("OneAPI device did not report its shared local memory limit", .{});
-            shared_bytes = @min(shared_bytes, @as(usize, @intCast(limit.int64)));
-        }
+        const shared_bytes = platform.capabilities.oneapi.max_slm_per_workgroup;
         const tile = fitOneapiPrefillTile(.{
             .preferred = .{ .query_rows = block_m, .kv_rows = tile_size },
             .min_query_rows = options.numQueriesPerKv(),
