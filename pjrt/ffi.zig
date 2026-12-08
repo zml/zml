@@ -157,7 +157,7 @@ pub const ExecutionContext = opaque {
     pub fn getContext(self: *const ExecutionContext, type_id: TypeId, api: *const Api) pjrt.ApiError!*anyopaque {
         var ret: c.XLA_FFI_InvokeContext_Get_Args = .{
             .struct_size = pjrt.meta.structSize(c.XLA_FFI_InvokeContext_Get_Args),
-            .extension_start = api.inner().extension_start,
+            .extension_start = null,
             .ctx = @ptrCast(@constCast(self)),
             .type_id = @constCast(&type_id),
             .data = undefined, // set by XLA_FFI_InvokeContext_Get.
@@ -195,7 +195,7 @@ pub const ExecutionContext = opaque {
         return ret.device_ordinal;
     }
 
-    const Task = fn (*anyopaque) void;
+    const Task = fn (*anyopaque) callconv(.c) void;
 
     pub fn scheduleTask(self: *const ExecutionContext, api: *const Api, task: *const Task, data: *anyopaque) pjrt.ApiError!void {
         var ret: pjrt.meta.Struct(c.XLA_FFI_ThreadPool_Schedule_Args) = .{
@@ -447,7 +447,7 @@ pub const Error = opaque {
 
     pub const ok: ?*Error = null;
 
-    pub fn create(api: *const Api, error_code: ErrorCode, message: []const u8) *Error {
+    pub fn create(api: *const Api, error_code: ErrorCode, message: [:0]const u8) *Error {
         var ret: pjrt.meta.Struct(c.XLA_FFI_Error_Create_Args) = .{
             .message = message.ptr,
             .errc = @backingInt(error_code),
