@@ -33,6 +33,13 @@ pub fn fusedExperts(
     opts: Options,
 ) Tensor {
     const num_tokens = hidden_states.dim(.t);
+    // Route directly against the local weight bank, preserving -1 for absent routes.
+    const local_routing: LocalRouting = .{
+        .ids = routing_.localIds(),
+        .weights = routing_.weights,
+        .global_num_experts = routing_.local_num_experts,
+        .local_num_experts = routing_.local_num_experts,
+    };
     const gate_up_scheme = gate_up_.quantizationScheme();
     const down_scheme = down_.quantizationScheme();
     const gate_up = gate_up_.weight.withTags(.{ .expert, .out, .in });
@@ -46,18 +53,17 @@ pub fn fusedExperts(
     if (!use_gemv and (gate_up_scheme == .mxfp8 or down_scheme == .mxfp8 or
         (decode and (gate_up_scheme != .mxfp4 or down_scheme != .mxfp4))))
     {
-        return triton.fusedExperts(hidden_states, routing_, gate_up_, down_, opts);
+        return triton.fusedExperts(hidden_states, local_routing, gate_up_, down_, opts);
     }
     stdx.debug.assert(opts.normalize.per_route_after_down == null, "fly backend does not support normalize.per_route_after_down", .{});
 
-    const expert_map_ = routing_.expertMap();
     const layout: ProjectionLayout = if (gate_up_scheme == .mxfp4) .row_interleaved_1 else .concatenated;
     // Fly kernels only read the row block size, which both projections share.
     const launch_config = launchConfigForTokens(num_tokens);
 
     const hidden = hidden_states.reshape(.{ .token = num_tokens, .in = hidden_states.dim(.d) }).withTags(.{ .token, .in });
     const routing_weights = routing_.weights.reshape(.{ .token = num_tokens, .in = routing_.weights.dim(.topk) }).withTags(.{ .token, .topk });
-    const ids = routing_.ids.reshape(.{ .token = num_tokens, .in = routing_.ids.dim(.topk) }).withTags(.{ .token, .topk });
+    const ids = local_routing.ids.reshape(.{ .token = num_tokens, .in = local_routing.ids.dim(.topk) }).withTags(.{ .token, .topk });
 
     stdx.debug.assert(hidden.dtype() == .bf16, "fly backend expected BF16 hidden states, got {}", .{hidden.dtype()});
     if (gate_up_scheme == .mxfp4 or gate_up_scheme == .nvfp4) {
@@ -81,27 +87,16 @@ pub fn fusedExperts(
     stdx.debug.assert(ids.dim(.topk) == routing_weights.dim(.topk), "fly backend expected routing ids and weights to have matching top-k dimensions, got {} and {}", .{ ids.dim(.topk), routing_weights.dim(.topk) });
     stdx.debug.assert(gate_up.dim(.expert) == down.dim(.expert), "fly backend expected gate/up and down expert counts to match, got {} and {}", .{ gate_up.dim(.expert), down.dim(.expert) });
 
-    if (expert_map_) |expert_map|
-        stdx.debug.assert(expert_map.dtype() == .i32 and expert_map.rank() == 1, "fly backend expected a rank-1 i32 expert map, got rank {} and dtype {}", .{ expert_map.rank(), expert_map.dtype() });
+    const routing = prepareRouting(ids, gate_up.dim(.expert), @intCast(launch_config.block_size_m), max_k);
 
-    const num_experts = if (expert_map_) |expert_map| expert_map.dim(.expert) else gate_up.dim(.expert);
-    const routing = prepareRouting(ids, num_experts, @intCast(launch_config.block_size_m), max_k);
-
-    const expert_ids = if (expert_map_) |expert_map|
-        expert_map.gather(.{ .expert = routing.expert_ids }, .{}).withTags(.{.g})
-    else
-        routing.expert_ids;
-
-    const local_ids = routing_.localIds().reshape(ids.shape());
-
-    const gate_up_operand = prepareOperand(hidden, gate_up_, local_ids, opts, routing);
+    const gate_up_operand = prepareOperand(hidden, gate_up_, ids, opts, routing);
     const gate_up_out = gemm(.{
         .input = gate_up_operand.input,
         .weight = gate_up,
         .bias = gate_up_.bias,
         .weight_scale = gate_up_.quantizationScales(),
         .routing = routing,
-        .expert_ids = expert_ids,
+        .expert_ids = routing.expert_ids,
         .launch_config = launch_config,
         .quant_scheme = gate_up_scheme,
         .top_k = @intCast(ids.dim(.topk)),
@@ -114,7 +109,7 @@ pub fn fusedExperts(
         activated = activated.mul(weights.broad(activated.shape()));
     }
 
-    const down_operand = prepareOperand(activated, down_, local_ids, opts, routing);
+    const down_operand = prepareOperand(activated, down_, ids, opts, routing);
     const down_out = gemm(.{
         .input = down_operand.input,
         .weight = down,
@@ -122,7 +117,7 @@ pub fn fusedExperts(
         .weight_scale = down_.quantizationScales(),
         .routing_weights = if (opts.routing_weight_placement == .after_down) routing_weights else null,
         .routing = routing,
-        .expert_ids = expert_ids,
+        .expert_ids = routing.expert_ids,
         .launch_config = launch_config,
         .quant_scheme = down_scheme,
         .top_k = 1,
@@ -130,7 +125,7 @@ pub fn fusedExperts(
     });
 
     // Sorted MFMA tiles leave the rows of routes without an expert unwritten.
-    const routed = local_ids.cmp(.GE, Tensor.scalar(0, .i32));
+    const routed = ids.cmp(.GE, Tensor.scalar(0, .i32));
     const output = scaleRoutes(down_out, down_operand.output_scale).mask(routed, 0).sum(.topk).squeeze(.topk).convert(.bf16);
 
     return output.reshape(.{ .t = num_tokens, .d = down.dim(.out) });
@@ -146,7 +141,7 @@ pub fn supports(hidden_states: Tensor, routing: LocalRouting, gate_up_: nn.Linea
     if (gate_up.rank() != 3 or down.rank() != 3) return false;
     const gate_up_scale = gate_up_.quantizationScales() orelse return false;
     const down_scale = down_.quantizationScales() orelse return false;
-    const experts = routing.global_num_experts;
+    const experts = routing.local_num_experts;
     if (experts < 1 or experts > 512) return false;
     var max_width: i64 = hidden_states.dim(.d);
     inline for (.{ .{ gate_up, gate_up_scale }, .{ down, down_scale } }) |projection| {
