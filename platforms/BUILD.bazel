@@ -10,7 +10,7 @@ PLATFORMS = {
     "tpu": False,
     "neuron": False,
     "oneapi": False,
-    "metal": False,
+    "metal": True,
     "furiosa": False,
 }
 
