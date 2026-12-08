@@ -543,6 +543,114 @@ fn testForwardAll(
     }
 }
 
+fn testBackwardAll(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    activations_store: zml.io.TensorStore.View,
+    gpt: model.Gpt,
+    gpt_weights: zml.Bufferized(model.Gpt),
+) !void {
+    log.info("{s:_^64}", .{" cross-entropy backward "});
+    try testFn(allocator, io, platform, activations_store, backward.crossEntropyBackward, "lm_head.out.0", "y", "lm_head.grad_out.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" linear backward "});
+    try testBackward(allocator, io, platform, activations_store, backward.linearBackward, "transformer.h.5.mlp.c_proj", gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" gelu backward "});
+    const p = "transformer.h.5.mlp.gelu";
+    try testFn(allocator, io, platform, activations_store, backward.geluBackward, p ++ ".in.0", p ++ ".grad_out.0", p ++ ".grad_in.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" mlp backward "});
+    try testMlpBackward(allocator, io, platform, activations_store, gpt.transformer.h[5].mlp, gpt_weights.transformer.h[5].mlp, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" layernorm backward "});
+    try testBackward(allocator, io, platform, activations_store, backward.layerNormBackward, "transformer.h.5.ln_1", gpt.transformer.h[5].ln_1, gpt_weights.transformer.h[5].ln_1, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" attention backward "});
+    try testAttnBackward(allocator, io, platform, activations_store, gpt.transformer.h[5].attn, gpt_weights.transformer.h[5].attn, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" block backward "});
+    try testBlockBackward(allocator, io, platform, activations_store, gpt.transformer.h[5], gpt_weights.transformer.h[5], .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+
+    log.info("{s:_^64}", .{" gpt backward "});
+    try testGptBackward(allocator, io, platform, activations_store, gpt, gpt_weights, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+}
+
+pub const TrainOut = struct { gpt: model.Gpt, x: zml.Tensor, loss: zml.Tensor };
+
+// SGD step
+pub fn sgd(w: model.Gpt, g: model.Gpt, lr: f32) model.Gpt {
+    const arena = zml.Compiler.current().arena.allocator();
+
+    var out = w;
+    out.transformer.h = arena.dupe(model.Block, w.transformer.h) catch @panic("OOM");
+
+    const params = zml.meta.collectMutPtrs(zml.Tensor, arena, &out) catch @panic("OOM"); // model.parameters()
+    const grads = zml.meta.collectValues(zml.Tensor, arena, &g) catch @panic("OOM");
+
+    for (params, grads) |p, dp| {
+        p.* = p.*.sub(dp.scale(lr)); // w = w - lr * dw
+    }
+    return out;
+}
+
+pub fn trainStep(gpt: model.Gpt, x: zml.Tensor, y: zml.Tensor) TrainOut {
+    const bw = backward.gptBackward(gpt, x, y);
+    const lr: f32 = 0.1;
+    return .{ .gpt = sgd(gpt, bw.grad, lr), .x = x, .loss = bw.loss };
+}
+
+fn trainOnBatch(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    store: zml.io.TensorStore.View,
+    gpt: model.Gpt,
+    gpt_weights: zml.Bufferized(model.Gpt),
+    steps: usize,
+) !void {
+    const x_tensor = zml.Tensor.fromShape(store.getShape("x").?);
+    var x_buffer = try loadBufferFromStore(allocator, io, platform, store, "x");
+    defer x_buffer.deinit();
+    const y_tensor = zml.Tensor.fromShape(store.getShape("y").?);
+    var y_buffer = try loadBufferFromStore(allocator, io, platform, store, "y");
+    defer y_buffer.deinit();
+
+    // compile once
+    const exe = try platform.compileFn(allocator, io, trainStep, .{ gpt, x_tensor, y_tensor }, .{ .meshes = &.{} });
+    defer exe.deinit();
+
+    var args = try exe.args(allocator);
+    defer args.deinit(allocator);
+    var res = try exe.results(allocator);
+    defer res.deinit(allocator);
+
+    // output struct
+    var out: zml.Bufferized(TrainOut) = undefined;
+    out.gpt = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
+    defer allocator.free(out.gpt.transformer.h);
+
+    var weights = gpt_weights; // step 0: main's weights
+
+    for (0..steps) |step| {
+        args.set(.{ weights, x_buffer, y_buffer });
+        exe.call(io, args, &res, .{});
+
+        // previous step's weights no longer needed
+        if (step > 0) zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
+
+        res.fill(&out);
+        weights = out.gpt; // new weights become the next step's input
+
+        const loss = try out.loss.getValue(f32, io);
+        out.loss.deinit();
+        log.info("step {d:>4}  loss {d:.4}", .{ step, loss });
+    }
+
+    zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
+}
+
 fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, store: zml.io.TensorStore.View, key: []const u8) !zml.Buffer {
     const shape = store.getShape(key) orelse {
         log.err("key not found: {s}", .{key});
@@ -630,29 +738,11 @@ pub fn main(init: std.process.Init) !void {
 
     log.info("{s:_^64}", .{" forward "});
     try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
+    try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
 
-    log.info("{s:_^64}", .{" cross-entropy backward "});
-    try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyBackward, "lm_head.out.0", "y", "lm_head.grad_out.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+    log.info("{s:_^64}", .{" cross-entropy-loss "});
+    try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
 
-    log.info("{s:_^64}", .{" linear backward "});
-    try testBackward(allocator, io, platform, activations_store.view(), backward.linearBackward, "transformer.h.5.mlp.c_proj", gpt.transformer.h[5].mlp.c_proj, gpt_weights.transformer.h[5].mlp.c_proj, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" gelu backward "});
-    const p = "transformer.h.5.mlp.gelu";
-    try testFn(allocator, io, platform, activations_store.view(), backward.geluBackward, p ++ ".in.0", p ++ ".grad_out.0", p ++ ".grad_in.0", .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" mlp backward "});
-    try testMlpBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].mlp, gpt_weights.transformer.h[5].mlp, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" layernorm backward "});
-    try testBackward(allocator, io, platform, activations_store.view(), backward.layerNormBackward, "transformer.h.5.ln_1", gpt.transformer.h[5].ln_1, gpt_weights.transformer.h[5].ln_1, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" attention backward "});
-    try testAttnBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5].attn, gpt_weights.transformer.h[5].attn, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" block backward "});
-    try testBlockBackward(allocator, io, platform, activations_store.view(), gpt.transformer.h[5], gpt_weights.transformer.h[5], .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
-
-    log.info("{s:_^64}", .{" gpt backward "});
-    try testGptBackward(allocator, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-7, .relative_tolerance = 0 });
+    log.info("{s:_^64}", .{" batch sgd "});
+    try trainOnBatch(allocator, io, platform, activations_store.view(), gpt, gpt_weights, 20);
 }

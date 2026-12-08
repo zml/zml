@@ -37,6 +37,18 @@ pub fn mlpBackward(mlp: model.Mlp, input: zml.Tensor, dy: zml.Tensor) Backward(m
     return .{ .dx = dx.dx, .grad = .{ .c_fc = dx.grad, .c_proj = dg.grad } };
 }
 
+pub fn crossEntropyLoss(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor {
+    const l = logits.withTags(.{ .b, .t, .voc });
+    const y = targets.withTags(.{ .b, .t }).convert(.i32);
+    const voc_idx = zml.Tensor.iota(l.shape(), .voc);
+    const onehot = voc_idx.cmp(.EQ, y.broad(voc_idx.shape())).convert(l.dtype());
+
+    const logp = l.softmax(.voc).log(); // {b, t, voc}
+    const picked = logp.mul(onehot).sum(.voc); // {b, t, 1}
+    const n: f32 = @floatFromInt(y.count());
+    return picked.sum(.b).sum(.t).scale(-1.0 / n); // {1, 1, 1}
+}
+
 /// Gradient of the mean cross-entropy loss with respect to the logits.
 /// Differentiation formula: dL/dlogits = (softmax(logits) - onehot(targets)) / N,  N = B * T
 pub fn crossEntropyBackward(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor {
@@ -75,8 +87,8 @@ pub fn linearBackward(linear: zml.nn.Linear, x: zml.Tensor, dy: zml.Tensor) Back
     };
 }
 
-// dxhat += dy * w, dw += dy * xhat (sur {b, t})
-// dxc += dxhat * rstd, drstd += dxhat * xc sur {.d}
+// dxhat += dy * w, dw += dy * xhat     {b, t}
+// dxc += dxhat * rstd, drstd += dxhat * xc     {.d}
 // dvar += drstd * (-0.5) * rstd^3
 // dxc += (broadcast(dvar) * 2 * xc ) / {.d}
 // dx += dxc, dmu += -dxc sur {.d}
@@ -147,9 +159,6 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
     const dv = dy.dot(p, .q); // {b, h, hd, k}
     const dpp = dp.mul(p); // {b, h, q, k}
     const ds3 = dpp.sub(p.mul(dpp.sum(.k).broad(p.shape()))); // {b, h, q, k}
-
-    // scale : s2 = s * 1/sqrt(hd)
-    // const hd: f32 = @floatFromInt(k.dim(.hd));
     const ds = ds3.scale(1.0 / @sqrt(hd)); // {b, h, q, k}
 
     // s = q.dot(k, .hd)
@@ -198,7 +207,9 @@ pub fn blockBackward(block: model.Block, input: zml.Tensor, dout: zml.Tensor) Ba
     return .{ .dx = dx, .grad = .{ .ln_1 = ln1.grad, .attn = attn.grad, .ln_2 = ln2.grad, .mlp = mlp.grad } };
 }
 
-pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) Backward(model.Gpt) {
+pub const GptBackward = struct { loss: zml.Tensor, grad: model.Gpt };
+
+pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) GptBackward {
     const tr = gpt.transformer;
     const n = tr.h.len;
 
@@ -279,7 +290,7 @@ pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) Backwar
 
     const dwte = head.grad.weight.add(dwte_emb); // {voc, d}
 
-    return .{ .dx = dx, .grad = .{
+    return .{ .loss = crossEntropyLoss(logits, targets), .grad = .{
         .config = gpt.config,
         .transformer = .{
             .wte = .{ .weight = dwte },
