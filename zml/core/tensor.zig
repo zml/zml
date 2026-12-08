@@ -3137,7 +3137,7 @@ pub const Tensor = struct {
                 const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .i64));
                 const y = gather(x, indices, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
 
             inline for (.{
@@ -3147,7 +3147,7 @@ pub const Tensor = struct {
                 const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .i64));
                 const y = ops.gather(x, idx_axes, idx_per_axis, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
         }
     }
@@ -3290,7 +3290,7 @@ pub const Tensor = struct {
                 const idx = Tensor.constant(.{ .i32 = 0 }).broad(Shape.init(idx_shape, .i32));
                 const y = gatherSlices(x, slice_shape, idx, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
 
                 _ = Local._gatherSlices(x, slice_shape, idx, .{ .indices_are_sorted = true });
             }
@@ -3514,7 +3514,7 @@ pub const Tensor = struct {
                 const y = scatterSlices(x, indices, updates, .{});
                 // Shape doesn't change with scatterSlices
                 try zml.testing.expectEqualShapes(x.shape(), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
         }
         // Test with actual values, no batching.

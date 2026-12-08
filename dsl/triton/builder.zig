@@ -6,10 +6,10 @@ const common = @import("dsl/common/builder");
 const func = @import("mlir/dialects/func");
 const llvm = @import("mlir/dialects/llvm");
 const math = @import("mlir/dialects/math");
-const scf = @import("mlir/dialects/scf");
-const ttir = @import("mlir/dialects/ttir");
 const mlir = @import("mlir");
+const scf = @import("mlir/dialects/scf");
 const stdx = @import("stdx");
+const ttir = @import("mlir/dialects/ttir");
 
 const dtypes = @import("dtype.zig");
 pub const DType = dtypes.DType;
@@ -2023,7 +2023,7 @@ pub const Builder = struct {
 
     pub fn returnIfOpts(self: *Builder, cond: Value, opts: ReturnIfOpts) void {
         const current = self.currentBlock();
-        const region = current.parentRegion();
+        const region = current.parentRegion() orelse @panic("Cannot build a Triton conditional return: the current block has no parent region");
         const cont_block = mlir.Block.init(&.{}, &.{});
 
         const ret_target: *mlir.Block = if (opts.inline_return) blk: {
@@ -2060,7 +2060,7 @@ pub const Builder = struct {
 
     pub fn openReturnIfOpts(self: *Builder, cond: Value, opts: ReturnIfOpts) ReturnIfScope {
         const current = self.currentBlock();
-        const region = current.parentRegion();
+        const region = current.parentRegion() orelse @panic("Cannot build a Triton conditional return scope: the current block has no parent region");
 
         const ret_block = mlir.Block.init(&.{}, &.{});
         const cont_block = mlir.Block.init(&.{}, &.{});
@@ -2109,7 +2109,7 @@ pub const Builder = struct {
         // goes to the correct "tail" block in either case.
         const current = self.currentBlock();
         if (self.exit_block) |exit| {
-            const region = self.entry_block.?.parentRegion();
+            const region = self.entry_block.?.parentRegion() orelse @panic("Cannot finalize the Triton kernel: the entry block has no parent region");
             region.appendOwnedBlock(exit);
             _ = cf.br(self.ctx, exit, &.{}, self.loc()).appendTo(current);
         } else {

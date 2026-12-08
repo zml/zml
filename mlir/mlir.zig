@@ -946,8 +946,10 @@ pub const Module = opaque {
         return self.operation().format(writer);
     }
 
-    pub fn fromOperation(op: *Operation) *Module {
-        return @ptrCast(@constCast(c.mlirModuleFromOperation(op.ptr()).ptr));
+    pub fn fromOperation(op: *Operation) ?*Module {
+        const maybe_module = c.mlirModuleFromOperation(op.ptr());
+        if (c.mlirModuleIsNull(maybe_module)) return null;
+        return @ptrCast(@constCast(maybe_module.ptr));
     }
 
     pub fn operation(self: *const Module) *Operation {
@@ -1023,8 +1025,10 @@ pub const Block = opaque {
         return @ptrCast(c.mlirBlockGetParentOperation(self.ptr()).ptr);
     }
 
-    pub fn parentRegion(self: *const Block) *Region {
-        return @ptrCast(c.mlirBlockGetParentRegion(self.ptr()).ptr);
+    pub fn parentRegion(self: *const Block) ?*Region {
+        const maybe_region = c.mlirBlockGetParentRegion(self.ptr());
+        if (c.mlirRegionIsNull(maybe_region)) return null;
+        return @ptrCast(maybe_region.ptr);
     }
 
     pub fn detach(self: *Block) void {
@@ -1123,16 +1127,19 @@ pub const Value = opaque {
         c.mlirValueSetType(self.ptr(), type__.ptr());
     }
 
-    pub fn firstUse(self: *const Value) *const OpOperand {
-        return @ptrCast(c.mlirValueGetFirstUse(self.ptr()).ptr);
+    pub fn firstUse(self: *const Value) ?*const OpOperand {
+        const maybe_op = c.mlirValueGetFirstUse(self.ptr());
+        if (c.mlirOpOperandIsNull(maybe_op)) return null;
+        return @ptrCast(maybe_op.ptr);
     }
 
     pub fn replaceAllUsesWith(self: *const Value, with: *const Value) void {
         c.mlirValueReplaceAllUsesOfWith(self.ptr(), with.ptr());
     }
 
-    pub fn owner(self: *const Value) *Operation {
-        return @ptrCast(c.mlirOpResultGetOwner(self.ptr()).ptr);
+    pub fn owner(self: *const Value) ?*Operation {
+        const result = self.isA(OpResult) orelse return null;
+        return result.owner();
     }
 };
 
@@ -1300,8 +1307,10 @@ pub const Operation = opaque {
         return @ptrCast(c.mlirOperationGetResult(self.ptr(), @intCast(index)).ptr);
     }
 
-    pub fn nextInBlock(self: *const Operation) *const Operation {
-        return @ptrCast(c.mlirOperationGetNextInBlock(self.ptr()).ptr);
+    pub fn nextInBlock(self: *const Operation) ?*const Operation {
+        const maybe_operation = c.mlirOperationGetNextInBlock(self.ptr());
+        if (c.mlirOperationIsNull(maybe_operation)) return null;
+        return @ptrCast(maybe_operation.ptr);
     }
 
     pub fn context(self: *const Operation) *Context {
@@ -1486,7 +1495,7 @@ pub const Operation = opaque {
         const ContextType = @TypeOf(inner_ctx);
 
         c.mlirOperationWalk(
-            self._inner,
+            self.ptr(),
             (struct {
                 pub fn callback(op: c.MlirOperation, ctx_: ?*anyopaque) callconv(.c) c.MlirWalkResult {
                     const inner_ctx_: *ContextType = @ptrCast(@alignCast(ctx_));
@@ -1596,8 +1605,10 @@ pub const Region = opaque {
         c.mlirRegionTakeBody(self.ptr(), from.ptr());
     }
 
-    pub fn nextInOperation(self: *const Region) *Region {
-        return @ptrCast(c.mlirRegionGetNextInOperation(self.ptr()).ptr);
+    pub fn nextInOperation(self: *const Region) ?*Region {
+        const maybe_region = c.mlirRegionGetNextInOperation(self.ptr());
+        if (c.mlirRegionIsNull(maybe_region)) return null;
+        return @ptrCast(maybe_region.ptr);
     }
 };
 

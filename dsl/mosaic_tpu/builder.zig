@@ -10,17 +10,11 @@ const std = @import("std");
 const affine = @import("mlir/dialects/affine");
 const arith = @import("mlir/dialects/arith");
 const cf = @import("mlir/dialects/cf");
+const common = @import("dsl/common/builder");
 const func = @import("mlir/dialects/func");
 const math = @import("mlir/dialects/math");
 const memref = @import("mlir/dialects/memref");
-const scf = @import("mlir/dialects/scf");
-const vector = @import("mlir/dialects/vector");
-/// `vector`-dialect enums re-exported for convenience.
-/// Used by `vectorReduction` / `multiReduction`.
-pub const CombiningKind = vector.CombiningKind;
-const common = @import("dsl/common/builder");
 const mlir = @import("mlir");
-const stdx = @import("stdx");
 const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
 /// `tpu`-dialect enums re-exported for convenience.
 pub const MemorySpace = mosaic_tpu.MemorySpace;
@@ -31,13 +25,18 @@ pub const DimensionSemantics = mosaic_tpu.DimensionSemantics;
 pub const CoreType = mosaic_tpu.CoreType;
 pub const PipelineMode = mosaic_tpu.PipelineMode;
 pub const RevisitMode = mosaic_tpu.RevisitMode;
+const scf = @import("mlir/dialects/scf");
+const stdx = @import("stdx");
+const vector = @import("mlir/dialects/vector");
+/// `vector`-dialect enums re-exported for convenience.
+/// Used by `vectorReduction` / `multiReduction`.
+pub const CombiningKind = vector.CombiningKind;
 
 const dtypes = @import("dtype.zig");
 pub const DType = dtypes.DType;
 const isFloatDtype = dtypes.isFloatDtype;
 const dtypeBitwidth = dtypes.dtypeBitwidth;
 const intBitwidth = dtypes.intBitwidth;
-
 pub const pipeline = @import("pipeline.zig");
 
 // =============================================================================
@@ -224,7 +223,7 @@ pub const Value = struct {
     pub fn asConstantInt(self: Value) ?i64 {
         if (self.inner.isA(mlir.OpResult) == null) return null;
 
-        const op = self.inner.owner();
+        const op = self.inner.owner() orelse return null;
         const op_name = op.name();
 
         if (std.mem.eql(u8, op_name, "arith.constant")) {
@@ -2240,8 +2239,8 @@ test "static rotate uses the current dynamic rotate operation" {
     defer b.deinit();
     const input = b.zeros(&.{ 8, 128 }, .f32);
     const rotated = b.rotate(input, .{ .amount = 3, .dimension = 1 });
-    try std.testing.expectEqualStrings("tpu.dynamic_rotate", rotated.inner.owner().name());
-    const amount: Value = .{ .inner = rotated.inner.owner().operand(1), .kernel = &b };
+    try std.testing.expectEqualStrings("tpu.dynamic_rotate", rotated.inner.owner().?.name());
+    const amount: Value = .{ .inner = rotated.inner.owner().?.operand(1), .kernel = &b };
     try std.testing.expectEqual(@as(?i64, 3), amount.asConstantInt());
     const ir = try b.finish(&.{});
     defer std.testing.allocator.free(ir);
