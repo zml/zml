@@ -90,28 +90,18 @@ pub fn call(input_tensors: Inputs, output_shapes: Outputs, attributes: Attribute
     );
 }
 
-fn computeCapability(platform: *const zml.Platform) !u16 {
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return error.UnsupportedPlatform;
-    return switch (cc.sm()) {
-        100, 103, 120 => |sm| sm,
-        else => error.UnsupportedArchitecture,
-    };
-}
-
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    if (platform.state.cuda.flashinfer_cutlass_moe_runners == null) return false;
-    _ = computeCapability(platform) catch return false;
-    return true;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| platform.state.cuda.flashinfer_cutlass_moe_runners != null and switch (cuda.compute) {
+            .sm100, .sm103, .sm120 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm89, .sm90, .sm101, .sm110, .sm121 => false,
+        },
+        else => false,
+    };
 }
 
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
-    if (platform.state.cuda.flashinfer_cutlass_moe_runners == null) return false;
-    const compute_capability = computeCapability(platform) catch return false;
-    return switch (compute_capability) {
-        100, 103, 120 => true,
-        else => false,
-    };
+    return isAvailable(platform);
 }
 
 fn roundUp(value: i64, alignment: i64) i64 {

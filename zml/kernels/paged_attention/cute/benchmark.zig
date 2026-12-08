@@ -23,9 +23,12 @@ pub fn main(init: std.process.Init) !void {
     if (platform.target != .cuda) return error.CudaRequired;
 
     const mesh = try platform.registerMesh("tp", .mesh(.{ .model = .high_bandwidth }));
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return error.UnknownComputeCapability;
-    std.debug.print("PAGED_ATTENTION dtype={s} page_size=16 seed=42 cc={d}.{d}\n{f}\n", .{
-        @tagName(args.dtype), cc.major, cc.minor, platform.fmtVerbose(),
+    const compute = switch (platform.capabilities) {
+        .cuda => |cuda| cuda.compute,
+        else => return error.UnknownComputeCapability,
+    };
+    std.debug.print("PAGED_ATTENTION dtype={s} page_size=16 seed=42 cc={t}\n{f}\n", .{
+        @tagName(args.dtype), compute, platform.fmtVerbose(),
     });
     std.debug.print("timing=synchronized_invocation_us devices={d} hkv=per_device (KV heads sharded across all visible GPUs; includes runtime, output allocation, attention, merge and wait; excludes compile, upload and output destruction)\n", .{platform.devices.len});
 

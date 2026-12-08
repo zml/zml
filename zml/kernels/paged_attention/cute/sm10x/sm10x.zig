@@ -13,9 +13,13 @@ test {
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm100, .sm101, .sm103 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm89, .sm90, .sm110, .sm120, .sm121 => false,
+        },
+        else => false,
+    };
 }
 
 pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, opts: cute.AttentionOptions) zml.Tensor {
@@ -24,9 +28,9 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: z
     const v_ = v.transpose(.{ .page, .k_chunk, .hkv, .hd });
     stdx.debug.assert(q_.dim(.hkv) == k_.dim(.hkv) and k_.shape().eql(v_.shape()) and k_.dim(.hd) == q_.dim(.hd) and q_.dim(.hg) > 0, "CuTe paged attention requires aligned local Q/KV heads and matching caches", .{});
     const decode = !parameters.options_.is_prefill;
-    const cc = zml.platform.cuda.computeCapability(zml.Compiler.current().platform).?;
+    const compute = zml.Compiler.current().platform.capabilities.cuda.compute;
     var c: kernel.Config = .{
-        .architecture = if (cc.minor >= 3) .sm103 else .sm100,
+        .architecture = if (compute == .sm103) .sm103 else .sm100,
         .head_dim = q_.dim(.hd),
         .tokens = q_.dim(.b),
         .batch = parameters.block_table.dim(.b),
@@ -81,7 +85,7 @@ const ArchitectureCheck = struct {
 test "SM10x GB200 and GB300 instruction paths match CPU reference" {
     const platform = zml.testing.env();
     if (!isAvailable(platform)) return error.SkipZigTest;
-    const cc = zml.platform.cuda.computeCapability(platform).?;
+    const compute = platform.capabilities.cuda.compute;
     const a = std.testing.allocator;
     const io = std.testing.io;
     const BF16 = zml.floats.BFloat16;
@@ -112,7 +116,7 @@ test "SM10x GB200 and GB300 instruction paths match CPU reference" {
         var vb = try zml.Buffer.fromBytes(io, platform, k.shape(), std.mem.sliceAsBytes(v_host));
         defer vb.deinit();
         for ([_]kernel.Architecture{ .sm100, .sm103 }) |architecture| {
-            if (architecture == .sm103 and cc.minor < 3) continue;
+            if (architecture == .sm103 and compute != .sm103) continue;
             const c: kernel.Config = .{ .architecture = architecture, .head_dim = head_dim, .tokens = 3, .batch = 1, .kv_heads = 1, .group = 3, .pages_per_seq = 9, .page_size = 16, .max_query = 3, .dtype = .bf16, .decode = false, .causal = true, .window = 0, .scale = 0.125, .sink = true, .splits = 2 };
             const exe = try platform.compileFn(a, io, ArchitectureCheck.forward, .{ q, k, v, c }, .{});
             defer exe.deinit();

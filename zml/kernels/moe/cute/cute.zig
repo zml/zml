@@ -17,16 +17,28 @@ test {
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm100, .sm103 => true,
+            // Thor (SM101 renamed SM110) has tcgen05 and enough shared memory,
+            // but CuTe 4.8 documents this MMA atom only for SM100a/SM103a.
+            // TODO: validate CuTe compilation and execution on Thor.
+            .sm101, .sm110 => false,
+            // No tcgen05, and the 99 KiB shared-memory limit per CTA is below
+            // the 200-227 KiB required by the current tiles.
+            .sm120, .sm121 => false,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm89, .sm90 => false,
+        },
+        else => false,
+    };
 }
 
 /// The NVFP4 kernels are only validated on SM103.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10 and cc.minor == 3;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| cuda.compute == .sm103,
+        else => false,
+    };
 }
 
 pub fn validateOptions(opts: Options) void {
