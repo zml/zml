@@ -37,6 +37,8 @@ pub const TensorRegistry = struct {
         defer file.close(io);
 
         var registry: TensorRegistry = .init(allocator);
+        errdefer registry.deinit();
+
         switch (file_type) {
             .safetensors => try registry.parseSafetensors(io, allocator, file),
             .index => try registry.parseIndexJson(io, allocator, repo, file),
@@ -51,8 +53,12 @@ pub const TensorRegistry = struct {
         switch (file_type) {
             .safetensors => {
                 // open directly
-                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
                 var registry: TensorRegistry = .init(allocator);
+                errdefer registry.deinit();
+
+                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+                defer file.close(io);
+
                 try registry.parseSafetensors(io, allocator, file);
                 return registry;
             },
@@ -67,9 +73,14 @@ pub const TensorRegistry = struct {
                         else => ModelPathResolutionError.InvalidPath,
                     };
                 };
+                defer repo.close(io);
+
                 const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+                defer file.close(io);
 
                 var registry: TensorRegistry = .init(allocator);
+                errdefer registry.deinit();
+
                 try switch (file_type) {
                     .index => registry.parseIndexJson(io, allocator, repo, file),
                     .full_index => registry.parseFullIndexJson(io, allocator, repo, file),
@@ -85,6 +96,8 @@ pub const TensorRegistry = struct {
                         else => ModelPathResolutionError.InvalidPath,
                     };
                 };
+                defer repo.close(io);
+
                 return try fromRepo(allocator, io, repo);
             },
         }
