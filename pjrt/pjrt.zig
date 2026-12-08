@@ -598,13 +598,33 @@ pub const Client = opaque {
         memory: *const Memory,
     };
 
-    pub fn createBuffersForAsyncHostToDevice(self: *const Client, api: *const Api, args: CreateBuffersForAsyncHostToDeviceArgs) ApiError!*AsyncHostToDeviceTransferManager {
+    pub fn createBuffersForAsyncHostToDevice(
+        self: *const Client,
+        allocator: std.mem.Allocator,
+        api: *const Api,
+        args: CreateBuffersForAsyncHostToDeviceArgs,
+    ) (ApiError || std.mem.Allocator.Error)!*AsyncHostToDeviceTransferManager {
+        var c_layouts: []c.PJRT_Buffer_MemoryLayout = &.{};
+        defer allocator.free(c_layouts);
+        var c_layout_ptrs: [][*c]c.PJRT_Buffer_MemoryLayout = &.{};
+        defer allocator.free(c_layout_ptrs);
+
+        if (args.device_layouts) |layouts| {
+            c_layouts = try allocator.alloc(c.PJRT_Buffer_MemoryLayout, layouts.len);
+            c_layout_ptrs = try allocator.alloc([*c]c.PJRT_Buffer_MemoryLayout, layouts.len);
+
+            for (layouts, c_layouts, c_layout_ptrs) |layout, *c_layout, *c_layout_ptr| {
+                c_layout.* = layout.toCStruct();
+                c_layout_ptr.* = c_layout;
+            }
+        }
+
         const ret = try api.call(.PJRT_Client_CreateBuffersForAsyncHostToDevice, .{
             .client = self.inner(),
             .shape_specs = @ptrCast(@constCast(args.shape_specs)),
             .num_shape_specs = args.shape_specs.len,
-            .device_layouts = if (args.device_layouts) |layouts| @ptrCast(@constCast(layouts)) else null,
-            .num_device_layouts = if (args.device_layouts) |layouts| layouts.len else 0,
+            .device_layouts = if (c_layout_ptrs.len == 0) null else c_layout_ptrs.ptr,
+            .num_device_layouts = c_layout_ptrs.len,
             .memory = args.memory.inner(),
         });
         return @ptrCast(ret.transfer_manager.?);

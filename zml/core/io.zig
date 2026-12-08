@@ -820,6 +820,7 @@ const DirectShardWriter = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, memory: *const Memory, pool: *mem.DynamicBufferPool, shape: Shape) !DirectShardWriter {
         const shape_spec: pjrt.ShapeSpec = .init(shape.dims(), pjrtx.bufferTypeFromDtype(shape.dtype()));
         const transfer_manager = try memory.platform.pjrt_client.createBuffersForAsyncHostToDevice(
+            allocator,
             memory.platform.pjrt_api,
             .{
                 .shape_specs = &.{shape_spec},
