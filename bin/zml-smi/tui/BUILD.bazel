@@ -36,8 +36,10 @@ zig_library(
     ],
     extra_srcs = [
         "assets/amd.png",
+        "assets/furiosa.png",
         "assets/intel.png",
         "assets/logo.png",
+        "assets/metal.png",
         "assets/neuron.png",
         "assets/nvidia.png",
         "assets/tpu.png",
