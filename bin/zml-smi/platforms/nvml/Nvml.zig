@@ -153,11 +153,7 @@ fn processes(platform: *smi.Platform, scratch: std.mem.Allocator, _: []const smi
         inline for (.{ self.api.nvmlDeviceGetComputeRunningProcesses_v3, self.api.nvmlDeviceGetGraphicsRunningProcesses_v3 }) |query| {
             if (running(scratch, query, handle)) |list| {
                 read_any = true;
-                for (list) |process| {
-                    const not_available: @TypeOf(process.usedGpuMemory) = @bitCast(@as(c_longlong, c.NVML_VALUE_NOT_AVAILABLE));
-                    const mem_kib: ?u64 = if (process.usedGpuMemory == not_available) null else process.usedGpuMemory / 1024;
-                    try out.append(.{ .pid = process.pid, .device_idx = @intCast(device), .dev_mem_kib = mem_kib });
-                }
+                try appendUnseen(out, @intCast(device), list);
             } else |_| {}
         }
 
@@ -173,6 +169,24 @@ fn processes(platform: *smi.Platform, scratch: std.mem.Allocator, _: []const smi
     }
 
     if (!read_any) return error.Unavailable;
+}
+
+// A process with both a compute and a graphics context is in both lists,
+// so keep one row per PID and device.
+fn appendUnseen(out: *smi.ProcessList, device: u16, list: []const c.nvmlProcessInfo_t) error{OutOfMemory}!void {
+    for (list) |process| {
+        if (listed(out.rows.items, device, process.pid)) continue;
+        const not_available: @TypeOf(process.usedGpuMemory) = @bitCast(@as(c_longlong, c.NVML_VALUE_NOT_AVAILABLE));
+        const mem_kib: ?u64 = if (process.usedGpuMemory == not_available) null else process.usedGpuMemory / 1024;
+        try out.append(.{ .pid = process.pid, .device_idx = device, .dev_mem_kib = mem_kib });
+    }
+}
+
+fn listed(rows: []const smi.ProcessInfo, device: u16, pid: u32) bool {
+    for (rows) |row| {
+        if (row.device_idx == device and row.pid == pid) return true;
+    }
+    return false;
 }
 
 fn deinit(platform: *smi.Platform) void {
@@ -324,4 +338,39 @@ test parseMeminfo {
 
     var missing: std.Io.Reader = .fixed("MemTotal: 1024 kB\n");
     try std.testing.expectEqual(null, parseMeminfo(&missing));
+}
+
+test "NVML processes are listed once per PID and device" {
+    const Entry = struct {
+        fn init(pid: c_uint, memory: c_ulonglong) c.nvmlProcessInfo_t {
+            return .{ .pid = pid, .usedGpuMemory = memory, .gpuInstanceId = 0xffffffff, .computeInstanceId = 0xffffffff };
+        }
+    };
+    var list: smi.ProcessList = .init(std.testing.allocator);
+    defer list.deinit();
+
+    const mib: c_ulonglong = 1024 * 1024;
+    const compute = [_]c.nvmlProcessInfo_t{ Entry.init(42, mib), Entry.init(7, mib) };
+    const graphics = [_]c.nvmlProcessInfo_t{ Entry.init(9, mib), Entry.init(42, mib) };
+
+    // The driver returns PID 42 in both lists: it gets a single row.
+    try appendUnseen(&list, 0, &compute);
+    try appendUnseen(&list, 0, &graphics);
+    const expected = [_]smi.ProcessInfo{
+        .{ .pid = 42, .device_idx = 0, .dev_mem_kib = 1024 },
+        .{ .pid = 7, .device_idx = 0, .dev_mem_kib = 1024 },
+        .{ .pid = 9, .device_idx = 0, .dev_mem_kib = 1024 },
+    };
+    try std.testing.expectEqualSlices(smi.ProcessInfo, &expected, list.rows.items);
+
+    // The same PID on another GPU is another row.
+    const other_gpu = [_]c.nvmlProcessInfo_t{Entry.init(42, mib)};
+    try appendUnseen(&list, 1, &other_gpu);
+    try std.testing.expectEqual(4, list.rows.items.len);
+    try std.testing.expectEqual(smi.ProcessInfo{ .pid = 42, .device_idx = 1, .dev_mem_kib = 1024 }, list.rows.items[3]);
+
+    // Memory the driver cannot report stays unknown.
+    const unknown = [_]c.nvmlProcessInfo_t{Entry.init(11, @bitCast(@as(c_longlong, c.NVML_VALUE_NOT_AVAILABLE)))};
+    try appendUnseen(&list, 0, &unknown);
+    try std.testing.expectEqual(smi.ProcessInfo{ .pid = 11, .device_idx = 0, .dev_mem_kib = null }, list.rows.items[4]);
 }
