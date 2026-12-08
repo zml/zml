@@ -1331,3 +1331,68 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         try transposed.check(std.testing.allocator, std.testing.io, platform, &transposed_exe);
     }
 }
+
+test "forwardMoeWith folds local additive branch into expert all-reduce" {
+    const platform = zml.testing.env();
+    const mesh = zml.testing.tpMesh();
+    const shards: i64 = @intCast(mesh.numPartitionsForLogicalAxis(.model));
+    const Fn = struct {
+        const Out = struct { fused: Tensor, separate: Tensor };
+        fn run(x: Tensor, w_up: Tensor, w_down: Tensor, m: *const zml.Mesh) Out {
+            const experts = @max(@as(i64, 4), @as(i64, @intCast(m.numPartitionsForLogicalAxis(.model))));
+            const c: Case = .{ .backend = .stablehlo, .activation_dtype = .f32, .tokens = 4, .width = 16, .intermediate = 16, .experts = experts, .topk = 2, .expert_mesh = m };
+            const fx = makeExpertFixture(c);
+            const route = Tensor.arange(.{ .end = 8 }, .i32).reshape(.{ .t = 4, .topk = 2 }).remainder(.scalar(@as(i32, @intCast(experts)), .i32));
+            const weights = Tensor.scalar(0.5, .f32).broad(route.shape().withDtype(.f32));
+            const opts: zml.moe.Options = .{ .activation = c.activation, .quantize_input = false, .routing_weight_placement = .before_down };
+            const gate_up: zml.nn.Linear = .{ .weight = fx.gate_up.weight.withPartitioning(m, .{ .expert = .model }), .tag = fx.gate_up.tag };
+            const down: zml.nn.Linear = .{ .weight = fx.down.weight.withPartitioning(m, .{ .expert = .model }), .tag = fx.down.tag };
+            const Extra = struct {
+                up: Tensor,
+                down: Tensor,
+                pub fn add(e: @This(), local_x: Tensor, routed: Tensor) Tensor {
+                    return routed.add(local_x.dot(e.up, .d).relu().dot(e.down, .dint));
+                }
+            };
+            const fused = zml.moe.forwardMoeWith(
+                x,
+                route,
+                weights,
+                gate_up,
+                down,
+                .stablehlo,
+                m,
+                .expert(.model),
+                opts,
+                Extra{ .up = w_up, .down = w_down },
+                .{ .up = .parse(.{ .dint = .model }), .down = .parse(.{ .dint = .model }) },
+            );
+            const separate = zml.moe.forwardMoe(x, route, weights, gate_up, down, .stablehlo, m, .expert(.model), opts)
+                .add(x.dot(w_up, .d).relu().dot(w_down, .dint));
+            return .{ .fused = fused, .separate = separate };
+        }
+    };
+    const dint = 8 * shards;
+    const x_sh = Shape.init(.{ .t = 4, .d = 16 }, .f32).withPartitioning(mesh, .{ .t = .replicated, .d = .replicated });
+    const up_sh = Shape.init(.{ .dint = dint, .d = 16 }, .f32).withPartitioning(mesh, .{ .dint = .model, .d = .replicated });
+    const dn_sh = Shape.init(.{ .d = 16, .dint = dint }, .f32).withPartitioning(mesh, .{ .d = .replicated, .dint = .model });
+    var exe = try platform.compileFn(std.testing.allocator, std.testing.io, Fn.run, .{ Tensor.fromShape(x_sh), Tensor.fromShape(up_sh), Tensor.fromShape(dn_sh), mesh }, .{ .meshes = &.{mesh} });
+    defer exe.deinit();
+    var bufs: [3]zml.Buffer = undefined;
+    var ready: usize = 0;
+    defer for (bufs[0..ready]) |*b| b.deinit();
+    for ([_]Shape{ x_sh, up_sh, dn_sh }, 0..) |sh, i| {
+        const s = try zml.Slice.alloc(std.testing.allocator, sh);
+        defer s.free(std.testing.allocator);
+        for (s.items(f32), 0..) |*v, j| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((j * 5 + i * 3) % 11)) - 5)) / 16.0;
+        bufs[i] = try .fromSlice(std.testing.io, platform, s);
+        ready += 1;
+    }
+    var out: zml.Bufferized(Fn.Out) = undefined;
+    var runner = try exe.runner(std.testing.allocator);
+    defer runner.deinit(std.testing.allocator);
+    runner.run(std.testing.io, .{ bufs[0], bufs[1], bufs[2] }, .{&out}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Fn.Out, &out);
+    const tol: f32 = if (platform.target == .tpu) 5e-3 else 1e-4;
+    try zml.testing.expectClose(std.testing.io, out.separate, out.fused, .{ .absolute_tolerance = tol, .relative_tolerance = tol });
+}

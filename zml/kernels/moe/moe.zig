@@ -194,6 +194,30 @@ pub fn forwardMoe(
     partitioning: Partitioning,
     opts: Options,
 ) zml.Tensor {
+    const None = struct {
+        fn add(_: @This(), _: zml.Tensor, routed: zml.Tensor) zml.Tensor {
+            return routed;
+        }
+    };
+    return forwardMoeWith(input, topk_ids, topk_weights, gate_up, down, backend, mesh, partitioning, opts, None{}, {});
+}
+
+/// Like `forwardMoe`, but invokes `extra.add(local_input, local_routed)` inside the
+/// same `manualComputation` before the expert-axis all-reduce (for example, to fold
+/// a local shared-expert partial output into the same collective).
+pub fn forwardMoeWith(
+    input: zml.Tensor,
+    topk_ids: zml.Tensor,
+    topk_weights: zml.Tensor,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    backend: Backend,
+    mesh: *const zml.Mesh,
+    partitioning: Partitioning,
+    opts: Options,
+    extra: anytype,
+    extra_specs: zml.ops.PartitionSpecs(@TypeOf(extra)),
+) zml.Tensor {
     validateRoutingInputs(input, topk_ids, topk_weights);
     if (opts.normalize.per_route_after_down) |norm| {
         stdx.debug.assert(opts.routing_weight_placement == .after_down, "MoE normalize.per_route_after_down requires routing_weight_placement = .after_down: a norm cancels a routing weight applied before it", .{});
@@ -247,6 +271,7 @@ pub fn forwardMoe(
         mesh: *const zml.Mesh,
         expert_axis: ?u3,
         global_experts: u32,
+        extra: @TypeOf(extra),
 
         fn forward(args: @This(), _: zml.Shape) zml.Tensor {
             const routing: LocalRouting = .{
@@ -256,7 +281,7 @@ pub fn forwardMoe(
                 .local_num_experts = @intCast(args.gate_up.weight.dim(.expert)),
                 .expert_start = if (args.expert_axis) |axis| zml.ops.axisIndex(args.mesh, args.mesh.logical.axes.get(axis)).convert(.i32).scale(args.gate_up.weight.dim(.expert)) else null,
             };
-            const output = switch (args.backend) {
+            const routed = switch (args.backend) {
                 .stablehlo => stablehlo.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .cute => cute.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .flashinfer_cutlass => flashinfer_cutlass.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
@@ -266,6 +291,7 @@ pub fn forwardMoe(
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
+            const output = args.extra.add(args.input, routed);
             return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
     };
@@ -280,6 +306,7 @@ pub fn forwardMoe(
         .mesh = mesh,
         .expert_axis = if (parallel) expert_axis else null,
         .global_experts = @intCast(gate_up.weight.dim(.expert)),
+        .extra = extra,
     };
     const Logical = zml.Sharding.Partitioning.Logical;
     var projection_specs: [2]zml.ops.PartitionSpecs(nn.Linear) = undefined;
@@ -308,15 +335,16 @@ pub fn forwardMoe(
             return if (tensor.shape().hasTag(.expert) != null) per_expert else .replicated;
         }
     }.spec, zml.Compiler.current().arena.allocator(), projection_specs[1].weight, opts, &opts_specs) catch @panic("OOM");
+    var in_specs: zml.ops.PartitionSpecs(Call) = undefined;
+    in_specs.input = partitioning.in_specs.input;
+    in_specs.ids = partitioning.in_specs.ids;
+    in_specs.weights = partitioning.in_specs.weights;
+    in_specs.gate_up = projection_specs[0];
+    in_specs.down = projection_specs[1];
+    in_specs.opts = opts_specs;
+    if (@hasField(@TypeOf(in_specs), "extra")) in_specs.extra = extra_specs;
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
-        .in_specs = .{
-            .input = partitioning.in_specs.input,
-            .ids = partitioning.in_specs.ids,
-            .weights = partitioning.in_specs.weights,
-            .gate_up = projection_specs[0],
-            .down = projection_specs[1],
-            .opts = opts_specs,
-        },
+        .in_specs = in_specs,
         .out_specs = partitioning.out_specs,
     });
 }
