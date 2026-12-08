@@ -924,6 +924,7 @@ test "Fly general projection shapes" {
             .{ .width = 384, .intermediate = 128, .experts = 2, .tokens = 1024 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2, .tokens = 7 },
+            .{ .width = 8192, .intermediate = 128, .experts = 2 },
         },
     }, .{});
 }

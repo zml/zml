@@ -240,6 +240,12 @@ pub const Mfma = struct {
         return n > 0 and k > 0 and @mod(n, 64) == 0 and @mod(k, 128) == 0;
     }
 
+    /// For small batches, GEMV groups four routes going on the same expert. They must fit within the LDS capacity.
+    pub fn supportsGemvWidth(k: i64) bool {
+        const overhead = (Gemv.threads + Gemv.threads / 64 + Gemv.group) * 4;
+        return k > 0 and k <= (64 * 1024 - overhead) / (Gemv.group * 2);
+    }
+
     /// The caller owns route localization, activation and reduction.
     /// `expert_ids` contains local bank indices, including -1 for remote experts.
     /// Sorted routes must contain a real prefix followed by padding per expert.
@@ -284,7 +290,10 @@ pub const Mfma = struct {
             std.debug.assert(capacity > 0 and block_m <= capacity and @mod(capacity, @as(i64, @intCast(block_m))) == 0 and
                 blocks == @divExact(capacity, @as(i64, @intCast(block_m))));
         }
-        if (naive) return Gemv.call(input, weight, scales, expert_ids, output, topk);
+        if (naive) {
+            std.debug.assert(supportsGemvWidth(k));
+            return Gemv.call(input, weight, scales, expert_ids, output, topk);
+        }
         return callMfma(input, weight, scales, sorted_ids, expert_ids, padded_count, output, topk, naive, block_m);
     }
 

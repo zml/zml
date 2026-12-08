@@ -35,8 +35,17 @@ pub fn fusedExperts(
     const num_tokens = hidden_states.dim(.t);
     const gate_up_scheme = gate_up_.quantizationScheme();
     const down_scheme = down_.quantizationScheme();
-    // MXFP8 runs only as decode GEMVs; Triton takes larger batches with the same weight layout.
-    if (gate_up_scheme == .mxfp8 and num_tokens * routing_.ids.dim(.topk) > max_gemv_routes) {
+    const gate_up = gate_up_.weight.withTags(.{ .expert, .out, .in });
+    const down = down_.weight.withTags(.{ .expert, .out, .mid });
+    const gate_up_k = gate_up.dim(.in) * @as(i64, if (nn.isPackedFp4(gate_up_scheme, gate_up.dtype())) 2 else 1);
+    const down_k = down.dim(.mid) * @as(i64, if (nn.isPackedFp4(down_scheme, down.dtype())) 2 else 1);
+    const max_k = @max(gate_up_k, down_k);
+    const decode = num_tokens * routing_.ids.dim(.topk) <= max_gemv_routes;
+    const use_gemv = decode and fly.Mfma.supportsGemvWidth(max_k);
+    // MXFP4 can use sorted MFMA when a decode batch exceeds the GEMV LDS limit.
+    if (!use_gemv and (gate_up_scheme == .mxfp8 or down_scheme == .mxfp8 or
+        (decode and (gate_up_scheme != .mxfp4 or down_scheme != .mxfp4))))
+    {
         return triton.fusedExperts(hidden_states, routing_, gate_up_, down_, opts);
     }
     stdx.debug.assert(opts.normalize.per_route_after_down == null, "fly backend does not support normalize.per_route_after_down", .{});
@@ -47,8 +56,6 @@ pub fn fusedExperts(
     const launch_config = launchConfigForTokens(num_tokens);
 
     const hidden = hidden_states.reshape(.{ .token = num_tokens, .in = hidden_states.dim(.d) }).withTags(.{ .token, .in });
-    const gate_up = gate_up_.weight.withTags(.{ .expert, .out, .in });
-    const down = down_.weight.withTags(.{ .expert, .out, .mid });
     const routing_weights = routing_.weights.reshape(.{ .token = num_tokens, .in = routing_.weights.dim(.topk) }).withTags(.{ .token, .topk });
     const ids = routing_.ids.reshape(.{ .token = num_tokens, .in = routing_.ids.dim(.topk) }).withTags(.{ .token, .topk });
 
@@ -66,8 +73,6 @@ pub fn fusedExperts(
 
     stdx.debug.assert(routing_weights.dtype() == .f32 or routing_weights.dtype() == .bf16, "fly backend expected f32 or bf16 routing weights, got {}", .{routing_weights.dtype()});
     stdx.debug.assert(ids.dtype() == .i32, "fly backend expected i32 expert ids, got {}", .{ids.dtype()});
-    const gate_up_k = gate_up.dim(.in) * @as(i64, if (nn.isPackedFp4(gate_up_scheme, gate_up.dtype())) 2 else 1);
-    const down_k = down.dim(.mid) * @as(i64, if (nn.isPackedFp4(down_scheme, down.dtype())) 2 else 1);
     stdx.debug.assert(hidden.dim(.in) == gate_up_k, "fly backend expected hidden width to match gate/up input width, got {} and {}", .{ hidden.dim(.in), gate_up_k });
     const activation_reduction = opts.activation.widthDivisor();
     stdx.debug.assert(@rem(gate_up.dim(.out), activation_reduction) == 0, "fly backend expected gate/up output width to be divisible by {}, got {}", .{ activation_reduction, gate_up.dim(.out) });
@@ -75,11 +80,12 @@ pub fn fusedExperts(
     stdx.debug.assert(ids.dim(.token) == hidden.dim(.token) and routing_weights.dim(.token) == hidden.dim(.token), "fly backend expected routing ids and weights to match hidden token count, got {}, {} and {}", .{ ids.dim(.token), routing_weights.dim(.token), hidden.dim(.token) });
     stdx.debug.assert(ids.dim(.topk) == routing_weights.dim(.topk), "fly backend expected routing ids and weights to have matching top-k dimensions, got {} and {}", .{ ids.dim(.topk), routing_weights.dim(.topk) });
     stdx.debug.assert(gate_up.dim(.expert) == down.dim(.expert), "fly backend expected gate/up and down expert counts to match, got {} and {}", .{ gate_up.dim(.expert), down.dim(.expert) });
+
     if (expert_map_) |expert_map|
         stdx.debug.assert(expert_map.dtype() == .i32 and expert_map.rank() == 1, "fly backend expected a rank-1 i32 expert map, got rank {} and dtype {}", .{ expert_map.rank(), expert_map.dtype() });
 
     const num_experts = if (expert_map_) |expert_map| expert_map.dim(.expert) else gate_up.dim(.expert);
-    const routing = prepareRouting(ids, num_experts, @intCast(launch_config.block_size_m));
+    const routing = prepareRouting(ids, num_experts, @intCast(launch_config.block_size_m), max_k);
 
     const expert_ids = if (expert_map_) |expert_map|
         expert_map.gather(.{ .expert = routing.expert_ids }, .{}).withTags(.{.g})
@@ -237,16 +243,15 @@ pub const Routing = struct {
     naive_block_assignment: bool,
 };
 
-/// Decode batches of at most this many routes use the grouped GEMV; larger ones
-/// share weights across sorted MFMA rows.
+/// Decode batches of at most this many routes are eligible for grouped GEMV.
 const max_gemv_routes = 256;
 
-pub fn prepareRouting(topk_ids: Tensor, num_experts: i64, block_size_m: i64) Routing {
+pub fn prepareRouting(topk_ids: Tensor, num_experts: i64, block_size_m: i64, max_k: i64) Routing {
     std.debug.assert(num_experts > 0 and num_experts <= 512);
     std.debug.assert(block_size_m > 0 and block_size_m <= 128 and @mod(block_size_m, 16) == 0);
     const ids = topk_ids.withTags(.{ .token, .topk }).convert(.i32);
     const num_assignments = ids.dim(.token) * ids.dim(.topk);
-    const naive_block_assignment = num_assignments <= max_gemv_routes;
+    const naive_block_assignment = num_assignments <= max_gemv_routes and fly.Mfma.supportsGemvWidth(max_k);
     const max_num_tokens_padded = if (naive_block_assignment or num_assignments < num_experts)
         num_assignments * block_size_m
     else
