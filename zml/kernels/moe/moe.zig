@@ -129,18 +129,6 @@ pub const Backend = enum {
             .triton, .fly => if (scheme == .mxfp4) .{ .gate_up = .row_interleaved_1, .packing = .plain } else .{ .gate_up = .concatenated, .packing = .plain },
         };
     }
-
-    pub fn register(backend: Backend, platform: *zml.Platform) !void {
-        return switch (backend) {
-            .stablehlo => {},
-            .cute => {},
-            .flashinfer_cutlass => flashinfer_cutlass.register(platform),
-            .triton, .fly => {},
-            .mosaic_tpu => {},
-            .metal => {},
-            .tcl => {},
-        };
-    }
 };
 
 /// Check the shared token-wise contract for activations and routing tensors.
