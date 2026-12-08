@@ -422,10 +422,19 @@ pub const MergeSplits = struct {
         {
             const j = load.iv;
             const idx = m.lane.to(.int).add(j.to(.int).mul(simd_width));
-            const ok = idx.lt(m.live);
-            Mj.store(j, b.ternary(ok, ss.load(idx.mul(2).add(1)), b.constant(.float, masked_score)));
-            Sj.store(j, b.ternary(ok, ss.load(idx.mul(2)), b.constant(.float, 0)));
-            mx.assign(b.max(mx.rvalue(), Mj.load(j)));
+            var ok = b.openIfElse(idx.lt(m.live), .{});
+            {
+                const mj = ss.load(idx.mul(2).add(1));
+                Mj.store(j, mj);
+                Sj.store(j, ss.load(idx.mul(2)));
+                mx.assign(b.max(mx.rvalue(), mj));
+                ok.elseBranch();
+            }
+            {
+                Mj.store(j, b.constant(.float, masked_score));
+                Sj.store(j, b.constant(.float, 0));
+                ok.close();
+            }
             load.close();
         }
         const sink = if (m.sinks) |s| s.load(m.row).mul(log2e) else null;
