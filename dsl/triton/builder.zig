@@ -1292,7 +1292,7 @@ pub const Builder = struct {
 
     /// Numeric cast with options. Dispatch:
     ///   - fp↔fp with fp8: tt.fp_to_fp, with rounding only on downcasts.
-    ///   - f16↔bf16: tt.fp_to_fp with round-to-nearest-even.
+    ///   - f16↔bf16: tt.fp_to_fp, with rounding defaulting to rtne.
     ///   - other fp↔fp narrow: truncf, except custom rounding → tt.fp_to_fp.
     ///   - other fp↔fp wide: extf.
     ///   - i1→fp: uitofp. int↔int: extsi/trunci/bitcast by width.
@@ -2145,11 +2145,27 @@ test "cast between f16 and bf16 verifies in both directions" {
         .{ .name = "x", .kind = .{ .scalar = .f16 } },
     });
     defer b.deinit();
-    const bf = b.cast(b.arg(0), .bf16);
+    const x = b.arg(0);
+    const bf = b.cast(x, .bf16);
     const fp = b.cast(bf, .f16);
+    const bf_rtz = b.castOpts(x, .bf16, .{ .fp_downcast_rounding = .rtz });
+    const fp_rtz = b.castOpts(bf, .f16, .{ .fp_downcast_rounding = .rtz });
+    const vec_bf = b.cast(b.splat(x, &.{4}), .bf16);
+    const vec_fp = b.cast(vec_bf, .f16);
     try std.testing.expect(bf.elemType().eql(DType.bf16.toMlir(ctx)));
     try std.testing.expect(fp.elemType().eql(DType.f16.toMlir(ctx)));
+    try std.testing.expect(bf_rtz.elemType().eql(DType.bf16.toMlir(ctx)));
+    try std.testing.expect(fp_rtz.elemType().eql(DType.f16.toMlir(ctx)));
+    try std.testing.expect(vec_bf.elemType().eql(DType.bf16.toMlir(ctx)));
+    try std.testing.expect(vec_fp.elemType().eql(DType.f16.toMlir(ctx)));
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "tt.fp_to_fp"));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, ir, "tt.fp_to_fp"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ir, "arith.truncf"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtne : f16 -> bf16"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtne : bf16 -> f16"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtz : f16 -> bf16"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtz : bf16 -> f16"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtne : tensor<4xf16> -> tensor<4xbf16>"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "rounding = rtne : tensor<4xbf16> -> tensor<4xf16>"));
 }
