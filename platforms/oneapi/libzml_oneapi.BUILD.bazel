@@ -1,5 +1,4 @@
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 copy_to_directory(
     name = "sandbox",
@@ -8,11 +7,5 @@ copy_to_directory(
         allow_empty = False,
     ),
     add_directory_to_runfiles = True,
-    visibility = ["//visibility:public"],
-)
-
-cc_library(
-    name = "libzml_oneapi",
-    data = [":sandbox"],
     visibility = ["//visibility:public"],
 )

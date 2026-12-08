@@ -1,17 +1,13 @@
-"""Consume the complete Intel oneAPI sandbox."""
+"""Consume the complete Intel oneAPI sandbox produced by XLA."""
 
-load("@llvm//:http_bsdtar_archive.bzl", http_archive = "http_bsdtar_archive")
+load("@llvm//:http_bsdtar_archive.bzl", "http_bsdtar_archive")
 
 def _oneapi_impl(mctx):
-    # Bootstrap from llmd 2026.11.4's published oneAPI runtime layer until the
-    # first complete XLA archive is published. That archive starts at lib/.
-    layer = "6db6a6b1d300151ee10da93b256dcbeaac5aaa3b09dc93c6db33702812781ec3"
-    http_archive(
+    http_bsdtar_archive(
         name = "libzml_oneapi",
         build_file = "libzml_oneapi.BUILD.bazel",
-        sha256 = layer,
-        strip_prefix = "llmd/llmd.runfiles/zml++oneapi_packages+libzml_oneapi/sandbox",
-        url = "https://mirror.gcr.io/v2/zmlai/llmd/blobs/sha256:" + layer,
+        sha256 = "535f8c74db5ea7b5f98435004ca8599688df06a55209f1682867e6e63b49c76d",
+        url = "https://mirror.zml.ai/plugins/202612081323.431.1.3dff551bbb51/zml-oneapi-linux-amd64.tar.zst",
     )
 
     return mctx.extension_metadata(
