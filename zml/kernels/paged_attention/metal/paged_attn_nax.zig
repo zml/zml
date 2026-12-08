@@ -33,6 +33,7 @@ pub const PagedAttnNax = struct {
     pub fn selectBq(head_dim: i64, max_seqlen_q: usize) i32 {
         if (head_dim == 512) return 32;
         if (head_dim == 256) return if (max_seqlen_q > 32) 64 else 32;
+        if (head_dim == 96 or head_dim == 128) return 16;
         if (max_seqlen_q > 32) return 64;
         if (max_seqlen_q > 16) return 32;
         return 16;
