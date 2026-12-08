@@ -182,7 +182,7 @@ const TestModel = struct {
         self.store = .fromRegistry(allocator, &self.registry, &.{platform.replicated_mesh});
         errdefer self.store.deinit();
 
-        self.loaded = try .init(allocator, io, dir, self.store.view(), forecast_steps);
+        self.loaded = try .init(allocator, io, dir, self.store.view(), forecast_steps, model.hasF64(platform));
         errdefer self.loaded.deinit(allocator);
 
         self.weights = try self.loaded.loadBuffers(allocator, io, platform, &self.store);

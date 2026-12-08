@@ -35,10 +35,9 @@ pub fn computeCausalStatistics(
     mask: Tensor,
     opts: CausalStatsOptions,
     axis: anytype,
+    dtype: zml.DataType,
 ) LocationScales {
-    const dtype: zml.DataType = .f64;
     const one: Tensor = .scalar(1.0, dtype);
-
     const w = mask.convert(dtype);
     const x = data.convert(dtype);
     const weighted: Tensor = .mul(w, x);
@@ -69,6 +68,22 @@ pub fn broadcastLast(x: Tensor, axis: anytype) Tensor {
     return last.broad(x.shape());
 }
 
+/// Element-wise log(1 + x), accurate for x close to zero.
+///
+/// TODO: Metal support for `log1p` is under way; drop this wrapper once it lands.
+/// Until then, Metal uses log1p(x) = x * log(u) / (u - 1) with u = 1 + x, where the
+/// rounding error of u cancels out between numerator and denominator.
+pub fn log1p(x: Tensor) Tensor {
+    switch (zml.Compiler.current().platform.target) {
+        .metal => {
+            const u = x.addConstant(1);
+            const approx: Tensor = .div(.mul(x, u.log()), u.subConstant(1));
+            return u.cmp(.EQ, .scalar(1, x.dtype())).select(x, approx);
+        },
+        else => return x.log1p(),
+    }
+}
+
 /// Element-wise inverse hyperbolic sine (StableHLO has no asinh op).
 ///
 /// Uses asinh(x) = sign(x) * log1p(|x| + x² / (1 + sqrt(1 + x²))), which avoids the
@@ -78,7 +93,7 @@ pub fn asinh(x: Tensor) Tensor {
     const dtype = x.dtype();
     const a = x.abs();
     const a2: Tensor = .mul(a, a);
-    const small: Tensor = Tensor.add(a, .div(a2, a2.addConstant(1).sqrt().addConstant(1))).log1p();
+    const small = log1p(.add(a, .div(a2, a2.addConstant(1).sqrt().addConstant(1))));
     const large = a.log().addConstant(std.math.ln2);
     const threshold: f64 = 1.0 / @sqrt(@as(f64, std.math.floatEps(f32)));
     const is_large = a.cmp(.GT, .scalar(threshold, dtype));
@@ -104,8 +119,11 @@ pub fn scaleByAffineAsinh(
     use_asinh: bool,
 ) Tensor {
     const dtype = data.dtype();
-    stdx.debug.assert(dtype == .f32, "Only implemented for f32", .{});
-    const eps: zml.DataType.Value = .init(.f32, std.math.floatEps(f32));
+    const eps: zml.DataType.Value = switch (dtype) {
+        .f32 => .init(.f32, std.math.floatEps(f32)),
+        .f64 => .init(.f64, std.math.floatEps(f64)),
+        else => stdx.debug.panic("scaleByAffineAsinh only supports f32 and f64, got {}", .{dtype}),
+    };
 
     var scaled: Tensor = .div(.sub(data, stats.locations), stats.scales.clampMin(.constant(eps)));
     scaled = mask.select(scaled, .scalar(0, dtype));
@@ -218,9 +236,8 @@ pub fn advancingBlockFrames(
     observation_mask: Tensor,
     sinh_median: Tensor,
     minimum_scale: f32,
+    dtype: zml.DataType,
 ) LocationScales {
-    // TODO either take a dtype as input or require the inputs to be f64, same for other scaling fn
-    const dtype: zml.DataType = .f64;
     const zero: Tensor = .scalar(0, dtype);
     const one: Tensor = .scalar(1, dtype);
 

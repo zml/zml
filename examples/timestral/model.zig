@@ -65,6 +65,16 @@ pub const Config = struct {
     }
 };
 
+/// Whether the platform supports float64 computations.
+pub fn hasF64(platform: *const zml.Platform) bool {
+    return platform.target != .metal;
+}
+
+/// Dtype of the scaling statistics: float64 as in the reference, when the platform supports it.
+fn statsDtype(has_f64: bool) zml.DataType {
+    return if (has_f64) .f64 else .f32;
+}
+
 pub const Role = enum(u8) {
     /// A time serie variable to predict.
     target = 0,
@@ -180,6 +190,7 @@ pub const PatchBuilder = struct {
         patch_size: u32,
         use_asinh: bool,
         stats: scaling.CausalStatsOptions,
+        has_f64: bool,
     };
 
     options: Options,
@@ -204,7 +215,8 @@ pub const PatchBuilder = struct {
         );
 
         // Scaling locations and scale for all timesteps
-        var stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time);
+        const dtype = statsDtype(self.options.has_f64);
+        var stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time, dtype);
 
         // Reshape in patches
         stats.locations = self.toPatches(stats.locations);
@@ -503,6 +515,7 @@ pub const HorizonReframer = struct {
         patch_size: u32,
         median_index: u32,
         minimum_scale: f32,
+        has_f64: bool,
     };
 
     options: Options,
@@ -536,8 +549,7 @@ pub const HorizonReframer = struct {
         const scale0 = stats.scales.slice(.token, .single(-1));
         assertTags(scale0, .{.row});
         const median = quantiles.slice(.quantile, .single(self.options.median_index))
-            .splitAxis(.time, .{ .token = .auto, .patch_time = self.options.patch_size })
-            .convert(.f64);
+            .splitAxis(.time, .{ .token = .auto, .patch_time = self.options.patch_size });
         assertTags(median, .{ .row, .token, .patch_time });
 
         const sinh_median: Tensor = t: {
@@ -553,6 +565,7 @@ pub const HorizonReframer = struct {
             in.series.mask,
             sinh_median,
             self.options.minimum_scale,
+            statsDtype(self.options.has_f64),
         )
             .convert(quantiles.dtype());
         assertTags(stats_j.locations, .{ .row, .token });
@@ -628,7 +641,7 @@ pub const Model = struct {
     head: QuantileHead,
     reframer: HorizonReframer,
 
-    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config) Model {
+    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config, has_f64: bool) Model {
         const stats_options = config.pick(scaling.CausalStatsOptions);
         return .{
             .representation = .init(store.withPrefix("representation"), config.patch_size),
@@ -636,6 +649,7 @@ pub const Model = struct {
                 .stats = stats_options,
                 .patch_size = config.patch_size,
                 .use_asinh = config.use_asinh,
+                .has_f64 = has_f64,
             } },
             .attn_planner = .{
                 .options = config.pick(AttentionPlanner.Options),
@@ -647,7 +661,12 @@ pub const Model = struct {
                 config.pick(Transformer.Options),
             ),
             .head = .init(store.withPrefix("head"), config.pick(QuantileHead.Options)),
-            .reframer = .init(config.pick(HorizonReframer.Options)),
+            .reframer = .init(.{
+                .patch_size = config.patch_size,
+                .median_index = config.medianIndex(),
+                .minimum_scale = config.minimum_scale,
+                .has_f64 = has_f64,
+            }),
         };
     }
 
@@ -807,6 +826,7 @@ pub const PostProcessor = struct {
     pub const Options = struct {
         median_index: u32,
         stats: scaling.CausalStatsOptions,
+        has_f64: bool,
         // TODO should these be set separately for every element in the batch?
         quantile_real_cap_k: f32 = 1e4,
         clip_nonnegative: bool = true,
@@ -884,7 +904,14 @@ pub const PostProcessor = struct {
         };
 
         // Causal scale at the last time step, `{.row, .time = 1}`.
-        const stats = scaling.computeCausalStatistics(inputs.values, inputs.mask, self.options.stats, .time);
+        const stats_dtype = statsDtype(self.options.has_f64);
+        const stats = scaling.computeCausalStatistics(
+            inputs.values,
+            inputs.mask,
+            self.options.stats,
+            .time,
+            stats_dtype,
+        );
         const anchor_scale = stats.scales.slice(.time, .{ .start = -1 })
             .scale(self.options.quantile_real_cap_k);
 
@@ -906,16 +933,18 @@ pub const Forecaster = struct {
         store: zml.io.TensorStore.View,
         config: Config,
         forecast_steps: u32,
+        has_f64: bool,
     ) Forecaster {
         return .{
             .post_processor = .{
                 .options = .{
                     .stats = config.pick(scaling.CausalStatsOptions),
                     .median_index = config.medianIndex(),
+                    .has_f64 = has_f64,
                 },
             },
             .autoregressor = .{
-                .model = .init(allocator, store, config),
+                .model = .init(allocator, store, config, has_f64),
                 .feedback_builder = .{ .options = config.pick(FeedbackBuilder.Options) },
                 .options = .{
                     .block_size = config.block_size,
@@ -965,6 +994,7 @@ pub const LoadedForecaster = struct {
         repo: std.Io.Dir,
         store: zml.io.TensorStore.View,
         forecast_steps: ?u32,
+        has_f64: bool,
     ) !LoadedForecaster {
         const parsed_config = try parseConfig(Config, allocator, io, repo);
         errdefer parsed_config.deinit();
@@ -973,7 +1003,7 @@ pub const LoadedForecaster = struct {
         const steps = forecast_steps orelse 4 * config.block_size * config.patch_size;
 
         return .{
-            .inner = .init(allocator, store, config, steps),
+            .inner = .init(allocator, store, config, steps, has_f64),
             .parsed_config = parsed_config,
         };
     }
