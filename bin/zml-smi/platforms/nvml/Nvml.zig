@@ -146,33 +146,51 @@ fn poll(platform: *smi.Platform, _: std.mem.Allocator, samples: []smi.Sample) vo
 fn processes(platform: *smi.Platform, scratch: std.mem.Allocator, _: []const smi.Sample, out: *smi.ProcessList) smi.ProcessList.Error!void {
     const self: *Nvml = @alignCast(@fieldParentPtr("platform", platform));
     var read_any = self.gpus.len == 0;
+    var by_pid: std.AutoArrayHashMapUnmanaged(u32, smi.ProcessInfo) = .empty;
 
     for (self.gpus, 0..) |*gpu, device| {
         const handle = gpu.handle;
-        const first_row = out.rows.items.len;
+        by_pid.clearRetainingCapacity();
+
         inline for (.{ self.api.nvmlDeviceGetComputeRunningProcesses_v3, self.api.nvmlDeviceGetGraphicsRunningProcesses_v3 }) |query| {
             if (running(scratch, query, handle)) |list| {
                 read_any = true;
-                for (list) |process| {
-                    const not_available: @TypeOf(process.usedGpuMemory) = @bitCast(@as(c_longlong, c.NVML_VALUE_NOT_AVAILABLE));
-                    const mem_kib: ?u64 = if (process.usedGpuMemory == not_available) null else process.usedGpuMemory / 1024;
-                    try out.append(.{ .pid = process.pid, .device_idx = @intCast(device), .dev_mem_kib = mem_kib });
-                }
+                try collectProcesses(scratch, &by_pid, @intCast(device), list);
             } else |_| {}
         }
 
         const since = gpu.last_seen;
-        const utilization = self.processUtilization(scratch, handle, since) catch continue;
-        for (utilization) |util| {
-            if (util.smUtil > 100 or util.timeStamp <= since) continue;
-            gpu.last_seen = @max(gpu.last_seen, util.timeStamp);
-            for (out.rows.items[first_row..]) |*row| {
-                if (row.pid == util.pid) row.dev_util_percent = @intCast(util.smUtil);
+        if (self.processUtilization(scratch, handle, since)) |utilization| {
+            for (utilization) |util| {
+                if (util.smUtil > 100 or util.timeStamp <= since) continue;
+                gpu.last_seen = @max(gpu.last_seen, util.timeStamp);
+                if (by_pid.getPtr(util.pid)) |row| row.dev_util_percent = @intCast(util.smUtil);
             }
-        }
+        } else |_| {}
+
+        for (by_pid.values()) |row| try out.append(row);
     }
 
     if (!read_any) return error.Unavailable;
+}
+
+/// A process with both a compute and a graphics context is in both lists,
+/// so keep one row per PID on this device.
+fn collectProcesses(
+    scratch: std.mem.Allocator,
+    by_pid: *std.AutoArrayHashMapUnmanaged(u32, smi.ProcessInfo),
+    device: u16,
+    list: []const c.nvmlProcessInfo_t,
+) error{OutOfMemory}!void {
+    for (list) |process| {
+        const mem_kib: ?u64 = if (known(process.usedGpuMemory)) |bytes| bytes / 1024 else null;
+        const entry = try by_pid.getOrPut(scratch, process.pid);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .pid = process.pid, .device_idx = device, .dev_mem_kib = mem_kib };
+        } else {
+            entry.value_ptr.dev_mem_kib = entry.value_ptr.dev_mem_kib orelse mem_kib;
+        }
+    }
 }
 
 fn deinit(platform: *smi.Platform) void {
@@ -227,6 +245,11 @@ fn processUtilization(self: *Nvml, scratch: std.mem.Allocator, handle: c.nvmlDev
     }
 
     return error.InsufficientSize;
+}
+
+/// NVML defines NVML_VALUE_NOT_AVAILABLE as (-1), widened to each field's integer type.
+fn known(value: anytype) ?@TypeOf(value) {
+    return if (value == std.math.signExtend(@TypeOf(value), c.NVML_VALUE_NOT_AVAILABLE)) null else value;
 }
 
 fn ok(status: c.nvmlReturn_t) bool {
