@@ -41,12 +41,16 @@ pub const PagedDecodeGqa = struct {
     });
 
     pub fn bk(head_dim: i32) i32 {
-        return if (head_dim == 512) 16 else 32;
+        return switch (head_dim) {
+            512 => 8,
+            256 => 16,
+            else => 32,
+        };
     }
 
     pub fn threadgroupMemory(cfg: Cfg) u64 {
         const b_k: u64 = @intCast(bk(cfg.head_dim));
-        const ld: u64 = @intCast(cfg.head_dim + 8);
+        const ld: u64 = @intCast(cfg.head_dim);
         return b_k * ld * @as(u64, @intCast(cfg.dtype.size()));
     }
 
@@ -62,7 +66,7 @@ pub const PagedDecodeGqa = struct {
         BD: i32,
         BK: i32,
     ) void {
-        const LD = BD + 8;
+        const LD = BD;
         const HEAD_VEC = @divExact(BD, 8);
         const TOTAL_VECS = BK * HEAD_VEC;
 
@@ -125,7 +129,7 @@ pub const PagedDecodeGqa = struct {
         const NL: i32 = @min(D4, simd_width);
         const R: i32 = @divExact(simd_width, NL);
         const NI: i32 = @divExact(D4, NL);
-        const LD: i32 = BD + 8;
+        const LD: i32 = BD;
         const USE_VEC128 = R == 1 and @rem(NI, 2) == 0;
         const full: metal.LoopOpts = .{ .unroll = .full };
 
