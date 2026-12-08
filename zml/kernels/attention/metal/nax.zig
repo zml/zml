@@ -23,6 +23,7 @@ pub const Spec = struct {
     wn: i32 = 1,
     d_chunks: i32 = 1,
     side_by_side_kv: bool = false,
+    direct_kv: bool = false,
 
     fn wm(s: Spec) i32 {
         return @divExact(s.bq, kU);
@@ -55,8 +56,13 @@ pub const Spec = struct {
         return @as(u64, if (s.side_by_side_kv) 2 else 1) * @as(u64, @intCast(s.bk * s.ld())) * elem_bytes;
     }
     pub fn smemBytes(s: Spec, elem_bytes: u64) u64 {
-        // When wn > 1, partial score exchange reuses offset 0 of shared_mem
-        // between K consumption and V staging, keeping all configs <= 18 KiB.
+        // Direct K/V (`wn == 1`, `hd <= 128`) reads straight from device memory (L1-cached
+        // across adjacent query-head threadgroups), using 0 B of threadgroup memory.
+        // Larger `hd` (`wn > 1`) stages K/V tiles and aliases D-split score exchange at offset 0.
+        if (s.direct_kv) {
+            if (s.wn == 1) return 0;
+            return @as(u64, @intCast(s.wm() * s.wn * kU * s.bk)) * @sizeOf(f32);
+        }
         const kv_bytes = s.kvSmemBytes(elem_bytes);
         if (s.wn == 1) return kv_bytes;
         const s_bytes: u64 = @as(u64, @intCast(s.wm() * s.wn * kU * s.bk)) * @sizeOf(f32);
@@ -68,10 +74,10 @@ pub const Spec = struct {
 /// with `wn = 4` = 256 threads so Q stays in registers), null when unsupported.
 pub fn specFor(head_dim: i64, bq: i32) ?Spec {
     return switch (head_dim) {
-        32 => .{ .bq = bq, .bk = 64, .bd = 32, .side_by_side_kv = true },
-        64 => .{ .bq = bq, .bk = 64, .bd = 64, .side_by_side_kv = true },
-        96 => .{ .bq = bq, .bk = 32, .bd = 96, .side_by_side_kv = true },
-        128 => .{ .bq = bq, .bk = 32, .bd = 128, .side_by_side_kv = true },
+        32 => .{ .bq = bq, .bk = 64, .bd = 32, .direct_kv = true },
+        64 => .{ .bq = bq, .bk = 64, .bd = 64, .direct_kv = true },
+        96 => .{ .bq = bq, .bk = 32, .bd = 96, .direct_kv = true },
+        128 => .{ .bq = bq, .bk = 32, .bd = 128, .direct_kv = true },
         256 => .{ .bq = bq, .bk = 32, .bd = 256, .wn = 2 },
         512 => .{ .bq = 32, .bk = 32, .bd = 512, .wn = 4, .d_chunks = 2 },
         else => null,
@@ -97,22 +103,25 @@ pub const Threads = struct {
     }
 };
 
-/// Attends `blk`, staging K/V rows from `k_rows` and `v_rows`, which give
-/// `rowPtr(position, d)`, the address of element `d` of a row.
+/// Attends `blk`, reading K/V fragments straight from `k_rows` and `v_rows`
+/// (each provides `rowPtr(position, d)` and optionally `tilePtrs(b, TK, tile_start, last_kv, coord, d_col)`).
 pub fn attend(
     b: *Builder,
     comptime scalar: Scalar,
     comptime spec: Spec,
     th: Threads,
-    shared_mem: Value,
+    shared_mem: ?Value,
     blk: attention.Block,
     k_rows: anytype,
     v_rows: anytype,
 ) void {
     const T: Type = .{ .scalar = scalar };
+    const T4: Type = comptime .vec(scalar, 4);
     comptime {
         if (spec.smemBytes(scalar.size()) > 32 * 1024)
             @compileError("attention/metal/nax: spec exceeds 32 KiB Apple GPU threadgroup memory limit");
+        if (spec.d_chunks > 1 and spec.wn == 1)
+            @compileError("attention/metal/nax: d_chunks > 1 requires wn > 1");
     }
     const BK = spec.bk;
     const TK = comptime spec.tk();
@@ -120,6 +129,7 @@ pub fn attend(
     const TD_CHUNK = comptime spec.tdChunk();
     const LD = comptime spec.ld();
     const tid = th.tid;
+    const no_barriers = spec.direct_kv and spec.wn == 1;
     const sg_m = th.sg_m;
     const sg_d = th.sg_d;
     const valid_q = blk.valid_q;
@@ -135,6 +145,16 @@ pub fn attend(
 
     const coord = nax.Coord.compute(b, th.lane);
     const scale_log2 = blk.scale.mul(log2e);
+    const d_col = if (d_off) |off| off.add(coord.col) else coord.col;
+
+    const bounds: attention.Bounds = .of(blk);
+    const kb_start, const kb_end = bounds.tiles(b, BK);
+    const base_row = bounds.min_q_pos.add(tm);
+    const last_kv = seq_len.sub(1);
+
+    // When `wn == 1`, there are no cross-simdgroup barriers, so idle simdgroups
+    // skip the whole body while still returning to caller epilogues (e.g. fa_nax zeroRows).
+    var sg_has_q = if (comptime no_barriers) b.openIf(sg_valid_q.gt(0)) else {};
 
     const q_reg = nax.Tile(scalar, 1, TD_SLICE).initUndefined(b);
     var full_q = b.openIfElse(sg_valid_q.eq(kU), .{});
@@ -143,14 +163,18 @@ pub fn attend(
         full_q.elseBranch();
     }
     {
-        var part_q = b.openIfElse(sg_valid_q.gt(0), .{});
-        {
+        if (comptime no_barriers) {
             q_reg.load(b, q_sg, q_stride, coord, .{ .rows = sg_valid_q });
-            part_q.elseBranch();
-        }
-        {
-            q_reg.clear();
-            part_q.close();
+        } else {
+            var part_q = b.openIfElse(sg_valid_q.gt(0), .{});
+            {
+                q_reg.load(b, q_sg, q_stride, coord, .{ .rows = sg_valid_q });
+                part_q.elseBranch();
+            }
+            {
+                q_reg.clear();
+                part_q.close();
+            }
         }
         full_q.close();
     }
@@ -164,7 +188,7 @@ pub fn attend(
         const heads = [2]Value{ b.local(.ulong, b.constant(.ulong, 0)), b.local(.ulong, b.constant(.ulong, 0)) };
         const num_heads_u = at.num_heads.to(.ulong);
         const head_u = at.head.to(.ulong);
-        var active_rh = b.openIf(sg_valid_q.gt(0));
+        var active_rh = if (comptime !no_barriers) b.openIf(sg_valid_q.gt(0)) else {};
         {
             inline for (0..2) |ii| {
                 const local_q = b.min(tm.add(coord.row).add(@as(i32, @intCast(ii * 8))), valid_q.sub(1));
@@ -175,38 +199,33 @@ pub fn attend(
                     sum_score[ii].assign(1.0);
                 }
             }
-            active_rh.close();
+            if (comptime !no_barriers) active_rh.close();
         }
         break :rows heads;
     } else null;
 
-    const bounds: attention.Bounds = .of(blk);
-    const kb_start, const kb_end = bounds.tiles(b, BK);
-
-    const kv_smem = shared_mem.to(T);
-    const k_smem = kv_smem;
-    const v_smem = if (comptime spec.side_by_side_kv) kv_smem.add(BK * LD) else kv_smem;
-    const kv_slice_off: ?Value = if (comptime spec.wn == 1)
+    const kv_smem: ?Value = if (comptime !spec.direct_kv) shared_mem.?.to(T) else null;
+    const k_smem: ?Value = kv_smem;
+    const v_smem: ?Value = if (comptime !spec.direct_kv) (if (comptime spec.side_by_side_kv) kv_smem.?.add(BK * LD) else kv_smem.?) else null;
+    const kv_slice_off: ?Value = if (comptime spec.direct_kv or spec.wn == 1)
         null
     else if (comptime spec.d_chunks == 1)
         d_off.?
     else
         sg_d.mul(comptime spec.ldSlice());
-    const k_slice = if (kv_slice_off) |off| k_smem.add(off) else k_smem;
-    const v_slice = if (kv_slice_off) |off| v_smem.add(off) else v_smem;
+    const k_slice: ?Value = if (comptime !spec.direct_kv) (if (kv_slice_off) |off| k_smem.?.add(off) else k_smem.?) else null;
+    const v_slice: ?Value = if (comptime !spec.direct_kv) (if (kv_slice_off) |off| v_smem.?.add(off) else v_smem.?) else null;
 
-    // Aliased at offset 0 of shared_mem when wn > 1 (live only between K and V).
-    const s_smem_base: ?Value = if (comptime spec.wn > 1) shared_mem.to(.float).add(sg_m.mul(spec.wn * kU * BK)) else null;
-
+    const s_smem_base: ?Value = if (comptime spec.wn > 1) shared_mem.?.to(.float).add(sg_m.mul(spec.wn * kU * BK)) else null;
     const s_tile = nax.Tile(.float, 1, TK).initUndefined(b);
     const peer_s = if (comptime spec.wn > 1) nax.Tile(.float, 1, TK).initUndefined(b) else {};
     const p_tile = nax.Tile(scalar, 1, TK).initUndefined(b);
-    const k_tile = nax.Tile(scalar, 2, 1).initUndefined(b);
-    const v_tile = nax.Tile(scalar, 1, 2).initUndefined(b);
+    const k_tile = if (comptime !spec.direct_kv) nax.Tile(scalar, 2, 1).initUndefined(b) else {};
+    const v_tile = if (comptime !spec.direct_kv) nax.Tile(scalar, 1, 2).initUndefined(b) else {};
 
     const scores: Scores = .{
         .bounds = bounds,
-        .base_row = bounds.min_q_pos.add(tm),
+        .base_row = base_row,
         .coord = coord,
         .scale_log2 = scale_log2,
         .max_score = &max_score,
@@ -214,121 +233,141 @@ pub fn attend(
         .row_head = row_head,
     };
 
-    var tiles = b.openFor(kb_start, kb_end, 1);
+    const sg_max_q = base_row.add(sg_valid_q).sub(1);
+    const loop_end = if (comptime no_barriers) blk_end: {
+        if (!blk.causal) break :blk_end kb_end;
+        const end_pos = b.min(seq_len, sg_max_q.add(1));
+        break :blk_end b.min(kb_end, b.max(kb_start, end_pos.add(BK - 1).div(BK)));
+    } else kb_end;
+
+    var tiles = b.openFor(kb_start, loop_end, 1);
     {
         const tile_start = tiles.iv.mul(BK);
 
-        // 1. Q @ K^T (Q stays resident in registers; K streams in d_chunks when hd == 512).
-        inline for (0..@as(usize, @intCast(spec.d_chunks))) |dc| {
-            const d_chunk: i32 = @intCast(dc);
-            loadKvTile(b, spec, d_chunk, k_smem, k_rows, tile_start, seq_len, tid);
-            if (comptime spec.side_by_side_kv) {
-                loadKvTile(b, spec, 0, v_smem, v_rows, tile_start, seq_len, tid);
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
+        if (comptime no_barriers) {
+            // Rows past `seq_len` clamp to `last_kv`; their scores are masked and P is 0.
+            const k_ptrs = tileRowPtrs(b, TK, k_rows, tile_start, last_kv, coord, d_col);
+            const v_ptrs = tileRowPtrs(b, TK, v_rows, tile_start, last_kv, coord, d_col);
+            accumQK(b, T4, TK, TD_SLICE, q_reg, k_ptrs, s_tile);
+            softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
+            accumPV(b, T4, TK, TD_SLICE, p_tile, v_ptrs, o_tile);
+        } else {
+            const sg_active = if (blk.causal)
+                sg_valid_q.gt(0).bitAnd(tile_start.le(sg_max_q))
+            else
+                sg_valid_q.gt(0);
 
-            var active_qk = b.openIf(sg_valid_q.gt(0));
-            {
-                if (dc == 0) s_tile.clear();
-                const q_base_id = dc * TD_CHUNK;
-                inline for (0..TD_CHUNK) |id| {
-                    const q_frag = q_reg.getFrag(0, q_base_id + id);
-                    inline for (0..TK / 2) |ik2| {
-                        const ik = ik2 * 2;
-                        k_tile.load(b, k_slice.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
-                        const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
-                            q_frag,
-                            k_tile.getFrag(0, 0),
-                            k_tile.getFrag(1, 0),
-                            s_tile.getFrag(0, ik),
-                            s_tile.getFrag(0, ik + 1),
-                            .{ .transpose_b = true },
-                        );
-                        s_tile.setFrag(0, ik, c0);
-                        s_tile.setFrag(0, ik + 1, c1);
-                    }
+            // 1. Q @ K^T (staged in threadgroup memory, streaming in d_chunks when hd == 512).
+            inline for (0..@as(usize, @intCast(spec.d_chunks))) |dc| {
+                const d_chunk: i32 = @intCast(dc);
+                loadKvTile(b, spec, d_chunk, k_smem.?, k_rows, tile_start, seq_len, tid);
+                if (comptime spec.side_by_side_kv) {
+                    loadKvTile(b, spec, 0, v_smem.?, v_rows, tile_start, seq_len, tid);
                 }
-
-                if (comptime spec.wn == 1) {
-                    softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
-                }
-                active_qk.close();
-            }
-
-            if (comptime spec.d_chunks > 1 or spec.wn > 1) {
                 b.threadgroupBarrier(.mem_threadgroup);
-            }
-        }
 
-        // 2. D-split score exchange across `wn` slices (reusing shared_mem offset 0) + online softmax.
-        if (comptime spec.wn > 1) {
-            const s_row = s_smem_base.?;
-            var store_s = b.openIf(sg_valid_q.gt(0));
-            {
-                s_tile.store(b, s_row.add(sg_d.mul(kU * BK)), BK, coord, null);
-                store_s.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-
-            var active_sm = b.openIf(sg_valid_q.gt(0));
-            {
-                inline for (1..@as(usize, @intCast(spec.wn))) |step| {
-                    const peer_d = sg_d.add(@as(i32, @intCast(step))).bitAnd(spec.wn - 1);
-                    peer_s.load(b, s_row.add(peer_d.mul(kU * BK)), BK, coord, null);
-                    inline for (0..TK) |ik| {
-                        inline for (0..2) |ii| {
-                            s_tile.setRow(0, ik, ii, s_tile.getRow(0, ik, ii).add(peer_s.getRow(0, ik, ii)));
+                var active_qk = b.openIf(sg_active);
+                {
+                    if (dc == 0) s_tile.clear();
+                    const q_base_id = dc * TD_CHUNK;
+                    inline for (0..TD_CHUNK) |id| {
+                        const q_frag = q_reg.getFrag(0, q_base_id + id);
+                        inline for (0..TK / 2) |ik2| {
+                            const ik = ik2 * 2;
+                            k_tile.load(b, k_slice.?.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
+                            const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
+                                q_frag,
+                                k_tile.getFrag(0, 0),
+                                k_tile.getFrag(1, 0),
+                                s_tile.getFrag(0, ik),
+                                s_tile.getFrag(0, ik + 1),
+                                .{ .transpose_b = true },
+                            );
+                            s_tile.setFrag(0, ik, c0);
+                            s_tile.setFrag(0, ik + 1, c1);
                         }
                     }
-                }
-                softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
-                active_sm.close();
-            }
-            b.threadgroupBarrier(.mem_threadgroup);
-        }
-
-        // 3. P @ V accumulation.
-        inline for (0..@as(usize, @intCast(spec.d_chunks))) |dc| {
-            if (comptime spec.wn > 1) {
-                loadKvTile(b, spec, @intCast(dc), v_smem, v_rows, tile_start, seq_len, tid);
-                b.threadgroupBarrier(.mem_threadgroup);
-            } else if (comptime !spec.side_by_side_kv) {
-                b.threadgroupBarrier(.mem_threadgroup);
-                loadKvTile(b, spec, 0, v_smem, v_rows, tile_start, seq_len, tid);
-                b.threadgroupBarrier(.mem_threadgroup);
-            }
-
-            var active_pv = b.openIf(sg_valid_q.gt(0));
-            {
-                const id_base = dc * TD_CHUNK;
-                inline for (0..TK) |ik| {
-                    const p_frag = p_tile.getFrag(0, ik);
-                    inline for (0..TD_CHUNK / 2) |id2| {
-                        const id = id2 * 2;
-                        v_tile.load(b, v_slice.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
-                        const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
-                            p_frag,
-                            v_tile.getFrag(0, 0),
-                            v_tile.getFrag(0, 1),
-                            o_tile.getFrag(0, id_base + id),
-                            o_tile.getFrag(0, id_base + id + 1),
-                            .{},
-                        );
-                        o_tile.setFrag(0, id_base + id, c0);
-                        o_tile.setFrag(0, id_base + id + 1, c1);
+                    if (comptime spec.wn == 1) {
+                        softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
                     }
+                    active_qk.close();
                 }
-                active_pv.close();
+
+                if (comptime spec.d_chunks > 1 or spec.wn > 1) {
+                    b.threadgroupBarrier(.mem_threadgroup);
+                }
             }
 
-            b.threadgroupBarrier(.mem_threadgroup);
+            // 2. D-split score exchange across `wn` slices (aliased at shared_mem offset 0) + online softmax.
+            if (comptime spec.wn > 1) {
+                const s_row = s_smem_base.?;
+                var store_s = b.openIf(sg_active);
+                {
+                    s_tile.store(b, s_row.add(sg_d.mul(kU * BK)), BK, coord, null);
+                    store_s.close();
+                }
+                b.threadgroupBarrier(.mem_threadgroup);
+
+                var active_sm = b.openIf(sg_active);
+                {
+                    inline for (1..@as(usize, @intCast(spec.wn))) |step| {
+                        const peer_d = sg_d.add(@as(i32, @intCast(step))).bitAnd(spec.wn - 1);
+                        peer_s.load(b, s_row.add(peer_d.mul(kU * BK)), BK, coord, null);
+                        inline for (0..TK) |ik| {
+                            inline for (0..2) |ii| {
+                                s_tile.setRow(0, ik, ii, s_tile.getRow(0, ik, ii).add(peer_s.getRow(0, ik, ii)));
+                            }
+                        }
+                    }
+                    softmaxAndUpdate(b, scalar, spec, blk, scores, s_tile, p_tile, o_tile, tile_start);
+                    active_sm.close();
+                }
+                b.threadgroupBarrier(.mem_threadgroup);
+            }
+
+            // 3. P @ V accumulation.
+            inline for (0..@as(usize, @intCast(spec.d_chunks))) |dc| {
+                if (comptime spec.wn > 1) {
+                    loadKvTile(b, spec, @intCast(dc), v_smem.?, v_rows, tile_start, seq_len, tid);
+                    b.threadgroupBarrier(.mem_threadgroup);
+                } else if (comptime !spec.side_by_side_kv) {
+                    b.threadgroupBarrier(.mem_threadgroup);
+                    loadKvTile(b, spec, 0, v_smem.?, v_rows, tile_start, seq_len, tid);
+                    b.threadgroupBarrier(.mem_threadgroup);
+                }
+
+                var active_pv = b.openIf(sg_active);
+                {
+                    const id_base = dc * TD_CHUNK;
+                    inline for (0..TK) |ik| {
+                        const p_frag = p_tile.getFrag(0, ik);
+                        inline for (0..TD_CHUNK / 2) |id2| {
+                            const id = id2 * 2;
+                            v_tile.load(b, v_slice.?.add(@as(i32, @intCast(ik * 16 * LD + id * 16))), LD, coord, null);
+                            const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
+                                p_frag,
+                                v_tile.getFrag(0, 0),
+                                v_tile.getFrag(0, 1),
+                                o_tile.getFrag(0, id_base + id),
+                                o_tile.getFrag(0, id_base + id + 1),
+                                .{},
+                            );
+                            o_tile.setFrag(0, id_base + id, c0);
+                            o_tile.setFrag(0, id_base + id + 1, c1);
+                        }
+                    }
+                    active_pv.close();
+                }
+
+                b.threadgroupBarrier(.mem_threadgroup);
+            }
         }
 
         tiles.close();
     }
 
     // Normalize and store O.
-    var has_q = b.openIf(sg_valid_q.gt(0));
+    var has_q = if (comptime !no_barriers) b.openIf(sg_valid_q.gt(0)) else {};
     {
         var rcp: [2]Value = undefined;
         inline for (0..2) |r| {
@@ -345,7 +384,105 @@ pub fn attend(
             o_tile.store(b, out_sg, q_stride, coord, .{ .rows = sg_valid_q });
             full_o.close();
         }
-        has_q.close();
+        if (comptime !no_barriers) has_q.close();
+    }
+    if (comptime no_barriers) sg_has_q.close();
+}
+
+fn tileRowPtrs(
+    b: *Builder,
+    comptime TK: usize,
+    rows: anytype,
+    tile_start: Value,
+    last_kv: Value,
+    coord: nax.Coord,
+    d_col: Value,
+) [TK][2]Value {
+    if (comptime @hasDecl(@TypeOf(rows), "tilePtrs")) {
+        return rows.tilePtrs(b, TK, tile_start, last_kv, coord, d_col);
+    }
+    var ptrs: [TK][2]Value = undefined;
+    inline for (0..TK) |ik| {
+        inline for (0..2) |r| {
+            const row_off: i32 = @intCast(ik * 16 + r * 8);
+            const kv_pos = b.min(tile_start.add(coord.row).add(row_off), last_kv);
+            ptrs[ik][r] = rows.rowPtr(kv_pos, d_col);
+        }
+    }
+    return ptrs;
+}
+
+fn accumQK(
+    b: *Builder,
+    comptime T4: Type,
+    comptime TK: usize,
+    comptime TD_SLICE: usize,
+    q_reg: anytype,
+    k_ptrs: [TK][2]Value,
+    s_tile: anytype,
+) void {
+    s_tile.clear();
+    inline for (0..TD_SLICE) |id| {
+        const q_frag = q_reg.getFrag(0, id);
+        const d_off: i32 = @intCast(id * 16);
+        inline for (0..TK / 2) |ik2| {
+            const ik = ik2 * 2;
+            const k0 = [2]Value{
+                (if (d_off == 0) k_ptrs[ik][0] else k_ptrs[ik][0].add(d_off)).to(T4).load(0),
+                (if (d_off == 0) k_ptrs[ik][1] else k_ptrs[ik][1].add(d_off)).to(T4).load(0),
+            };
+            const k1 = [2]Value{
+                (if (d_off == 0) k_ptrs[ik + 1][0] else k_ptrs[ik + 1][0].add(d_off)).to(T4).load(0),
+                (if (d_off == 0) k_ptrs[ik + 1][1] else k_ptrs[ik + 1][1].add(d_off)).to(T4).load(0),
+            };
+            const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
+                q_frag,
+                k0,
+                k1,
+                s_tile.getFrag(0, ik),
+                s_tile.getFrag(0, ik + 1),
+                .{ .transpose_b = true },
+            );
+            s_tile.setFrag(0, ik, c0);
+            s_tile.setFrag(0, ik + 1, c1);
+        }
+    }
+}
+
+fn accumPV(
+    b: *Builder,
+    comptime T4: Type,
+    comptime TK: usize,
+    comptime TD_SLICE: usize,
+    p_tile: anytype,
+    v_ptrs: [TK][2]Value,
+    o_tile: anytype,
+) void {
+    inline for (0..TK) |ik| {
+        const p_frag = p_tile.getFrag(0, ik);
+        inline for (0..TD_SLICE / 2) |id2| {
+            const id = id2 * 2;
+            const d0: i32 = @intCast(id * 16);
+            const d1: i32 = @intCast((id + 1) * 16);
+            const v0 = [2]Value{
+                (if (d0 == 0) v_ptrs[ik][0] else v_ptrs[ik][0].add(d0)).to(T4).load(0),
+                (if (d0 == 0) v_ptrs[ik][1] else v_ptrs[ik][1].add(d0)).to(T4).load(0),
+            };
+            const v1 = [2]Value{
+                v_ptrs[ik][0].add(d1).to(T4).load(0),
+                v_ptrs[ik][1].add(d1).to(T4).load(0),
+            };
+            const c0, const c1 = b.naxMultiplyAccumulate16x32x16(
+                p_frag,
+                v0,
+                v1,
+                o_tile.getFrag(0, id),
+                o_tile.getFrag(0, id + 1),
+                .{},
+            );
+            o_tile.setFrag(0, id, c0);
+            o_tile.setFrag(0, id + 1, c1);
+        }
     }
 }
 

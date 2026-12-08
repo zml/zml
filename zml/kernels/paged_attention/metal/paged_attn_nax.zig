@@ -44,42 +44,66 @@ pub const PagedAttnNax = struct {
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
         const T = cfg.tiled.dtype;
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
-        const a = try b.declareArgs(.{
-            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .block_tables = int_in,
-            .seq_lens = int_in,
-            .cu_seqlens_q = int_in,
-            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
-            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
-            .out = .{ .buffer = .{ .type = T, .restrict = true } },
-            .args = .{ .constant_struct = paged_attn.TiledArgs },
-            .shared_mem = .{ .threadgroup = .char },
-            .tgp = .{ .threadgroup_position_in_grid = .uint3 },
-            .sg = .{ .simdgroup_index_in_threadgroup = .uint },
-            .lane = .{ .thread_index_in_simdgroup = .uint },
-        });
-
         switch (T.scalar) {
             inline .bfloat, .half => |scalar| switch (cfg.tiled.head_dim) {
                 inline 32, 64, 96, 128 => |hd| switch (cfg.bq) {
-                    inline 16, 32, 64 => |bq_v| impl(b, scalar, comptime nax.specFor(hd, bq_v).?, cfg.tiled, a),
+                    inline 16, 32, 64 => |bq_v| try dispatchImpl(b, scalar, comptime nax.specFor(hd, bq_v).?, cfg.tiled),
                     else => std.debug.panic("pa_nax: unsupported bq {d} (16, 32, or 64)", .{cfg.bq}),
                 },
                 256 => switch (cfg.bq) {
-                    inline 32, 64 => |bq_v| impl(b, scalar, comptime nax.specFor(256, bq_v).?, cfg.tiled, a),
+                    inline 32, 64 => |bq_v| try dispatchImpl(b, scalar, comptime nax.specFor(256, bq_v).?, cfg.tiled),
                     else => std.debug.panic("pa_nax: unsupported bq {d} for head_dim 256 (32 or 64)", .{cfg.bq}),
                 },
-                512 => impl(b, scalar, comptime nax.specFor(512, 32).?, cfg.tiled, a),
+                512 => try dispatchImpl(b, scalar, comptime nax.specFor(512, 32).?, cfg.tiled),
                 else => std.debug.panic("pa_nax: unsupported head_dim {d}", .{cfg.tiled.head_dim}),
             },
             else => std.debug.panic("pa_nax: unsupported dtype {s}", .{T.name()}),
         }
     }
 
-    /// K or V rows of a sequence's pages and a KV head.
+    fn dispatchImpl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: paged_attn.PagedAttentionTiled.Cfg) metal.FinishError!void {
+        const T: Type = .{ .scalar = scalar };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
+        if (comptime spec.wn > 1) {
+            const a = try b.declareArgs(.{
+                .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .block_tables = int_in,
+                .seq_lens = int_in,
+                .cu_seqlens_q = int_in,
+                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+                .out = .{ .buffer = .{ .type = T, .restrict = true } },
+                .args = .{ .constant_struct = paged_attn.TiledArgs },
+                .shared_mem = .{ .threadgroup = .char },
+                .tgp = .{ .threadgroup_position_in_grid = .uint3 },
+                .sg = .{ .simdgroup_index_in_threadgroup = .uint },
+                .lane = .{ .thread_index_in_simdgroup = .uint },
+            });
+            impl(b, scalar, spec, cfg, a, a.shared_mem);
+        } else {
+            const a = try b.declareArgs(.{
+                .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .block_tables = int_in,
+                .seq_lens = int_in,
+                .cu_seqlens_q = int_in,
+                .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+                .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+                .out = .{ .buffer = .{ .type = T, .restrict = true } },
+                .args = .{ .constant_struct = paged_attn.TiledArgs },
+                .tgp = .{ .threadgroup_position_in_grid = .uint3 },
+                .sg = .{ .simdgroup_index_in_threadgroup = .uint },
+                .lane = .{ .thread_index_in_simdgroup = .uint },
+            });
+            impl(b, scalar, spec, cfg, a, null);
+        }
+    }
+
+    /// K or V rows of a sequence's pages and a KV head, deduplicating `block_table`
+    /// loads whenever `block_size` is a multiple of 16 or 32.
     const Rows = struct {
         cache: Value,
         paged: paged_attn.PagedRows,
@@ -87,9 +111,55 @@ pub const PagedAttnNax = struct {
         pub fn rowPtr(self: Rows, pos: Value, d: Value) Value {
             return self.cache.add(self.paged.offset(pos).add(d.to(.ulong)));
         }
+
+        pub fn tilePtrs(
+            self: Rows,
+            b: *Builder,
+            comptime TK: usize,
+            tile_start: Value,
+            last_kv: Value,
+            coord: metal.nax.Coord,
+            d_col: Value,
+        ) [TK][2]Value {
+            const d_u = d_col.to(.ulong);
+            var ptrs: [TK][2]Value = undefined;
+            if (@rem(self.paged.block_size, 32) == 0) {
+                inline for (0..TK / 2) |ik2| {
+                    const base32: i32 = @intCast(ik2 * 32);
+                    const pb = self.paged.pageBase(b.min(tile_start.add(base32), last_kv)).add(d_u);
+                    inline for (0..2) |sub| {
+                        const ik = ik2 * 2 + sub;
+                        inline for (0..2) |r| {
+                            const off: i32 = @intCast(ik * 16 + r * 8);
+                            const kv_pos = b.min(tile_start.add(coord.row).add(off), last_kv);
+                            ptrs[ik][r] = self.cache.add(self.paged.offsetInPage(pb, kv_pos));
+                        }
+                    }
+                }
+            } else if (@rem(self.paged.block_size, 16) == 0) {
+                inline for (0..TK) |ik| {
+                    const base16: i32 = @intCast(ik * 16);
+                    const pb = self.paged.pageBase(b.min(tile_start.add(base16), last_kv)).add(d_u);
+                    inline for (0..2) |r| {
+                        const off: i32 = @intCast(ik * 16 + r * 8);
+                        const kv_pos = b.min(tile_start.add(coord.row).add(off), last_kv);
+                        ptrs[ik][r] = self.cache.add(self.paged.offsetInPage(pb, kv_pos));
+                    }
+                }
+            } else {
+                inline for (0..TK) |ik| {
+                    inline for (0..2) |r| {
+                        const off: i32 = @intCast(ik * 16 + r * 8);
+                        const kv_pos = b.min(tile_start.add(coord.row).add(off), last_kv);
+                        ptrs[ik][r] = self.cache.add(self.paged.offset(kv_pos).add(d_u));
+                    }
+                }
+            }
+            return ptrs;
+        }
     };
 
-    fn impl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: paged_attn.PagedAttentionTiled.Cfg, a: anytype) void {
+    fn impl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: paged_attn.PagedAttentionTiled.Cfg, a: anytype, shared_mem: ?Value) void {
         const BQ = spec.bq;
         const BD = spec.bd;
 
@@ -112,7 +182,7 @@ pub const PagedAttnNax = struct {
         const k_rows: Rows = .{ .cache = a.k_cache, .paged = paged };
         const v_rows: Rows = .{ .cache = a.v_cache, .paged = paged };
 
-        nax.attend(b, scalar, spec, th, a.shared_mem, .{
+        nax.attend(b, scalar, spec, th, shared_mem, .{
             .q = a.q.add(q_block_off),
             .out = a.out.add(q_block_off),
             .q_stride = q_stride,

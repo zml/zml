@@ -53,28 +53,47 @@ pub const FaNax = struct {
     });
 
     fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
-        const T = cfg.dtype;
-        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
-        const a = try b.declareArgs(.{
-            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .k = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
-            .token_index = int_in,
-            .live = int_in,
-            .out = .{ .buffer = .{ .type = T, .restrict = true } },
-            .args = .{ .constant_struct = Args },
-            .shared_mem = .{ .threadgroup = .char },
-            .tgp = .{ .threadgroup_position_in_grid = .uint3 },
-            .sg = .{ .simdgroup_index_in_threadgroup = .uint },
-            .lane = .{ .thread_index_in_simdgroup = .uint },
-        });
-
         switch (cfg.dtype.scalar) {
             inline .bfloat, .half => |scalar| switch (cfg.head_dim) {
-                inline 32, 64, 96, 128, 256, 512 => |hd| impl(b, scalar, comptime tileSpec(hd).?, cfg, a),
+                inline 32, 64, 96, 128, 256, 512 => |hd| try dispatchImpl(b, scalar, comptime tileSpec(hd).?, cfg),
                 else => std.debug.panic("fa_nax: unsupported head_dim {d}", .{cfg.head_dim}),
             },
             else => std.debug.panic("fa_nax: unsupported dtype {s}", .{cfg.dtype.name()}),
+        }
+    }
+
+    fn dispatchImpl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: Cfg) metal.FinishError!void {
+        const T: Type = .{ .scalar = scalar };
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
+        if (comptime spec.wn > 1) {
+            const a = try b.declareArgs(.{
+                .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .k = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .token_index = int_in,
+                .live = int_in,
+                .out = .{ .buffer = .{ .type = T, .restrict = true } },
+                .args = .{ .constant_struct = Args },
+                .shared_mem = .{ .threadgroup = .char },
+                .tgp = .{ .threadgroup_position_in_grid = .uint3 },
+                .sg = .{ .simdgroup_index_in_threadgroup = .uint },
+                .lane = .{ .thread_index_in_simdgroup = .uint },
+            });
+            impl(b, scalar, spec, cfg, a, a.shared_mem);
+        } else {
+            const a = try b.declareArgs(.{
+                .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .k = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .v = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+                .token_index = int_in,
+                .live = int_in,
+                .out = .{ .buffer = .{ .type = T, .restrict = true } },
+                .args = .{ .constant_struct = Args },
+                .tgp = .{ .threadgroup_position_in_grid = .uint3 },
+                .sg = .{ .simdgroup_index_in_threadgroup = .uint },
+                .lane = .{ .thread_index_in_simdgroup = .uint },
+            });
+            impl(b, scalar, spec, cfg, a, null);
         }
     }
 
@@ -88,7 +107,7 @@ pub const FaNax = struct {
         }
     };
 
-    fn impl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: Cfg, a: anytype) void {
+    fn impl(b: *Builder, comptime scalar: Scalar, comptime spec: nax.Spec, cfg: Cfg, a: anytype, shared_mem: ?Value) void {
         const BQ = spec.bq;
         const BD = spec.bd;
 
@@ -127,7 +146,7 @@ pub const FaNax = struct {
         const seq_len = if (cfg.causal) b.min(k_len, context_len.add(live_q)) else k_len;
 
         const kv_batch_off = batch.to(.long).mul(k_len).mul(kv_stride).add(kv_head_idx.to(.long).mul(BD));
-        nax.attend(b, scalar, spec, th, a.shared_mem, .{
+        nax.attend(b, scalar, spec, th, shared_mem, .{
             .q = a.q.add(q_block_off),
             .out = out_block,
             .q_stride = q_stride,
