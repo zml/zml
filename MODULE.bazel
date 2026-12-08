@@ -279,6 +279,7 @@ use_repo(
     "amdrocm-profiler-base",
     "amdrocm-rccl",
     "amdrocm-runtime",
+    "amdrocm-runtime-dev",
     "amdrocm-solver",
     "amdrocm-sparse",
     "amdrocm-sysdeps",
