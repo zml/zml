@@ -389,7 +389,9 @@ fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32
     var heads: i32 = @min(group, 8);
     while (@rem(group, heads) != 0) heads -= 1;
     const kv_work = @max(1, num_seqs * @divExact(num_heads, heads));
-    const target_tgs = 4 * cores;
+    // Only split beyond `4 * cores` when we already need a split-reduce pass;
+    // keep `kv_work >= 4 * cores` at `splits = 1` to avoid launching reduce.
+    const target_tgs = if (kv_work >= 4 * cores) 4 * cores else 8 * cores;
     const want_raw = @divFloor(target_tgs + kv_work - 1, kv_work);
     const chunks = @max(1, @divFloor(span + bk - 1, bk));
     const cap = @min(@as(i32, 64), chunks);
