@@ -905,29 +905,16 @@ pub const S3 = struct {
         return try results.toOwnedSlice(self.allocator);
     }
 
+    // @TODO: Here, we manually implement a retry to handle the HttpConnectionClosing error specifically.
+    // It is expected by zig at the moment. The issue : https://codeberg.org/ziglang/zig/issues/37195
     fn fetchSize(self: *S3, dir: std.Io.Dir, sub_path: []const u8) !u64 {
         // Retry loop for fetching the size of an S3 object
         const max_retries: usize = 5;
         var retries: usize = 0;
-        var delay_ms: i64 = 500;
 
         while (true) {
             const size = self.fetchSizeOnce(dir, sub_path) catch |err| {
-                switch (err) {
-                    error.HttpConnectionClosing,
-                    error.HttpRequestTruncated,
-                    error.ReadFailed,
-                    error.WriteFailed,
-                    error.ConnectionRefused,
-                    error.ConnectionResetByPeer,
-                    error.HostUnreachable,
-                    error.NetworkUnreachable,
-                    error.NetworkDown,
-                    error.Timeout,
-                    error.NameServerFailure,
-                    => {},
-                    else => return err,
-                }
+                if (err != error.HttpConnectionClosing) return err;
 
                 if (retries == max_retries) {
                     log.err(
@@ -939,10 +926,9 @@ pub const S3 = struct {
 
                 retries += 1;
                 try self.base.inner.sleep(
-                    .fromMilliseconds(delay_ms),
+                    .fromMilliseconds(100),
                     .awake,
                 );
-                delay_ms = @min(delay_ms * 2, 30_000);
                 continue;
             };
 
