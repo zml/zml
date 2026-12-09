@@ -86,13 +86,11 @@ pub const UninitializedBufferAllocator = struct {
         const pjrt_buffer = pjrt_client.createUninitializedBuffer(pjrt_api, .{
             .dims = &.{@intCast(total_len)},
             .element_type = .u8,
-            .layout = .{
-                .tiled = .{
-                    .minor_to_major = &.{0},
-                    .tile_dims = &.{},
-                    .tile_dims_sizes = &.{},
-                },
-            },
+            .layout = .tiled(.{
+                .minor_to_major = &.{0},
+                .tile_dims = &.{},
+                .tile_dims_sizes = &.{},
+            }),
             .dst = .{ .memory = self.memory.pjrt_memory },
         }) catch return null;
 

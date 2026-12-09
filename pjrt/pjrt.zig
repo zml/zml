@@ -512,7 +512,7 @@ pub const Client = opaque {
             .num_dims = args.dims.len,
             .byte_strides = if (args.byte_strides) |bs| @ptrCast(@constCast(bs)) else null,
             .num_byte_strides = if (args.byte_strides) |bs| bs.len else 0,
-            .device_layout = @ptrCast(@constCast(&args.layout.toCStruct())),
+            .device_layout = @constCast(&args.layout.inner),
             .host_buffer_semantics = @backingInt(args.host_buffer_semantics),
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
@@ -550,14 +550,13 @@ pub const Client = opaque {
     };
 
     pub fn createViewOfDeviceBuffer(self: *const Client, api: *const Api, args: CreateViewOfDeviceBufferArgs) ApiError!*Buffer {
-        const layout = args.layout.toCStruct();
         const ret = try api.call(.PJRT_Client_CreateViewOfDeviceBuffer, .{
             .client = self.inner(),
             .device_buffer_ptr = @constCast(args.device_buffer_ptr),
             .dims = args.dims.ptr,
             .num_dims = args.dims.len,
             .element_type = @backingInt(args.element_type),
-            .layout = @ptrCast(@constCast(&layout)),
+            .layout = @constCast(&args.layout.inner),
             .device = @ptrCast(@constCast(args.device)),
             .on_delete_callback = args.on_delete_callback,
             .on_delete_callback_arg = args.on_delete_callback_arg,
@@ -678,13 +677,12 @@ pub const Client = opaque {
     };
 
     pub fn createUninitializedBuffer(self: *const Client, api: *const Api, args: CreateUninitializedBufferArgs) ApiError!*Buffer {
-        var layout = args.layout.toCStruct();
         const ret = try api.call(.PJRT_Client_CreateUninitializedBuffer, .{
             .client = self.inner(),
             .shape_dims = args.dims.ptr,
             .shape_num_dims = args.dims.len,
             .shape_element_type = @backingInt(args.element_type),
-            .shape_layout = @ptrCast(&layout),
+            .shape_layout = @constCast(&args.layout.inner),
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
         });
@@ -1117,7 +1115,9 @@ pub const MemoryLayoutType = enum(c.PJRT_Buffer_MemoryLayout_Type) {
     strides = c.PJRT_Buffer_MemoryLayout_Type_Strides,
 };
 
-pub const MemoryLayout = union(MemoryLayoutType) {
+pub const MemoryLayout = extern struct {
+    inner: c.PJRT_Buffer_MemoryLayout,
+
     pub const Type = MemoryLayoutType;
 
     pub const Tiled = struct {
@@ -1126,76 +1126,87 @@ pub const MemoryLayout = union(MemoryLayoutType) {
         tile_dims_sizes: []const usize,
     };
 
+    pub fn tiled(t: Tiled) MemoryLayout {
+        return .{ .inner = .{
+            .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
+            .extension_start = null,
+            .type = c.PJRT_Buffer_MemoryLayout_Type_Tiled,
+            .unnamed_0 = .{
+                .tiled = c.PJRT_Buffer_MemoryLayout_Tiled{
+                    .struct_size = c.PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE,
+                    .extension_start = null,
+                    .minor_to_major = t.minor_to_major.ptr,
+                    .minor_to_major_size = t.minor_to_major.len,
+                    .tile_dims = t.tile_dims.ptr,
+                    .tile_dim_sizes = t.tile_dims_sizes.ptr,
+                    .num_tiles = t.tile_dims_sizes.len,
+                },
+            },
+        } };
+    }
+
     pub const Strides = struct {
         byte_strides: []const i64,
     };
 
-    tiled: Tiled,
-    strides: Strides,
-
-    fn toCStruct(self: MemoryLayout) c.PJRT_Buffer_MemoryLayout {
-        return switch (self) {
-            .tiled => |v| c.PJRT_Buffer_MemoryLayout{
-                .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
-                .extension_start = null,
-                .type = c.PJRT_Buffer_MemoryLayout_Type_Tiled,
-                .unnamed_0 = .{
-                    .tiled = c.PJRT_Buffer_MemoryLayout_Tiled{
-                        .struct_size = c.PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE,
-                        .extension_start = null,
-                        .minor_to_major = v.minor_to_major.ptr,
-                        .minor_to_major_size = v.minor_to_major.len,
-                        .tile_dims = v.tile_dims.ptr,
-                        .tile_dim_sizes = v.tile_dims_sizes.ptr,
-                        .num_tiles = v.tile_dims_sizes.len,
-                    },
+    pub fn strides(s: Strides) MemoryLayout {
+        return .{ .inner = .{
+            .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
+            .extension_start = null,
+            .type = c.PJRT_Buffer_MemoryLayout_Type_Strides,
+            .unnamed_0 = .{
+                .strides = c.PJRT_Buffer_MemoryLayout_Strides{
+                    .struct_size = c.PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE,
+                    .extension_start = null,
+                    .byte_strides = s.byte_strides.ptr,
+                    .num_byte_strides = s.byte_strides.len,
                 },
             },
-            .strides => |v| c.PJRT_Buffer_MemoryLayout{
-                .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
-                .extension_start = null,
-                .type = c.PJRT_Buffer_MemoryLayout_Type_Strides,
-                .unnamed_0 = .{
-                    .strides = c.PJRT_Buffer_MemoryLayout_Strides{
-                        .struct_size = c.PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE,
-                        .extension_start = null,
-                        .byte_strides = v.byte_strides.ptr,
-                        .num_byte_strides = v.byte_strides.len,
-                    },
-                },
-            },
-        };
+        } };
     }
 
-    fn fromCStruct(self: c.PJRT_Buffer_MemoryLayout) MemoryLayout {
-        return switch (self.type) {
-            c.PJRT_Buffer_MemoryLayout_Type_Tiled => b: {
-                const tiled = self.unnamed_0.tiled;
+    pub const View = union(Type) {
+        tiled: Tiled,
+        strides: Strides,
+    };
 
-                const minor_to_major: []const i64 = if (tiled.minor_to_major == null) &.{} else tiled.minor_to_major[0..tiled.minor_to_major_size];
-                const tile_dims_sizes: []const usize = if (tiled.tile_dim_sizes == null) &.{} else tiled.tile_dim_sizes[0..tiled.num_tiles];
-
-                const tile_dims: []const i64 = if (tiled.tile_dims == null) &.{} else td: {
-                    var tile_dim_len: usize = 0;
-                    for (tile_dims_sizes) |size| tile_dim_len += size;
-                    break :td tiled.tile_dims[0..tile_dim_len];
+    pub fn view(self: MemoryLayout) View {
+        return switch (self.inner.type) {
+            c.PJRT_Buffer_MemoryLayout_Type_Tiled => blk: {
+                const layout = self.inner.unnamed_0.tiled;
+                const minor_to_major: []const i64 = if (layout.minor_to_major == null) &.{} else layout.minor_to_major[0..layout.minor_to_major_size];
+                const tile_dims_sizes: []const usize = if (layout.tile_dim_sizes == null) &.{} else layout.tile_dim_sizes[0..layout.num_tiles];
+                const tile_dims: []const i64 = if (layout.tile_dims == null) &.{} else dims: {
+                    var len: usize = 0;
+                    for (tile_dims_sizes) |size| len += size;
+                    break :dims layout.tile_dims[0..len];
                 };
 
-                break :b .{
-                    .tiled = .{
-                        .minor_to_major = minor_to_major,
-                        .tile_dims = tile_dims,
-                        .tile_dims_sizes = tile_dims_sizes,
-                    },
-                };
+                break :blk .{ .tiled = .{
+                    .minor_to_major = minor_to_major,
+                    .tile_dims = tile_dims,
+                    .tile_dims_sizes = tile_dims_sizes,
+                } };
             },
-            c.PJRT_Buffer_MemoryLayout_Type_Strides => .{
-                .strides = .{ .byte_strides = self.unnamed_0.strides.byte_strides[0..self.unnamed_0.strides.num_byte_strides] },
+            c.PJRT_Buffer_MemoryLayout_Type_Strides => blk: {
+                const layout = self.inner.unnamed_0.strides;
+                const byte_strides: []const i64 = if (layout.num_byte_strides == 0) &.{} else layout.byte_strides[0..layout.num_byte_strides];
+                break :blk .{ .strides = .{ .byte_strides = byte_strides } };
             },
             else => unreachable,
         };
     }
 };
+
+comptime {
+    if (@sizeOf(MemoryLayout) != @sizeOf(c.PJRT_Buffer_MemoryLayout)) {
+        @compileLog("Size mismatch between MemoryLayout and PJRT_Buffer_MemoryLayout");
+    }
+
+    if (@alignOf(MemoryLayout) != @alignOf(c.PJRT_Buffer_MemoryLayout)) {
+        @compileLog("Alignment mismatch between MemoryLayout and PJRT_Buffer_MemoryLayout");
+    }
+}
 
 pub const DefaultMemoryLayout = struct {
     pub const MAX_MINOR_TO_MAJOR: usize = 16;
@@ -1212,13 +1223,11 @@ pub const DefaultMemoryLayout = struct {
     tile_dims_sizes_len: usize = 0,
 
     pub fn toMemoryLayout(self: *const DefaultMemoryLayout) MemoryLayout {
-        return .{
-            .tiled = .{
-                .minor_to_major = self.minor_to_major_storage[0..self.minor_to_major_len],
-                .tile_dims = self.tile_dims_storage[0..self.tile_dims_len],
-                .tile_dims_sizes = self.tile_dims_sizes_storage[0..self.tile_dims_sizes_len],
-            },
-        };
+        return .tiled(.{
+            .minor_to_major = self.minor_to_major_storage[0..self.minor_to_major_len],
+            .tile_dims = self.tile_dims_storage[0..self.tile_dims_len],
+            .tile_dims_sizes = self.tile_dims_sizes_storage[0..self.tile_dims_sizes_len],
+        });
     }
 
     pub fn parseSerialized(serialized: []const u8) !DefaultMemoryLayout {
@@ -1437,7 +1446,7 @@ pub const Buffer = opaque {
 
     pub fn memoryLayout(self: *const Buffer, api: *const Api) ApiError!MemoryLayout {
         const ret = try api.call(.PJRT_Buffer_GetMemoryLayout, .{ .buffer = self.inner() });
-        return .fromCStruct(ret.layout);
+        return .{ .inner = ret.layout };
     }
 };
 

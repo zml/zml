@@ -827,7 +827,7 @@ const LayoutMetadata = struct {
         // With local indices the memory holds:
         // `0 1 5 6 | 2 3 7 8 | 4 _ 9 _`
         // 0 and 1 are adjacent but 1 and 2 aren't, so the run is 2. A row-major layout is a single run.
-        const addressing: Addressing, const physical_run: usize = addr: switch (layout) {
+        const addressing: Addressing, const physical_run: usize = addr: switch (layout.view()) {
             .strides => |strides| {
                 std.debug.assert(strides.byte_strides.len == shard_shape.rank());
 
@@ -1039,7 +1039,7 @@ const TiledDims = struct {
 fn referenceByteOffset(shape_: Shape, layout: pjrt.MemoryLayout, index: []const usize) usize {
     if (!builtin.is_test) @compileError("referenceByteOffset is only available in tests");
 
-    return switch (layout) {
+    return switch (layout.view()) {
         .tiled => |tiled| tiledElementOffset(shape_, tiled, index) * shape_.dtype().sizeOf(),
         .strides => |strides| b: {
             var byte_offset: i64 = 0;
@@ -1105,82 +1105,82 @@ test "LayoutMetadata byte offsets match physical layouts" {
     const tile_ranks: [pjrt.DefaultMemoryLayout.MAX_NUM_TILES]usize = @splat(Shape.MAX_RANK);
     const Case = struct { shape: Shape, layout: pjrt.MemoryLayout, block_size: usize };
     const cases = [_]Case{
-        .{ .shape = .init(.{}, .i32), .layout = .{ .strides = .{ .byte_strides = &.{} } }, .block_size = 1 },
-        .{ .shape = .init(.{ 3, 5 }, .i32), .layout = .{ .strides = .{ .byte_strides = &.{ 20, 4 } } }, .block_size = 15 },
-        .{ .shape = .init(.{ 3, 5 }, .f16), .layout = .{ .strides = .{ .byte_strides = &.{ 16, 2 } } }, .block_size = 5 },
-        .{ .shape = .init(.{ 3, 5 }, .i32), .layout = .{ .strides = .{ .byte_strides = &.{ 4, 16 } } }, .block_size = 1 },
+        .{ .shape = .init(.{}, .i32), .layout = .strides(.{ .byte_strides = &.{} }), .block_size = 1 },
+        .{ .shape = .init(.{ 3, 5 }, .i32), .layout = .strides(.{ .byte_strides = &.{ 20, 4 } }), .block_size = 15 },
+        .{ .shape = .init(.{ 3, 5 }, .f16), .layout = .strides(.{ .byte_strides = &.{ 16, 2 } }), .block_size = 5 },
+        .{ .shape = .init(.{ 3, 5 }, .i32), .layout = .strides(.{ .byte_strides = &.{ 4, 16 } }), .block_size = 1 },
         .{
             .shape = .init(.{ 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} }),
             .block_size = 15,
         },
         .{
             .shape = .init(.{ 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} }),
             .block_size = 1,
         },
         .{
             .shape = .init(.{ 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2 }, .tile_dims_sizes = &.{2} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2 }, .tile_dims_sizes = &.{2} }),
             .block_size = 2,
         },
         .{
             .shape = .init(.{ 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{ 2, 2 }, .tile_dims_sizes = &.{2} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{ 2, 2 }, .tile_dims_sizes = &.{2} }),
             .block_size = 1,
         },
         .{
             .shape = .init(.{ 3, 5 }, .f16),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2, 2, 1 }, .tile_dims_sizes = &.{ 2, 2 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2, 2, 1 }, .tile_dims_sizes = &.{ 2, 2 } }),
             .block_size = 1,
         },
         .{
             .shape = .init(.{ 4, 8 }, .f16),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 4, 2, 1 }, .tile_dims_sizes = &.{ 2, 2 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 4, 2, 1 }, .tile_dims_sizes = &.{ 2, 2 } }),
             .block_size = 1,
         },
         // The nested tile is larger than the values it tiles.
         .{
             .shape = .init(.{ 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2, 4, 1 }, .tile_dims_sizes = &.{ 2, 2 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 2, 2, 4, 1 }, .tile_dims_sizes = &.{ 2, 2 } }),
             .block_size = 1,
         },
         // The nested tile also splits the tile counts.
         .{
             .shape = .init(.{ 4, 8 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 1, 4, 2, 1, 1 }, .tile_dims_sizes = &.{ 2, 3 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{ 1, 4, 2, 1, 1 }, .tile_dims_sizes = &.{ 2, 3 } }),
             .block_size = 1,
         },
         .{
             .shape = .init(.{ 2, 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 4, 2 }, .tile_dims_sizes = &.{2} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 4, 2 }, .tile_dims_sizes = &.{2} }),
             .block_size = 2,
         },
         .{
             .shape = .init(.{ 2, 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2 }, .tile_dims_sizes = &.{2} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2 }, .tile_dims_sizes = &.{2} }),
             .block_size = 2,
         },
         .{
             .shape = .init(.{ 2, 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2, 3, 1 }, .tile_dims_sizes = &.{ 2, 2 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2, 3, 1 }, .tile_dims_sizes = &.{ 2, 2 } }),
             .block_size = 1,
         },
         // The nested tile moves pairs of the innermost axis to the most minor dimension.
         .{
             .shape = .init(.{ 2, 3, 5 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 0, 2, 1 }, .tile_dims = &.{ 2, 4, 2, 2, 1 }, .tile_dims_sizes = &.{ 3, 2 } } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 0, 2, 1 }, .tile_dims = &.{ 2, 4, 2, 2, 1 }, .tile_dims_sizes = &.{ 3, 2 } }),
             .block_size = 2,
         },
         // The tile has more dimensions than the shape.
         .{
             .shape = .init(.{5}, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{0}, .tile_dims = &.{ 2, 4 }, .tile_dims_sizes = &.{2} } },
+            .layout = .tiled(.{ .minor_to_major = &.{0}, .tile_dims = &.{ 2, 4 }, .tile_dims_sizes = &.{2} }),
             .block_size = 4,
         },
         .{
             .shape = .init(.{ 1, 1, 1, 1, 1, 1, 2, 3 }, .i32),
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 7, 6, 5, 4, 3, 2, 1, 0 }, .tile_dims = &unit_tiles, .tile_dims_sizes = &tile_ranks } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 7, 6, 5, 4, 3, 2, 1, 0 }, .tile_dims = &unit_tiles, .tile_dims_sizes = &tile_ranks }),
             .block_size = 3,
         },
     };
@@ -1281,7 +1281,7 @@ test "HostAccessible.HostPinnedAllocations keeps each region's replicas together
 
 test "HostAccessible.format prints the elements in row-major order" {
     const shape_ = Shape.init(.{ 2, 2 }, .i32);
-    const column_major: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
+    const column_major: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
     var storage = [_]i32{ 0, 2, 1, 3 };
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, column_major, &.{0}, &.{@ptrCast(&storage)});
     defer pinned.deinit(std.testing.allocator);
@@ -1292,7 +1292,7 @@ test "HostAccessible.format prints the elements in row-major order" {
 
 test "HostAccessible.View borrows the buffer's pointers through slicing" {
     const shape_ = Shape.init(.{4}, .i32);
-    const layout: pjrt.MemoryLayout = .{ .strides = .{ .byte_strides = &.{4} } };
+    const layout: pjrt.MemoryLayout = .strides(.{ .byte_strides = &.{4} });
     var storage = [_]i32{ 0, 1, 2, 3 };
     var other = [_]i32{ 10, 11, 12, 13 };
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, layout, &.{0}, &.{@ptrCast(&storage)});
@@ -1310,11 +1310,11 @@ test "HostAccessible.View borrows the buffer's pointers through slicing" {
 
 test "HostAccessible.View blocks skip tile padding" {
     const shape_ = Shape.init(.{ 3, 5 }, .i32);
-    const layout: pjrt.MemoryLayout = .{ .tiled = .{
+    const layout: pjrt.MemoryLayout = .tiled(.{
         .minor_to_major = &.{ 1, 0 },
         .tile_dims = &.{ 2, 2 },
         .tile_dims_sizes = &.{2},
-    } };
+    });
     var storage: [24]i32 = @splat(-1);
     const ptrs = [_][*]u8{@ptrCast(&storage)};
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, layout, &.{0}, &ptrs);
@@ -1343,11 +1343,11 @@ test "HostAccessible.View blocks skip tile padding" {
 
 test "HostAccessible.View nested tiles" {
     const shape_ = Shape.init(.{ 3, 5 }, .i32);
-    const layout: pjrt.MemoryLayout = .{ .tiled = .{
+    const layout: pjrt.MemoryLayout = .tiled(.{
         .minor_to_major = &.{ 1, 0 },
         .tile_dims = &.{ 2, 2, 2, 1 },
         .tile_dims_sizes = &.{ 2, 2 },
-    } };
+    });
     var storage: [24]i32 = @splat(-1);
     const ptrs = [_][*]u8{@ptrCast(&storage)};
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, layout, &.{0}, &ptrs);
@@ -1367,32 +1367,32 @@ test "HostAccessible.View dense, transposed, strided and partial-rank tiled layo
     const Case = struct { layout: pjrt.MemoryLayout, block_size: usize, expected: []const i32 };
     const cases = [_]Case{
         .{
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} }),
             .block_size = 6,
             .expected = &.{ 1, 2, 3, 4, 5, 6, -1, -1 },
         },
         .{
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} }),
             .block_size = 1,
             .expected = &.{ 1, 4, 2, 5, 3, 6, -1, -1 },
         },
         .{
-            .layout = .{ .strides = .{ .byte_strides = &.{ 12, 4 } } },
+            .layout = .strides(.{ .byte_strides = &.{ 12, 4 } }),
             .block_size = 6,
             .expected = &.{ 1, 2, 3, 4, 5, 6, -1, -1 },
         },
         .{
-            .layout = .{ .strides = .{ .byte_strides = &.{ 20, 4 } } },
+            .layout = .strides(.{ .byte_strides = &.{ 20, 4 } }),
             .block_size = 3,
             .expected = &.{ 1, 2, 3, -1, -1, 4, 5, 6 },
         },
         .{
-            .layout = .{ .strides = .{ .byte_strides = &.{ 4, 12 } } },
+            .layout = .strides(.{ .byte_strides = &.{ 4, 12 } }),
             .block_size = 1,
             .expected = &.{ 1, 4, -1, 2, 5, -1, 3, 6 },
         },
         .{
-            .layout = .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{2}, .tile_dims_sizes = &.{1} } },
+            .layout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{2}, .tile_dims_sizes = &.{1} }),
             .block_size = 3,
             .expected = &.{ 1, 2, 3, -1, 4, 5, 6, -1 },
         },
@@ -1412,8 +1412,8 @@ test "HostAccessible.View dense, transposed, strided and partial-rank tiled layo
 test "HostAccessible.View row-major layouts return one block across rows and replicas" {
     const shape_: Shape = .init(.{ 3, 5 }, .i32);
     const layouts = [_]pjrt.MemoryLayout{
-        .{ .strides = .{ .byte_strides = &.{ 20, 4 } } },
-        .{ .tiled = .{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } },
+        .strides(.{ .byte_strides = &.{ 20, 4 } }),
+        .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} }),
     };
     for (layouts) |layout| {
         var storage: [2][15]i32 = @splat(@splat(0));
@@ -1472,7 +1472,7 @@ test "HostAccessible.View dense shards stop at gaps in global row-major order" {
         var storage: [2][12]i32 = @splat(@splat(-1));
         var ptrs: [2][*]u8 = undefined;
         for (&ptrs, &storage) |*ptr, *data| ptr.* = @ptrCast(data);
-        const pinned = try HostAccessible.initForTests(std.testing.allocator, case.shape, case.shard_shape, .{ .strides = .{ .byte_strides = strides.constSlice() } }, &case.origins, &ptrs);
+        const pinned = try HostAccessible.initForTests(std.testing.allocator, case.shape, case.shard_shape, .strides(.{ .byte_strides = strides.constSlice() }), &case.origins, &ptrs);
         defer pinned.deinit(std.testing.allocator);
         const elements = pinned.view(i32);
         try std.testing.expectEqual(case.block_size, pinned.mapping.layout_metadata.block_size);
@@ -1513,11 +1513,11 @@ const TestShards = struct {
 
     const shape_ = Shape.init(.{ 4, 6 }, .i32);
     const shard_shape = Shape.init(.{ 2, 3 }, .i32);
-    const tiled: pjrt.MemoryLayout = .{ .tiled = .{
+    const tiled: pjrt.MemoryLayout = .tiled(.{
         .minor_to_major = &.{ 1, 0 },
         .tile_dims = &.{ 2, 2 },
         .tile_dims_sizes = &.{2},
-    } };
+    });
 
     fn deinit(self: *TestShards) void {
         if (self.pinned) |pinned| pinned.deinit(std.testing.allocator);
@@ -1648,7 +1648,7 @@ test "HostAccessible.View blocks group the maximum number of replicas" {
     const origins: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
     for (&ptrs, &storage) |*ptr, *items| ptr.* = @ptrCast(items);
     const shape_: Shape = .init(.{4}, .i32);
-    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .{ .strides = .{ .byte_strides = &.{4} } }, &origins, &ptrs);
+    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
     defer pinned.deinit(std.testing.allocator);
     const values = pinned.view(i32);
     var iterator = values.blocks();
@@ -1678,7 +1678,7 @@ test "HostAccessible.View visits the maximum number of distinct shuffled regions
     }
     const shape_: Shape = .init(.{Platform.MAX_NUM_DEVICES}, .i32);
     const shard_shape: Shape = .init(.{1}, .i32);
-    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, .{ .strides = .{ .byte_strides = &.{4} } }, &origins, &ptrs);
+    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
     defer pinned.deinit(std.testing.allocator);
     const values = pinned.view(i32);
     values.fillIota(0, 1);
@@ -1703,8 +1703,8 @@ test "HostAccessible.View visits the maximum number of distinct shuffled regions
 test "HostAccessible.View multidimensional slices preserve coordinates across carries" {
     const shape_: Shape = .init(.{ 2, 3, 5 }, .i32);
     const layouts = [_]pjrt.MemoryLayout{
-        .{ .strides = .{ .byte_strides = &.{ 60, 20, 4 } } },
-        .{ .tiled = .{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2 }, .tile_dims_sizes = &.{2} } },
+        .strides(.{ .byte_strides = &.{ 60, 20, 4 } }),
+        .tiled(.{ .minor_to_major = &.{ 2, 1, 0 }, .tile_dims = &.{ 3, 2 }, .tile_dims_sizes = &.{2} }),
     };
     for (layouts) |layout| {
         var storage: [48]i32 = @splat(-1);
@@ -1733,8 +1733,8 @@ test "HostAccessible.View reverse blocks mirror forward blocks" {
     defer fixture.deinit();
     const layouts = [_]pjrt.MemoryLayout{
         TestShards.tiled,
-        .{ .strides = .{ .byte_strides = &.{ 12, 4 } } },
-        .{ .strides = .{ .byte_strides = &.{ 4, 8 } } },
+        .strides(.{ .byte_strides = &.{ 12, 4 } }),
+        .strides(.{ .byte_strides = &.{ 4, 8 } }),
     };
     for (layouts) |layout| {
         const values = try fixture.view(layout);
@@ -1750,7 +1750,7 @@ test "HostAccessible.View reverse blocks mirror forward blocks" {
     const dense = dense_pinned.view(i32);
     try expectReverseBlocksMirrorForward(dense.slice(1, 4));
     const scalar_shape: Shape = .init(.{}, .i32);
-    const scalar_pinned = try HostAccessible.initForTests(std.testing.allocator, scalar_shape, scalar_shape, .{ .strides = .{ .byte_strides = &.{} } }, fixture.origins[0..1], fixture.ptrs[0..1]);
+    const scalar_pinned = try HostAccessible.initForTests(std.testing.allocator, scalar_shape, scalar_shape, .strides(.{ .byte_strides = &.{} }), fixture.origins[0..1], fixture.ptrs[0..1]);
     defer scalar_pinned.deinit(std.testing.allocator);
     const scalar = scalar_pinned.view(i32);
     try expectReverseBlocksMirrorForward(scalar);
@@ -1783,7 +1783,7 @@ test "HostAccessible.View scalar, empty ranges and rank-one padding" {
     var scalar: i32 = 0;
     const scalar_ptrs = [_][*]u8{@ptrCast(&scalar)};
     const shape_ = Shape.scalar(.i32);
-    const scalar_layout: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{}, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
+    const scalar_layout: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{}, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
     const scalar_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, scalar_layout, &.{0}, &scalar_ptrs);
     defer scalar_pinned.deinit(std.testing.allocator);
     const scalar_view = scalar_pinned.view(i32);
@@ -1795,7 +1795,7 @@ test "HostAccessible.View scalar, empty ranges and rank-one padding" {
     var storage: [8]bool = @splat(false);
     const vector_ptrs = [_][*]u8{@ptrCast(&storage)};
     const vector_shape = Shape.init(.{5}, .bool);
-    const vector_layout: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{0}, .tile_dims = &.{4}, .tile_dims_sizes = &.{1} } };
+    const vector_layout: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{0}, .tile_dims = &.{4}, .tile_dims_sizes = &.{1} });
     const vector_pinned = try HostAccessible.initForTests(std.testing.allocator, vector_shape, vector_shape, vector_layout, &.{0}, &vector_ptrs);
     defer vector_pinned.deinit(std.testing.allocator);
     const vector = vector_pinned.view(bool);
@@ -1919,14 +1919,14 @@ test "HostAccessible.View.constSlice borrows contiguous buffers and copies the o
 
     var dense: [2][6]i32 = .{ .{ 0, 1, 2, 3, 4, 5 }, @splat(-1) };
     const dense_ptrs = [_][*]u8{ @ptrCast(&dense[0]), @ptrCast(&dense[1]) };
-    const dense_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .{ .strides = .{ .byte_strides = &.{ 12, 4 } } }, &.{ 0, 0 }, &dense_ptrs);
+    const dense_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{ 12, 4 } }), &.{ 0, 0 }, &dense_ptrs);
     defer dense_pinned.deinit(std.testing.allocator);
     const borrowed = dense_pinned.view(i32).slice(1, 4).constSlice(&scratch);
     try std.testing.expectEqual(dense[0][1..].ptr, borrowed.ptr);
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, borrowed);
 
     var column_major = [_]i32{ 0, 3, 1, 4, 2, 5 };
-    const transposed: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
+    const transposed: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
     const transposed_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, transposed, &.{0}, &.{@ptrCast(&column_major)});
     defer transposed_pinned.deinit(std.testing.allocator);
     const copied = transposed_pinned.view(i32).slice(1, 4).constSlice(&scratch);
@@ -1944,7 +1944,7 @@ test "HostAccessible.View.edit writes contiguous buffers in place and commits ev
     // In place: the first replica takes the writes, and `commit` copies it to the others.
     var dense: [2][6]i32 = @splat(@splat(0));
     const dense_ptrs = [_][*]u8{ @ptrCast(&dense[0]), @ptrCast(&dense[1]) };
-    const dense_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .{ .strides = .{ .byte_strides = &.{ 12, 4 } } }, &.{ 0, 0 }, &dense_ptrs);
+    const dense_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{ 12, 4 } }), &.{ 0, 0 }, &dense_ptrs);
     defer dense_pinned.deinit(std.testing.allocator);
     const dense_edit = dense_pinned.view(i32).slice(1, 4).edit(&scratch);
     try std.testing.expectEqual(dense[0][1..].ptr, dense_edit.items.ptr);
@@ -1954,7 +1954,7 @@ test "HostAccessible.View.edit writes contiguous buffers in place and commits ev
 
     // Through the scratch: the buffer only changes on `commit`.
     var column_major: [6]i32 = @splat(0);
-    const transposed: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
+    const transposed: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
     const transposed_pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, transposed, &.{0}, &.{@ptrCast(&column_major)});
     defer transposed_pinned.deinit(std.testing.allocator);
     const copied_edit = transposed_pinned.view(i32).slice(1, 4).edit(&scratch);
@@ -1991,7 +1991,7 @@ test "HostAccessible.View indexes replicas of a dense array directly" {
     const shape_ = Shape.init(.{ 2, 3 }, .i32);
     var storage: [2][6]i32 = @splat(@splat(-1));
     const ptrs = [_][*]u8{ @ptrCast(&storage[0]), @ptrCast(&storage[1]) };
-    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .{ .strides = .{ .byte_strides = &.{ 12, 4 } } }, &.{ 0, 0 }, &ptrs);
+    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{ 12, 4 } }), &.{ 0, 0 }, &ptrs);
     defer pinned.deinit(std.testing.allocator);
     try std.testing.expect(pinned.mapping.contiguous);
     const values = pinned.view(i32);
@@ -2079,11 +2079,11 @@ test "HostAccessible.View copies across layouts, shards and replicas" {
     // Copy between differently shaped/tiled ranges, including a nonzero source
     // and destination start, and verify every destination replica physically.
     const dst_shape = Shape.init(.{ 3, 7 }, .i32);
-    const dst_layout: pjrt.MemoryLayout = .{ .tiled = .{
+    const dst_layout: pjrt.MemoryLayout = .tiled(.{
         .minor_to_major = &.{ 0, 1 },
         .tile_dims = &.{},
         .tile_dims_sizes = &.{},
-    } };
+    });
     var dst_storage: [2][21]i32 = @splat(@splat(-1));
     const dst_ptrs = [_][*]u8{ @ptrCast(&dst_storage[0]), @ptrCast(&dst_storage[1]) };
     const dst_pinned = try HostAccessible.initForTests(std.testing.allocator, dst_shape, dst_shape, dst_layout, &.{ 0, 0 }, &dst_ptrs);

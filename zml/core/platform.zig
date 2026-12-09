@@ -701,14 +701,12 @@ pub const Platform = struct {
                 const default = platform.pjrt_client.defaultMemoryLayout(platform.pjrt_api, element_type, dims) catch @panic("Failed to get default memory layout");
                 return default.toMemoryLayout();
             },
-            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal => .{
-                // If this is the default layout on the platform, there is no point calling PJRT
-                .tiled = .{
-                    .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
-                    .tile_dims = &.{},
-                    .tile_dims_sizes = &.{},
-                },
-            },
+            // These platforms use the same default layout as PJRT.
+            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal => .tiled(.{
+                .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
+                .tile_dims = &.{},
+                .tile_dims_sizes = &.{},
+            }),
         };
     }
 
@@ -1376,13 +1374,11 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
         .dims = shape.dims(),
         .element_type = pjrtx.bufferTypeFromDtype(shape.dtype()),
         .device = device,
-        .layout = .{
-            .tiled = .{
-                .minor_to_major = constants.minorToMajor(shape.rank()),
-                .tile_dims = &.{},
-                .tile_dims_sizes = &.{},
-            },
-        },
+        .layout = .tiled(.{
+            .minor_to_major = constants.minorToMajor(shape.rank()),
+            .tile_dims = &.{},
+            .tile_dims_sizes = &.{},
+        }),
     });
     defer pjrt_buffer.deinit(pjrt_api);
 
@@ -1417,13 +1413,13 @@ test "platform defaultMemoryLayout is boring" {
         const mem_layout = default_layout.toMemoryLayout();
 
         if (platform.target == .furiosa) {
-            try std.testing.expectEqualDeep(mem_layout, platform.defaultMemoryLayout(dims, .f32));
+            try std.testing.expectEqualDeep(mem_layout.view(), platform.defaultMemoryLayout(dims, .f32).view());
             continue;
         }
 
         // Note: I'm not just calling platform.defaultMemoryLayout because I'm investigating
         // wether TPU requires its special branch.
-        try std.testing.expectEqualDeep(mem_layout, pjrt.MemoryLayout{
+        try std.testing.expectEqualDeep(mem_layout.view(), pjrt.MemoryLayout.View{
             .tiled = .{
                 .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
                 .tile_dims = &.{},
