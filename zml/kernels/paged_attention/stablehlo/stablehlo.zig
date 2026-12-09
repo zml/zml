@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const zml = @import("zml/core");
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+const zml = @import("zml/core");
 
 pub const Options = struct {
     batch_size: usize,
@@ -101,10 +101,9 @@ const AttentionLoop = struct {
 
     pub fn cond(self: While, state: State) zml.Tensor {
         const has_more_sequences = state.seq_id.cmp(.LT, .scalar(self.parameters.seq_lens.count(), .i32));
-        const query_start = self.parameters.query_start_len.slice(0, .dynSingle(state.seq_id));
-        const query_end = self.parameters.query_start_len.slice(0, .dynSingle(state.seq_id.addConstant(1)));
-        const has_queries = query_start.cmp(.LT, query_end).asScalar();
-        return has_more_sequences.logical(.AND, has_queries);
+        const total_queries = self.parameters.query_start_len.slice(0, .single(-1));
+        const has_more_queries = state.slot_id.cmp(.LT, total_queries);
+        return has_more_sequences.logical(.AND, has_more_queries);
     }
 
     pub fn body(self: While, state_: State) State {
@@ -143,8 +142,30 @@ const AttentionLoop = struct {
                     return updateState(state, valid_slots, num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
                 }
 
-                /// Decode version: num_slots == 1, we multiply one query with a page of keys.
                 pub fn onFalse(if_ctx: IfPrefill) State {
+                    return zml.ops.@"if"(
+                        struct {
+                            const IfDecode = @This();
+                            ctx: IfPrefill,
+
+                            pub fn onTrue(decode_ctx: IfDecode) State {
+                                return decode_ctx.ctx.decode();
+                            }
+
+                            // Case when there is no query in the current sequence, advance to the next sequence.
+                            pub fn onFalse(decode_ctx: IfDecode) State {
+                                var state = decode_ctx.ctx.state;
+                                state.seq_id = state.seq_id.addConstant(1);
+                                return state;
+                            }
+                        },
+                        .{ .ctx = if_ctx },
+                        if_ctx.seq_num_queries.cmp(.EQ, .scalar(1, .i32)),
+                    );
+                }
+
+                /// Decode version: num_slots == 1, we multiply one query with a page of keys.
+                fn decode(if_ctx: IfPrefill) State {
                     const while_body = if_ctx.while_body;
                     const state = if_ctx.state;
                     const page_size = if_ctx.page_size;
