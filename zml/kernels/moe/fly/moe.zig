@@ -247,6 +247,7 @@ pub const Mfma = struct {
     }
 
     /// The caller owns route localization, activation and reduction.
+    /// Optional routing weights scale each route's accumulator before BF16 rounding.
     /// `expert_ids` contains local bank indices, including -1 for remote experts.
     /// Sorted routes must contain a real prefix followed by padding per expert.
     /// `block_m` is their alignment; native tiles contain 16 or 32 rows.
@@ -256,6 +257,7 @@ pub const Mfma = struct {
         input: Tensor,
         weight: Tensor,
         scales: Tensor,
+        routing_weights: ?Tensor,
         sorted_ids: Tensor,
         expert_ids: Tensor,
         padded_count: Tensor,
@@ -280,6 +282,10 @@ pub const Mfma = struct {
         std.debug.assert(weight.count() / 4 <= std.math.maxInt(i32) and output.count() <= std.math.maxInt(i32) and
             sorted_ids.count() <= std.math.maxInt(i32));
         const routes: i64 = @intCast(output.count() / @as(usize, @intCast(n)));
+        if (routing_weights) |weights| {
+            std.debug.assert((weights.dtype() == .f32 or weights.dtype() == .bf16) and weights.count() == routes);
+        }
+        const weights = if (routing_weights) |w| w.convert(.f32).reshape(.{routes}) else Tensor.scalar(1.0, .f32).reshape(.{1});
         std.debug.assert(topk <= routes and @mod(@as(usize, @intCast(routes)), topk) == 0 and
             input.dim(0) == @divTrunc(routes, @as(i64, @intCast(topk))));
         const capacity: i64 = @intCast(sorted_ids.count());
@@ -292,12 +298,12 @@ pub const Mfma = struct {
         }
         if (naive) {
             std.debug.assert(supportsGemvWidth(k));
-            return Gemv.call(input, weight, scales, expert_ids, output, topk);
+            return Gemv.call(input, weight, scales, weights, routing_weights != null, expert_ids, output, topk);
         }
-        return callMfma(input, weight, scales, sorted_ids, expert_ids, padded_count, output, topk, naive, block_m);
+        return callMfma(input, weight, scales, weights, routing_weights != null, sorted_ids, expert_ids, padded_count, output, topk, naive, block_m);
     }
 
-    fn callMfma(input: Tensor, weight: Tensor, scales: Tensor, sorted_ids: Tensor, expert_ids: Tensor, padded_count: Tensor, output: zml.Shape, topk: usize, naive: bool, block_m: usize) Tensor {
+    fn callMfma(input: Tensor, weight: Tensor, scales: Tensor, routing_weights: Tensor, weighted: bool, sorted_ids: Tensor, expert_ids: Tensor, padded_count: Tensor, output: zml.Shape, topk: usize, naive: bool, block_m: usize) Tensor {
         const n = weight.dim(1);
         const k = input.dim(1);
         const routes = input.dim(0) * @as(i64, @intCast(topk));
@@ -321,10 +327,11 @@ pub const Mfma = struct {
             .shared_elements = native_m * 256,
             .naive = @as(i64, @intFromBool(naive)),
             .nvfp4 = @as(i64, @intFromBool(scales.dtype() == .i16)),
+            .weighted = @intFromBool(weighted),
         };
         const a = input.reshape(.{ input.dim(0), @divExact(k, 4), 4 }).bitCast(.i64);
         const b = weight.reshape(.{ weight.dim(0), n, @divExact(k, 8), 4 }).bitCast(.i32);
-        return Kernel.call(.{ .a = a, .b = b, .scales = scales, .sorted = sorted_ids, .experts = expert_ids, .padded = padded_count.reshape(.{1}) }, .{
+        return Kernel.call(.{ .a = a, .b = b, .scales = scales, .routing_weights = routing_weights, .sorted = sorted_ids, .experts = expert_ids, .padded = padded_count.reshape(.{1}) }, .{
             .output = zml.Shape.init(.{ routes, n }, .bf16),
         }, .{
             .cfg = cfg,
@@ -352,11 +359,12 @@ pub const Mfma = struct {
         shared_elements: i64,
         naive: i64,
         nvfp4: i64,
+        weighted: i64,
     };
 
     const Kernel = zml.kernel.fly.Kernel(Config, .{
         .name = "mxfp4_raw_mfma",
-        .inputs = &.{ "a", "b", "scales", "sorted", "experts", "padded" },
+        .inputs = &.{ "a", "b", "scales", "routing_weights", "sorted", "experts", "padded" },
         .outputs = &.{"output"},
         .run = run,
     });
@@ -519,12 +527,12 @@ pub const Mfma = struct {
             }
 
             inline for (0..4) |i| {
-                storeRow(b, args.output, args.sorted, block_m, route_start, k_lane.mul(4).add(i), out_n, sums.results[0].extract(i), cfg);
+                storeRow(b, args.output, args.routing_weights, args.sorted, block_m, route_start, k_lane.mul(4).add(i), out_n, sums.results[0].extract(i), cfg);
             }
             var store_second = b.openIf(second_active);
             {
                 inline for (0..4) |i| {
-                    storeRow(b, args.output, args.sorted, block_m, route_start, k_lane.mul(4).add(i + 16), out_n, sums.results[1].extract(i), cfg);
+                    storeRow(b, args.output, args.routing_weights, args.sorted, block_m, route_start, k_lane.mul(4).add(i + 16), out_n, sums.results[1].extract(i), cfg);
                 }
                 store_second.close();
             }
@@ -536,11 +544,12 @@ pub const Mfma = struct {
         return if (naive) row.eq(0).select(block.to(.i32), b.constant(.i32, -1)) else sorted.at(start.add(row));
     }
 
-    fn storeRow(b: *Builder, output: Value, sorted: Value, block: Value, start: Value, row: Value, col: Value, value: Value, cfg: Config) void {
+    fn storeRow(b: *Builder, output: Value, routing_weights: Value, sorted: Value, block: Value, start: Value, row: Value, col: Value, value: Value, cfg: Config) void {
         const route = routeForRow(b, sorted, block, start, row, cfg.naive != 0);
         var valid = b.openIf(route.ge(0).bitAnd(route.lt(cfg.routes)));
         {
-            output.set(.{ route.to(.i64), col }, value.to(.bf16));
+            const weighted = if (cfg.weighted != 0) value.mul(routing_weights.at(route.to(.i64))) else value;
+            output.set(.{ route.to(.i64), col }, weighted.to(.bf16));
             valid.close();
         }
     }
@@ -646,13 +655,14 @@ const Gemv = struct {
         f16: i64,
         /// E4M3 weights, one byte each, rather than packed E2M1.
         fp8: i64,
+        weighted: i64,
     };
 
     /// `ids` holds one local expert per route, negative or out of bank for remote
     /// experts, whose output rows are zero. Route `r` reads input row `r / topk`.
     /// F16 inputs are NVFP4 values over their row scale, from `RoundNvfp4.Format.f16`.
     /// Weights are packed E2M1 or, a byte per weight, E4M3FN with E8M0 scales (MXFP8).
-    pub fn call(x: Tensor, weight: Tensor, scales: Tensor, ids: Tensor, output: zml.Shape, topk: usize) Tensor {
+    pub fn call(x: Tensor, weight: Tensor, scales: Tensor, routing_weights: Tensor, weighted: bool, ids: Tensor, output: zml.Shape, topk: usize) Tensor {
         const n = weight.dim(1);
         const k = x.dim(1);
         const routes: i64 = @intCast(ids.count());
@@ -687,10 +697,11 @@ const Gemv = struct {
             .nvfp4 = @intFromBool(scales.dtype() == .i16),
             .f16 = @intFromBool(x.dtype() == .f16),
             .fp8 = @intFromBool(fp8),
+            .weighted = @intFromBool(weighted),
         };
         const a = x.reshape(.{ x.dim(0), cfg.x_words, 2 }).bitCast(.i32);
         const b = weight.reshape(.{ weight.dim(0), n, cfg.k_words, 4 }).bitCast(.i32);
-        return Kernel.call(.{ .a = a, .b = b, .scales = scales, .ids = ids.reshape(.{routes}) }, .{
+        return Kernel.call(.{ .a = a, .b = b, .scales = scales, .routing_weights = routing_weights, .ids = ids.reshape(.{routes}) }, .{
             .output = zml.Shape.init(.{ routes, n }, .bf16),
         }, .{
             .cfg = cfg,
@@ -701,7 +712,7 @@ const Gemv = struct {
 
     const Kernel = zml.kernel.fly.Kernel(Config, .{
         .name = "fp4_grouped_gemv",
-        .inputs = &.{ "a", "b", "scales", "ids" },
+        .inputs = &.{ "a", "b", "scales", "routing_weights", "ids" },
         .outputs = &.{"output"},
         .run = run,
     });
@@ -795,7 +806,8 @@ const Gemv = struct {
                         inline for (0..group) |m| {
                             var write = b.openIf(count.gt(m));
                             {
-                                args.output.set(.{ members[m], row }, row_sums[m].to(.bf16));
+                                const weighted = if (cfg.weighted != 0) row_sums[m].mul(args.routing_weights.at(members[m])) else row_sums[m];
+                                args.output.set(.{ members[m], row }, weighted.to(.bf16));
                                 write.close();
                             }
                         }
@@ -999,7 +1011,7 @@ const Gemv = struct {
 };
 
 /// NVFP4 rounding of BF16 activation rows as `quantization.quantizeNvfp4Rows`.
-/// A block rounds one row; each thread rounds one 16-value block of it.
+/// A block rounds one row; each thread visits 16-value blocks in strides of 256.
 pub const RoundNvfp4 = struct {
     const threads = 256;
 
@@ -1019,7 +1031,7 @@ pub const RoundNvfp4 = struct {
 
     /// The rounded rows and, for `f16`, the F32 scale of each row.
     pub fn call(x: Tensor, strategy: @import("zml/quantization").Nvfp4QuantizationStrategy, format: Format) struct { Tensor, ?Tensor } {
-        std.debug.assert(x.rank() == 2 and x.dtype() == .bf16 and @mod(x.dim(1), 16) == 0 and x.dim(1) <= 16 * threads);
+        std.debug.assert(x.rank() == 2 and x.dtype() == .bf16 and @mod(x.dim(1), 16) == 0 and x.dim(1) > 0);
         const cfg: Config = .{
             .words = @divExact(x.dim(1), 2),
             .blocks = @divExact(x.dim(1), 16),
@@ -1049,17 +1061,29 @@ pub const RoundNvfp4 = struct {
         const args = Kernel.args(b);
         const fzero = b.constant(.f32, 0.0);
         const thread32 = b.threadId(.x);
-        const block = thread32.to(.i64);
-        const valid = block.cmpUnsigned(.lt, cfg.blocks);
-        const offset = b.blockId(.x).to(.i64).mul(cfg.words).add(valid.select(block, b.constant(.i64, 0)).mul(8));
+        const row_offset = b.blockId(.x).to(.i64).mul(cfg.words);
         const access = b.copyAtom(.{ .universal = 128 }, .i32);
-        const values = loadBf16(b, access, args.x, offset);
-        var block_max = fzero;
-        inline for (values) |v| block_max = block_max.maximum(abs(v));
-        block_max = valid.select(block_max, fzero);
+        const single_block = cfg.blocks <= threads;
+        var cached_values: [16]Value = undefined;
+        var cached_max: Value = undefined;
+        var thread_max = fzero;
+        var base: i64 = 0;
+        while (base < cfg.blocks) : (base += threads) {
+            const block = thread32.to(.i64).add(base);
+            const valid = block.cmpUnsigned(.lt, cfg.blocks);
+            const offset = row_offset.add(valid.select(block, b.constant(.i64, 0)).mul(8));
+            const values = loadBf16(b, access, args.x, offset);
+            var block_max = fzero;
+            inline for (values) |v| block_max = block_max.maximum(abs(v));
+            if (single_block) {
+                cached_values = values;
+                cached_max = block_max;
+            }
+            thread_max = thread_max.maximum(valid.select(block_max, fzero));
+        }
 
         const maxima = b.sharedArray(.f32, threads / 64, 16);
-        var row_max = block_max;
+        var row_max = thread_max;
         inline for (.{ 32, 16, 8, 4, 2, 1 }) |shift| row_max = row_max.maximum(row_max.shuffleXor(shift, 64));
         var first_lane = b.openIf(thread32.remUnsigned(64).eq(0));
         {
@@ -1069,45 +1093,56 @@ pub const RoundNvfp4 = struct {
         b.barrier();
         inline for (0..threads / 64) |w| row_max = row_max.maximum(maxima.at(b.constant(.i32, w)));
 
-        var store = b.openIf(valid);
-        {
-            // The smallest power of two at least row_max / 1536 keeps block scales in E4M3's normal range.
-            const scaled_max = row_max.mul(1.0 / 1536.0).maximum(std.math.floatMin(f32)).bitCast(.i32);
-            const row_scale = scaled_max.add(0x7fffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xff800000)))).bitCast(.f32);
-            var magnitudes: [16]Value = undefined;
-            inline for (&magnitudes, values) |*m, v| m.* = abs(v).div(row_scale);
-            const normalized_max = block_max.div(row_scale);
-            const six = candidate(b, magnitudes, normalized_max, 6.0);
-            var chosen = six;
-            if (cfg.four_or_six != 0) {
-                // Ties keep amax / 6.
-                const four = candidate(b, magnitudes, normalized_max, 4.0);
-                const use_four = four.err.lt(six.err);
-                inline for (&chosen.values, four.values) |*c, f| c.* = use_four.select(f, c.*);
-            }
-            var signed: [16]Value = undefined;
-            inline for (&signed, chosen.values, values) |*out, q, v| {
-                const sign = v.bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0x80000000))));
-                out.* = (if (cfg.f16 != 0) q else q.mul(row_scale)).bitCast(.i32).bitOr(sign).bitCast(.f32);
-            }
-            inline for (0..2) |h| {
-                var words = b.constant(.i32, 0).splat(4);
-                inline for (0..4) |w| {
-                    const word = if (cfg.f16 != 0)
-                        b.constant(.f32, 0.0).splat(2).insert(0, signed[h * 8 + w * 2]).insert(1, signed[h * 8 + w * 2 + 1]).to(.f16).bitCast(.i32).extract(0)
-                    else
-                        signed[h * 8 + w * 2].bitCast(.i32).shrU(16)
-                            .bitOr(signed[h * 8 + w * 2 + 1].bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0xffff0000)))));
-                    words = words.insert(w, word);
-                }
-                b.copyAtomStore(access, words, args.output.emitIter().addOffset(offset.add(h * 4)).view(fly.L(4, 1)));
-            }
-            var first_thread = b.openIf(block.eq(0));
+        base = 0;
+        while (base < cfg.blocks) : (base += threads) {
+            const block = thread32.to(.i64).add(base);
+            const valid = block.cmpUnsigned(.lt, cfg.blocks);
+            const offset = row_offset.add(block.mul(8));
+            var store = b.openIf(valid);
             {
-                args.row_scales.set(.{b.blockId(.x).to(.i64)}, row_scale);
-                first_thread.close();
+                const values = if (single_block) cached_values else loadBf16(b, access, args.x, offset);
+                var block_max = if (single_block) cached_max else fzero;
+                if (!single_block) {
+                    inline for (values) |v| block_max = block_max.maximum(abs(v));
+                }
+                // The smallest power of two at least row_max / 1536 keeps block scales in E4M3's normal range.
+                const scaled_max = row_max.mul(1.0 / 1536.0).maximum(std.math.floatMin(f32)).bitCast(.i32);
+                const row_scale = scaled_max.add(0x7fffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xff800000)))).bitCast(.f32);
+                var magnitudes: [16]Value = undefined;
+                inline for (&magnitudes, values) |*m, v| m.* = abs(v).div(row_scale);
+                const normalized_max = block_max.div(row_scale);
+                const six = candidate(b, magnitudes, normalized_max, 6.0);
+                var chosen = six;
+                if (cfg.four_or_six != 0) {
+                    // Ties keep amax / 6.
+                    const four = candidate(b, magnitudes, normalized_max, 4.0);
+                    const use_four = four.err.lt(six.err);
+                    inline for (&chosen.values, four.values) |*c, f| c.* = use_four.select(f, c.*);
+                }
+                var signed: [16]Value = undefined;
+                inline for (&signed, chosen.values, values) |*out, q, v| {
+                    const sign = v.bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0x80000000))));
+                    out.* = (if (cfg.f16 != 0) q else q.mul(row_scale)).bitCast(.i32).bitOr(sign).bitCast(.f32);
+                }
+                inline for (0..2) |h| {
+                    var words = b.constant(.i32, 0).splat(4);
+                    inline for (0..4) |w| {
+                        const word = if (cfg.f16 != 0)
+                            b.constant(.f32, 0.0).splat(2).insert(0, signed[h * 8 + w * 2]).insert(1, signed[h * 8 + w * 2 + 1]).to(.f16).bitCast(.i32).extract(0)
+                        else
+                            signed[h * 8 + w * 2].bitCast(.i32).shrU(16)
+                                .bitOr(signed[h * 8 + w * 2 + 1].bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0xffff0000)))));
+                        words = words.insert(w, word);
+                    }
+                    b.copyAtomStore(access, words, args.output.emitIter().addOffset(offset.add(h * 4)).view(fly.L(4, 1)));
+                }
+                var first_thread = b.openIf(block.eq(0));
+                {
+                    args.row_scales.set(.{b.blockId(.x).to(.i64)}, row_scale);
+                    first_thread.close();
+                }
+                store.close();
             }
-            store.close();
         }
     }
 
