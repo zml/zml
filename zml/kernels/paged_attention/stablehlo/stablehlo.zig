@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const zml = @import("zml/core");
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+const zml = @import("zml/core");
 
 pub const Options = struct {
     batch_size: usize,
@@ -59,6 +59,7 @@ pub fn pagedAttention(
         .standard => |options| if (options.sliding_window != null) @panic("Sliding window attention mask is not supported on StableHLO"),
         .indices => @panic("Sparse attention mask is not supported on StableHLO"),
     }
+    if (!opts.mask.isCausal() or opts.sink != null or opts.rel_bias != null) @panic("StableHLO paged attention requires causal attention without sinks or relative bias");
 
     const page_size = k.dim(.k_chunk);
 
