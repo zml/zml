@@ -1482,6 +1482,9 @@ pub const MetalOps = struct {
 pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Tensor {
     const compiler = Compiler.current();
     const mlir_ctx = compiler.mlir_ctx;
+    var arena = std.heap.ArenaAllocator.init(compiler.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var values: [inputs.len]*const mlir.Value = undefined;
     inline for (0..inputs.len) |i| values[i] = inputs[i].value();
@@ -1489,9 +1492,7 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
     var res_types: [outputs.len]*const mlir.Type = undefined;
     inline for (outputs, 0..) |output, i| res_types[i] = mlirx.Type.rankedTensor(mlir_ctx, output);
 
-    const allocator = compiler.allocator;
-    const constant_attrs = allocator.alloc(*const mlir.Attribute, opts.constants.len) catch @panic("OOM");
-    defer allocator.free(constant_attrs);
+    const constant_attrs = alloc.alloc(*const mlir.Attribute, opts.constants.len) catch @panic("OOM");
     for (opts.constants, constant_attrs) |bytes, *attribute| attribute.* = .denseArray(mlir_ctx, .i8, @as([]const i8, @ptrCast(bytes)));
 
     const sizes = [2][3]u32{ opts.grid, opts.threadgroup };
@@ -1499,7 +1500,7 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
     for (&dims, sizes) |*elems, dim| {
         for (elems, dim) |*e, size| e.* = .int(mlir_ctx, .i32, size);
     }
-    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, &.{
+    const attrs = [_]mlir.NamedAttribute{
         .named(mlir_ctx, "name", .string(mlir_ctx, opts.name)),
         .named(mlir_ctx, "ir", .string(mlir_ctx, opts.ir)),
         .named(mlir_ctx, "grid", .array(mlir_ctx, &dims[0])),
@@ -1507,12 +1508,25 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
         .named(mlir_ctx, "threadgroup_memory", .int(mlir_ctx, .i64, @as(i64, @intCast(opts.threadgroup_memory)))),
         .named(mlir_ctx, "arguments", .denseArray(mlir_ctx, .i32, opts.arguments)),
         .named(mlir_ctx, "constants", .array(mlir_ctx, constant_attrs)),
-    });
+    };
 
+    // The kernel sees raw pointers and assumes row-major: pin the layouts.
+    var operands_layouts: [inputs.len][]const usize = undefined;
+    inline for (inputs, 0..) |input, i| {
+        operands_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(input.rank())).constSlice()) catch @panic("OOM");
+    }
+    var results_layouts: [outputs.len][]const usize = undefined;
+    inline for (outputs, 0..) |output, i| {
+        results_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(output.rank())).constSlice()) catch @panic("OOM");
+    }
+
+    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, &attrs);
     const op = stablehlo.custom_call(mlir_ctx, &values, &res_types, .{
         .call_target_name = "__gpu$xla.gpu.air",
         .backend_config = .{ .typed_ffi = backend_config },
         .has_side_effect = false,
+        .operand_layouts = &operands_layouts,
+        .result_layouts = &results_layouts,
         .output_operand_aliases = opts.output_operand_aliases,
     }, compiler.location).appendTo(compiler.currentScope().block);
 
