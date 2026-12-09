@@ -534,3 +534,63 @@ pub fn simdgroup_matrix_8x8_multiply_accumulate(ctx: *mlir.Context, a: *const ml
         .location = location,
     });
 }
+
+fn atomicRmw(comptime name: []const u8) type {
+    return struct {
+        pub fn call(ctx: *mlir.Context, pointer: *const mlir.Value, value: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
+            return mlir.Operation.make(ctx, name, .{
+                .operands = .{ .flat = &.{ pointer, value } },
+                .results = .{ .flat = &.{.int(ctx, .i32)} },
+                .location = location,
+            });
+        }
+    };
+}
+
+/// 32-bit relaxed atomic load from a device (`!llvm.ptr<1>`) or threadgroup (`!llvm.ptr<3>`) pointer.
+pub fn atomic_load(ctx: *mlir.Context, pointer: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "air.atomic.load", .{
+        .operands = .{ .flat = &.{pointer} },
+        .results = .{ .flat = &.{.int(ctx, .i32)} },
+        .location = location,
+    });
+}
+
+/// 32-bit relaxed atomic store to a device (`!llvm.ptr<1>`) or threadgroup (`!llvm.ptr<3>`) pointer.
+pub fn atomic_store(ctx: *mlir.Context, pointer: *const mlir.Value, value: *const mlir.Value, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "air.atomic.store", .{
+        .operands = .{ .flat = &.{ pointer, value } },
+        .location = location,
+    });
+}
+
+pub const atomic_add_s = atomicRmw("air.atomic.add.s").call;
+pub const atomic_add_u = atomicRmw("air.atomic.add.u").call;
+
+pub const NaxMatrixOpts = struct {
+    transpose_a: bool = false,
+    transpose_b: bool = false,
+    fastmath: arith.FastMathFlags = .none,
+};
+
+fn naxMatrixMma(comptime name: [:0]const u8) type {
+    return struct {
+        pub fn call(ctx: *mlir.Context, a: *const mlir.Value, b: *const mlir.Value, c_: *const mlir.Value, opts: NaxMatrixOpts, location: *const mlir.Location) *mlir.Operation {
+            var attrs: [3]mlir.NamedAttribute = undefined;
+            attrs[0] = .named(ctx, "transpose_a", .boolean(ctx, opts.transpose_a));
+            attrs[1] = .named(ctx, "transpose_b", .boolean(ctx, opts.transpose_b));
+            const fastmath = fastmathAttrs(attrs[2..3], ctx, opts.fastmath);
+            return mlir.Operation.make(ctx, name, .{
+                .operands = .{ .flat = &.{ a, b, c_ } },
+                .results = .{ .flat = &.{c_.type_()} },
+                .attributes = attrs[0 .. 2 + fastmath.len],
+                .location = location,
+            });
+        }
+    };
+}
+
+/// Apple M5+ NAX `16x32x16` cooperative tensor multiply-accumulate: `op(a) * op(b) + c`.
+pub const nax_matrix_16x32x16_multiply_accumulate = naxMatrixMma("air.nax_matrix_16x32x16_multiply_accumulate").call;
+/// Apple M5+ NAX `32x16x16` cooperative tensor multiply-accumulate: `op(a) * op(b) + c`.
+pub const nax_matrix_32x16x16_multiply_accumulate = naxMatrixMma("air.nax_matrix_32x16x16_multiply_accumulate").call;
