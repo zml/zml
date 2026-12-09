@@ -9,6 +9,7 @@ const std = @import("std");
 
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
+const attention = @import("zml/kernels/attention/metal");
 
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
@@ -16,11 +17,9 @@ const Type = metal.Type;
 const Value = metal.Value;
 
 const flt_max = std.math.floatMax(f32);
-/// A finite masked score far below any real logit. Halved so subtracting a
-/// running maximum cannot overflow under fast-math.
-const masked_score: f32 = -flt_max / 2.0;
-const log2e: f32 = std.math.log2e;
-const simd_width: i32 = 32;
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
 const max_splits_limit: i32 = 4 * simd_width;
 const min_chunks_per_split: i32 = 2;
 const min_auto_splits: i32 = 4;
@@ -204,6 +203,7 @@ pub const SparseVecPaged = struct {
         .inputs = &.{ "q", "k_cache", "v_cache", "indices", "block_tables", "seq_lens", "cu_seqlens_q", "sinks" },
         .outputs = &.{"dst"},
         .constants = &.{"args"},
+        .fast_math = false,
         .run = run,
     });
 
@@ -591,6 +591,7 @@ pub const SparseVecPagedReduce = struct {
         .inputs = &.{ "htmp", "seq_lens", "cu_seqlens_q", "sinks" },
         .outputs = &.{"dst"},
         .constants = &.{"args"},
+        .fast_math = false,
         .run = run,
     });
 
@@ -763,6 +764,7 @@ pub const SparseGeneralPaged = struct {
         .inputs = &.{ "q", "k_cache", "v_cache", "indices", "block_tables", "seq_lens", "cu_seqlens_q", "sinks" },
         .outputs = &.{"dst"},
         .constants = &.{"args"},
+        .fast_math = false,
         .run = run,
     });
 

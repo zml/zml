@@ -1,0 +1,327 @@
+//! paged_decode_gqa: single-token decode over paged caches for up to eight
+//! query heads of a KV head per threadgroup, one simdgroup each, staging each
+//! K/V chunk in threadgroup memory once for all of them.
+//! paged_attn.PagedDecodeReduce merges the split partials.
+
+const std = @import("std");
+
+const metal = @import("zml/core").kernel.metal;
+const attention = @import("zml/kernels/attention/metal");
+const paged_attn = @import("paged_attn.zig");
+
+const ArgSpec = metal.ArgSpec;
+const Builder = metal.Builder;
+const Scalar = metal.Scalar;
+const Type = metal.Type;
+const Value = metal.Value;
+
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
+
+pub const PagedDecodeGqa = struct {
+    pub const Cfg = struct {
+        dtype: Type,
+        head_dim: i32,
+        block_size: i32,
+        splits: i32,
+        has_window: bool = false,
+        has_sinks: bool = false,
+        /// 0 without a relative bias.
+        bias_extent: i32 = 0,
+    };
+
+    pub const Kernel = metal.Kernel(Cfg, .{
+        .name = "paged_decode_gqa",
+        .inputs = &.{ "q", "k_cache", "v_cache", "block_tables", "seq_lens", "cu_seqlens_q", "sinks", "rel_bias" },
+        .outputs = &.{"dst"},
+        .constants = &.{"args"},
+        .fast_math = false,
+        .run = run,
+    });
+
+    pub fn bk(head_dim: i32) i32 {
+        return if (head_dim == 512) 16 else 32;
+    }
+
+    pub fn threadgroupMemory(cfg: Cfg) u64 {
+        const b_k: u64 = @intCast(bk(cfg.head_dim));
+        const ld: u64 = @intCast(cfg.head_dim + 8);
+        return b_k * ld * @as(u64, @intCast(cfg.dtype.size()));
+    }
+
+    fn loadPagedChunkToSmem(
+        b: *Builder,
+        smem: Value,
+        kv_cache: Value,
+        rows: paged_attn.PagedRows,
+        ic: Value,
+        kv_len: Value,
+        tid: Value,
+        tgp_size: Value,
+        BD: i32,
+        BK: i32,
+    ) void {
+        const LD = BD + 8;
+        const HEAD_VEC = @divExact(BD, 8);
+        const TOTAL_VECS = BK * HEAD_VEC;
+
+        var loop = b.openFor(tid, TOTAL_VECS, tgp_size);
+        {
+            const idx = loop.iv;
+            const r = idx.div(HEAD_VEC);
+            const dv = idx.rem(HEAD_VEC);
+            const pos = ic.add(r);
+            var val = b.openIfElse(pos.lt(kv_len), .{.uint4});
+            {
+                const off = rows.offset(pos).add(dv.mul(8).to(.ulong));
+                val.yieldThen(.{kv_cache.add(off).to(.uint4).load(0)});
+            }
+            {
+                val.yieldElse(.{b.constant(.uint4, 0)});
+            }
+            smem.add(r.mul(LD).add(dv.mul(8))).to(.uint4).store(0, val.results[0]);
+            loop.close();
+        }
+    }
+
+    fn run(b: *Builder, cfg: Cfg) metal.FinishError!void {
+        const T = cfg.dtype;
+        const int_in: ArgSpec = .{ .buffer = .{ .type = .int, .const_ = true, .restrict = true } };
+        const a = try b.declareArgs(.{
+            .q = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .k_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .v_cache = .{ .buffer = .{ .type = T, .const_ = true, .restrict = true } },
+            .block_tables = int_in,
+            .seq_lens = int_in,
+            .cu_seqlens_q = int_in,
+            .sinks = .{ .buffer = .{ .type = .float, .const_ = true, .restrict = true } },
+            .rel_bias = .{ .buffer = .{ .type = .bfloat, .const_ = true, .restrict = true } },
+            .dst = .{ .buffer = .{ .type = .char, .restrict = true } },
+            .args = .{ .constant_struct = paged_attn.DecodeArgs },
+            .shared_mem = .{ .threadgroup = .char },
+            .tgp = .{ .threadgroup_position_in_grid = .uint3 },
+            .tgpg = .{ .threadgroups_per_grid = .uint3 },
+            .lane = .{ .thread_index_in_simdgroup = .uint },
+            .sgid = .{ .simdgroup_index_in_threadgroup = .uint },
+        });
+
+        switch (cfg.head_dim) {
+            32, 64, 128, 256, 512 => {},
+            else => std.debug.panic("paged_decode_gqa: unsupported head_dim {d}", .{cfg.head_dim}),
+        }
+        switch (cfg.dtype.scalar) {
+            inline .bfloat, .half => |scalar| impl(b, scalar, cfg, a),
+            else => std.debug.panic("paged_decode_gqa: unsupported dtype {s}", .{cfg.dtype.name()}),
+        }
+    }
+
+    fn impl(b: *Builder, comptime scalar: Scalar, cfg: Cfg, a: anytype) void {
+        const BD = cfg.head_dim;
+        const BK = bk(BD);
+        const T = cfg.dtype;
+        const T4: Type = .vec(scalar, 4);
+        const D4: i32 = @divExact(BD, 4);
+        const NL: i32 = @min(D4, simd_width);
+        const R: i32 = @divExact(simd_width, NL);
+        const NI: i32 = @divExact(D4, NL);
+        const LD: i32 = BD + 8;
+        const USE_VEC128 = R == 1 and @rem(NI, 2) == 0;
+        const full: metal.LoopOpts = .{ .unroll = .full };
+
+        const num_heads = a.args.field("num_heads");
+        const num_kv_heads = a.args.field("num_kv_heads");
+        const max_blocks = a.args.field("max_blocks");
+        const num_seqs = a.args.field("num_seqs");
+        const sliding_window = a.args.field("sliding_window");
+        const hg = a.args.field("heads_per_tg");
+        const scale = a.args.field("scale");
+
+        const group = num_heads.div(num_kv_heads);
+        const groups_per_kv = group.div(hg);
+        const r = a.tgp.z().to(.int);
+        const tg_head = a.tgp.y().to(.int);
+        const ikv = tg_head.div(groups_per_kv);
+        const h_in_tg = a.sgid.to(.int);
+        const iq = ikv.mul(group).add(tg_head.rem(groups_per_kv).mul(hg)).add(h_in_tg);
+        const iwg = a.tgp.x().to(.int);
+        const rid = r.to(.ulong).mul(num_heads.to(.ulong)).add(iq.to(.ulong));
+        const nrows = a.tgpg.z().to(.ulong).mul(num_heads.to(.ulong));
+        const tid = a.sgid.mul(32).add(a.lane).to(.int);
+        const tgp_size = hg.mul(32);
+
+        // Padding rows: uniform across entire threadgroup.
+        var pad_row = b.openIf(r.ge(a.cu_seqlens_q.load(num_seqs)));
+        {
+            if (cfg.splits == 1) {
+                const dst4 = a.dst.to(T4).add(rid.mul(D4));
+                const z4 = b.constant(T4, 0);
+                var z = b.openFor(a.lane.to(.int), D4, 32);
+                {
+                    dst4.store(z.iv, z4);
+                    z.close();
+                }
+            }
+            b.return_();
+            pad_row.close();
+        }
+
+        const seq: paged_attn.Sequence = .of(b, a.cu_seqlens_q, a.seq_lens, num_seqs, if (cfg.has_window) sliding_window else null, r);
+        const live = if (cfg.splits > 1) seq.liveSplits(b, BK, cfg.splits) else b.constant(.int, 1);
+        if (cfg.splits > 1) {
+            b.returnIf(iwg.ge(live));
+        }
+
+        const pt = a.block_tables.add(seq.idx.to(.ulong).mul(max_blocks.to(.ulong)));
+        const rows: paged_attn.PagedRows = .init(pt, ikv, num_kv_heads, BD, cfg.block_size);
+        const sub_lane = if (R == 1) a.lane.to(.int) else a.lane.rem(NL).to(.int);
+        const sub_row = if (R == 1) b.constant(.int, 0) else a.lane.div(NL).to(.int);
+        const vec: attention.VecRow(scalar) = .{ .nl = NL, .ni = NI, .use_vec128 = USE_VEC128, .lane = sub_lane };
+
+        // Load this simdgroup's query head once into registers.
+        const qr = b.array(.float4, @intCast(NI));
+        vec.loadToFloat4(b, a.q.add(rid.mul(BD)), qr);
+
+        const o = b.array(.float4, @intCast(NI));
+        var zero_o = b.openForOpts(b.constant(.short, 0), NI, 1, full);
+        {
+            o.store(zero_o.iv, b.constant(.float4, 0.0));
+            zero_o.close();
+        }
+
+        const scale_log2 = scale.mul(log2e);
+        const sinked = cfg.has_sinks and (cfg.splits == 1);
+        const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
+        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
+
+        const kv_smem = a.shared_mem.to(T);
+        const ic0 = b.local(.int, seq.kv_lo.div(BK).add(iwg));
+
+        var blocks = b.openLoop(.{});
+        {
+            const ic = ic0.mul(BK);
+            var past = b.openIf(ic.ge(seq.kv_len));
+            {
+                blocks.breakLoop();
+                past.close();
+            }
+
+            // 1. Cooperatively load the K chunk once for all `hg` query heads.
+            loadPagedChunkToSmem(b, kv_smem, a.k_cache, rows, ic, seq.kv_len, tid, tgp_size, BD, BK);
+            b.threadgroupBarrier(.mem_threadgroup);
+
+            // 2. QK dot products from TG memory (each simdgroup = 1 query head).
+            const s = b.local(.float, 0.0);
+            var qk = b.openForOpts(b.constant(.short, 0), @divExact(BK, R), 1, full);
+            {
+                const cc = qk.iv;
+                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub_row);
+                const d = vec.dotWithFloat4(b, kv_smem.add(row.mul(LD)), qr);
+                if (R == 1) {
+                    s.assign(b.ternary(a.lane.to(.short).eq(cc), b.simdSum(d), s.rvalue()));
+                } else {
+                    var x = d;
+                    var mask: i32 = 1;
+                    while (mask < NL) : (mask *= 2) x = x.add(b.simdShuffleXor(x, b.constant(.ushort, mask)));
+                    const t = b.simdShuffle(x, a.lane.rem(R).mul(NL).to(.ushort));
+                    s.assign(b.ternary(a.lane.div(R).to(.short).eq(cc), t, s.rvalue()));
+                }
+                qk.close();
+            }
+
+            // 3. Numerically safe online softmax over BK keys in registers.
+            const lane_i = a.lane.to(.int);
+            const pos = ic.add(lane_i);
+            const in_kv = lane_i.lt(BK).bitAnd(pos.lt(seq.kv_len)).bitAnd(pos.ge(seq.kv_lo));
+            const logit = b.local(.float, s.mul(scale_log2));
+            if (cfg.bias_extent > 0) logit.assign(logit.add(attention.relativeBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e)));
+            const score = b.ternary(in_kv, logit.rvalue(), b.constant(.float, masked_score));
+
+            const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score), sinked);
+
+            const vs = b.ternary(in_kv, b.fast().exp2(score.sub(eff_m)), 0.0);
+            S.assign(S.mul(ms).add(b.simdSum(vs)));
+
+            var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);
+            {
+                o.store(rescale.iv, o.load(rescale.iv).mul(ms));
+                rescale.close();
+            }
+
+            // 4. Cooperatively load the V chunk once for all `hg` query heads.
+            b.threadgroupBarrier(.mem_threadgroup);
+            loadPagedChunkToSmem(b, kv_smem, a.v_cache, rows, ic, seq.kv_len, tid, tgp_size, BD, BK);
+            b.threadgroupBarrier(.mem_threadgroup);
+
+            // 5. PV accumulation from TG memory.
+            var pv = b.openForOpts(b.constant(.short, 0), @divExact(BK, R), 1, full);
+            {
+                const cc = pv.iv;
+                const row = if (R == 1) cc.to(.int) else cc.to(.int).mul(R).add(sub_row);
+                const w_scalar = if (R == 1) b.simdBroadcast(vs, cc.to(.ushort)) else b.simdShuffle(vs, row.to(.ushort));
+                vec.accumWeightedRow(b, kv_smem.add(row.mul(LD)), o, b.vec(.float4, .{w_scalar}));
+                pv.close();
+            }
+
+            b.threadgroupBarrier(.mem_threadgroup);
+
+            blocks.next();
+            ic0.assign(ic0.add(live));
+            blocks.close();
+        }
+
+        // Reduce partial O across R sub-rows within the simdgroup when R > 1.
+        var mask: i32 = NL;
+        while (mask < simd_width) : (mask *= 2) {
+            var sum_o = b.openForOpts(b.constant(.short, 0), NI, 1, full);
+            {
+                o.store(sum_o.iv, o.load(sum_o.iv).add(b.simdShuffleXor(o.load(sum_o.iv), b.constant(.ushort, mask))));
+                sum_o.close();
+            }
+        }
+
+        if (R > 1) {
+            b.returnIf(sub_row.ne(0));
+        }
+
+        if (cfg.splits == 1) {
+            const inv_sum = b.ternary(S.gt(0.0), b.lift(1.0).div(S), 0.0);
+            vec.storeOutput(b, a.dst.to(T4).add(rid.mul(D4)), o, inv_sum);
+        } else {
+            const nwg_u = b.constant(.ulong, cfg.splits);
+            vec.storeStrided(b, a.dst.to(.float4).add(rid.mul(D4).mul(nwg_u)), o, nwg_u, iwg.to(.ulong));
+            var lane0 = b.openIf(a.lane.eq(0));
+            {
+                const dst1 = a.dst.to(.float).add(nrows.mul(BD).mul(nwg_u)).add(rid.mul(nwg_u.mul(2)));
+                dst1.store(iwg.mul(2), S);
+                dst1.store(iwg.mul(2).add(1), M);
+                lane0.close();
+            }
+        }
+    }
+};
+
+test "the GQA paged decode kernels emit verified modules" {
+    const allocator = std.testing.allocator;
+    for ([_]Type{ .half, .bfloat }) |dtype| {
+        for ([_]i32{ 32, 64, 128, 256, 512 }) |head_dim| {
+            for ([_]i32{ 1, 8, 64 }) |splits| {
+                allocator.free(try PagedDecodeGqa.Kernel.emit(allocator, .{
+                    .dtype = dtype,
+                    .head_dim = head_dim,
+                    .block_size = 16,
+                    .splits = splits,
+                }));
+                allocator.free(try PagedDecodeGqa.Kernel.emit(allocator, .{
+                    .dtype = dtype,
+                    .head_dim = head_dim,
+                    .block_size = 12,
+                    .splits = splits,
+                    .has_window = true,
+                    .has_sinks = true,
+                    .bias_extent = 1024,
+                }));
+            }
+        }
+    }
+}

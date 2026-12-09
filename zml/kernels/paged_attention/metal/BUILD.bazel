@@ -4,6 +4,8 @@ zig_library(
     name = "metal",
     srcs = [
         "paged_attn.zig",
+        "paged_attn_nax.zig",
+        "paged_decode_gqa.zig",
         "sparse_attn.zig",
         "sparse_attn_test.zig",
     ],
@@ -14,6 +16,7 @@ zig_library(
     deps = [
         "//stdx",
         "//zml/core",
+        "//zml/kernels/attention/metal",
         "//zml/kernels/paged_attention/options",
     ],
 )
@@ -21,4 +24,15 @@ zig_library(
 zig_test(
     name = "test",
     deps = [":metal"],
+)
+
+zig_test(
+    name = "correctness_test",
+    main = "correctness_test.zig",
+    deps = [
+        ":metal",
+        "//zml/core",
+        "//zml/kernels/paged_attention/options",
+        "//zml/kernels/paged_attention/stablehlo",
+    ],
 )
