@@ -14,8 +14,6 @@ fn FloatConversionHelpers(Float: type) type {
         }
     }
 
-    const zero = FloatHelpers(Float).zero;
-
     return struct {
         const mantissa_bits: u8 = @typeInfo(@FieldType(Float, "mantissa")).int.bits;
         const exponent_bits: u8 = @typeInfo(@FieldType(Float, "exponent")).int.bits;
@@ -58,7 +56,13 @@ fn FloatConversionHelpers(Float: type) type {
         pub fn toF32(x: Float) f32 {
             @setRuntimeSafety(false);
 
-            if (x == zero) return 0.0;
+            if (@hasDecl(Float, "isNan") and x.isNan()) {
+                @branchHint(.unlikely);
+                return std.math.nan(f32);
+            }
+            if (x.exponent == 0 and x.mantissa == 0) {
+                return if (x.sign == 0) 0.0 else -0.0;
+            }
             if (isInf(x)) {
                 @branchHint(.unlikely);
                 return if (x.sign == 0) std.math.inf(f32) else -std.math.inf(f32);
@@ -70,12 +74,15 @@ fn FloatConversionHelpers(Float: type) type {
                     .exponent = @as(u8, x.exponent) + exp_off,
                     .mantissa = f32Mantissa(x),
                 }
-            else
-                .{
+            else blk: {
+                const lz = @clz(x.mantissa);
+                const shift: u5 = @intCast((f32_mantissa_bits - mantissa_bits) + lz + 1);
+                break :blk .{
                     .sign = x.sign,
-                    .exponent = exp_off - @clz(x.mantissa),
-                    .mantissa = @as(u23, x.mantissa) << @clz(x.mantissa),
+                    .exponent = exp_off - lz,
+                    .mantissa = @truncate(@as(u32, x.mantissa) << shift),
                 };
+            };
             return @bitCast(vf32);
         }
 
