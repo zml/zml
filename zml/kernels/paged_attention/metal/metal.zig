@@ -210,7 +210,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
 
         // With one query head per KV head there is nothing to share:
         // fa_vec_paged reads K/V straight into registers.
-        const nrows = ctx.total_q_tokens * ctx.num_heads;
+        const nrows = ctx.num_seqs * ctx.num_heads;
         const launch = attention.vecLaunch(nrows, 1, span, core_count);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
             .head_dim = ctx.head_dim,
@@ -384,7 +384,7 @@ const GqaDecodeLaunch = struct {
 };
 
 /// Picks `heads`, the largest divisor of `group` up to 8, and `splits`, a
-/// power of two up to 64 aiming at four threadgroups per GPU core.
+/// power of two up to 64 aiming at four threadgroups per GPU core (eight when splitting).
 fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32, cores: i32) GqaDecodeLaunch {
     var heads: i32 = @min(group, 8);
     while (@rem(group, heads) != 0) heads -= 1;

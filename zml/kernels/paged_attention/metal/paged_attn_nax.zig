@@ -47,9 +47,13 @@ pub const PagedAttnNax = struct {
         const T = cfg.tiled.dtype;
         switch (T.scalar) {
             inline .bfloat, .half => |scalar| switch (cfg.tiled.head_dim) {
-                inline 32, 64, 96, 128 => |hd| switch (cfg.bq) {
+                inline 32, 64 => |hd| switch (cfg.bq) {
                     inline 16, 32, 64 => |bq_v| try dispatchImpl(b, scalar, comptime nax.specFor(hd, bq_v).?, cfg.tiled),
                     else => std.debug.panic("pa_nax: unsupported bq {d} (16, 32, or 64)", .{cfg.bq}),
+                },
+                inline 96, 128 => |hd| switch (cfg.bq) {
+                    16 => try dispatchImpl(b, scalar, comptime nax.specFor(hd, 16).?, cfg.tiled),
+                    else => std.debug.panic("pa_nax: unsupported bq {d} for head_dim {d} (16)", .{ cfg.bq, hd }),
                 },
                 256 => switch (cfg.bq) {
                     inline 32, 64 => |bq_v| try dispatchImpl(b, scalar, comptime nax.specFor(256, bq_v).?, cfg.tiled),
@@ -206,10 +210,14 @@ test "the NAX paged attention kernels emit verified modules" {
     const allocator = std.testing.allocator;
     for ([_]Type{ .half, .bfloat }) |dtype| {
         for ([_]i32{ 32, 64, 96, 128, 256, 512 }) |head_dim| {
-            const bqs: []const i32 = if (head_dim == 512) &.{32} else if (head_dim == 256) &.{ 32, 64 } else &.{ 16, 32, 64 };
+            const bqs: []const i32 = if (head_dim == 512) &.{32} else if (head_dim == 256) &.{ 32, 64 } else if (head_dim == 96 or head_dim == 128) &.{16} else &.{ 16, 32, 64 };
             for (bqs) |bq| {
                 allocator.free(try PagedAttnNax.Kernel.emit(allocator, .{
                     .tiled = .{ .dtype = dtype, .head_dim = head_dim, .block_size = 16, .causal = true },
+                    .bq = bq,
+                }));
+                allocator.free(try PagedAttnNax.Kernel.emit(allocator, .{
+                    .tiled = .{ .dtype = dtype, .head_dim = head_dim, .block_size = 32, .causal = true },
                     .bq = bq,
                 }));
                 allocator.free(try PagedAttnNax.Kernel.emit(allocator, .{

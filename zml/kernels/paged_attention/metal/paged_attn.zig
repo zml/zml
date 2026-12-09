@@ -378,11 +378,12 @@ pub const PagedRows = struct {
         return page.add(p.rem(self.block_size).to(.ulong).mul(self.token_stride)).add(self.head_off);
     }
 
-    /// The element offset of `pos` using a preloaded page base (`block_table[page_idx] * block_stride + head_off`).
+    /// The preloaded page base for `pos` (`block_table[page_idx] * block_stride + head_off`).
     pub fn pageBase(self: PagedRows, pos: Value) Value {
         return self.block_table.load(pos.to(.uint).div(self.block_size)).to(.ulong).mul(self.block_stride).add(self.head_off);
     }
 
+    /// The element offset of `pos` using a preloaded page base from `pageBase`.
     pub fn offsetInPage(self: PagedRows, page_base: Value, pos: Value) Value {
         return page_base.add(pos.to(.uint).rem(self.block_size).to(.ulong).mul(self.token_stride));
     }
