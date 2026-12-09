@@ -21,7 +21,7 @@ pub const RunParams = struct {
     context_size: u32,
 };
 
-pub const Role = model.Role;
+pub const Role = @import("./domain.zig").Role;
 
 /// Ragged times series
 ///

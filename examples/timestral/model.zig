@@ -8,10 +8,14 @@ const layer = @import("./layer.zig");
 const masking = @import("./masking.zig");
 const debug = @import("./debug.zig");
 const meta = @import("./meta.zig");
+const domain = @import("./domain.zig");
 
 const assertTags = debug.assertTags;
 const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
+const Role = domain.Role;
+const MaskedTensor = domain.MaskedTensor;
+const RaggedIndices = domain.RaggedIndices;
 
 pub const Config = struct {
     pub const KindList = layer.TransformerBlock.KindList;
@@ -75,37 +79,6 @@ fn statsDtype(has_f64: bool) zml.DataType {
     return if (has_f64) .f64 else .f32;
 }
 
-pub const Role = enum(u8) {
-    /// A time serie variable to predict.
-    target = 0,
-    /// A time serie covariate known only in the past.
-    past_cov = 1,
-    /// A time serie covariate known in the past and future (in the prediction horizon).
-    know_fut_cov = 2,
-
-    pub fn intoTensor(self: Role) Tensor {
-        return .scalar(@backingInt(self), .u8);
-    }
-
-    pub fn selectIn(self: Role, roles: Tensor) Tensor {
-        const dtype = roles.dtype();
-        return .cmp(roles, .EQ, self.intoTensor().convert(dtype));
-    }
-};
-
-pub const MaskedTensor = struct {
-    values: Tensor,
-    mask: Tensor,
-};
-
-pub const RaggedIndices = struct {
-    /// Increasing indices in the batch.
-    groups: Tensor,
-    /// Type of the time series covariate (target, past only, or known future).
-    /// Increasing within each group.
-    roles: Tensor,
-};
-
 /// User inputs with variates and batch reshaped in a single dimension.
 ///
 /// Individual times series are flushed right in the `values` buffer and missing
@@ -130,8 +103,10 @@ pub const RaggedInputs = struct {
 
         return .{
             .values = assertedTags(asRows(targets), .{ .row, .time }),
-            .roles = assertedTags(asRows(roles), .{.row}),
-            .groups = assertedTags(asRows(groups), .{.row}),
+            .ragged = .{
+                .roles = assertedTags(asRows(roles), .{.row}),
+                .groups = assertedTags(asRows(groups), .{.row}),
+            },
         };
     }
 
@@ -140,13 +115,26 @@ pub const RaggedInputs = struct {
     }
 };
 
-/// Handle user input and computes mask, roles, and batch id.
+/// Handle user input and computes mask.
 pub const PreProcessor = struct {
-    pub fn forward(series: Tensor) MaskedTensor {
+    pub fn forward(series: Tensor, ragged: RaggedIndices) MaskedTensor {
         assertTags(series, .{ .row, .time });
+        assertTags(ragged.roles, .{.row});
+        assertTags(ragged.groups, .{.row});
 
-        const mask = series.isFinite(); // Exclude NaN and inf
-        const values = ffillMissing(series, mask, 0.0, .time);
+        // Exclude NaN and inf. Note the original implementation does not exclude +-inf on
+        // non target rows, but this should not have any impact because if they were use, they
+        // would blow up the whole neural net.
+        const mask = series.isFinite();
+        // Forward fill is done only on targets, otherwise replaced with zeros.
+        // We first replace non-finites with zeros, then ffill with a mask set to true
+        // on non-target roles.
+        const values: Tensor = t: {
+            const is_target = Role.target.selectIn(ragged.roles).broad(mask.shape());
+            const ffill_mask: Tensor = .logical(mask, .OR, is_target.not());
+            const ffill_series = mask.select(series, .scalar(0.0, series.dtype()));
+            break :t ffillMissing(.{ .values = ffill_series, .mask = ffill_mask }, 0.0, .time);
+        };
 
         return .{
             .values = assertedTags(values, .{ .row, .time }),
@@ -157,14 +145,14 @@ pub const PreProcessor = struct {
     /// Forward-fill unobserved positions.
     ///
     /// Leading unobserved positions are filled with the desired value.
-    fn ffillMissing(inputs: Tensor, mask: Tensor, leading_val: f32, axis: anytype) Tensor {
+    fn ffillMissing(in: MaskedTensor, leading_val: f32, axis: anytype) Tensor {
         // Mask fill so that leading unobserved values have the correct value
-        const vals = mask.select(inputs, .scalar(leading_val, inputs.dtype()));
+        const vals = in.mask.select(in.values, .scalar(leading_val, in.values.dtype()));
 
         // A tensor like inputs with an arange across axis.
         // We replaced the masked indices with preceding non masked index.
         var idx = Tensor.iota(vals.shape(), axis);
-        idx = mask.select(idx, .scalar(0, idx.dtype()));
+        idx = in.mask.select(idx, .scalar(0, idx.dtype()));
         idx = idx.cumulativeMax(axis);
 
         // Gather indices to forward fill masked values.
@@ -324,14 +312,14 @@ pub const AttentionPlanner = struct {
         positions: Tensor,
     };
 
-    pub fn forward(self: *const AttentionPlanner, observed: Tensor, group: Tensor) Plan {
+    pub fn forward(self: *const AttentionPlanner, observed: Tensor, ragged: RaggedIndices) Plan {
         assertTags(observed, .{ .row, .token, .patch_time });
         const observed_patches = observed.any(.patch_time).squeeze(.patch_time);
 
         const context_masks = masking.Context.forward(observed_patches, self.options.attend_missing_patches);
         const time_mask = masking.Window.forward(context_masks.attended, self.horizon_patches);
-        const variate_mask = masking.Variate.forward(context_masks.attended, group, self.horizon_patches);
-        const positions = masking.Position.forward(observed_patches, group, self.horizon_patches);
+        const variate_mask = masking.Variate.singleStream(context_masks.attended, ragged, self.horizon_patches);
+        const positions = masking.Position.forward(observed_patches, ragged.groups, self.horizon_patches);
 
         return .{
             .time_mask = assertedTags(time_mask, .{ .row, .token_q, .token_k }),
@@ -607,12 +595,24 @@ pub const FeedbackBuilder = struct {
 
     options: Options,
 
-    pub fn forward(self: FeedbackBuilder, quantiles: Tensor) Tensor {
-        // TODO must fill other roles
-        const medians = quantiles.slice(.quantile, .single(self.options.median_index));
-        const feedback = self.zeroExtremeValues(medians);
+    pub fn forward(self: FeedbackBuilder, quantiles: Tensor, roles: Tensor) MaskedTensor {
+        assertTags(quantiles, .{ .row, .time, .quantile });
+        assertTags(roles, .{.row});
 
-        return assertedTags(feedback, .{ .row, .time });
+        // TODO must fill known future
+        const medians = quantiles.slice(.quantile, .single(self.options.median_index));
+        var feedback = self.zeroExtremeValues(medians);
+        var mask = Tensor.scalar(true, .bool).broad(feedback.shape());
+
+        // Feedback for past covariate is zeros and masked out.
+        const past_rows = Role.past_cov.selectIn(roles).broad(feedback.shape());
+        feedback = past_rows.select(.scalar(0, feedback.dtype()), feedback);
+        mask = past_rows.select(.scalar(false, mask.dtype()), mask);
+
+        return .{
+            .values = assertedTags(feedback, .{ .row, .time }),
+            .mask = assertedTags(mask, .{ .row, .time }),
+        };
     }
 
     fn zeroExtremeValues(self: FeedbackBuilder, x: Tensor) Tensor {
@@ -694,7 +694,7 @@ pub const Model = struct {
         const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
         const attn_plan = self.attn_planner.forward(
             patches.rows.mask,
-            in.ragged.groups,
+            in.ragged,
         );
         const h = self.transformer.forward(x, attn_plan);
         assertTags(h, .{ .row, .token, .hidden });
@@ -765,16 +765,15 @@ pub const AutoRegressor = struct {
         const quantiles = self.model.forward(state.inputs);
         assertTags(quantiles, .{ .row, .time, .quantile });
 
-        const feedback = self.feedback_builder.forward(quantiles);
+        const feedback = self.feedback_builder.forward(quantiles, state.inputs.ragged.roles);
 
         const values: Tensor = t: {
             const old = state.inputs.series.values.slice(.time, .{ .start = self.iterSize() });
-            break :t .concatenate(&.{ old, feedback }, .time);
+            break :t .concatenate(&.{ old, feedback.values }, .time);
         };
         const mask: Tensor = t: {
             const old = state.inputs.series.mask.slice(.time, .{ .start = self.iterSize() });
-            const new = Tensor.scalar(1, .bool).broad(feedback.shape());
-            break :t .concatenate(&.{ old, new }, .time);
+            break :t .concatenate(&.{ old, feedback.mask }, .time);
         };
 
         const outputs: Tensor = t: {
@@ -835,8 +834,8 @@ pub const PostProcessor = struct {
     options: Options,
 
     pub fn forward(self: PostProcessor, quantiles: Tensor, inputs: MaskedTensor) Tensor {
-        // Perhaps there should be a step / bastraction for that
-        // TODO must select target rows only
+        // We do quantile operations on all outputs (covariate) even tough we care only about
+        // targets. The rest is junk that will be discarded.
         var qtls = quantiles;
         if (self.options.quantile_real_cap_k > 0) {
             qtls = self.capQuantiles(quantiles, inputs);
@@ -969,7 +968,7 @@ pub const Forecaster = struct {
         assertTags(in.ragged.roles, .{.row});
         assertTags(in.ragged.groups, .{.row});
 
-        const preprocessed = PreProcessor.forward(in.values);
+        const preprocessed = PreProcessor.forward(in.values, in.ragged);
         const state = zml.ops.while_(
             AutoRegressor,
             self.autoregressor,

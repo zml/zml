@@ -1,10 +1,15 @@
+const std = @import("std");
+
 const zml = @import("zml");
 
 const debug = @import("./debug.zig");
+const domain = @import("./domain.zig");
 
 const assertTags = debug.assertTags;
 const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
+const Role = domain.Role;
+const RaggedIndices = domain.RaggedIndices;
 
 pub const Context = struct {
     pub const Masks = struct {
@@ -80,67 +85,76 @@ pub const Window = struct {
 };
 
 pub const Variate = struct {
-    pub fn forward(attended: Tensor, group: Tensor, horizon: u32) Tensor {
+    pub fn singleStream(attended: Tensor, ragged: RaggedIndices, horizon: u32) Tensor {
         assertTags(attended, .{ .row, .token });
-        const out = buildVariateMask(group, attended, horizon);
+        assertTags(ragged.groups, .{.row});
+        assertTags(ragged.roles, .{.row});
+
+        const n_rows = attended.dim(.row);
+        const n_token_past = attended.dim(.token);
+        const n_token = n_token_past + horizon;
+        const shape: zml.Shape = .init(.{ .token = n_token, .row_q = n_rows, .row_k = n_rows }, .bool);
+
+        // Same at every token: depends only on groups and roles.
+        const mask = variateMask(ragged).broad(shape);
+
+        // Key validity per token: past tokens use `attended`, future tokens are always valid.
+        const fut_valid = Tensor.scalar(true, .bool).broad(.init(.{ .row = n_rows, .token = horizon }, .bool));
+        const key_valid: Tensor = .concatenate(&.{ attended, fut_valid }, .token);
+        const key_mask = key_valid.renameTag(.row, .row_k).broad(shape);
+
+        // A row always reads itself, even on its own padding tokens.
+        const idx_shape = shape.withDtype(.i32);
+        const eye: Tensor = .cmp(.iota(idx_shape, .row_q), .EQ, .iota(idx_shape, .row_k));
+
+        const out: Tensor = .logical(.logical(mask, .AND, key_mask), .OR, eye);
         return assertedTags(out, .{ .token, .row_q, .row_k });
     }
 
-    /// `(R, R)` forbidden query-to-key row pairs.
-    ///
-    /// - A covariate row may not read a target row (covariates are exogenous).
-    /// - A known-future (bidirectional) row may not read a causal row. Without this, a
-    ///   covariate's view of the future could relay a target's own future back into it.
-    fn variateFirewall(target_rows: Tensor, bidirectional_rows: Tensor) Tensor {
-        assertTags(target_rows, .{.row});
-        assertTags(bidirectional_rows, .{.row});
-        const r = target_rows.dim(.row);
-        const shape: zml.Shape = .init(.{ .row_q = r, .row_k = r }, .bool);
+    /// Build the variate to variate mask.
+    fn variateMask(ragged: RaggedIndices) Tensor {
+        assertTags(ragged.roles, .{.row});
+        assertTags(ragged.groups, .{.row});
 
-        const target_q = target_rows.renameTag(.row, .row_q).broad(shape);
-        const target_k = target_rows.renameTag(.row, .row_k).broad(shape);
-        const bidir_q = bidirectional_rows.renameTag(.row, .row_q).broad(shape);
-        const bidir_k = bidirectional_rows.renameTag(.row, .row_k).broad(shape);
-
-        const covariate_reads_target = target_q.not().logical(.AND, target_k);
-        const bidir_reads_causal = bidir_q.logical(.AND, bidir_k.not());
-        const out = covariate_reads_target.logical(.OR, bidir_reads_causal);
+        const cov_mask = variateRoleMask(ragged.roles);
+        const group_mask = variateGroupMask(ragged.groups);
+        const out: Tensor = .logical(cov_mask, .AND, group_mask);
         return assertedTags(out, .{ .row_q, .row_k });
     }
 
-    /// `(N_enc + N_dec, R, R)` variate mask, before firewalls and diagonal.
+    /// Variate to variate mask (firewall).
     ///
-    /// A row reads another row of the same series; on encoder slots the key row must also
-    /// be a valid key. Decoder slots are always valid keys.
-    fn variateGroupMask(group_ids: Tensor, enc_key_valid: Tensor, n_dec: u32) Tensor {
-        assertTags(group_ids, .{.row});
-        assertTags(enc_key_valid, .{ .row, .token });
-        const r = enc_key_valid.dim(.row);
-        const n_enc = enc_key_valid.dim(.token);
-        const shape: zml.Shape = .init(.{ .token = n_enc + n_dec, .row_q = r, .row_k = r }, .bool);
+    /// A covariate row may not read a target row (covariates are exogenous).
+    /// A known-future (bidirectional) row may not read a causal row. Without this, a
+    /// covariate's view of the future could relay a target's own future back into it.
+    fn variateRoleMask(roles: Tensor) Tensor {
+        // We assume this order of the role to build the variate attention matrix
+        std.debug.assert(@backingInt(Role.target) < @backingInt(Role.past_cov));
+        std.debug.assert(@backingInt(Role.past_cov) < @backingInt(Role.know_fut_cov));
 
-        const group_shape = shape.withDtype(group_ids.dtype());
-        const row_eq: Tensor = .cmp(
-            group_ids.renameTag(.row, .row_q).broad(group_shape),
-            .EQ,
-            group_ids.renameTag(.row, .row_k).broad(group_shape),
-        );
+        assertTags(roles, .{.row});
+        const n_rows = roles.dim(.row);
+        const shape: zml.Shape = .init(.{ .row_q = n_rows, .row_k = n_rows }, .bool);
 
-        const dec_valid = Tensor.scalar(true, .bool).broad(.init(.{ .row = r, .token = n_dec }, .bool));
-        const slot_valid: Tensor = .concatenate(&.{ enc_key_valid, dec_valid }, .token);
-        const key_valid = slot_valid.renameTag(.row, .row_k).broad(shape);
-
-        const out = row_eq.logical(.AND, key_valid);
-        return assertedTags(out, .{ .token, .row_q, .row_k });
+        const q = roles.renameTag(.row, .row_q).broad(shape);
+        const k = roles.renameTag(.row, .row_k).broad(shape);
+        const out: Tensor = .cmp(q, .LE, k);
+        return assertedTags(out, .{ .row_q, .row_k });
     }
 
-    /// `(N_enc + N_dec, R, R)` variate mask without firewalls; the diagonal is always open.
-    fn buildVariateMask(group_ids: Tensor, enc_key_valid: Tensor, horizon: u32) Tensor {
-        const mask = variateGroupMask(group_ids, enc_key_valid, horizon);
-        const idx_shape = mask.shape().withDtype(.i32);
-        const eye: Tensor = .cmp(.iota(idx_shape, .row_q), .EQ, .iota(idx_shape, .row_k));
-        const out = mask.logical(.OR, eye);
-        return assertedTags(out, .{ .token, .row_q, .row_k });
+    /// Variate group mask matrix.
+    ///
+    /// A row only reads another row of the same series. Assuming the group are increasing,
+    /// the matrix will be block diagonal.
+    fn variateGroupMask(groups: Tensor) Tensor {
+        assertTags(groups, .{.row});
+        const n_rows = groups.dim(.row);
+        const shape: zml.Shape = .init(.{ .row_q = n_rows, .row_k = n_rows }, groups.dtype());
+
+        const q = groups.renameTag(.row, .row_q).broad(shape);
+        const k = groups.renameTag(.row, .row_k).broad(shape);
+        const out: Tensor = .cmp(q, .EQ, k);
+        return assertedTags(out, .{ .row_q, .row_k });
     }
 
     pub const TwoStreamVariateMaskInputs = struct {
@@ -162,7 +176,7 @@ pub const Variate = struct {
     /// be a valid key. The firewalls apply on every slot; the diagonal is always open.
     fn buildTwoStreamVariateMask(inputs: TwoStreamVariateMaskInputs) Tensor {
         var mask = variateGroupMask(inputs.group_ids, inputs.enc_key_valid, inputs.n_dec);
-        const forbid = variateFirewall(inputs.target_rows, inputs.bidirectional_rows);
+        const forbid = variateRoleMask(inputs.target_rows, inputs.bidirectional_rows);
         mask = mask.logical(.AND, forbid.not().broad(mask.shape()));
 
         const idx_shape = mask.shape().withDtype(.i32);
