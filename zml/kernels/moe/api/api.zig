@@ -125,8 +125,8 @@ pub const Activation = union(ActivationKind) {
             .gelu => x.gelu(),
             .relu => x.relu(),
             .relu2 => b: {
-                const relu = input.relu();
-                break :b relu.mul(relu).convert(.f32);
+                const relu = x.relu();
+                break :b relu.mul(relu);
             },
             .silu => x.silu(),
             .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => b: {
