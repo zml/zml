@@ -192,7 +192,7 @@ fn validateInputs(
     if (tokens <= 0 or hidden_size <= 0 or
         num_experts <= 0 or intermediate_size <= 0 or
         @mod(hidden_size, 16) != 0 or @mod(intermediate_size, 16) != 0 or
-        top_k <= 0 or top_k > num_experts)
+        top_k <= 0)
     {
         return error.InvalidShape;
     }

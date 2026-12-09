@@ -924,6 +924,7 @@ test "Fly general projection shapes" {
             .{ .width = 384, .intermediate = 128, .experts = 2, .tokens = 1024 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2, .tokens = 7 },
+            .{ .width = 8192, .intermediate = 128, .experts = 2 },
         },
     }, .{});
 }
@@ -977,7 +978,7 @@ test "Fly routes without an expert" {
     const pipeline: Pipeline = .{ .platform = zml.testing.env() };
 
     // Decode GEMVs write zero rows for them; sorted MFMA tiles skip them.
-    try pipeline.run(std.testing.io, std.testing.allocator, .fly, .{
+    const matrix: Matrix = .{
         .formats = &.{ .{ .scheme = .mxfp4 }, .{ .scheme = .nvfp4 } },
         .activations = &.{.{ .swiglu = .{} }},
         .placements = &.{.before_down},
@@ -985,7 +986,14 @@ test "Fly routes without an expert" {
             .{ .tokens = 17, .topk = 2, .unrouted = true },
             .{ .tokens = 300, .topk = 1, .unrouted = true },
         },
-    }, .{});
+    };
+    try pipeline.run(std.testing.io, std.testing.allocator, .fly, matrix, .{});
+
+    const mesh = zml.testing.tpMesh();
+    const shards = mesh.numPartitionsForLogicalAxis(.model);
+    if (shards > 1 and @rem((FixtureShape{}).experts, shards) == 0) {
+        try pipeline.run(std.testing.io, std.testing.allocator, .fly, matrix, .{ .expert_mesh = mesh });
+    }
 }
 
 test "Metal compatibility matrix" {
