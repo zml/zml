@@ -4,6 +4,7 @@ zig_binary(
     name = "timestral",
     srcs = [
         "debug.zig",
+        "domain.zig",
         "layer.zig",
         "masking.zig",
         "meta.zig",
@@ -20,6 +21,7 @@ zig_binary(
     name = "test-activations",
     srcs = [
         "debug.zig",
+        "domain.zig",
         "layer.zig",
         "main.zig",
         "masking.zig",
@@ -36,6 +38,7 @@ zig_test(
     name = "test",
     srcs = [
         "debug.zig",
+        "domain.zig",
         "layer.zig",
         "masking.zig",
         "meta.zig",

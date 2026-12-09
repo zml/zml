@@ -5,6 +5,7 @@ const stdx = zml.stdx;
 
 const masking = @import("masking.zig");
 const model = @import("model.zig");
+const domain = @import("domain.zig");
 const layer = @import("layer.zig");
 
 const Tensor = zml.Tensor;
@@ -241,12 +242,13 @@ const AttentionTest = struct {
 
 const PreProcessorTest = struct {
     pub fn forward(_: PreProcessorTest, values: Tensor, roles: Tensor, groups: Tensor) model.Model.Inputs {
+        const ragged: domain.RaggedIndices = .{
+            .groups = groups.withTags(.{.row}),
+            .roles = roles.withTags(.{.row}),
+        };
         return .{
-            .series = model.PreProcessor.forward(values.withTags(.{ .row, .time })),
-            .ragged = .{
-                .groups = groups.withTags(.{.row}),
-                .roles = roles.withTags(.{.row}),
-            },
+            .series = model.PreProcessor.forward(values.withTags(.{ .row, .time }), ragged),
+            .ragged = ragged,
         };
     }
 };
@@ -277,10 +279,13 @@ const AttentionPlannerTest = struct {
     inner: model.AttentionPlanner,
 
     pub fn forward(self: AttentionPlannerTest, observed: Tensor, group: Tensor) model.AttentionPlanner.Plan {
-        return self.inner.forward(
-            observed.withTags(.{ .row, .token, .patch_time }),
-            group.withTags(.{.row}),
-        );
+        // Captures are target-only.
+        const groups = group.withTags(.{.row});
+        const ragged: domain.RaggedIndices = .{
+            .groups = groups,
+            .roles = domain.Role.target.intoTensor().broad(groups.shape().withDtype(.u8)),
+        };
+        return self.inner.forward(observed.withTags(.{ .row, .token, .patch_time }), ragged);
     }
 };
 
@@ -353,8 +358,8 @@ const HorizonReframerTest = struct {
         // Turn the boolean target mask back into roles.
         const is_target = target_rows.withTags(.{.row});
         const roles = is_target.select(
-            model.Role.target.intoTensor().broad(is_target.shape()),
-            model.Role.past_cov.intoTensor().broad(is_target.shape()),
+            domain.Role.target.intoTensor().broad(is_target.shape()),
+            domain.Role.past_cov.intoTensor().broad(is_target.shape()),
         );
         return self.inner.forward(
             quantiles.withTags(.{ .row, .time, .quantile }),
