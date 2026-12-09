@@ -1,5 +1,6 @@
-# Bazel symlinks
+# Bazel
 bazel-*
+execution_log.binpb.zst
 
 # macOS
 .DS_Store

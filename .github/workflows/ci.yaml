@@ -88,6 +88,7 @@ jobs:
               - runner=large-runner-amd64
 
     runs-on: ${{ matrix.runner_labels }}
+    timeout-minutes: 60 # safety gate
     steps:
       - uses: runs-on/action@17b59092eb37ebfdbb034460892887c09100eaa3 # v2.5.0
       - name: Checkout
