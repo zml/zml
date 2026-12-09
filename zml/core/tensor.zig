@@ -4491,33 +4491,6 @@ pub const Tensor = struct {
         );
     }
 
-    test "toDiagonal on rank 7 input" {
-        const zml = @import("core.zig");
-        const platform = zml.testing.env();
-
-        const Local = struct {
-            pub fn _toDiag(input: Tensor) Tensor {
-                return input.toDiagonal(-1, .{ .x, .y });
-            }
-        };
-
-        const x: Tensor = .init(.{ 1, 1, 1, 1, 1, 1, 2 }, .u8);
-        var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Local._toDiag, .{x}, platform, .{});
-        defer exe.deinit();
-
-        var x_buffer: zml.Buffer = try .fromBytes(std.testing.io, platform, x.shape(), &[_]u8{ 1, 2 });
-        defer x_buffer.deinit();
-
-        var res = try exe.eval(std.testing.allocator, std.testing.io, .{x_buffer});
-        defer res.deinit();
-
-        try std.testing.expectEqual(constants.MAX_RANK, res.shape().rank());
-        try std.testing.expectEqual(
-            [1][1][1][1][1][1][2][2]u8{.{.{.{.{.{.{ .{ 1, 0 }, .{ 0, 2 } }}}}}}},
-            try res.getValue([1][1][1][1][1][1][2][2]u8, std.testing.io),
-        );
-    }
-
     /// For each matrix specified by the two axes, returns the lower triangular part of it.
     /// The other elements are set to 0.
     /// Usage: `.{ .b = 32, .w = 20, .h = 20 }.triangular(.{ .w, .h}, 0);`

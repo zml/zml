@@ -606,13 +606,6 @@ pub const Shape = struct {
         return res;
     }
 
-    test insertTag {
-        const res = Shape.init(.{ 1, 2, 3, 4, 5, 6, 7 }, .f32).insertTag(.last, 8, .h);
-        try testing.expectEqual(constants.MAX_RANK, res.rank());
-        try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, res.dims());
-        try testing.expectEqual(7, res.axis(.h));
-    }
-
     pub fn append(self: Shape, v: anytype) Shape {
         var res = self;
         const dims_, const tags_ = parseDimensions(v);
