@@ -20,6 +20,7 @@ const mlirx = @import("mlirx.zig");
 const ops = @import("ops.zig");
 const pjrtx = @import("pjrtx.zig");
 const Platform = @import("platform.zig").Platform;
+const tpu_platform = @import("platform.zig").tpu;
 const Shape = @import("shape.zig").Shape;
 const Sharding = @import("Sharding.zig");
 const Tensor = @import("tensor.zig").Tensor;
@@ -1063,6 +1064,15 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
 
                 // Grouped GEMM still needs a oneDNN lowering.
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
+            },
+            .tpu => if (tpu_platform.computeCapability(platform) == .v7x) {
+                const init_args = if (std.c.getenv("LIBTPU_INIT_ARGS")) |v| std.mem.span(v) else "";
+                if (std.mem.find(u8, init_args, "xla_tpu_dvfs_p_state") == null) {
+                    try setXlaOverrideFlag(overrides_map, "xla_tpu_dvfs_p_state", 7, upb_arena);
+                }
+                if (std.mem.find(u8, init_args, "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes") == null) {
+                    try setXlaOverrideFlag(overrides_map, "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes", 0, upb_arena);
+                }
             },
             else => {},
         }
