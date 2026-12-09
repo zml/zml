@@ -97,7 +97,7 @@ pub const UninitializedBufferAllocator = struct {
 
         const opaque_ptr: [*]u8 = @ptrCast(pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api) catch unreachable);
         const payload: [*]u8 = @ptrFromInt(Header.payloadAddress(@intFromPtr(opaque_ptr), alignment));
-        assert(@intFromPtr(payload) + len <= @intFromPtr(opaque_ptr) + total_len);
+        std.debug.assert(@intFromPtr(payload) + len <= @intFromPtr(opaque_ptr) + total_len);
 
         Header.fromPayload(payload).* = .{
             .buffer = pjrt_buffer,
