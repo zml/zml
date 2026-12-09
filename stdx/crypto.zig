@@ -21,6 +21,10 @@ pub fn MacWriter(comptime T: type) type {
 
         pub fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
             const self: *Self = @alignCast(@fieldParentPtr("interface", w));
+            if (w.end != 0) {
+                self.mac.update(w.buffered());
+                w.end = 0;
+            }
             var total: usize = 0;
             for (data[0 .. data.len - 1]) |chunk| {
                 self.mac.update(chunk);
