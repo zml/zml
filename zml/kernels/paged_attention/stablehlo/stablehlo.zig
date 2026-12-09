@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const zml = @import("zml/core");
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+const zml = @import("zml/core");
 
 pub const Options = struct {
     batch_size: usize,
@@ -101,10 +101,9 @@ const AttentionLoop = struct {
 
     pub fn cond(self: While, state: State) zml.Tensor {
         const has_more_sequences = state.seq_id.cmp(.LT, .scalar(self.parameters.seq_lens.count(), .i32));
-        const query_start = self.parameters.query_start_len.slice(0, .dynSingle(state.seq_id));
-        const query_end = self.parameters.query_start_len.slice(0, .dynSingle(state.seq_id.addConstant(1)));
-        const has_queries = query_start.cmp(.LT, query_end).asScalar();
-        return has_more_sequences.logical(.AND, has_queries);
+        const total_queries = self.parameters.query_start_len.slice(0, .single(-1));
+        const has_more_queries = state.slot_id.cmp(.LT, total_queries);
+        return has_more_sequences.logical(.AND, has_more_queries);
     }
 
     pub fn body(self: While, state_: State) State {
@@ -155,11 +154,14 @@ const AttentionLoop = struct {
                     const q_offset = seq_len.sub(if_ctx.seq_num_queries);
                     const next_k_offset = state.k_page_idx.addConstant(1).scale(page_size);
 
-                    const query_has_more_keys: zml.Tensor = .cmp(next_k_offset, .LT, q_offset.addConstant(num_slots));
+                    // Empty sequences finish immediately, without scattering any query rows.
+                    const valid_slots = if_ctx.seq_num_queries;
+                    const query_has_more_keys = next_k_offset.cmp(.LT, seq_len)
+                        .logical(.AND, valid_slots.cmp(.GT, .scalar(0, .i32)));
                     const sequence_has_more_queries: zml.Tensor = .scalar(false, .bool);
 
                     const partial_softmax = while_body.attentionOnePage(state, q_offset, num_slots, page_size);
-                    return updateState(state, .scalar(1, .i32), num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
+                    return updateState(state, valid_slots, num_slots, query_has_more_keys, sequence_has_more_queries, partial_softmax, while_body.nextQueryStart(state));
                 }
             },
             .{
@@ -179,7 +181,7 @@ const AttentionLoop = struct {
         const query_end = self.nextQueryStart(state);
         const q_indices = zml.Tensor.iota(.init(.{ .q_chunk = q_chunk }, .i32), .q_chunk).add(state.slot_id);
         const valid_q = q_indices.cmp(.LT, query_end);
-        const active_q = self.q.gather(.{ .b = q_indices.minimum(query_end.addConstant(-1)) }, .{}).mask(valid_q, 0).rename(.{ .q_chunk = .b });
+        const active_q = self.q.gather(.{ .b = q_indices.minimum(query_end.addConstant(-1).maximum(.scalar(0, .i32))) }, .{}).mask(valid_q, 0).rename(.{ .q_chunk = .b });
 
         const active_k_page_id = self.parameters.block_table.slices(
             .{ .b, .p },
