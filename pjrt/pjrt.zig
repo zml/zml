@@ -1342,9 +1342,10 @@ pub const Buffer = opaque {
         return ret.is_on_cpu;
     }
 
-    pub fn toHostBuffer(self: *const Buffer, api: *const Api, dst: []u8) ApiError!?*Event {
+    pub fn toHostBuffer(self: *const Buffer, api: *const Api, dst: []u8, host_layout: ?MemoryLayout) ApiError!?*Event {
         const ret = try api.call(.PJRT_Buffer_ToHostBuffer, .{
             .src = self.inner(),
+            .host_layout = if (host_layout) |*hl| @constCast(&hl.inner) else null,
             .dst = dst.ptr,
             .dst_size = dst.len,
         });
