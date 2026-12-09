@@ -310,9 +310,8 @@ fn runSharded(
 
         fn run(in: @This(), local_result: Shape) Tensor {
             const ctx = in.ctx;
-            // K shards produce partial sums, reduced in F32 before casting to the final dtype.
-            const local_dt: DataType = if (ctx.k_ax != null) .f32 else local_result.dtype();
-            var local = runLocal(ctx.cap, in.lhs, in.rhs, in.lhs_scale, in.rhs_scale, local_result.withDtype(local_dt), ctx.layout, ctx.scales);
+            // Reduce in the output dtype so XLA's AllReduceReassociate can merge sibling all-reduces.
+            var local = runLocal(ctx.cap, in.lhs, in.rhs, in.lhs_scale, in.rhs_scale, local_result, ctx.layout, ctx.scales);
             if (ctx.k_ax) |ax| {
                 local = zml.ops.allReduceOnAxis(local, Tensor.add, ctx.mesh, ctx.mesh.logical.axes.get(ax));
             }
