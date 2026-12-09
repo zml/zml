@@ -6,30 +6,9 @@ const zml = @import("zml");
 const backward = @import("backward.zig");
 const inference = @import("inference.zig");
 const model = @import("model.zig");
-const train = @import("train.zig");
+const optim = @import("optim.zig");
 
 pub const std_options: std.Options = .{ .log_level = .info };
-
-pub fn loadWeights(
-    comptime T: type,
-    layer: *const T,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    platform: *const zml.Platform,
-    store: *const zml.io.TensorStore,
-) !zml.Bufferized(T) {
-    var buffers = try zml.mem.bufferize(allocator, T, layer);
-    //errdefer zml.Buffer.deinitAll(T, &buffers);
-    errdefer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(T, &buffers);
-
-    var loader: zml.io.Loader = try .init(allocator, platform, .default);
-    defer loader.deinit();
-
-    try loader.load(io, T, layer, &buffers, store, .{});
-    try loader.await(io);
-
-    return buffers;
-}
 
 fn expectCloseRel(
     allocator: std.mem.Allocator,
@@ -592,131 +571,6 @@ fn loadBufferFromStore(allocator: std.mem.Allocator, io: std.Io, platform: *cons
     _ = try reader.interface.readSliceAll(host_bytes);
 
     return zml.Buffer.fromBytes(io, platform, shape, host_bytes);
-}
-
-pub fn trainBatch(
-    allocator: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    platform: *const zml.Platform,
-    view: zml.io.TensorStore.View,
-    config: model.Config,
-    gpt: model.Gpt,
-    gpt_weights: zml.Bufferized(model.Gpt),
-    steps: usize,
-) !zml.Bufferized(model.Gpt) {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "examples/nanogpt/weights/train.bin", allocator, .limited(64 << 20));
-    defer allocator.free(bytes);
-    const data = std.mem.bytesAsSlice(u16, bytes);
-    var prng = std.Random.DefaultPrng.init(1337);
-    const rand = prng.random();
-
-    const B = 16;
-    const T: usize = @intCast(config.block_size);
-    const shape = zml.Shape.init(.{ .b = B, .t = T }, .i64);
-
-    const x_tensor = zml.Tensor.fromShape(shape);
-    const y_tensor = zml.Tensor.fromShape(shape);
-
-    // compile once
-
-    // symbolic description of the optimizer state, for compilation
-    const m_desc = try model.Gpt.init(arena, view, config);
-    const v_desc = try model.Gpt.init(arena, view, config);
-    const opt_desc: train.AdamW = .{ .m = m_desc, .v = v_desc, .t = zml.Tensor.fromShape(zml.Shape.init(.{}, .f32)) };
-
-    // --- initial state, computed once on the device ---
-    const init_exe = try platform.compileFn(allocator, io, train.adamwInit, .{gpt}, .{ .meshes = &.{} });
-    defer init_exe.deinit();
-    var init_args = try init_exe.args(allocator);
-    defer init_args.deinit(allocator);
-    var init_res = try init_exe.results(allocator);
-    defer init_res.deinit(allocator);
-    init_args.set(.{gpt_weights});
-    init_exe.call(io, init_args, &init_res, .{});
-
-    var opt0: zml.Bufferized(train.AdamW) = undefined;
-    opt0.m = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    defer allocator.free(opt0.m.transformer.h);
-    opt0.v = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    defer allocator.free(opt0.v.transformer.h);
-    init_res.fill(&opt0);
-
-    const exe = try platform.compileFn(allocator, io, train.trainStep, .{ gpt, opt_desc, x_tensor, y_tensor }, .{ .meshes = &.{} });
-    defer exe.deinit();
-
-    var args = try exe.args(allocator);
-    defer args.deinit(allocator);
-    var res = try exe.results(allocator);
-    defer res.deinit(allocator);
-
-    // output struct
-    var out: zml.Bufferized(train.TrainOut) = undefined;
-    out.gpt = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    // defer allocator.free(out.gpt.transformer.h);
-    out.opt.m = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    defer allocator.free(out.opt.m.transformer.h);
-    out.opt.v = try zml.mem.bufferize(allocator, model.Gpt, &gpt);
-    defer allocator.free(out.opt.v.transformer.h);
-
-    var weights = gpt_weights; // step 0: main's weights
-    var loss_sum: f32 = 0;
-    var opt = opt0;
-
-    for (0..steps) |step| {
-        var batch = try getBatch(allocator, io, platform, rand, data, B, T);
-        defer batch.x.deinit();
-        defer batch.y.deinit();
-        args.set(.{ weights, opt, batch.x, batch.y });
-
-        exe.call(io, args, &res, .{});
-
-        // previous step's weights no longer needed
-        if (step == 0) {
-            zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(train.AdamW, &opt0); // initial state, ours
-        } else {
-            zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
-            zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(train.AdamW, &out.opt);
-        }
-        res.fill(&out);
-        weights = out.gpt;
-        opt = out.opt;
-
-        const loss = try out.loss.getValue(f32, io);
-        loss_sum += loss;
-        if ((step + 1) % 100 == 0) {
-            log.info("step {d:>5}  loss {d:.4}", .{ step + 1, loss_sum / 100 });
-            loss_sum = 0;
-        }
-
-        out.loss.deinit();
-    }
-
-    // zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
-    zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(train.AdamW, &out.opt);
-    return out.gpt;
-}
-
-const Batch = struct { x: zml.Buffer, y: zml.Buffer };
-
-fn getBatch(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, rand: std.Random, data: []align(1) const u16, b: usize, t: usize) !Batch {
-    const x = try allocator.alloc(i64, b * t);
-    defer allocator.free(x);
-    const y = try allocator.alloc(i64, b * t);
-    defer allocator.free(y);
-
-    for (0..b) |i| {
-        const off = rand.uintLessThan(usize, data.len - t - 1);
-        for (0..t) |j| {
-            x[i * t + j] = data[off + j];
-            y[i * t + j] = data[off + j + 1]; // next character
-        }
-    }
-    const shape = zml.Shape.init(.{ .b = b, .t = t }, .i64);
-    return .{
-        .x = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(x)),
-        .y = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(y)),
-    };
 }
 
 pub fn main(init: std.process.Init) !void {
