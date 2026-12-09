@@ -5,14 +5,14 @@
 //! inputs peeled as sync copy; `trace_scopes`. Unsupported features panic.
 
 const std = @import("std");
+
 const func = @import("mlir/dialects/func");
 const memref = @import("mlir/dialects/memref");
 const mlir = @import("mlir");
-const scf = @import("mlir/dialects/scf");
-const builder = @import("builder.zig");
-
 const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
+const scf = @import("mlir/dialects/scf");
 
+const builder = @import("builder.zig");
 const Builder = builder.Builder;
 const Value = builder.Value;
 const DType = builder.DType;
@@ -189,6 +189,9 @@ pub fn emitPipeline(
             sched.recomputeDerivedIndices(b);
 
             for (brefs.items) |*br| {
+                if (br.buffer_type == .input_output) sched.waitOut(b, br);
+            }
+            for (brefs.items) |*br| {
                 if (br.buffer_type == .input or br.buffer_type == .input_output)
                     sched.copyIn(b, br);
             }
@@ -220,7 +223,7 @@ pub fn emitPipeline(
                     sched.copyOut(b, br);
             }
             for (brefs.items) |*br| {
-                if (br.buffer_type == .output or br.buffer_type == .input_output)
+                if (br.buffer_type == .output)
                     sched.waitOut(b, br);
             }
 
@@ -911,7 +914,8 @@ const Scheduler = struct {
 
         const pred = if (step == 0) self.first_step else blk: {
             const block_changed = indicesDiffer(b, br, self.fetchIndices(step), self.fetchIndices(step - 1));
-            break :blk b.andi(self.first_step, block_changed);
+            const within_work = b.cmpi(.slt, b.constant(.i32, step), self.num_steps);
+            break :blk b.andi(b.andi(self.first_step, block_changed), within_work);
         };
         const fetch_indices = self.fetchIndices(step);
         if (step == 0) {
