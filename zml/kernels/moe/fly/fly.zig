@@ -115,7 +115,6 @@ pub fn fusedExperts(
         .weight = down,
         .bias = down_.bias,
         .weight_scale = down_.quantizationScales(),
-        .routing_weights = if (opts.routing_weight_placement == .after_down) routing_weights else null,
         .routing = routing,
         .expert_ids = routing.expert_ids,
         .launch_config = launch_config,
@@ -126,7 +125,11 @@ pub fn fusedExperts(
 
     // Sorted MFMA tiles leave the rows of routes without an expert unwritten.
     const routed = ids.cmp(.GE, Tensor.scalar(0, .i32));
-    const output = scaleRoutes(down_out, down_operand.output_scale).mask(routed, 0).sum(.topk).squeeze(.topk).convert(.bf16);
+    var scaled = scaleRoutes(down_out, down_operand.output_scale);
+    if (opts.routing_weight_placement == .after_down) {
+        scaled = scaled.mul(routing_weights.convert(.f32).broad(scaled.shape()));
+    }
+    const output = scaled.mask(routed, 0).sum(.topk).squeeze(.topk).convert(.bf16);
 
     return output.reshape(.{ .t = num_tokens, .d = down.dim(.out) });
 }
@@ -183,17 +186,33 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, rout
         .nvfp4 => {
             // Decode GEMVs take the rounded values over their row scale in F16, the others in BF16.
             const rounded, const row_scale = fly.RoundNvfp4.call(input, opts.nvfp4_input_scale, if (routing.naive_block_assignment) .f16 else .bf16);
-            return .{ .input = rounded, .output_scale = nvfp4OutputScale(row_scale, linear.quantization.?, ids) };
+            return .{ .input = rounded, .output_scale = outputScale(row_scale, linear.quantization.?, ids) };
         },
         .mxfp8 => return .{ .input = if (opts.quantize_input) fly.RoundMxfp8.call(input) else input },
         .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => return .{ .input = input },
     }
 }
 
+/// Separately stored gate/up projections can have distinct global scales.
+fn outputScale(row_scale: ?Tensor, quant: Quantization, ids: Tensor) ?Tensor {
+    const global = quant.global_scale orelse return nvfp4OutputScale(row_scale, quant, ids);
+    if (global.value.rank() != 2) return nvfp4OutputScale(row_scale, quant, ids);
+    const experts = global.asMultiplier().withTags(.{ .expert, .proj })
+        .gather(.{ .expert = ids.maximum(.scalar(0, .i32)) }, .{});
+    var without_global = quant;
+    without_global.global_scale = null;
+    const rows = nvfp4OutputScale(row_scale, without_global, ids) orelse return experts;
+    return experts.mul(rows.broad(experts.shape()));
+}
+
 /// GEMM outputs {.token, ..., .out} in F32, times the factor of each route.
 fn scaleRoutes(x: Tensor, scale: ?Tensor) Tensor {
     const result = x.convert(.f32);
     const factor = scale orelse return result;
+    if (factor.shape().hasTag(.proj) != null) {
+        const grouped = result.splitAxis(.out, .{ .proj = factor.dim(.proj), .out = .auto });
+        return grouped.mul(factor.reshape(grouped.shape().setDim(-1, 1)).broad(grouped.shape())).reshape(result.shape());
+    }
     return result.mul(factor.reshape(result.shape().setDim(-1, 1).withDtype(.f32)).broad(result.shape()));
 }
 
@@ -378,27 +397,72 @@ test "RoundNvfp4 matches quantizeNvfp4Rows" {
     };
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    // Rows of 144 blocks leave part of each 256-thread block idle; magnitudes vary by row.
-    const x: Tensor = .init(.{ .t = 13, .in = 2304 }, .bf16);
+    // Include multiple strides, partial strides, and Mistral Large 4's expert width.
+    for ([_]i64{ 2304, 4096, 4112, 6144, 8192 }) |width| {
+        const x: Tensor = .init(.{ .t = 13, .in = width }, .bf16);
+        var host = try zml.Slice.alloc(allocator, x.shape());
+        defer host.free(allocator);
+        for (host.items(zml.floats.BFloat16), 0..) |*value, i| {
+            const row: i32 = @intCast(i / @as(usize, @intCast(width)));
+            const pattern: f32 = @floatFromInt(@as(i32, @intCast((i * 37 + i / 7) % 97)) - 48);
+            // Force the row maximum into a later stride for wide rows.
+            const gain: f32 = if (i % @as(usize, @intCast(width)) >= 4096) 64 else 1;
+            value.* = .fromF32(gain * pattern / 16 * std.math.pow(f32, 2, @floatFromInt(@mod(row * 5, 11) - 5)));
+        }
+        var input = try zml.Buffer.fromSlice(io, platform, host);
+        defer input.deinit();
+        for ([_]quantization.Nvfp4QuantizationStrategy{ .largest_maps_to_six, .best_of_four_or_six }) |strategy| {
+            var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, strategy }, .{});
+            defer exe.deinit();
+            var runner = try exe.runner(allocator);
+            defer runner.deinit(allocator);
+            var outputs: zml.Bufferized(Outputs) = undefined;
+            runner.run(io, .{input}, .{&outputs}, .{ .wait = true });
+            defer zml.Buffer.deinitAll(Outputs, &outputs);
+            const exact: zml.testing.CompareOpts = .{ .absolute_tolerance = 0, .relative_tolerance = 0, .minimum_close_fraction = 1 };
+            try zml.testing.expectClose(io, outputs.reference, outputs.bf16, exact);
+            try zml.testing.expectClose(io, outputs.reference, outputs.f16, exact);
+        }
+    }
+}
+
+test "NVFP4 gate and up keep independent global scales" {
+    const platform = zml.testing.env();
+    if (platform.target != .rocm) return error.SkipZigTest;
+    const Outputs = struct { actual: Tensor, expected: Tensor };
+    const Local = struct {
+        fn forward(x: Tensor) Outputs {
+            const ids = Tensor.arange(.{ .end = 3 }, .i32).withTags(.{.token}).broad(.init(.{ .token = 3, .topk = 2 }, .i32));
+            const scales = Tensor.arange(.{ .end = 6 }, .f32).addConstant(2).reshape(.{ .expert = 3, .proj = 2 });
+            const quant: Quantization = .{
+                .scheme = .nvfp4,
+                .scales = .scalar(1, .f8e4m3fn),
+                .global_scale = .{ .value = scales, .operation = .divide },
+            };
+            const rows = Tensor.arange(.{ .end = 3 }, .f32).addConstant(1);
+            const actual = scaleRoutes(x, outputScale(rows, quant, ids));
+            // Every pair of route rows belongs to the same expert. Gate columns
+            // use 2,4,6 and up columns use 3,5,7 as their scale denominators.
+            const expert = Tensor.arange(.{ .end = 6 }, .i32).div(.scalar(2, .i32)).convert(.f32).withTags(.{.token});
+            const gate = x.slice(.out, .{ .start = 0, .end = 4 }).mul(expert.addConstant(1).div(expert.scale(2).addConstant(2)).broad(.init(.{ .token = 6, .out = 4 }, .f32)));
+            const up = x.slice(.out, .{ .start = 4, .end = 8 }).mul(expert.addConstant(1).div(expert.scale(2).addConstant(3)).broad(.init(.{ .token = 6, .out = 4 }, .f32)));
+            return .{ .actual = actual, .expected = Tensor.concatenate(&.{ gate, up }, .out) };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const x: Tensor = .init(.{ .token = 6, .out = 8 }, .f32);
     var host = try zml.Slice.alloc(allocator, x.shape());
     defer host.free(allocator);
-    for (host.items(zml.floats.BFloat16), 0..) |*value, i| {
-        const row: i32 = @intCast(i / 2304);
-        const pattern: f32 = @floatFromInt(@as(i32, @intCast((i * 37 + i / 7) % 97)) - 48);
-        value.* = .fromF32(pattern / 16 * std.math.pow(f32, 2, @floatFromInt(@mod(row * 5, 11) - 5)));
-    }
+    for (host.items(f32), 0..) |*value, i| value.* = @floatFromInt(i + 1);
     var input = try zml.Buffer.fromSlice(io, platform, host);
     defer input.deinit();
-    for ([_]quantization.Nvfp4QuantizationStrategy{ .largest_maps_to_six, .best_of_four_or_six }) |strategy| {
-        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, strategy }, .{});
-        defer exe.deinit();
-        var runner = try exe.runner(allocator);
-        defer runner.deinit(allocator);
-        var outputs: zml.Bufferized(Outputs) = undefined;
-        runner.run(io, .{input}, .{&outputs}, .{ .wait = true });
-        defer zml.Buffer.deinitAll(Outputs, &outputs);
-        const exact: zml.testing.CompareOpts = .{ .absolute_tolerance = 0, .relative_tolerance = 0, .minimum_close_fraction = 1 };
-        try zml.testing.expectClose(io, outputs.reference, outputs.bf16, exact);
-        try zml.testing.expectClose(io, outputs.reference, outputs.f16, exact);
-    }
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{x}, .{});
+    defer exe.deinit();
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    var outputs: zml.Bufferized(Outputs) = undefined;
+    runner.run(io, .{input}, .{&outputs}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Outputs, &outputs);
+    try zml.testing.expectClose(io, outputs.expected, outputs.actual, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 1e-6, .minimum_close_fraction = 1 });
 }

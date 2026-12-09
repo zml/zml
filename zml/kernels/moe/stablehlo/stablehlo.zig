@@ -6,7 +6,8 @@ const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
-const roundE2m1 = @import("zml/quantization").roundE2m1;
+const quantization = @import("zml/quantization");
+const roundE2m1 = quantization.roundE2m1;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
@@ -60,6 +61,10 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
     const fixed_mxfp8 = opts.input_quantization == .mxfp8 or opts.input_quantization == .mxfp8_bf16;
     const scheme = if (fixed_mxfp8) .fp8_block32 else q.scheme;
     if (scheme == .nvfp4) {
+        if (opts.input_quantization == .nvfp4_rows) {
+            const rows = x.convert(.bf16).optimizationBarrier().convert(.f32);
+            return quantization.dequantizeNvfp4(quantization.quantizeNvfp4Rows(rows, .in, .largest_maps_to_six), .in);
+        }
         const global = if (q.input_scale) |scale| scale.asMultiplier() else Tensor.scalar(1, .f32);
         stdx.debug.assert(global.count() == 1, "reference NVFP4 input scale must be global", .{});
         // Keep both stored rounding boundaries when XLA fuses the quantizer.
@@ -118,7 +123,7 @@ pub const Options = struct {
     /// Model fixed backend contracts independently of optional input quantization:
     /// Metal uses weight-only quantization; specialized MXFP4 GEMMs always use MXFP8 inputs.
     /// CuTe additionally rounds the intermediate activation to BF16 before quantizing.
-    input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16 } = .automatic,
+    input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16, nvfp4_rows } = .automatic,
     routing_weight_placement: RoutingWeightPlacement = .after_down,
     /// Which value of each route is rounded to the input dtype before the routes are summed in FP32.
     /// They only differ for weights applied after the down projection: kernels that store the

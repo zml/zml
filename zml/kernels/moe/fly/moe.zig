@@ -999,7 +999,7 @@ const Gemv = struct {
 };
 
 /// NVFP4 rounding of BF16 activation rows as `quantization.quantizeNvfp4Rows`.
-/// A block rounds one row; each thread rounds one 16-value block of it.
+/// A block rounds one row; each thread visits 16-value blocks in strides of 256.
 pub const RoundNvfp4 = struct {
     const threads = 256;
 
@@ -1019,7 +1019,7 @@ pub const RoundNvfp4 = struct {
 
     /// The rounded rows and, for `f16`, the F32 scale of each row.
     pub fn call(x: Tensor, strategy: @import("zml/quantization").Nvfp4QuantizationStrategy, format: Format) struct { Tensor, ?Tensor } {
-        std.debug.assert(x.rank() == 2 and x.dtype() == .bf16 and @mod(x.dim(1), 16) == 0 and x.dim(1) <= 16 * threads);
+        std.debug.assert(x.rank() == 2 and x.dtype() == .bf16 and @mod(x.dim(1), 16) == 0 and x.dim(1) > 0);
         const cfg: Config = .{
             .words = @divExact(x.dim(1), 2),
             .blocks = @divExact(x.dim(1), 16),
@@ -1049,17 +1049,22 @@ pub const RoundNvfp4 = struct {
         const args = Kernel.args(b);
         const fzero = b.constant(.f32, 0.0);
         const thread32 = b.threadId(.x);
-        const block = thread32.to(.i64);
-        const valid = block.cmpUnsigned(.lt, cfg.blocks);
-        const offset = b.blockId(.x).to(.i64).mul(cfg.words).add(valid.select(block, b.constant(.i64, 0)).mul(8));
+        const row_offset = b.blockId(.x).to(.i64).mul(cfg.words);
         const access = b.copyAtom(.{ .universal = 128 }, .i32);
-        const values = loadBf16(b, access, args.x, offset);
-        var block_max = fzero;
-        inline for (values) |v| block_max = block_max.maximum(abs(v));
-        block_max = valid.select(block_max, fzero);
+        var thread_max = fzero;
+        var base: i64 = 0;
+        while (base < cfg.blocks) : (base += threads) {
+            const block = thread32.to(.i64).add(base);
+            const valid = block.cmpUnsigned(.lt, cfg.blocks);
+            const offset = row_offset.add(valid.select(block, b.constant(.i64, 0)).mul(8));
+            const values = loadBf16(b, access, args.x, offset);
+            var block_max = fzero;
+            inline for (values) |v| block_max = block_max.maximum(abs(v));
+            thread_max = thread_max.maximum(valid.select(block_max, fzero));
+        }
 
         const maxima = b.sharedArray(.f32, threads / 64, 16);
-        var row_max = block_max;
+        var row_max = thread_max;
         inline for (.{ 32, 16, 8, 4, 2, 1 }) |shift| row_max = row_max.maximum(row_max.shuffleXor(shift, 64));
         var first_lane = b.openIf(thread32.remUnsigned(64).eq(0));
         {
@@ -1069,45 +1074,54 @@ pub const RoundNvfp4 = struct {
         b.barrier();
         inline for (0..threads / 64) |w| row_max = row_max.maximum(maxima.at(b.constant(.i32, w)));
 
-        var store = b.openIf(valid);
-        {
-            // The smallest power of two at least row_max / 1536 keeps block scales in E4M3's normal range.
-            const scaled_max = row_max.mul(1.0 / 1536.0).maximum(std.math.floatMin(f32)).bitCast(.i32);
-            const row_scale = scaled_max.add(0x7fffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xff800000)))).bitCast(.f32);
-            var magnitudes: [16]Value = undefined;
-            inline for (&magnitudes, values) |*m, v| m.* = abs(v).div(row_scale);
-            const normalized_max = block_max.div(row_scale);
-            const six = candidate(b, magnitudes, normalized_max, 6.0);
-            var chosen = six;
-            if (cfg.four_or_six != 0) {
-                // Ties keep amax / 6.
-                const four = candidate(b, magnitudes, normalized_max, 4.0);
-                const use_four = four.err.lt(six.err);
-                inline for (&chosen.values, four.values) |*c, f| c.* = use_four.select(f, c.*);
-            }
-            var signed: [16]Value = undefined;
-            inline for (&signed, chosen.values, values) |*out, q, v| {
-                const sign = v.bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0x80000000))));
-                out.* = (if (cfg.f16 != 0) q else q.mul(row_scale)).bitCast(.i32).bitOr(sign).bitCast(.f32);
-            }
-            inline for (0..2) |h| {
-                var words = b.constant(.i32, 0).splat(4);
-                inline for (0..4) |w| {
-                    const word = if (cfg.f16 != 0)
-                        b.constant(.f32, 0.0).splat(2).insert(0, signed[h * 8 + w * 2]).insert(1, signed[h * 8 + w * 2 + 1]).to(.f16).bitCast(.i32).extract(0)
-                    else
-                        signed[h * 8 + w * 2].bitCast(.i32).shrU(16)
-                            .bitOr(signed[h * 8 + w * 2 + 1].bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0xffff0000)))));
-                    words = words.insert(w, word);
-                }
-                b.copyAtomStore(access, words, args.output.emitIter().addOffset(offset.add(h * 4)).view(fly.L(4, 1)));
-            }
-            var first_thread = b.openIf(block.eq(0));
+        base = 0;
+        while (base < cfg.blocks) : (base += threads) {
+            const block = thread32.to(.i64).add(base);
+            const valid = block.cmpUnsigned(.lt, cfg.blocks);
+            const offset = row_offset.add(block.mul(8));
+            var store = b.openIf(valid);
             {
-                args.row_scales.set(.{b.blockId(.x).to(.i64)}, row_scale);
-                first_thread.close();
+                const values = loadBf16(b, access, args.x, offset);
+                var block_max = fzero;
+                inline for (values) |v| block_max = block_max.maximum(abs(v));
+                // The smallest power of two at least row_max / 1536 keeps block scales in E4M3's normal range.
+                const scaled_max = row_max.mul(1.0 / 1536.0).maximum(std.math.floatMin(f32)).bitCast(.i32);
+                const row_scale = scaled_max.add(0x7fffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xff800000)))).bitCast(.f32);
+                var magnitudes: [16]Value = undefined;
+                inline for (&magnitudes, values) |*m, v| m.* = abs(v).div(row_scale);
+                const normalized_max = block_max.div(row_scale);
+                const six = candidate(b, magnitudes, normalized_max, 6.0);
+                var chosen = six;
+                if (cfg.four_or_six != 0) {
+                    // Ties keep amax / 6.
+                    const four = candidate(b, magnitudes, normalized_max, 4.0);
+                    const use_four = four.err.lt(six.err);
+                    inline for (&chosen.values, four.values) |*c, f| c.* = use_four.select(f, c.*);
+                }
+                var signed: [16]Value = undefined;
+                inline for (&signed, chosen.values, values) |*out, q, v| {
+                    const sign = v.bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0x80000000))));
+                    out.* = (if (cfg.f16 != 0) q else q.mul(row_scale)).bitCast(.i32).bitOr(sign).bitCast(.f32);
+                }
+                inline for (0..2) |h| {
+                    var words = b.constant(.i32, 0).splat(4);
+                    inline for (0..4) |w| {
+                        const word = if (cfg.f16 != 0)
+                            b.constant(.f32, 0.0).splat(2).insert(0, signed[h * 8 + w * 2]).insert(1, signed[h * 8 + w * 2 + 1]).to(.f16).bitCast(.i32).extract(0)
+                        else
+                            signed[h * 8 + w * 2].bitCast(.i32).shrU(16)
+                                .bitOr(signed[h * 8 + w * 2 + 1].bitCast(.i32).bitAnd(@as(i32, @bitCast(@as(u32, 0xffff0000)))));
+                        words = words.insert(w, word);
+                    }
+                    b.copyAtomStore(access, words, args.output.emitIter().addOffset(offset.add(h * 4)).view(fly.L(4, 1)));
+                }
+                var first_thread = b.openIf(block.eq(0));
+                {
+                    args.row_scales.set(.{b.blockId(.x).to(.i64)}, row_scale);
+                    first_thread.close();
+                }
+                store.close();
             }
-            store.close();
         }
     }
 

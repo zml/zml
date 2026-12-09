@@ -333,6 +333,7 @@ fn forward(input: Tensor, c: Case) Outputs {
         .metal => if (c.quantize_input) .automatic else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
+        .fly => if (c.scheme == .nvfp4) .nvfp4_rows else .automatic,
         else => .automatic,
     };
     const canonical = makeExpertFixture(c);
@@ -414,7 +415,7 @@ fn forward(input: Tensor, c: Case) Outputs {
         .quantize_input = c.quantize_input,
         .routing_weight_placement = c.placement,
         .input_quantization = input_quantization,
-        .route_rounding = if (specialized_mxfp4) .unweighted else .weighted,
+        .route_rounding = if (specialized_mxfp4 or c.backend == .fly) .unweighted else .weighted,
     });
 
     return .{ .actual = actual, .expected = expected };
@@ -964,8 +965,8 @@ test "Fly general projection shapes" {
 test "Fly NVFP4 compatibility matrix" {
     const pipeline: Pipeline = .{ .platform = zml.testing.env() };
 
-    // The default shapes cover GEMV and sorted MFMA. Fly rounds activations to NVFP4 as
-    // Triton does, which the reference only matches closely at these widths.
+    // The default shapes cover GEMV and sorted MFMA, with row-scaled NVFP4
+    // activation quantization in the reference as well as the backend.
     try pipeline.run(std.testing.io, std.testing.allocator, .fly, .{
         .formats = &.{
             .{ .scheme = .nvfp4 },
@@ -981,6 +982,21 @@ test "Fly NVFP4 compatibility matrix" {
             .geglu_tanh,
         },
         .placements = &.{.before_down},
+    }, .{});
+}
+
+test "Fly NVFP4 wide experts and routing after down" {
+    const pipeline: Pipeline = .{ .platform = zml.testing.env() };
+    try pipeline.run(std.testing.io, std.testing.allocator, .fly, .{
+        .formats = &.{.{ .scheme = .nvfp4, .non_unit_scales = true }},
+        .activations = &.{.{ .swiglu = .{} }},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .width = 6144, .intermediate = 128, .experts = 2, .tokens = 16, .topk = 2 },
+            .{ .width = 128, .intermediate = 6144, .experts = 2, .tokens = 16, .topk = 2 },
+            .{ .width = 6144, .intermediate = 128, .experts = 2, .tokens = 300, .topk = 2, .unrouted = true },
+            .{ .width = 128, .intermediate = 6144, .experts = 2, .tokens = 300, .topk = 2, .unrouted = true },
+        },
     }, .{});
 }
 
