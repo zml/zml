@@ -11,21 +11,26 @@ const Args = struct {
     input: []const u8,
     output: ?[]const u8 = null,
     max_context: ?u32 = null,
-    ragged_batch_size: u32 = 32,
+    ragged_batch_size: ?u32 = null,
     forecast_steps: ?u32 = null,
+    warmup: u32 = 0,
+    repeat: u32 = 1,
 
     pub const help =
-        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>] [--forecast-steps=<n>]
+        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>] [--forecast-steps=<n>] [--warmup=<n>] [--repeat=<n>]
         \\
         \\ Run Timestral forecasting.
         \\
         \\ Options:
         \\   --model=<path>    Path to the model repository
-        \\   --input=<path>    Safetensors file with `targets` (batch, variate, time) and optional `past_covariates` (batch, covariate, time).
+        \\   --input=<path>    Safetensors file with `targets` (batch, variate, time), optional `past_covariates` (batch, covariate, time)
+        \\                     and optional `outputs` (batch, variate, time, quantile).
         \\   --output=<path>   Safetensors file to write the `inputs` and `outputs` tensors to.
-        \\   --max-context=<n>        Maximum time steps per series (default: model context length).
-        \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: 32).
-        \\   --forecast-steps=<n>     Time steps to forecast (default: 4 * block_size * patch_size).
+        \\   --max-context=<n>        Maximum time steps per series (default: input time steps, rounded up to patch_size).
+        \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: input rows).
+        \\   --forecast-steps=<n>     Time steps to forecast, rounded up to block_size * patch_size (default: `outputs` time steps).
+        \\   --warmup=<n>             Untimed inference runs before the timed ones (default: 0).
+        \\   --repeat=<n>             Timed inference runs, reported as mean ± stddev (default: 1).
         \\
     ;
 };
@@ -47,31 +52,40 @@ pub fn main(init: std.process.Init) !void {
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), args.forecast_steps, model.hasF64(platform));
+    const input: Input = try .init(allocator, io, platform, args.input);
+    defer input.deinit(allocator);
+
+    const forecast_steps = args.forecast_steps orelse input.forecast_steps orelse return error.MissingForecastSteps;
+    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), forecast_steps, model.hasF64(platform));
     defer forecaster.deinit(allocator);
 
     var buffers = try forecaster.loadBuffers(allocator, io, platform, &store);
     defer forecaster.unloadBuffers(&buffers, allocator);
 
     const config = forecaster.parsed_config.value;
-    const max_context = args.max_context orelse config.context_length;
+    const max_context = args.max_context orelse (std.math.divCeil(u32, input.timeSteps(), config.patch_size) catch unreachable) * config.patch_size;
     if (max_context % config.patch_size != 0) return error.InvalidMaxContext;
+    const ragged_batch_size = args.ragged_batch_size orelse input.rows();
 
     const ragged: model.RaggedInputs = .{
-        .values = .fromShape(.init(.{ .row = args.ragged_batch_size, .time = max_context }, .f32)),
+        .values = .fromShape(.init(.{ .row = ragged_batch_size, .time = max_context }, .f32)),
         .ragged = .{
-            .roles = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u8)),
-            .groups = .fromShape(.init(.{ .row = args.ragged_batch_size }, .u32)),
+            .roles = .fromShape(.init(.{ .row = ragged_batch_size }, .u8)),
+            .groups = .fromShape(.init(.{ .row = ragged_batch_size }, .u32)),
         },
     };
 
     var series: session.HostTimeSeries = try .init(allocator, ragged);
     defer series.deinit(allocator);
 
-    try readInput(allocator, io, platform, args.input, &series);
+    try input.fill(&series);
 
+    if (args.repeat == 0) return error.InvalidRepeat;
+
+    const compile_start: std.Io.Timestamp = .now(io, .awake);
     var executable = try platform.compile(allocator, io, forecaster.inner, .forward, .{ragged}, .{});
     defer executable.deinit();
+    std.debug.print("Compilation took {f}\n", .{compile_start.untilNow(io, .awake)});
 
     var input_buffers = try series.toBuffers(io, platform);
     defer input_buffers.values.deinit();
@@ -86,16 +100,39 @@ pub fn main(init: std.process.Init) !void {
 
     exe_args.set(.{ buffers, input_buffers });
 
-    const start: std.Io.Timestamp = .now(io, .awake);
-    executable.call(io, exe_args, &results, .{});
-    var result = results.get(zml.Bufferized(zml.Tensor));
-    defer result.deinit();
+    // Welford's online mean and variance of the timed runs, in nanoseconds.
+    var mean: f64 = 0;
+    var m2: f64 = 0;
+    var quantiles_slice: zml.Slice = undefined;
+    for (0..args.warmup + args.repeat) |i| {
+        const start: std.Io.Timestamp = .now(io, .awake);
+        executable.call(io, exe_args, &results, .{});
+        var result = results.get(zml.Bufferized(zml.Tensor));
+        defer result.deinit();
+        const slice = try result.toSliceAlloc(allocator, io);
+        const elapsed: f64 = @floatFromInt(start.untilNow(io, .awake).toNanoseconds());
 
-    const quantiles_slice = try result.toSliceAlloc(allocator, io);
+        if (i + 1 < args.warmup + args.repeat) slice.free(allocator) else quantiles_slice = slice;
+        if (i < args.warmup) continue;
+        const n: f64 = @floatFromInt(i - args.warmup + 1);
+        const delta = elapsed - mean;
+        mean += delta / n;
+        m2 += delta * (elapsed - mean);
+    }
     defer quantiles_slice.free(allocator);
+
+    const stddev = @sqrt(m2 / @as(f64, @floatFromInt(args.repeat)));
     std.debug.print(
-        "Inference took {f} (rows: {d}, context: {d}, horizon: {d})\n",
-        .{ start.untilNow(io, .awake), args.ragged_batch_size, max_context, forecaster.inner.forecast_steps },
+        "Inference took {f} ± {f} over {d} runs (warmup: {d}, rows: {d}, context: {d}, horizon: {d})\n",
+        .{
+            std.Io.Duration.fromNanoseconds(@intFromFloat(mean)),
+            std.Io.Duration.fromNanoseconds(@intFromFloat(stddev)),
+            args.repeat,
+            args.warmup,
+            ragged_batch_size,
+            max_context,
+            forecaster.inner.forecast_steps,
+        },
     );
 
     if (args.output) |output| {
@@ -166,52 +203,78 @@ fn safetensorsDtype(dtype: zml.DataType) ![]const u8 {
     };
 }
 
-/// Reads the `targets` `(batch, variate, time)` and optional `past_covariates`
-/// `(batch, covariate, time)` tensors of a safetensors file into `series`.
+/// The `targets` `(batch, variate, time)` and optional `past_covariates`
+/// `(batch, covariate, time)` tensors of a safetensors input file, and the
+/// time steps of its optional `outputs` `(batch, variate, time, quantile)` tensor.
 ///
 /// Each batch element becomes a group of target and past covariate rows.
-/// Fails if the series do not fit in the remaining capacity.
-fn readInput(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    platform: *const zml.Platform,
-    path: []const u8,
-    series: *session.HostTimeSeries,
-) !void {
-    var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
-    defer registry.deinit();
+const Input = struct {
+    targets: zml.Slice,
+    past_covs: ?zml.Slice,
+    /// Number of time steps to forecast, from `outputs` if present.
+    forecast_steps: ?u32,
 
-    var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
-    defer store.deinit();
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, path: []const u8) !Input {
+        var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, path);
+        defer registry.deinit();
 
-    const targets = try readSlice(allocator, io, &store, "targets") orelse return error.NotFound;
-    defer targets.free(allocator);
-    const past_covs = try readSlice(allocator, io, &store, "past_covariates");
-    defer if (past_covs) |p| p.free(allocator);
+        var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
+        defer store.deinit();
 
-    const n_batch: usize = @intCast(targets.shape.dim(.batch));
-    const n_time: usize = @intCast(targets.shape.dim(.time));
-    var n_rows: usize = @intCast(targets.shape.dim(.batch) * targets.shape.dim(.variate));
-    if (past_covs) |p| {
-        if (p.shape.dim(.batch) != targets.shape.dim(.batch) or p.shape.dim(.time) != targets.shape.dim(.time)) return error.ShapeMismatch;
-        n_rows += @intCast(p.shape.dim(.batch) * p.shape.dim(.variate));
+        const forecast_steps: ?u32 = if (store.getShape("outputs")) |outputs|
+            @intCast(outputs.withTags(.{ .batch, .variate, .time, .quantile }).dim(.time))
+        else
+            null;
+
+        const targets = try readSlice(allocator, io, &store, "targets") orelse return error.NotFound;
+        errdefer targets.free(allocator);
+        const past_covs = try readSlice(allocator, io, &store, "past_covariates");
+        errdefer if (past_covs) |p| p.free(allocator);
+
+        if (past_covs) |p| {
+            if (p.shape.dim(.batch) != targets.shape.dim(.batch) or p.shape.dim(.time) != targets.shape.dim(.time)) return error.ShapeMismatch;
+        }
+        return .{ .targets = targets, .past_covs = past_covs, .forecast_steps = forecast_steps };
     }
-    if (n_rows > series.rowsAvailables()) return error.NoCapacity;
-    if (n_time > series.rowsMaxLen()) return error.SerieTooLarge;
 
-    const target_values = targets.constItems(f32);
-    const target_len = target_values.len / n_batch;
-    const past_values: []const f32 = if (past_covs) |p| p.constItems(f32) else &.{};
-    const past_len = past_values.len / n_batch;
-    for (0..n_batch) |b| {
-        try series.appendRowBatch(.{
-            .target_rows = target_values[b * target_len ..][0..target_len],
-            .past_cov_rows = past_values[b * past_len ..][0..past_len],
-            .known_fut_cov_rows = &.{},
-            .row_size = @intCast(n_time),
-        });
+    pub fn deinit(self: Input, allocator: std.mem.Allocator) void {
+        self.targets.free(allocator);
+        if (self.past_covs) |p| p.free(allocator);
     }
-}
+
+    /// Number of rows (series) needed to hold the input.
+    pub fn rows(self: Input) u32 {
+        var n = self.targets.shape.dim(.batch) * self.targets.shape.dim(.variate);
+        if (self.past_covs) |p| n += p.shape.dim(.batch) * p.shape.dim(.variate);
+        return @intCast(n);
+    }
+
+    /// Number of time steps per row.
+    pub fn timeSteps(self: Input) u32 {
+        return @intCast(self.targets.shape.dim(.time));
+    }
+
+    /// Appends all the input rows to `series`.
+    /// Fails if the series do not fit in the remaining capacity.
+    pub fn fill(self: Input, series: *session.HostTimeSeries) !void {
+        if (self.rows() > series.rowsAvailables()) return error.NoCapacity;
+        if (self.timeSteps() > series.rowsMaxLen()) return error.SerieTooLarge;
+
+        const n_batch: usize = @intCast(self.targets.shape.dim(.batch));
+        const target_values = self.targets.constItems(f32);
+        const target_len = target_values.len / n_batch;
+        const past_values: []const f32 = if (self.past_covs) |p| p.constItems(f32) else &.{};
+        const past_len = past_values.len / n_batch;
+        for (0..n_batch) |b| {
+            try series.appendRowBatch(.{
+                .target_rows = target_values[b * target_len ..][0..target_len],
+                .past_cov_rows = past_values[b * past_len ..][0..past_len],
+                .known_fut_cov_rows = &.{},
+                .row_size = self.timeSteps(),
+            });
+        }
+    }
+};
 
 /// Reads the `(batch, variate, time)` tensor `key` of `store`, or null if absent.
 fn readSlice(allocator: std.mem.Allocator, io: std.Io, store: *zml.io.TensorStore, key: []const u8) !?zml.Slice {
