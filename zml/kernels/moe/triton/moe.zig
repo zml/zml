@@ -1416,7 +1416,7 @@ pub const Schedule = struct {
         const tile = start.add(pos.div(group));
         const row = pos.rem(group);
         b.storeOpts(a.perm.addPtr(p), b.select(live, tile.mul(group).add(row), b.full(&.{128}, -1, .i32)), .{ .mask = p.lt(cfg.tokens * cfg.topk) });
-        b.storeOpts(a.map.addPtr(tile.mul(group).add(row)), p, .{ .mask = live });
+        b.storeOpts(a.map.addPtr(tile.to(.i64).mul(group).add(row)), p, .{ .mask = live });
         b.storeOpts(a.sched.addPtr(tile), e, .{ .mask = live.bitAnd(row.eq(0)) });
         b.storeOpts(a.sched.addPtr(nt).addPtr(tile), counts.gather(safe, 0).sub(pos).minimum(group), .{ .mask = live.bitAnd(row.eq(0)) });
     }
