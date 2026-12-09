@@ -220,6 +220,7 @@ pub const mosaic_tpu = struct {
 
     pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, kv_cache: zml.Tensor, opts: AttentionOptions) zml.Tensor {
         if (opts.mask == .indices) @panic("Sparse Attention is not supported on TPU");
+        stdx.debug.assert(opts.sink == null and opts.rel_bias == null, "Mosaic TPU paged attention does not support sinks or relative bias", .{});
         const prepared = prepareInputs(parameters, q, kv_cache);
         const cfg = buildCfg(prepared, parameters, opts);
         const q_out = raggedPagedKernelCall(prepared.q, prepared.kv_pages, prepared.seq_lens, prepared.block_table, prepared.query_start_len, prepared.num_seqs, cfg);
