@@ -278,12 +278,10 @@ const PatchRepresentationTest = struct {
 const AttentionPlannerTest = struct {
     inner: model.AttentionPlanner,
 
-    pub fn forward(self: AttentionPlannerTest, observed: Tensor, group: Tensor) model.AttentionPlanner.Plan {
-        // Captures are target-only.
-        const groups = group.withTags(.{.row});
+    pub fn forward(self: AttentionPlannerTest, observed: Tensor, groups: Tensor, roles: Tensor) model.AttentionPlanner.Plan {
         const ragged: domain.RaggedIndices = .{
-            .groups = groups,
-            .roles = domain.Role.target.intoTensor().broad(groups.shape().withDtype(.u8)),
+            .groups = groups.withTags(.{.row}),
+            .roles = roles.withTags(.{.row}).convert(.u8),
         };
         return self.inner.forward(observed.withTags(.{ .row, .token, .patch_time }), ragged);
     }
@@ -386,13 +384,17 @@ const ForecasterTest = struct {
     inner: model.Forecaster,
 
     /// Ragged rows `(R, T)` with missing values as NaN. Returns quantiles `(R, H, Q)`.
-    pub fn forward(self: ForecasterTest, values: Tensor, groups: Tensor, roles: Tensor) Tensor {
-        return self.inner.forward(.{
+    /// Non-target rows are zeroed, as in the capture.
+    pub fn forward(self: ForecasterTest, values: Tensor, groups: Tensor, roles_: Tensor) Tensor {
+        const roles = roles_.withTags(.{.row});
+        const quantiles = self.inner.forward(.{
             .values = values.withTags(.{ .row, .time }),
             .ragged = .{
                 .groups = groups.withTags(.{.row}),
-                .roles = roles.withTags(.{.row}),
+                .roles = roles,
             },
         });
+        const is_target = domain.Role.target.selectIn(roles).broad(quantiles.shape().withDtype(.bool));
+        return is_target.select(quantiles, .scalar(0.0, quantiles.dtype()));
     }
 };

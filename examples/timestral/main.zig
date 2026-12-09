@@ -21,7 +21,7 @@ const Args = struct {
         \\
         \\ Options:
         \\   --model=<path>    Path to the model repository
-        \\   --input=<path>    Safetensors file with an `input` tensor (batch, variate, time).
+        \\   --input=<path>    Safetensors file with `targets` (batch, variate, time) and optional `past_covariates` (batch, covariate, time).
         \\   --output=<path>   Safetensors file to write the `inputs` and `outputs` tensors to.
         \\   --max-context=<n>        Maximum time steps per series (default: model context length).
         \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: 32).
@@ -166,9 +166,10 @@ fn safetensorsDtype(dtype: zml.DataType) ![]const u8 {
     };
 }
 
-/// Reads the `inputs` tensor `(batch, variate, time)` of a safetensors file into `series`.
+/// Reads the `targets` `(batch, variate, time)` and optional `past_covariates`
+/// `(batch, covariate, time)` tensors of a safetensors file into `series`.
 ///
-/// Each batch element becomes a group of target rows.
+/// Each batch element becomes a group of target and past covariate rows.
 /// Fails if the series do not fit in the remaining capacity.
 fn readInput(
     allocator: std.mem.Allocator,
@@ -183,31 +184,44 @@ fn readInput(
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{platform.replicated_mesh});
     defer store.deinit();
 
-    const key = "inputs";
-    const shape = store.getShape(key) orelse return error.NotFound;
+    const targets = try readSlice(allocator, io, &store, "targets") orelse return error.NotFound;
+    defer targets.free(allocator);
+    const past_covs = try readSlice(allocator, io, &store, "past_covariates");
+    defer if (past_covs) |p| p.free(allocator);
 
-    const input: zml.Slice = try .alloc(allocator, shape.withTags(.{ .batch, .variate, .time }));
-    defer input.free(allocator);
-
-    var io_buffer: [8 * 1024]u8 = undefined;
-    var reader = try store.getReader(key, io, &io_buffer);
-    defer reader.deinit();
-    _ = try reader.interface.readSliceAll(input.data());
-
-    const n_batch: usize = @intCast(input.shape.dim(.batch));
-    const n_time: usize = @intCast(input.shape.dim(.time));
-    const n_rows: usize = @intCast(input.shape.dim(.batch) * input.shape.dim(.variate));
+    const n_batch: usize = @intCast(targets.shape.dim(.batch));
+    const n_time: usize = @intCast(targets.shape.dim(.time));
+    var n_rows: usize = @intCast(targets.shape.dim(.batch) * targets.shape.dim(.variate));
+    if (past_covs) |p| {
+        if (p.shape.dim(.batch) != targets.shape.dim(.batch) or p.shape.dim(.time) != targets.shape.dim(.time)) return error.ShapeMismatch;
+        n_rows += @intCast(p.shape.dim(.batch) * p.shape.dim(.variate));
+    }
     if (n_rows > series.rowsAvailables()) return error.NoCapacity;
     if (n_time > series.rowsMaxLen()) return error.SerieTooLarge;
 
-    const values = input.constItems(f32);
-    const batch_len = values.len / n_batch;
+    const target_values = targets.constItems(f32);
+    const target_len = target_values.len / n_batch;
+    const past_values: []const f32 = if (past_covs) |p| p.constItems(f32) else &.{};
+    const past_len = past_values.len / n_batch;
     for (0..n_batch) |b| {
         try series.appendRowBatch(.{
-            .target_rows = values[b * batch_len ..][0..batch_len],
-            .past_cov_rows = &.{},
+            .target_rows = target_values[b * target_len ..][0..target_len],
+            .past_cov_rows = past_values[b * past_len ..][0..past_len],
             .known_fut_cov_rows = &.{},
             .row_size = @intCast(n_time),
         });
     }
+}
+
+/// Reads the `(batch, variate, time)` tensor `key` of `store`, or null if absent.
+fn readSlice(allocator: std.mem.Allocator, io: std.Io, store: *zml.io.TensorStore, key: []const u8) !?zml.Slice {
+    const shape = store.getShape(key) orelse return null;
+    const slice: zml.Slice = try .alloc(allocator, shape.withTags(.{ .batch, .variate, .time }));
+    errdefer slice.free(allocator);
+
+    var io_buffer: [8 * 1024]u8 = undefined;
+    var reader = try store.getReader(key, io, &io_buffer);
+    defer reader.deinit();
+    _ = try reader.interface.readSliceAll(slice.data());
+    return slice;
 }
