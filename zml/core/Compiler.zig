@@ -276,8 +276,7 @@ pub fn pushLocationFmt(self: *Compiler, location: std.builtin.SourceLocation, co
 /// Remove last call frame pushed by `zml.Compiler.pushLocation`
 pub fn popLocation(self: *Compiler) void {
     switch (self.location.inspect()) {
-        .named => {
-            // We only pushed a named, when there was no parent location
+        .named, .file_line_col => {
             self.location = self.unknown_location;
             return;
         },
@@ -285,13 +284,14 @@ pub fn popLocation(self: *Compiler) void {
             self.location = callsite.caller();
             return;
         },
-        .unknown, .file_line_col, .fused => @panic("unexpected location metadata"),
+        .unknown, .fused => @panic("unexpected location metadata"),
     }
 }
 
 test pushLocation {
     const mlir_registry = mlirRegistry(std.testing.io);
     var mlir_ctx = mlir.Context.init(.{ .registry = mlir_registry, .threading = false }) catch unreachable;
+    defer mlir_ctx.deinit();
     mlir_ctx.loadAllAvailableDialects();
 
     const unknown_location: *const mlir.Location = .unknown(mlir_ctx);
@@ -323,6 +323,40 @@ test pushLocation {
     compiler.popLocation();
 
     try std.testing.expectEqual(unknown_location, compiler.location);
+}
+
+test "pushLocation with empty names" {
+    var compiler = Compiler.init(std.testing.allocator, std.testing.io, @import("testing.zig").env(), .{});
+    defer compiler.deinit();
+
+    compiler.pushLocation(@src(), "");
+    try std.testing.expectEqual(.file_line_col, std.meta.activeTag(compiler.location.inspect()));
+    compiler.popLocation();
+    try std.testing.expectEqual(compiler.unknown_location, compiler.location);
+}
+
+test "check compiler releases allocations" {
+    const platform = @import("testing.zig").env();
+    const Model = struct {
+        fn forward(x: Tensor) Tensor {
+            return x.add(x);
+        }
+    };
+
+    // Repeating helps catch leaks that accumulate across compilations or cleanup that only works once.
+    for (0..3) |_| {
+        var gpa: std.heap.DebugAllocator(.{}) = .init;
+        defer std.testing.expectEqual(.ok, gpa.deinit()) catch @panic("compiler leaked allocations");
+
+        const input: Tensor = .init(.{4}, .f32);
+        const exe = try compile(gpa.allocator(), std.testing.io, platform, Model.forward, .{input}, .{});
+        defer exe.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), exe.input_shapes.len);
+        try std.testing.expectEqual(@as(usize, 1), exe.output_shapes.len);
+        try std.testing.expectEqualSlices(i64, input.shape().dims(), exe.output_shapes[0].dims());
+        try std.testing.expectEqual(input.dtype(), exe.output_shapes[0].dtype());
+    }
 }
 
 pub fn nextChannelId(self: *Compiler) i64 {
@@ -465,21 +499,24 @@ pub fn compileInternal(
     // This is NOT compatible with std.Io.Evented.
     // It is compatible with zio, hence the blockInPlace above.
 
-    const span_name = try tracer.formatSpanName(allocator, "zml.module.compile", .{
-        .program_name = opts.program_name,
-        .arg_count = args.len,
-    });
-
-    defer allocator.free(span_name);
-    var span = tracer.Span.start(span_name);
+    var span: tracer.Span = span: {
+        const span_name = try tracer.formatSpanName(allocator, "zml.module.compile", .{
+            .program_name = opts.program_name,
+            .arg_count = args.len,
+        });
+        defer allocator.free(span_name);
+        break :span .start(span_name);
+    };
     defer span.end();
 
     var compiler: Compiler = .init(allocator, io, platform, opts);
     defer compiler.deinit();
 
     var result = try compiler.emitMlir(func_, args);
-    defer result.output_info.deinit(compiler.allocator);
-    defer result.input_info.deinit(compiler.allocator);
+    defer {
+        result.output_info.deinit(compiler.allocator);
+        result.input_info.deinit(compiler.allocator);
+    }
 
     try addPartitionerOperations(&compiler);
 
@@ -510,6 +547,7 @@ pub fn compileInternal(
         compiler.handleCompilationError(io, compiler.arena.allocator(), opts, err, "Pjrt failed to compile the following MLIR");
         return err;
     };
+    errdefer loaded_executable.deinit(platform.pjrt_api);
 
     log.debug("\n******** ZML generated MLIR ********\n{f}", .{compiler.module.operation()});
 
@@ -593,9 +631,6 @@ pub const TensorInfo = struct {
 const AttributeList = stdx.BoundedArray(mlir.NamedAttribute, 3);
 
 fn emitMlir(compiler: *Compiler, comptime func_: anytype, args: std.meta.ArgsTuple(@TypeOf(func_))) !EmitMlirResult {
-    const module = mlir.Module.init(.unknown(compiler.mlir_ctx));
-    errdefer module.deinit();
-
     const block = mlir.Block.init(&.{}, &.{});
     errdefer block.deinit();
 
@@ -1060,7 +1095,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         break :blk options;
     };
 
-    const loaded_executable = try pjrtx.Client.compile(
+    return try pjrtx.Client.compile(
         platform.pjrt_client,
         platform.pjrt_api,
         compiler.allocator,
@@ -1068,9 +1103,6 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         compiler.module,
         try upb.serialize(options, upb_arena),
     );
-    errdefer loaded_executable.deinit();
-
-    return loaded_executable;
 }
 
 fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Allocator, opts: Options, err: anyerror, msg: []const u8) void {
@@ -1102,19 +1134,25 @@ fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Al
         log.warn("To see the full .mlir, set `zml.Compiler.Options.xla_dump_to`", .{});
         return;
     }
+
     const xla_dir = opts.xla_dump_to.?;
     const dir = std.Io.Dir.openDirAbsolute(io, xla_dir, .{}) catch dir: {
         std.Io.Dir.createDirAbsolute(io, xla_dir, .default_dir) catch |e| {
-            log.err("failed to dump mlir to {s}: {}", .{ xla_dir, e });
+            log.err("Failed to dump mlir to {s}: {}", .{ xla_dir, e });
             return;
         };
         break :dir std.Io.Dir.openDirAbsolute(io, xla_dir, .{}) catch unreachable;
     };
+    defer dir.close(io);
+
     const filename = std.fmt.allocPrint(allocator, "{s}.mlir", .{opts.program_name}) catch return;
+    defer allocator.free(filename);
+
     const mlir_file = dir.createFile(io, filename, .{ .truncate = true }) catch |e| {
-        log.err("failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
+        log.err("Failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
         return;
     };
+    defer mlir_file.close(io);
 
     // Reuse the previously allocated buffer
     var mlir_file_writer = mlir_file.writer(io, buffer);
@@ -1122,5 +1160,10 @@ fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Al
         log.err("Partial mlir dump at: {s}/{s} ({})", .{ xla_dir, filename, e });
         return;
     };
+    mlir_file_writer.flush() catch |e| {
+        log.err("Failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
+        return;
+    };
+
     log.warn("Full .mlir at: {s}/{s}", .{ xla_dir, filename });
 }
