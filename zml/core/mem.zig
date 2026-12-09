@@ -237,19 +237,21 @@ pub const FixedBufferPool = struct {
 };
 
 pub const DynamicBufferPool = struct {
-    const Node = struct { next: ?*Node };
+    const Node = std.SinglyLinkedList.Node;
     const alignment: std.mem.Alignment = .of(Node);
 
     block_size: usize,
     max_blocks: usize,
 
-    arena_state: std.heap.ArenaAllocator.State = .{},
-    free_stack: std.atomic.Value(?*Node) = .init(null),
-    in_flight: std.atomic.Value(usize) = .init(0),
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
+    arena_state: std.heap.ArenaAllocator.State = .{},
+    /// Blocks returned by `put`. A free block stores its list node in its first bytes.
+    free_list: std.SinglyLinkedList = .{},
+    in_flight: usize = 0,
 
     pub fn init(max_blocks: usize, block_size: usize) DynamicBufferPool {
+        std.debug.assert(block_size >= @sizeOf(Node));
         return .{
             .block_size = block_size,
             .max_blocks = max_blocks,
@@ -261,70 +263,32 @@ pub const DynamicBufferPool = struct {
     }
 
     pub fn get(self: *DynamicBufferPool, allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-        while (true) {
-            var in_flight = self.in_flight.load(.acquire);
-            while (in_flight < self.max_blocks) {
-                if (self.in_flight.cmpxchgWeak(in_flight, in_flight + 1, .release, .acquire)) |actual| {
-                    in_flight = actual;
-                    continue;
-                }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
-                if (self.pop()) |node| {
-                    return self.nodeToSlice(node);
-                }
-
-                self.mutex.lockUncancelable(io);
-                defer self.mutex.unlock(io);
-
-                var arena = self.arena_state.promote(allocator);
-                defer self.arena_state = arena.state;
-
-                errdefer _ = self.in_flight.fetchSub(1, .release);
-                const buffer = try arena.allocator().alignedAlloc(u8, alignment, self.block_size);
-                return @alignCast(buffer);
-            }
-
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            while (self.in_flight.load(.acquire) >= self.max_blocks) {
-                try self.condition.wait(io, &self.mutex);
-            }
+        while (self.in_flight >= self.max_blocks) {
+            try self.condition.wait(io, &self.mutex);
         }
+
+        const block: [*]u8 = if (self.free_list.popFirst()) |node| @ptrCast(node) else block: {
+            var arena = self.arena_state.promote(allocator);
+            defer self.arena_state = arena.state;
+            break :block (try arena.allocator().alignedAlloc(u8, alignment, self.block_size)).ptr;
+        };
+        self.in_flight += 1;
+        return block[0..self.block_size];
     }
 
+    /// `buf` must start at a block returned by `get` and must not be used afterwards.
     pub fn put(self: *DynamicBufferPool, io: std.Io, buf: []u8) void {
         const node: *Node = @ptrCast(@alignCast(buf.ptr));
-        var head = self.free_stack.load(.acquire);
-        while (true) {
-            node.next = head;
-            if (self.free_stack.cmpxchgWeak(head, node, .release, .acquire)) |actual_head| {
-                head = actual_head;
-            } else {
-                break;
-            }
-        }
 
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        _ = self.in_flight.fetchSub(1, .release);
+
+        self.free_list.prepend(node);
+        self.in_flight -= 1;
         self.condition.signal(io);
-    }
-
-    fn pop(self: *DynamicBufferPool) ?*Node {
-        var head = self.free_stack.load(.acquire);
-        while (true) {
-            if (self.free_stack.cmpxchgWeak(head, if (head) |h| h.next else null, .acquire, .acquire)) |actual| {
-                head = actual;
-                continue;
-            }
-
-            return head;
-        }
-    }
-
-    fn nodeToSlice(self: DynamicBufferPool, node: *Node) []u8 {
-        const ptr: [*]u8 = @ptrCast(node);
-        return ptr[0..self.block_size];
     }
 };
 
@@ -411,6 +375,69 @@ test "UninitializedBufferAllocator payload fits and is aligned" {
 
     // A less-aligned PJRT base used to yield a misaligned payload.
     try std.testing.expect(Alignment.@"64".check(Header.payloadAddress(backing_address + 16, .@"64")));
+}
+
+test "DynamicBufferPool recycles blocks returned as a prefix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var pool: DynamicBufferPool = .init(2, 64);
+    defer pool.deinit(allocator);
+
+    const a = try pool.get(allocator, io);
+    const b = try pool.get(allocator, io);
+    try std.testing.expect(a.ptr != b.ptr);
+
+    // DirectShardWriter returns blocks truncated to the remaining transfer size.
+    pool.put(io, a[0..10]);
+    const c = try pool.get(allocator, io);
+    try std.testing.expectEqual(a.ptr, c.ptr);
+    try std.testing.expectEqual(64, c.len);
+
+    pool.put(io, b);
+    pool.put(io, c);
+    try std.testing.expectEqual(2, pool.free_list.len());
+}
+
+test "DynamicBufferPool bounds and owns blocks under contention" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Worker = struct {
+        fn run(pool: *DynamicBufferPool, id: u8, in_use: *std.atomic.Value(usize), failed: *std.atomic.Value(bool)) void {
+            for (0..200) |_| {
+                const buf = pool.get(std.testing.allocator, std.testing.io) catch {
+                    failed.store(true, .monotonic);
+                    return;
+                };
+                defer pool.put(std.testing.io, buf);
+
+                if (in_use.fetchAdd(1, .monotonic) >= pool.max_blocks) failed.store(true, .monotonic);
+                defer _ = in_use.fetchSub(1, .monotonic);
+
+                @memset(buf, id);
+                std.Thread.yield() catch {};
+                for (buf) |byte| {
+                    if (byte != id) failed.store(true, .monotonic);
+                }
+            }
+        }
+    };
+
+    var pool: DynamicBufferPool = .init(2, 64);
+    defer pool.deinit(allocator);
+
+    var in_use: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (0..8) |id| group.async(io, Worker.run, .{ &pool, @as(u8, @intCast(id)), &in_use, &failed });
+    try group.await(io);
+
+    try std.testing.expect(!failed.load(.monotonic));
+    try std.testing.expectEqual(0, pool.in_flight);
+    try std.testing.expect(pool.free_list.len() <= pool.max_blocks);
 }
 
 test "bufferize handles arrays" {
