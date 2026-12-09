@@ -296,9 +296,6 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
             .triton => if (scheme == .mxfp4) {
                 projection.weight = packFp4Bytes(projection.weight);
             },
-            .mosaic_tpu => {
-                projection.weight = projection.weight.transpose(.{ 0, 2, 1 });
-            },
             // Checkpoints store NVFP4 weights in bytes.
             .metal => if (projection.quantization) |q| switch (q.scheme) {
                 .nvfp4 => projection.weight = packFp4Bytes(projection.weight),
@@ -1136,11 +1133,23 @@ test "Mosaic TPU compatibility matrix" {
 
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // canonicalizeDown currently requires a gated projection; quantized weights
-    // are not supported by gmmDType. Plain activations need a backend fix first.
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
-        .formats = &.{ .{}, .{ .activation_dtype = .f16 }, .{ .activation_dtype = .f32 } },
-        .activations = &gated_activations,
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
+        .activations = &(all_activations ++ [_]Activation{.relu2}),
         .biases = &.{ false, true },
+    }, .{});
+}
+
+test "Mosaic TPU square projections use standard Linear weight layout" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
+        .activations = &.{ .{ .swiglu = .{} }, .relu2, .gelu },
+        .biases = &.{ false, true },
+        .shapes = &.{
+            .{ .width = 256, .intermediate = 128, .tokens = 17, .topk = 2 },
+            .{ .width = 256, .intermediate = 256, .tokens = 17, .topk = 2 },
+        },
     }, .{});
 }

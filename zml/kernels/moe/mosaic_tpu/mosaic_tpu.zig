@@ -1,21 +1,15 @@
 const std = @import("std");
 
-const mtt = @import("dsl/mosaic_tpu/builder");
-const stdx = @import("stdx");
-
-const nn = @import("zml/nn");
-
-const zml = @import("zml/core");
-const Tensor = zml.Tensor;
 const Activation = @import("zml/kernels/moe/api").Activation;
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
+const mtt = @import("dsl/mosaic_tpu/builder");
+const nn = @import("zml/nn");
+const stdx = @import("stdx");
+const zml = @import("zml/core");
+const Tensor = zml.Tensor;
+
 pub const gmm_ep = @import("gmm_ep.zig");
-
-const log = std.log.scoped(.@"zml/moe/mosaic_tpu");
-
-var gate_up_transpose: std.atomic.Value(bool) = .init(false);
-var down_transpose: std.atomic.Value(bool) = .init(false);
 
 fn validateOptions(opts: GlobalOptions) void {
     stdx.debug.assert(!opts.quantize_input, "Optional FP8 input quantization requires the Triton MoE backend", .{});
@@ -23,7 +17,7 @@ fn validateOptions(opts: GlobalOptions) void {
     stdx.debug.assert(opts.normalize.per_route_after_down == null, "mosaic_tpu backend does not support normalize.per_route_after_down", .{});
 }
 
-fn validateInputs(hidden: Tensor, gate_up: Tensor, down: Tensor, weights: Tensor, ids: Tensor) !void {
+fn validateInputs(hidden: Tensor, gate_up: Tensor, down: Tensor, weights: Tensor, ids: Tensor, activation: Activation) !void {
     switch (hidden.dtype()) {
         .bf16, .f16, .f32 => {},
         else => return error.UnsupportedType,
@@ -42,40 +36,24 @@ fn validateInputs(hidden: Tensor, gate_up: Tensor, down: Tensor, weights: Tensor
     }
     if (ids.dtype() != .i32) return error.UnsupportedType;
     if (hidden.dim(.in) != gate_up.dim(.in)) return error.InvalidShape;
-    if (@rem(gate_up.dim(.out), 2) != 0) return error.InvalidShape;
-    if (down.dim(.mid) != @divFloor(gate_up.dim(.out), 2)) return error.InvalidShape;
+    const divisor = activation.widthDivisor();
+    if (@rem(gate_up.dim(.out), divisor) != 0) return error.InvalidShape;
+    if (down.dim(.mid) != @divExact(gate_up.dim(.out), divisor)) return error.InvalidShape;
+    if (down.dim(.out) != hidden.dim(.in)) return error.InvalidShape;
+    if (gate_up.dtype() != hidden.dtype() or down.dtype() != hidden.dtype()) return error.UnsupportedType;
     if (ids.dim(.token) != hidden.dim(.token) or weights.dim(.token) != hidden.dim(.token)) return error.InvalidShape;
     if (ids.dim(.topk) != weights.dim(.topk)) return error.InvalidShape;
     if (gate_up.dim(.expert) != down.dim(.expert)) return error.InvalidShape;
 }
 
-fn warningTranspose(flag: *std.atomic.Value(bool), projection_name: []const u8, expected_shape: []const u8) void {
-    if (!flag.swap(true, .monotonic)) {
-        log.warn("{s} MoE weights are transposed at runtime; weights must be loaded with the correct shape {s} to avoid the transpose at runtime.", .{ projection_name, expected_shape });
-    }
-}
-
-fn canonicalizeGateUp(w1: Tensor, hidden_size: i64) !Tensor {
-    if (w1.rank() != 3) return error.InvalidShape;
-
-    if (w1.dim(1) == hidden_size) return w1.withTags(.{ .expert, .in, .out });
-    if (w1.dim(2) == hidden_size) {
-        warningTranspose(&gate_up_transpose, "gate_up_proj", "[expert, in, out]");
-        return w1.withTags(.{ .expert, .out, .in }).transpose(.{ .expert, .in, .out });
-    }
-    return error.InvalidShape;
-}
-
-fn canonicalizeDown(w2: Tensor, hidden_size: i64, gate_up_out: i64) !Tensor {
-    if (w2.rank() != 3) return error.InvalidShape;
-
-    const mid_size = @divFloor(gate_up_out, 2);
-    if (w2.dim(1) == mid_size and w2.dim(2) == hidden_size) return w2.withTags(.{ .expert, .mid, .out });
-    if (w2.dim(1) == hidden_size and w2.dim(2) == mid_size) {
-        warningTranspose(&down_transpose, "down_proj", "[expert, mid, out]");
-        return w2.withTags(.{ .expert, .out, .mid }).transpose(.{ .expert, .mid, .out });
-    }
-    return error.InvalidShape;
+fn canonicalizeProjection(projection: nn.Linear) !Tensor {
+    const weight = projection.weight;
+    if (weight.rank() != 3) return error.InvalidShape;
+    const expert_axis = weight.shape().hasTag(.expert) orelse return error.InvalidShape;
+    const input_axis = weight.shape().hasTag(projection.tag) orelse return error.InvalidShape;
+    if (expert_axis == input_axis) return error.InvalidShape;
+    const output_axis = 3 - expert_axis - input_axis;
+    return weight.transpose(.{ expert_axis, input_axis, output_axis }).withTags(.{ .expert, .in, .out });
 }
 
 fn histogramCounts(ids: Tensor, num_bins: i64) Tensor {
@@ -97,7 +75,7 @@ fn alignSortedRowsByGroup(rows: Tensor, expert_ids_sorted: Tensor, group_sizes: 
     positions: Tensor,
 } {
     const num_groups = group_sizes.dim(.expert);
-    const max_padded_rows = rows.dim(.token) + num_groups * (tile_m - 1);
+    const max_padded_rows = std.mem.alignForward(i64, rows.dim(.token) + num_groups * (tile_m - 1), tile_m);
 
     const group_ends = group_sizes.cumulativeSum(.expert);
     const group_starts = Tensor.concatenate(&.{
@@ -229,10 +207,16 @@ pub fn fusedExperts(
     const tokens = hidden_states.dim(.t);
     const hidden = hidden_states.reshape(.{ .token = tokens, .in = hidden_states.dim(.d) });
     // TODO(Corentin): Better error message
-    const gate_up = canonicalizeGateUp(gate_up_.weight, hidden.dim(.in)) catch |e| stdx.debug.panic("Invalid gate_up weights for fusedExperts: {}", .{e});
-    const down = canonicalizeDown(down_.weight, hidden.dim(.in), gate_up.dim(.out)) catch |e| stdx.debug.panic("Invalid down weights for fusedExperts: {}", .{e});
+    const gate_up_weights = canonicalizeProjection(gate_up_) catch |e|
+        stdx.debug.panic("Invalid gate_up weights for fusedExperts: {}", .{e});
+    const gate_up = gate_up_weights.convert(hidden.dtype());
+    const down_weights = canonicalizeProjection(down_) catch |e|
+        stdx.debug.panic("Invalid down weights for fusedExperts: {}", .{e});
+    const down = down_weights.rename(.{ .in = .mid }).convert(hidden.dtype());
     const weights = routing.weights.reshape(.{ .token = tokens, .topk = routing.weights.dim(.topk) });
     const ids = routing.ids.reshape(.{ .token = tokens, .topk = routing.ids.dim(.topk) });
+    validateInputs(hidden, gate_up, down, weights, ids, opts.activation) catch |e|
+        stdx.debug.panic("Invalid inputs for fusedExperts: {}", .{e});
 
     const num_experts = routing.global_num_experts;
     if (expert_map_) |expert_map| {
@@ -273,32 +257,35 @@ pub fn fusedExperts(
     const tile_m: i64 = 128;
     const aligned_hidden = alignSortedRowsByGroup(hidden_sorted, expert_ids_sorted, group_sizes, tile_m);
 
-    var gate_up_out = callGmmEp(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, hidden.dtype(), .none)
+    var gate_up_out = callGmmEp(aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, .f32, .none)
         .gather(.{ .token = aligned_hidden.positions.rename(.{ .token = .route }) }, .{})
         .rename(.{ .route = .token });
 
     if (gate_up_.bias) |bias| {
         const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
-        gate_up_out = gate_up_out.add(bias_per_token);
+        gate_up_out = gate_up_out.add(bias_per_token.convert(.f32));
     }
 
-    const activated = opts.activation.applyActivation(gate_up_out, .concatenated);
+    // Round after bias, before activation, matching the public MoE contract.
+    const projected = gate_up_out.convert(hidden.dtype()).optimizationBarrier();
+    const activated = opts.activation.applyActivation(projected, .concatenated).convert(hidden.dtype());
 
     const aligned_activated = alignSortedRowsByGroup(activated, expert_ids_sorted, group_sizes, tile_m);
-    var down_out = callGmmEp(aligned_activated.rows, down, aligned_activated.group_sizes, hidden.dtype(), .none)
+    var down_out = callGmmEp(aligned_activated.rows, down, aligned_activated.group_sizes, .f32, .none)
         .gather(.{ .token = aligned_activated.positions.rename(.{ .token = .route }) }, .{})
         .rename(.{ .route = .token });
 
     if (down_.bias) |bias| {
         const bias_per_token = bias.withTags(.{ .expert, .out }).gather(.{ .expert = expert_ids_sorted }, .{});
-        down_out = down_out.add(bias_per_token);
+        down_out = down_out.add(bias_per_token.convert(.f32));
     }
 
-    const weighted = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
+    const weighted = down_out.mul(router_weights_sorted.convert(.f32).broad(down_out.shape()))
+        .convert(hidden.dtype()).optimizationBarrier().convert(.f32);
 
     const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
     const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
     const restored = unsorted.reshape(.{ .topk = ids.dim(.topk), .token = hidden.dim(.token), .out = down.dim(.out) });
     const combined = restored.sum(.topk).squeeze(.topk);
-    return combined.reshape(.{ .t = tokens, .d = down.dim(.out) });
+    return combined.reshape(.{ .t = tokens, .d = down.dim(.out) }).convert(hidden.dtype());
 }
