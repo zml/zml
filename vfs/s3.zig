@@ -33,12 +33,13 @@ pub const AwsSigV4 = struct {
         var header_count: usize = 0;
 
         const host = uri.host orelse return error.MissingHost;
+
+        var host_buf: [256]u8 = undefined;
         const host_header: std.http.Header = blk: {
             const host_ = switch (host) {
                 .raw, .percent_encoded => |h| h,
             };
             if (uri.port) |port| {
-                var host_buf: [128]u8 = undefined;
                 break :blk .{ .name = "host", .value = try std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ host_, port }) };
             } else {
                 break :blk .{ .name = "host", .value = host_ };
