@@ -45,6 +45,7 @@ pub const Quantization = quantization.Quantization;
 pub const safetensors = core.safetensors;
 pub const shape = core.shape;
 pub const Shape = core.Shape;
+pub const HostLayout = core.HostLayout;
 pub const Sharding = core.Sharding;
 pub const Mesh = core.Mesh;
 pub const slice = core.slice;

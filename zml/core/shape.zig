@@ -14,10 +14,8 @@ test {
     std.testing.refAllDecls(Shape);
 }
 
-/// Represent the shape of a tensor.
-/// Contains also the sharding information,
-/// so it describes exactly how the corresponding tensor/buffer will be layed out
-/// across all devices of the current Platform.
+/// Logical dimensions, dtype, tags, and sharding of tensor values.
+/// hostLayout() derives host addressing without changing those values.
 ///
 /// By default all created Shape are replicated, meaning the corresponding tensor / buffer will be copied on each device.
 /// `.withPartitioning` allows to specify how it should be split.
@@ -1118,10 +1116,15 @@ pub const Shape = struct {
         }
     }
 
-    /// Computes the strides of the shape in units of bytes.
-    /// For a shape {d0, d1, d2} of type T, the strides would be
-    /// {(d1*d2)*sizeof(T), d2*sizeof(T), 1*sizeof(T)}.
+    /// Returns the row-major storage layout without changing logical dimensions or dtype.
+    pub fn hostLayout(self: Shape) HostLayout {
+        return .{ .bit_strides = self.computeStrides(self.dtype().bitSizeOf()) };
+    }
+
+    /// Computes row-major byte strides for byte-addressable element types.
+    /// Sub-byte elements require hostLayout(), which represents strides in bits.
     pub fn computeByteStrides(self: Shape) stdx.BoundedArray(i64, constants.MAX_RANK) {
+        stdx.debug.assert(self.dtype().bitSizeOf() >= 8, "Sub-byte shape {f} requires a bit-based storage layout", .{self});
         return self.computeStrides(self.dtype().sizeOf());
     }
 
@@ -1534,22 +1537,6 @@ pub const Shape = struct {
         };
     }
 
-    /// Generate the packed shape visible to PJRT
-    pub fn packedShape(sh: Shape) Shape {
-        const bit_size = sh.dtype().bitSizeOf();
-        if (bit_size >= 8) return sh;
-
-        const items_per_byte = @divExact(8, bit_size);
-        var res: Shape = sh.setDim(-1, @divExact(sh.dim(-1), items_per_byte));
-        res._dtype = .u8;
-        return res;
-    }
-
-    test packedShape {
-        const x: Shape = .init(.{ 4, 8 }, .u2);
-        try expectEqualShapes(.init(.{ 4, 2 }, .u8), x.packedShape());
-    }
-
     test "shape transformations preserve partition specs and clear unused slots" {
         var shape = Shape.init(.{ 2, 3, 4 }, .f32);
         shape._sharding = .{ .mesh = &test_mesh, .partition = Sharding.Partitioning.out_of_bound.set(0, .mesh_axis_0).set(1, .open).set(2, .mesh_axis_1) };
@@ -1581,6 +1568,50 @@ pub const Shape = struct {
         try testing.expectEqual(Sharding.Partitioning.replicated(3), shape.withReplicatedPartitioning()._sharding.partition);
     }
 };
+
+/// Strided addressing of logical values in host memory, including packed sub-byte
+/// values. Device tiling and padding are described separately by pjrt.MemoryLayout.
+/// Byte APIs require aligned offsets and lengths.
+pub const HostLayout = struct {
+    bit_strides: stdx.BoundedArray(i64, constants.MAX_RANK),
+
+    pub const ByteAlignmentError = error{UnalignedByteAddress};
+
+    pub fn bitOffset(self: HostLayout, coords: []const i64) i64 {
+        std.debug.assert(coords.len == self.bit_strides.len);
+        var result: i64 = 0;
+        for (coords, self.bit_strides.constSlice()) |coord, stride| result += coord * stride;
+        return result;
+    }
+
+    pub fn byteOffset(self: HostLayout, axis: usize, index: i64) ByteAlignmentError!i64 {
+        return bitsToBytes(index * self.bit_strides.get(axis));
+    }
+
+    /// Converts only exact byte boundaries, including negative strides.
+    pub fn bitsToBytes(bits: i64) ByteAlignmentError!i64 {
+        if (@rem(bits, 8) != 0) return error.UnalignedByteAddress;
+        return @divExact(bits, 8);
+    }
+};
+
+test "host layouts preserve logical sub-byte coordinates" {
+    for ([_]DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dt| {
+        const shape: Shape = .init(.{ 2, 3, 8 }, dt);
+        const layout = shape.hostLayout();
+        const bits: i64 = dt.bitSizeOf();
+        try testing.expectEqualSlices(i64, &.{ 24 * bits, 8 * bits, bits }, layout.bit_strides.constSlice());
+        try testing.expectEqual(3 * bits, try layout.byteOffset(0, 1));
+        try testing.expectEqual(shape.byteSize(), @as(usize, @intCast(try layout.byteOffset(0, 2))));
+        try testing.expectEqual(33 * bits, layout.bitOffset(&.{ 1, 1, 1 }));
+        try testing.expectError(error.UnalignedByteAddress, layout.byteOffset(2, 1));
+    }
+    try testing.expectEqual(-2, try HostLayout.bitsToBytes(-16));
+    try testing.expectError(error.UnalignedByteAddress, HostLayout.bitsToBytes(7));
+    const scalar = Shape.scalar(.u4).hostLayout();
+    try testing.expectEqual(0, scalar.bitOffset(&.{}));
+    try testing.expectEqualSlices(i64, &.{ 0, 20, 4 }, Shape.init(.{ 2, 0, 5 }, .u4).hostLayout().bit_strides.constSlice());
+}
 
 /// Iterates over all coordinates of a shape, yielding the multi-dimensional
 /// coordinates and the corresponding flat index for each element.

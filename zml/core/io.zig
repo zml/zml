@@ -16,6 +16,7 @@ const pjrtx = @import("pjrtx.zig");
 const Platform = @import("platform.zig").Platform;
 const safetensors = @import("safetensors.zig");
 const Shape = @import("shape.zig").Shape;
+const HostLayout = @import("shape.zig").HostLayout;
 const Sharding = @import("Sharding.zig");
 const Placement = Sharding.Placement;
 const Slice = @import("slice.zig").Slice;
@@ -1024,10 +1025,10 @@ const DispatchSpans = struct {
         var placement_spans: std.ArrayList(PlacementSpan) = try .initCapacity(allocator, placement_span_count);
         defer placement_spans.deinit(allocator);
 
-        const byte_strides = shape.computeByteStrides();
+        const layout = shape.hostLayout();
 
         for (0..ordered_devices.len) |writer_index| {
-            appendShardPlacementSpans(&placement_spans, shape, placement.slices(writer_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
+            try appendShardPlacementSpans(&placement_spans, shape, placement.slices(writer_index, shape).constSlice(), layout, writer_index);
         }
 
         std.debug.assert(placement_spans.items.len == placement_span_count);
@@ -1115,40 +1116,40 @@ const DispatchSpans = struct {
         placement_spans: *std.ArrayList(PlacementSpan),
         shape: Shape,
         slices: []const Placement.Slice1d,
-        byte_strides: []const i64,
+        layout: HostLayout,
         writer_index: usize,
-    ) void {
+    ) HostLayout.ByteAlignmentError!void {
         if (shape.rank() == 0) {
             appendPlacementSpan(placement_spans, writer_index, 0, shape.byteSize());
             return;
         }
 
-        appendShardAxisPlacementSpans(placement_spans, slices, byte_strides, writer_index, 0, contiguousSliceAxis(shape, slices), 0);
+        try appendShardAxisPlacementSpans(placement_spans, slices, layout, writer_index, 0, contiguousSliceAxis(shape, slices), 0);
     }
 
     fn appendShardAxisPlacementSpans(
         placement_spans: *std.ArrayList(PlacementSpan),
         slices: []const Placement.Slice1d,
-        byte_strides: []const i64,
+        layout: HostLayout,
         writer_index: usize,
         axis: usize,
         contiguous_axis: usize,
         base_start: i64,
-    ) void {
+    ) HostLayout.ByteAlignmentError!void {
         const slice = slices[axis];
         if (slice.size == 0) return;
 
         if (axis == contiguous_axis) {
-            const span_start: usize = @intCast(base_start + slice.start * byte_strides[axis]);
-            const span_len: usize = @intCast(slice.size * byte_strides[axis]);
+            const span_start: usize = @intCast(try HostLayout.bitsToBytes(base_start + slice.start * layout.bit_strides.get(axis)));
+            const span_len: usize = @intCast(try HostLayout.bitsToBytes(slice.size * layout.bit_strides.get(axis)));
             appendPlacementSpan(placement_spans, writer_index, span_start, span_len);
             return;
         }
 
         var i: i64 = 0;
         while (i < slice.size) : (i += 1) {
-            const child_start = base_start + (slice.start + i) * byte_strides[axis];
-            appendShardAxisPlacementSpans(placement_spans, slices, byte_strides, writer_index, axis + 1, contiguous_axis, child_start);
+            const child_start = base_start + (slice.start + i) * layout.bit_strides.get(axis);
+            try appendShardAxisPlacementSpans(placement_spans, slices, layout, writer_index, axis + 1, contiguous_axis, child_start);
         }
     }
 
@@ -1173,6 +1174,49 @@ const DispatchSpans = struct {
         return axis;
     }
 };
+
+test "DispatchSpans covers packed sub-byte shards and replicas" {
+    const allocator = std.testing.allocator;
+    var physical: Sharding.PhysicalMesh = try .fromTree(allocator, .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
+        .axis(.link_y, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+        }),
+        .axis(.link_y, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 2, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 3, .coords = @splat(0xff) } },
+        }),
+    }));
+    defer physical.deinit(allocator);
+    const mesh: Sharding.Mesh = try .init("sub_byte", &physical, .mesh(.{ .model = .high_bandwidth }), .parseBindings(.{ .model = .link_x }));
+
+    for ([_]@import("dtype.zig").DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dtype| {
+        const shape: Shape = .init(.{ .rows = 4, .cols = 8 }, dtype);
+        for ([_]Shape{
+            shape.withPartitioning(&mesh, .{ .rows = .replicated, .cols = .replicated }),
+            shape.withPartitioning(&mesh, .{ .rows = .model }),
+            shape.withPartitioning(&mesh, .{ .cols = .model }),
+        }, 0..) |placed, scenario| {
+            const dispatch = try DispatchSpans.init(allocator, placed);
+            defer dispatch.deinit(allocator);
+            var cursor: usize = 0;
+            var writer_bytes: [4]usize = @splat(0);
+            for (dispatch.spans) |span| {
+                try std.testing.expectEqual(cursor, span.start);
+                try std.testing.expect(span.end > span.start);
+                try std.testing.expectEqual(@as(usize, if (scenario == 0) 3 else 1), span.mirror_writer_len);
+                const len = span.end - span.start;
+                writer_bytes[span.primary_writer] += len;
+                for (dispatch.mirror_writers[span.mirror_writer_start..][0..span.mirror_writer_len]) |mirror| {
+                    writer_bytes[mirror] += len;
+                }
+                cursor = span.end;
+            }
+            try std.testing.expectEqual(shape.byteSize(), cursor);
+            for (writer_bytes) |bytes| try std.testing.expectEqual(shape.byteSize() / @as(usize, if (scenario == 0) 1 else 2), bytes);
+        }
+    }
+}
 
 // Direct load writer state machine.
 //
@@ -1246,8 +1290,9 @@ pub const DirectMemoryWriter = struct {
         var initialized: usize = 0;
         errdefer for (shard_writers[0..initialized]) |*writer| writer.deinit();
 
+        const metadata: @import("buffer.zig").PjrtBufferMetadata = .init(platform, placed_shape);
         const shard_shape = placement.localShape(placed_shape);
-        const shape_spec: pjrt.ShapeSpec = .init(shard_shape.dims(), pjrtx.bufferTypeFromDtype(shard_shape.dtype()));
+        const shape_spec: pjrt.ShapeSpec = .init(metadata.placement.local_dims.constSlice(), metadata.ty);
         for (ordered_devices, shard_writers) |device, *writer| {
             const transfer_manager = try platform.pjrt_client.createBuffersForAsyncHostToDevice(pjrt_api, .{
                 .shape_specs = &.{shape_spec},
@@ -1576,8 +1621,12 @@ const DirectMemoryWriterDeviceTest = struct {
         const slice = try Slice.alloc(self.allocator, shape);
         defer slice.free(self.allocator);
 
-        for (slice.items(f32), 0..) |*e, i| {
-            e.* = @as(f32, @floatFromInt(i));
+        if (shape.dtype() == .f32) {
+            for (slice.items(f32), 0..) |*e, i| {
+                e.* = @as(f32, @floatFromInt(i));
+            }
+        } else {
+            for (slice.data(), 0..) |*byte, i| byte.* = @truncate(i);
         }
 
         const pool_count = platform.devices.len;
@@ -1781,4 +1830,25 @@ test "MemoryWriter can produce a host pinned buffer" {
         .strategy = .parseBindings(.{ .model = .link_x }),
         .memory = .host_pinned,
     }, .{ .batch = .replicated, .model = .model });
+}
+
+test "DirectMemoryWriter: packed sub-byte tensors" {
+    const case: DirectMemoryWriterDeviceTest = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const platform = Platform.auto(case.allocator, case.io, .{
+        .physical_mesh = .{ .custom = Sharding.PhysicalMesh.torus1d },
+        .cpu = .{ .device_count = 2 },
+    }) catch return error.SkipZigTest;
+    defer platform.deinit(case.allocator, case.io);
+    const mesh: Sharding.Mesh = try .init("sub_byte", &platform.physical_mesh, .mesh(.{ .model = .high_bandwidth }), .parseBindings(.{ .model = .link_x }));
+    for ([_]@import("dtype.zig").DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dtype| {
+        const shape: Shape = .init(.{ .rows = 4, .cols = 16 }, dtype);
+        for ([_]Shape{
+            shape.withPartitioning(&mesh, .{ .rows = .replicated, .cols = .replicated }),
+            shape.withPartitioning(&mesh, .{ .rows = .model }),
+            shape.withPartitioning(&mesh, .{ .cols = .model }),
+        }) |placed| {
+            try case.runDirectMemoryWriter(platform, placed, .stream_remaining, 1, 4, 8, .default);
+            try case.runDirectMemoryWriter(platform, placed, .writable_slice_greedy, 1, 4, 8, .default);
+        }
+    }
 }

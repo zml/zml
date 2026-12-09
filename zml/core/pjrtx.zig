@@ -11,6 +11,26 @@ const Tensor = @import("tensor.zig").Tensor;
 
 const log = std.log.scoped(.@"zml/pjrtx");
 
+/// Tensor representation at the PJRT/executable boundary. ZML shapes stay logical;
+/// PJRT receives sub-byte tensors as bytes with a shorter minor dimension.
+pub fn bufferShape(shape: Shape) Shape {
+    const bit_size = shape.dtype().bitSizeOf();
+    if (bit_size >= 8) return shape;
+    return shape.setDim(-1, @divExact(shape.dim(-1), @divExact(8, bit_size))).withDtype(.u8);
+}
+
+test "PJRT buffer shapes pack only the backend representation" {
+    for ([_]DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dt| {
+        const shape: Shape = .init(.{ .rows = 4, .cols = 8 }, dt);
+        const backend = bufferShape(shape);
+        try std.testing.expectEqual(dt, shape.dtype());
+        try std.testing.expectEqual(.u8, backend.dtype());
+        try std.testing.expectEqualSlices(i64, &.{ 4, dt.bitSizeOf() }, backend.dims());
+        try std.testing.expectEqual(shape.byteSize(), backend.byteSize());
+        try std.testing.expectEqualStrings(std.mem.span(shape.tag(1)), std.mem.span(backend.tag(1)));
+    }
+}
+
 pub const Client = opaque {
     pub const CompileError = std.mem.Allocator.Error || error{InvalidMlirBytecodeVersion} || pjrt.ApiError;
 

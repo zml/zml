@@ -159,6 +159,7 @@ pub const DataType = enum(u8) {
         };
     }
 
+    /// Size of one Zig scalar. Packed host storage is addressed using bitSizeOf().
     pub fn sizeOf(self: DataType) u16 {
         return switch (self) {
             inline else => |tag| @sizeOf(tag.toZigType()),

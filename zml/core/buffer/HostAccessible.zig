@@ -262,8 +262,8 @@ pub fn init(
 
     for (devices, 0..) |device, shard_index| {
         const memory = platform.devices[device.id].memory(.host_pinned).?.pjrt_memory;
-        const origin: Coordinates = .ofShard(&metadata.placement, shard_index, metadata.shape);
-        const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.shape)) else null;
+        const origin: Coordinates = .ofShard(&metadata.placement, shard_index, metadata.pjrt_shape);
+        const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.pjrt_shape)) else null;
 
         if (shared_region) |region_index| {
             // Devices sharing allocations add no replicas: the region has a single entry.
@@ -293,7 +293,7 @@ pub fn init(
             });
             buffer._shards.appendAssumeCapacity(handle);
             // The pointer is read once the creation completes, after `await` below.
-            allocations.add(metadata.placement.localShape(metadata.shape), .{
+            allocations.add(metadata.placement.localShape(metadata.pjrt_shape), .{
                 .origin = origin,
                 .ptr = undefined,
                 .shard_index = shard_index,
@@ -307,7 +307,7 @@ pub fn init(
 
     return .{
         .buffer = buffer,
-        .mapping = try .create(allocator, metadata.shape, metadata.placement.localShape(metadata.shape), metadata.layout, allocations),
+        .mapping = try .create(allocator, metadata.pjrt_shape, metadata.placement.localShape(metadata.pjrt_shape), metadata.layout, allocations),
     };
 }
 

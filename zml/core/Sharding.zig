@@ -2378,13 +2378,13 @@ pub const Placement = struct {
     byte_steps: [MAX_MESH_RANK]u64,
 
     pub fn init(shape: *const Shape) error{IncompatibleSharding}!Placement {
-        const byte_strides = shape.computeByteStrides();
-        return initWithByteStrides(shape, byte_strides.constSlice());
+        return initWithLayout(shape, shape.hostLayout());
     }
 
-    /// Reuse the caller's contiguous byte strides without recomputing them.
-    pub fn initWithByteStrides(shape: *const Shape, byte_strides: []const i64) error{IncompatibleSharding}!Placement {
-        std.debug.assert(byte_strides.len == shape.rank());
+    /// Placement uses logical dimensions; only byte-aligned shard origins can
+    /// be passed to host transfer APIs.
+    pub fn initWithLayout(shape: *const Shape, layout: @import("shape.zig").HostLayout) error{IncompatibleSharding}!Placement {
+        std.debug.assert(layout.bit_strides.len == shape.rank());
         if (builtin.mode == .debug) std.debug.assert(shape._sharding.partition.hasUniqueAxes());
         var result: Placement = .{
             .local_dims = .{ .buffer = undefined, .len = shape.rank() },
@@ -2399,7 +2399,7 @@ pub const Placement = struct {
             if (@rem(dim, count) != 0) return error.IncompatibleSharding;
             const local_dim = @divExact(dim, count);
             result_local_dim.* = local_dim;
-            result.byte_steps[logical_axis] = @intCast(local_dim * byte_strides[ax]);
+            if (count > 1) result.byte_steps[logical_axis] = @intCast(layout.byteOffset(ax, local_dim) catch return error.IncompatibleSharding);
         }
         return result;
     }
@@ -2481,8 +2481,8 @@ pub const Placement = struct {
             .bytes = slice.bytes,
             .mutable = slice.mutable,
             .shape = pl.localShape(slice.shape),
-            .offset_bytes = offset_bytes,
-            .byte_strides = slice.byte_strides,
+            .offset_bits = offset_bytes * 8,
+            .layout = slice.layout,
         };
     }
 
@@ -3017,7 +3017,7 @@ test "DeviceGrid stores aligned logical coordinates in canonical order" {
     var data: [16 * 24 * 4 + 16]u8 = undefined;
     var slice = Slice.init(shape, data[16..]);
     slice.bytes = &data;
-    slice.offset_bytes = 16;
+    slice.offset_bits = 16 * 8;
     const base_ptr = placement.basePtr(slice);
     try std.testing.expectEqual(@intFromPtr(&data) + 16, @intFromPtr(base_ptr));
     for (offsets, 0..) |offset, i| {
@@ -3321,4 +3321,21 @@ test "GSPMD executes a reduction across a folded logical axis" {
     var output = try exe.eval(allocator, io, .{input_buffer});
     defer output.deinit();
     try std.testing.expectEqual(expected, try output.getValue([4]i32, io));
+}
+
+test "Placement retains logical sub-byte dimensions and checks byte alignment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const runner: ShardingTest = .init(arena.allocator());
+    const physical = try runner.physical(.{2}, .{ .mesh = .torus });
+    const mesh_ = try Mesh.init("packed", &physical, .mesh(.{ .model = .balanced }), .parseBindings(.{ .model = .link_x }));
+    for ([_]@import("dtype.zig").DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dt| {
+        const shape = Shape.init(.{ .rows = 4, .cols = 8 }, dt).withPartitioning(&mesh_, .{ .cols = .model });
+        const placement = try Placement.init(&shape);
+        try std.testing.expectEqualSlices(i64, &.{ 4, 4 }, placement.local_dims.constSlice());
+        try std.testing.expectEqual(dt, placement.localShape(shape).dtype());
+        try std.testing.expectEqual(@as(usize, dt.bitSizeOf() / 2), placement.byteOffset(1));
+        const unaligned = Shape.init(.{ .cols = 8 }, dt).withPartitioning(&mesh_, .{ .cols = .model }).setDim(0, @as(i64, @intCast(8 / dt.bitSizeOf())));
+        try std.testing.expectError(error.IncompatibleSharding, Placement.init(&unaligned));
+    }
 }

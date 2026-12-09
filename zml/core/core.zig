@@ -23,6 +23,7 @@ pub const Target = platform.Target;
 pub const safetensors = @import("safetensors.zig");
 pub const shape = @import("shape.zig");
 pub const Shape = shape.Shape;
+pub const HostLayout = shape.HostLayout;
 pub const Sharding = @import("Sharding.zig");
 pub const Mesh = Sharding.Mesh;
 pub const slice = @import("slice.zig");

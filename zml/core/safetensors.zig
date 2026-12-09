@@ -4,6 +4,7 @@ const stdx = @import("stdx");
 
 const DataType = @import("dtype.zig").DataType;
 const Shape = @import("shape.zig").Shape;
+const HostLayout = @import("shape.zig").HostLayout;
 
 const log = std.log.scoped(.@"zml/safetensors");
 
@@ -520,7 +521,8 @@ pub const Tensor = struct {
 
     /// This tensor narrowed to `count` consecutive slices along its first axis, starting at
     /// `start`. The result reads the same checkpoint bytes: tensors are stored row-major, so
-    /// a range of the first axis is contiguous.
+    /// a range of the first axis is contiguous. Ranges must start and end on
+    /// byte boundaries.
     pub fn sliceFirstAxis(self: Tensor, start: i64, count: i64) Tensor {
         stdx.debug.assert(
             start >= 0 and count > 0 and start + count <= self.shape.dim(0),
@@ -528,9 +530,15 @@ pub const Tensor = struct {
             .{ start, start + count, self.name, self.shape },
         );
 
+        const layout = self.shape.hostLayout();
         var sliced = self;
-        sliced.offset += @intCast(start * self.shape.computeByteStrides().get(0));
         sliced.shape = self.shape.setDim(0, count);
+        // Checkpoint ranges are borrowed as whole bytes; logical views inside
+        // a byte are supported by Slice but cannot be represented by a file offset.
+        _ = HostLayout.bitsToBytes(@intCast(sliced.shape.count() * sliced.shape.dtype().bitSizeOf())) catch
+            stdx.debug.panic("Checkpoint slice ends inside a byte: {f}", .{sliced.shape});
+        sliced.offset += @intCast(layout.byteOffset(0, start) catch
+            stdx.debug.panic("Checkpoint slice starts inside a byte: {f}", .{self.shape}));
         return sliced;
     }
 
@@ -669,4 +677,29 @@ fn stringToDtype(safetensor_dtype: []const u8) !DataType {
         log.err("Unsupported safetensor data type: {s}", .{safetensor_dtype});
         return error.UnsupportedDataType;
     };
+}
+
+test "sliceFirstAxis uses packed sub-byte offsets" {
+    for ([_]DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dtype| {
+        const items_per_byte: i64 = @intCast(8 / dtype.bitSizeOf());
+        const tensor: Tensor = .{
+            .file_uri = "unused.safetensors",
+            .name = "weight",
+            .shape = .init(.{ 4, 8 }, dtype),
+            .offset = 128,
+        };
+        const row_bytes: u64 = @intCast(@divExact(8, items_per_byte));
+        const sliced = tensor.sliceFirstAxis(1, 2);
+        try std.testing.expectEqual(128 + row_bytes, sliced.offset);
+        try std.testing.expectEqual(2 * row_bytes, sliced.byteSize());
+        try std.testing.expectEqual(dtype, sliced.shape.dtype());
+        try std.testing.expectEqualSlices(i64, &.{ 2, 8 }, sliced.shape.dims());
+        try std.testing.expectEqual(128 + 2 * row_bytes, sliced.sliceFirstAxis(1, 1).offset);
+
+        var vector = tensor;
+        vector.shape = .init(.{16}, dtype);
+        const vector_slice = vector.sliceFirstAxis(items_per_byte, 2 * items_per_byte);
+        try std.testing.expectEqual(129, vector_slice.offset);
+        try std.testing.expectEqual(2, vector_slice.byteSize());
+    }
 }

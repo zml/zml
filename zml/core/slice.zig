@@ -7,6 +7,7 @@ const stdx = @import("stdx");
 const DataType = @import("dtype.zig").DataType;
 const floats = @import("floats.zig");
 const Shape = @import("shape.zig").Shape;
+const HostLayout = @import("shape.zig").HostLayout;
 
 pub fn isBytes(comptime T: type) bool {
     const type_info = @typeInfo(T);
@@ -21,21 +22,21 @@ pub fn isBytes(comptime T: type) bool {
 pub const Slice = struct {
     bytes: []const u8,
     mutable: bool,
+    /// Logical tensor dimensions and dtype, including sub-byte element types.
     shape: Shape,
-    offset_bytes: usize = 0,
-    byte_strides: stdx.BoundedArray(i64, constants.MAX_RANK),
+    offset_bits: usize = 0,
+    layout: HostLayout,
 
     pub fn init(shape: Shape, bytes: anytype) Slice {
         stdx.debug.assertComptime(isBytes(@TypeOf(bytes)), "Expected \"bytes\" to be a []u8 or []const u8, got {s}", .{@typeName(@TypeOf(bytes))});
         stdx.debug.assert(bytes.len == shape.byteSize(), "Expected \"bytes\" to have the same length as shape.byteSize() ({}), got {}", .{ shape.byteSize(), bytes.len });
         const type_info = @typeInfo(@TypeOf(bytes));
-        const byte_strides = shape.computeByteStrides();
         return .{
             .bytes = bytes,
             .mutable = !type_info.pointer.attrs.@"const",
             .shape = shape,
-            .offset_bytes = 0,
-            .byte_strides = byte_strides,
+            .offset_bits = 0,
+            .layout = shape.hostLayout(),
         };
     }
 
@@ -45,8 +46,8 @@ pub const Slice = struct {
             .bytes = bytes,
             .mutable = false,
             .shape = shape,
-            .offset_bytes = 0,
-            .byte_strides = shape.computeByteStrides(),
+            .offset_bits = 0,
+            .layout = shape.hostLayout(),
         };
     }
 
@@ -67,8 +68,8 @@ pub const Slice = struct {
             .bytes = bytes,
             .mutable = true,
             .shape = shape_,
-            .offset_bytes = 0,
-            .byte_strides = shape_.computeByteStrides(),
+            .offset_bits = 0,
+            .layout = shape_.hostLayout(),
         };
     }
 
@@ -92,8 +93,8 @@ pub const Slice = struct {
     }
 
     pub fn isContiguous(slice: Slice) bool {
-        const expected = slice.shape.computeByteStrides();
-        for (expected.slice(), slice.byte_strides.slice()) |exp, actual| {
+        const expected = slice.shape.hostLayout().bit_strides;
+        for (expected.slice(), slice.layout.bit_strides.constSlice()) |exp, actual| {
             if (exp != actual) return false;
         }
         return true;
@@ -102,26 +103,26 @@ pub const Slice = struct {
     /// Returns the actual element-wise strides for this specific slice.
     /// This respects transpositions and non-contiguous views.
     pub fn elementStrides(self: Slice) stdx.BoundedArray(i64, constants.MAX_RANK) {
-        const element_size = @as(i64, @intCast(self.dtype().sizeOf()));
-        var res = self.byte_strides;
+        const element_size: i64 = self.dtype().bitSizeOf();
+        var res = self.layout.bit_strides;
         for (res.slice()) |*stride| {
-            // We divide the actual byte strides by the size of the data type
             stride.* = @divExact(stride.*, element_size);
         }
         return res;
     }
 
     pub fn subSlice(slice: Slice, axis: anytype, start: i64, size: i64) Slice {
-        const dim = slice.shape.dim(axis);
+        const axis_index = slice.shape.axis(axis);
+        const dim = slice.shape.dim(axis_index);
 
-        stdx.debug.assert(start >= 0 and size >= 0 and start + size <= dim, "subSlice out of bounds: axis {d} start {d} size {d} dim {d}", .{ axis, start, size, dim });
+        stdx.debug.assert(start >= 0 and size >= 0 and start + size <= dim, "subSlice out of bounds: axis {d} start {d} size {d} dim {d}", .{ axis_index, start, size, dim });
 
-        const stride_bytes = slice.byte_strides.get(axis);
-        const new_offset = @as(i64, @intCast(slice.offset_bytes)) + start * stride_bytes;
+        const stride_bits = slice.layout.bit_strides.get(axis_index);
+        const new_offset = @as(i64, @intCast(slice.offset_bits)) + start * stride_bits;
         stdx.debug.assert(new_offset >= 0, "subSlice produced negative offset: {d}", .{new_offset});
 
         var res = slice;
-        res.offset_bytes = @intCast(new_offset);
+        res.offset_bits = @intCast(new_offset);
         res.shape = slice.shape.set(axis, size);
         return res;
     }
@@ -130,21 +131,38 @@ pub const Slice = struct {
         const axis = slice.shape.axis(axis_);
         var res = slice;
         res.shape = slice.shape.drop(axis);
-        _ = res.byte_strides.orderedRemove(@intCast(axis));
+        _ = res.layout.bit_strides.orderedRemove(@intCast(axis));
         return res;
     }
 
+    /// Borrows complete bytes from a contiguous view. Both ends must be byte-aligned.
     pub fn data(slice: Slice) []u8 {
         std.debug.assert(slice.mutable);
-        if (builtin.mode == .debug) std.debug.assert(slice.isContiguous());
-        const end = slice.offset_bytes + slice.shape.byteSize();
-        return @constCast(slice.bytes[slice.offset_bytes..end]);
+        return @constCast(slice.constData());
     }
 
+    /// Borrows complete bytes from a contiguous view. Use logical slicing and
+    /// iteration for views starting or ending inside a byte.
     pub fn constData(slice: Slice) []const u8 {
-        if (builtin.mode == .debug) std.debug.assert(slice.isContiguous());
-        const end = slice.offset_bytes + slice.shape.byteSize();
-        return slice.bytes[slice.offset_bytes..end];
+        std.debug.assert(slice.isContiguous());
+        const start = HostLayout.bitsToBytes(@intCast(slice.offset_bits)) catch
+            stdx.debug.panic("Slice starts inside a byte: {f}", .{slice});
+        const len = HostLayout.bitsToBytes(@intCast(slice.shape.count() * slice.dtype().bitSizeOf())) catch
+            stdx.debug.panic("Slice ends inside a byte: {f}", .{slice});
+        return slice.bytes[@intCast(start)..@intCast(start + len)];
+    }
+
+    fn readValue(slice: Slice, comptime T: type, offset_bits: usize) T {
+        const bit_size = comptime DataType.fromZigType(T).bitSizeOf();
+        if (comptime bit_size < 8) {
+            const Bits = @Int(.unsigned, bit_size);
+            const shift: u3 = @intCast(offset_bits % 8);
+            std.debug.assert(@as(u16, shift) + bit_size <= 8);
+            const bits: Bits = @truncate(slice.bytes[offset_bits / 8] >> shift);
+            return @bitCast(bits);
+        }
+        const offset = HostLayout.bitsToBytes(@intCast(offset_bits)) catch unreachable;
+        return @as(*const T, @ptrCast(@alignCast(slice.bytes[@intCast(offset)..].ptr))).*;
     }
 
     pub fn items(slice: Slice, comptime T: type) []T {
@@ -157,6 +175,8 @@ pub const Slice = struct {
         return @ptrCast(@alignCast(slice.constData()));
     }
 
+    /// Borrows contiguous runs of logical values. Sub-byte values are decoded
+    /// into a one-item iterator buffer, valid until the next call to next().
     pub fn contiguousItemsIterator(slice: *const Slice, comptime T: type) ContiguousItemsIterator(T) {
         std.debug.assert(slice.dtype() == DataType.fromZigType(T));
         return .init(slice);
@@ -170,7 +190,8 @@ pub const Slice = struct {
             outer_index: usize,
             outer_count: usize,
             outer_coords: [constants.MAX_RANK]usize,
-            next_offset_bytes: usize,
+            next_offset_bits: usize,
+            decoded: [1]T = undefined,
 
             const Iterator = @This();
 
@@ -179,19 +200,23 @@ pub const Slice = struct {
                 const total_count = slice.shape.count();
                 var contiguous_axis_start: u4 = rank;
                 var contiguous_item_count: usize = 1;
-                var expected_stride: i64 = @intCast(@sizeOf(T));
+                var expected_stride: i64 = DataType.fromZigType(T).bitSizeOf();
 
                 var axis = rank;
                 while (axis > 0) {
                     axis -= 1;
                     const dim = slice.shape.dim(axis);
-                    const stride = slice.byte_strides.get(axis);
+                    const stride = slice.layout.bit_strides.get(axis);
                     if (dim != 1 and stride != expected_stride) break;
                     contiguous_axis_start = axis;
                     contiguous_item_count *= @intCast(dim);
                     expected_stride *= dim;
                 }
 
+                if (comptime DataType.fromZigType(T).bitSizeOf() < 8) {
+                    contiguous_axis_start = rank;
+                    contiguous_item_count = 1;
+                }
                 if (total_count == 0) {
                     contiguous_item_count = 0;
                 }
@@ -203,36 +228,42 @@ pub const Slice = struct {
                     .outer_index = 0,
                     .outer_count = if (contiguous_item_count == 0) 0 else total_count / contiguous_item_count,
                     .outer_coords = @splat(0),
-                    .next_offset_bytes = slice.offset_bytes,
+                    .next_offset_bits = slice.offset_bits,
                 };
             }
 
             pub fn next(self: *Iterator) ?[]const T {
                 if (self.outer_index >= self.outer_count) return null;
 
-                const start = self.next_offset_bytes;
+                const start = self.next_offset_bits;
                 self.outer_index += 1;
                 if (self.outer_index < self.outer_count) {
                     self.advanceOuterCoords();
                 }
 
+                if (comptime DataType.fromZigType(T).bitSizeOf() < 8) {
+                    self.decoded[0] = self.slice.readValue(T, start);
+                    return &self.decoded;
+                }
+                const byte_start: usize = @intCast(HostLayout.bitsToBytes(@intCast(start)) catch unreachable);
                 const byte_len = self.contiguous_item_count * @sizeOf(T);
-                return @ptrCast(@alignCast(self.slice.bytes[start..][0..byte_len]));
+                return @ptrCast(@alignCast(self.slice.bytes[byte_start..][0..byte_len]));
             }
 
             fn advanceOuterCoords(self: *Iterator) void {
                 var axis = self.contiguous_axis_start;
+                var offset: i64 = @intCast(self.next_offset_bits);
                 while (axis > 0) {
                     axis -= 1;
-
                     self.outer_coords[axis] += 1;
-                    self.next_offset_bytes = @intCast(@as(i64, @intCast(self.next_offset_bytes)) + self.slice.byte_strides.get(axis));
-
+                    offset += self.slice.layout.bit_strides.get(axis);
                     const dim: usize = @intCast(self.slice.shape.dim(axis));
-                    if (self.outer_coords[axis] < dim) return;
-
+                    if (self.outer_coords[axis] < dim) {
+                        self.next_offset_bits = @intCast(offset);
+                        return;
+                    }
                     self.outer_coords[axis] = 0;
-                    self.next_offset_bytes = @intCast(@as(i64, @intCast(self.next_offset_bytes)) - @as(i64, @intCast(dim)) * self.slice.byte_strides.get(axis));
+                    offset -= @as(i64, @intCast(dim)) * self.slice.layout.bit_strides.get(axis);
                 }
             }
         };
@@ -242,7 +273,7 @@ pub const Slice = struct {
         slice: @This(),
         writer: *std.Io.Writer,
     ) std.Io.Writer.Error!void {
-        return writer.print("Slice({f})@0x{x} [mut={}, off={d}, strides={any}]", .{ slice.shape, @intFromPtr(slice.bytes.ptr), slice.mutable, slice.offset_bytes, slice.byte_strides.slice() });
+        return writer.print("Slice({f})@0x{x} [mut={}, offset_bits={d}, bit_strides={any}]", .{ slice.shape, @intFromPtr(slice.bytes.ptr), slice.mutable, slice.offset_bits, slice.layout.bit_strides.constSlice() });
     }
 
     pub fn formatNumber(slice: Slice, writer: *std.Io.Writer, n: std.fmt.Number) std.Io.Writer.Error!void {
@@ -255,53 +286,26 @@ pub const Slice = struct {
 
     fn prettyPrintIndented(slice: Slice, writer: *std.Io.Writer, num_rows: u8, indent_level: u8, options: std.fmt.Number) !void {
         if (slice.shape.rank() == 0) {
-            // Special case input tensor is a scalar
-            return switch (slice.dtype()) {
-                inline else => |dt| {
-                    const single_ptr: *const dt.toZigType() = @ptrCast(@alignCast(slice.bytes.ptr));
-                    const val = single_ptr.*;
-                    return switch (comptime dt.class()) {
-                        // Since we have custom floats, we need to explicitly convert to float32 ourselves.
-                        .float => stdx.fmt.formatFloat(floats.floatCast(f32, val), options, writer),
-                        .integer => stdx.fmt.formatInt(val, options, writer),
-                        .bool => stdx.fmt.formatBool(val, options, writer),
-                        .complex => stdx.fmt.formatComplex(val, options, writer),
-                    };
-                },
-            };
+            return slice.formatValue(writer, slice.offset_bits, options);
         }
 
         if (slice.shape.rank() == 1) {
-            // Print a contiguous slice of items from the buffer in one line.
-            // The number of items printed is controlled by the user through format syntax.
             try writer.splatByteAll(' ', indent_level);
-            switch (slice.dtype()) {
-                inline else => |dt| {
-                    const T = dt.toPackedZigType();
-                    const n = slice.shape.dim(0);
-                    const elem_per_bytes: comptime_int = @max(1, 8 / comptime dt.bitSizeOf());
-                    const stride = @divExact(slice.byte_strides.get(0), @as(i64, @sizeOf(T)));
-
-                    // Fetch n next elements, accounting for strides and packing
-                    const needed_len: usize = @as(usize, if (n == 0) 0 else @intCast(@abs((n - 1) * stride) + 1)) / elem_per_bytes;
-
-                    // The formatter consumes this physical tail using `stride`, so this
-                    // rank-1 path can read raw items without requiring contiguity.
-                    const raw_values: []const T = @ptrCast(@alignCast(slice.bytes[slice.offset_bytes..]));
-                    const values = raw_values[0..needed_len];
-
-                    if (comptime dt.bitSizeOf() < 8) {
-                        return try stdx.fmt.formatSliceAny(values, options, stride, writer);
-                    }
-
-                    switch (comptime dt.class()) {
-                        .float => try stdx.fmt.formatFloatSlice(values, options, stride, writer),
-                        .integer => try stdx.fmt.formatIntSlice(values, options, stride, writer),
-                        .complex => try stdx.fmt.formatComplexSlice(values, options, stride, writer),
-                        .bool => try stdx.fmt.formatBoolSlice(values, options, stride, writer),
-                    }
-                },
+            const n: usize = @intCast(slice.shape.dim(0));
+            const num_cols = options.width orelse 12;
+            var value_options = options;
+            value_options.width = null;
+            try writer.writeByte('{');
+            for (0..n) |i| {
+                if (n > num_cols and i >= num_cols / 2 and i < n - num_cols / 2) {
+                    if (i == num_cols / 2) try writer.writeAll(" ..., ");
+                    continue;
+                }
+                const offset: usize = @intCast(@as(i64, @intCast(slice.offset_bits)) + @as(i64, @intCast(i)) * slice.layout.bit_strides.get(0));
+                try slice.formatValue(writer, offset, value_options);
+                if (i < n - 1) try writer.writeByte(',');
             }
+            try writer.writeByte('}');
             return;
         }
         // TODO: consider removing the \n if dim is 1 for this axis.
@@ -312,8 +316,7 @@ pub const Slice = struct {
         if (n >= num_rows) {
             // Write first rows
             for (0..@min(num_rows, n)) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice = slice.subSlice(0, @intCast(d), 1).squeeze(0);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
@@ -325,15 +328,13 @@ pub const Slice = struct {
             }
             // Write last rows
             for (@max(n - num_rows, num_rows)..n) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice = slice.subSlice(0, @intCast(d), 1).squeeze(0);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
         } else {
             for (0..n) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice = slice.subSlice(0, @intCast(d), 1).squeeze(0);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
@@ -343,31 +344,52 @@ pub const Slice = struct {
         _ = try writer.write("}");
     }
 
+    fn formatValue(slice: Slice, writer: *std.Io.Writer, offset_bits: usize, options: std.fmt.Number) std.Io.Writer.Error!void {
+        switch (slice.dtype()) {
+            inline else => |dt| {
+                const value = slice.readValue(dt.toZigType(), offset_bits);
+                return switch (comptime dt.class()) {
+                    .float => stdx.fmt.formatFloat(value, options, writer),
+                    .integer => stdx.fmt.formatInt(value, options, writer),
+                    .bool => stdx.fmt.formatBool(value, options, writer),
+                    .complex => stdx.fmt.formatComplex(value, options, writer),
+                };
+            },
+        }
+    }
+
     pub fn copy(destination: Slice, source: []const u8) void {
         const total_bytes = destination.shape.byteSize();
         stdx.debug.assert(source.len >= total_bytes, "Source buffer size ({}) smaller than destination shape ({})", .{ source.len, total_bytes });
+        destination.copySlice(.initConst(destination.shape, source[0..total_bytes]));
+    }
 
-        if (total_bytes == 0) return;
-
-        if (destination.isContiguous()) {
-            @memcpy(destination.data()[0..total_bytes], source[0..total_bytes]);
+    fn copySlice(destination: Slice, source: Slice) void {
+        std.debug.assert(destination.mutable);
+        const count = destination.shape.count();
+        if (count == 0) return;
+        const bit_size = destination.dtype().bitSizeOf();
+        const whole_bytes = count * bit_size % 8 == 0;
+        if (whole_bytes and destination.offset_bits % 8 == 0 and source.offset_bits % 8 == 0 and destination.isContiguous() and source.isContiguous()) {
+            @memcpy(destination.data(), source.constData());
             return;
         }
 
-        const rank = destination.shape.rank();
-        stdx.debug.assert(rank > 0, "Non-contiguous slice with rank 0 is unexpected", .{});
+        if (destination.shape.rank() == 0) {
+            // Preserve neighboring values when this scalar occupies only part of a byte.
+            std.debug.assert(bit_size < 8);
+            const mask: u8 = @as(u8, 0xff) >> @intCast(8 - bit_size);
+            const source_shift: u3 = @intCast(source.offset_bits % 8);
+            const destination_shift: u3 = @intCast(destination.offset_bits % 8);
+            const value = (source.bytes[source.offset_bits / 8] >> source_shift) & mask;
+            const byte = &@constCast(destination.bytes)[destination.offset_bits / 8];
+            byte.* = (byte.* & ~(mask << destination_shift)) | (value << destination_shift);
+            return;
+        }
 
         const outer_len: usize = @intCast(destination.shape.dim(0));
-        stdx.debug.assert(outer_len > 0, "Invalid dimension size: {d}", .{outer_len});
-
-        stdx.debug.assert(total_bytes % outer_len == 0, "Non-even split for contiguous source", .{});
-        const outer_span_bytes = total_bytes / outer_len;
-
         for (0..outer_len) |i| {
-            const destination_outer = destination.subSlice(0, @intCast(i), 1).squeeze(0);
-            const source_outer_start = i * outer_span_bytes;
-            const source_outer_end = source_outer_start + outer_span_bytes;
-            destination_outer.copy(source[source_outer_start..source_outer_end]);
+            destination.subSlice(0, @intCast(i), 1).squeeze(0).copySlice(source.subSlice(0, @intCast(i), 1).squeeze(0));
         }
     }
 };
@@ -538,4 +560,80 @@ test "slice pretty print f4" {
     const expected = "{0,0.5,1,1.5,2,3,4,6}";
 
     try std.testing.expectFmt(expected, "{d}", .{slice});
+}
+
+test "sub-byte slices preserve logical rows and values inside a byte" {
+    const data = [_]u8{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe };
+    const matrix = Slice.initConst(.init(.{ 2, 8 }, .u4), &data);
+    const row = matrix.subSlice(0, 1, 1).squeeze(0);
+    try std.testing.expectEqual(.u4, row.dtype());
+    try std.testing.expectEqual(32, row.offset_bits);
+    try std.testing.expectEqualSlices(u8, data[4..], row.constData());
+    try std.testing.expectFmt("{8,9,10,11,12,13,14,15}", "{d}", .{row});
+    const columns = matrix.subSlice(1, 1, 3);
+    try std.testing.expectEqualSlices(i64, &.{ 8, 1 }, columns.elementStrides().constSlice());
+    try std.testing.expectFmt(
+        \\{
+        \\  {1,2,3},
+        \\  {9,10,11},
+        \\}
+    , "{d}", .{columns});
+    const dense = Slice.initConst(.init(.{ 2, 3 }, .u4), &.{ 0x21, 0x93, 0xba });
+    try @import("testing.zig").expectClose(std.testing.io, dense, columns, .exact_match);
+
+    const two_bit = Slice.initConst(.init(.{8}, .u2), &.{ 0xe4, 0x1b });
+    try std.testing.expectFmt("{1,2,3,3,2}", "{d}", .{two_bit.subSlice(0, 1, 5)});
+    const scalar = matrix.subSlice(0, 1, 1).squeeze(0).subSlice(0, 1, 1).squeeze(0);
+    try std.testing.expectFmt("9", "{d}", .{scalar});
+}
+
+test "sub-byte copies preserve neighboring bits and strided rows" {
+    var data = [_]u8{ 0xaa, 0xaa, 0xaa, 0xaa };
+    const vector = Slice.init(.init(.{8}, .u4), &data);
+    vector.subSlice(0, 1, 4).copy(&.{ 0x21, 0x43 });
+    try std.testing.expectEqualSlices(u8, &.{ 0x1a, 0x32, 0xa4, 0xaa }, &data);
+
+    var two_bit = [_]u8{ 0xe4, 0xe4, 0xe4, 0xe4 };
+    const matrix = Slice.init(.init(.{ 2, 8 }, .u2), &two_bit);
+    matrix.subSlice(1, 1, 3).copy(&.{ 0x1b, 0x09 });
+    try std.testing.expectEqualSlices(u8, &.{ 0x6c, 0xe4, 0x90, 0xe4 }, &two_bit);
+}
+
+test "sub-byte formatting and iteration decode logical float values" {
+    const data = [_]floats.Float4E2M1.Packed{ .fromF32(0, 0.5), .fromF32(1, 1.5), .fromF32(2, 3), .fromF32(4, 6) };
+    const matrix = Slice.initConst(.init(.{ 2, 4 }, .f4e2m1), std.mem.asBytes(&data));
+    const cube = Slice.initConst(.init(.{ 2, 1, 4 }, .f4e2m1), std.mem.asBytes(&data));
+    try std.testing.expectFmt(
+        \\{
+        \\  {
+        \\    {0,0.5,1,1.5},
+        \\  },
+        \\  {
+        \\    {2,3,4,6},
+        \\  },
+        \\}
+    , "{d}", .{cube});
+    const columns = matrix.subSlice(1, 1, 2);
+    var iterator = columns.contiguousItemsIterator(floats.Float4E2M1);
+    for ([_]f32{ 0.5, 1, 3, 4 }) |expected| {
+        const chunk = iterator.next().?;
+        try std.testing.expectEqual(1, chunk.len);
+        try std.testing.expectEqual(expected, chunk[0].toF32());
+    }
+    try std.testing.expect(iterator.next() == null);
+}
+
+test "sub-byte layouts handle empty and reversed logical views" {
+    const empty = Slice.initConst(.init(.{0}, .u2), &.{});
+    var empty_iterator = empty.contiguousItemsIterator(u2);
+    try std.testing.expect(empty_iterator.next() == null);
+    try std.testing.expectFmt("{}", "{d}", .{empty});
+    const data = [_]u8{ 0x10, 0x32 };
+    var reversed = Slice.initConst(.init(.{ .rows = 2, .cols = 2 }, .u4), &data);
+    reversed.offset_bits = 4;
+    reversed.layout.bit_strides.buffer[1] = -4;
+    var iterator = reversed.contiguousItemsIterator(u4);
+    for ([_]u4{ 1, 0, 3, 2 }) |expected| try std.testing.expectEqual(expected, iterator.next().?[0]);
+    try std.testing.expect(iterator.next() == null);
+    try std.testing.expectFmt("{3,2}", "{d}", .{reversed.subSlice(.rows, 1, 1).squeeze(0)});
 }

@@ -142,25 +142,16 @@ pub const Buffer = struct {
         opts: FromOptions,
     ) !Buffer {
         var pjrt_shards: Shards = .empty;
-        var packed_shape = shape_.packedShape();
-        if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
-        const byte_strides = packed_shape.computeByteStrides();
-        const placement = Sharding.Placement.initWithByteStrides(&packed_shape, byte_strides.constSlice()) catch |err| {
-            @branchHint(.cold);
-            std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ packed_shape, err });
-        };
-        const ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype());
-        const layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype());
+        const metadata: PjrtBufferMetadata = .init(platform, shape_);
+        const byte_strides = metadata.pjrt_shape.computeByteStrides();
+        const placement = metadata.placement;
 
         errdefer for (pjrt_shards.slice()) |shard| {
             shard.deinit(platform.pjrt_api);
         };
 
         stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-        const byte_size: usize = if (packed_shape.rank() == 0)
-            packed_shape.dtype().sizeOf()
-        else
-            @intCast(packed_shape.dim(0) * byte_strides.get(0));
+        const byte_size = shape_.byteSize();
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
         const base_ptr = data_.ptr;
 
@@ -171,9 +162,9 @@ pub const Buffer = struct {
                 .data = placement.shardPtr(device_index, base_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
-                .layout = layout,
+                .layout = metadata.layout,
                 .dims = placement.local_dims.constSlice(),
-                .buffer_type = ty,
+                .buffer_type = metadata.ty,
                 .byte_strides = byte_strides.constSlice(),
                 .host_buffer_semantics = .ImmutableUntilTransferCompletes,
             };
@@ -428,7 +419,8 @@ test "device round-trip" {
 }
 
 pub const PjrtBufferMetadata = struct {
-    shape: Shape,
+    /// Backend tensor representation; Buffer.shape() retains the logical shape.
+    pjrt_shape: Shape,
     ty: pjrt.BufferType,
     placement: Sharding.Placement,
     layout: pjrt.MemoryLayout,
@@ -440,11 +432,11 @@ pub const PjrtBufferMetadata = struct {
     pub inline fn init(platform: *const Platform, shape_: Shape) PjrtBufferMetadata {
 
         // Shards use the PJRT shape, which packs sub-byte elements.
-        const packed_shape = shape_.packedShape();
+        const packed_shape = pjrtx.bufferShape(shape_);
         const placement = placementOrPanic(platform, packed_shape);
 
         return .{
-            .shape = packed_shape,
+            .pjrt_shape = packed_shape,
             .ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype()),
             .placement = placement,
             .layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype()),
@@ -484,4 +476,41 @@ fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement 
         @branchHint(.cold);
         std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ shape, err });
     };
+}
+
+test "logical sub-byte shapes round-trip across shard layouts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = Platform.auto(allocator, io, .{
+        .physical_mesh = .{ .custom = Sharding.PhysicalMesh.torus1d },
+        .cpu = .{ .device_count = 2 },
+    }) catch return error.SkipZigTest;
+    defer platform.deinit(allocator, io);
+    const mesh: Sharding.Mesh = try .init("sub_byte", &platform.physical_mesh, .mesh(.{ .model = .high_bandwidth }), .parseBindings(.{ .model = .link_x }));
+    var data: [16]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @intCast(i * 13);
+    for ([_]DataType{ .f4e2m1, .i4, .u4, .i2, .u2 }) |dtype| {
+        const shape: Shape = .init(.{ .rows = 4, .cols = 8 }, dtype);
+        for ([_]Shape{
+            shape.withPartitioning(&mesh, .{ .rows = .replicated, .cols = .replicated }),
+            shape.withPartitioning(&mesh, .{ .rows = .model }),
+            shape.withPartitioning(&mesh, .{ .cols = .model }),
+        }, 0..) |placed, scenario| {
+            const original: Slice = .init(placed, data[0..placed.byteSize()]);
+            var buffer = try Buffer.fromSlice(io, platform, original);
+            defer buffer.deinit();
+            const restored = try buffer.toSliceAlloc(allocator, io);
+            defer restored.free(allocator);
+            try std.testing.expect(restored.shape.eqlWithTags(placed));
+            try std.testing.expectEqualSlices(u8, original.constData(), restored.constData());
+            var destination: [16]u8 = undefined;
+            const output: Slice = .init(placed, destination[0..placed.byteSize()]);
+            if (scenario == 2 and platform.devices.len > 1) {
+                try std.testing.expectError(error.NonContiguousShardRead, buffer.toSlice(io, output));
+            } else {
+                try buffer.toSlice(io, output);
+                try std.testing.expectEqualSlices(u8, original.constData(), output.constData());
+            }
+        }
+    }
 }

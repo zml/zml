@@ -669,7 +669,7 @@ fn createBlockArguments(compiler: *Compiler, scope: *Scope, v: anytype) error{ O
                 log.err("Executable input {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.current_argument_id, og_shape });
                 return error.OpenShardingAtBoundaries;
             }
-            const packed_shape = og_shape.packedShape();
+            const packed_shape = pjrtx.bufferShape(og_shape);
             const mlir_ctx = ctx.compiler.mlir_ctx;
             const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, packed_shape);
             var location: *const mlir.Location = ctx.compiler.unknown_location;
@@ -735,8 +735,6 @@ fn collectOutputInfo(compiler: *Compiler, scope: *Scope, v: anytype) error{ OutO
 
             try ctx.infos.append(ctx.compiler.allocator, .{
                 .id = tensor.id,
-                // const packed_shape = og_shape.packedShape();
-                // TODO: clarify why this og_shape and not packedShape()
                 .shape = og_shape,
                 .value = value,
             });
@@ -836,7 +834,7 @@ fn unpack(compiler: *Compiler, scope: *Scope, og_shape: Shape, tensor_value: *co
 }
 
 fn repack(compiler: *Compiler, scope: *Scope, og_shape: Shape, value: *const mlir.Value) *const mlir.Value {
-    const packed_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape.packedShape());
+    const packed_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, pjrtx.bufferShape(og_shape));
     const elem_per_bytes = @divExact(8, og_shape.dtype().bitSizeOf());
     const intermediary_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape.splitAxis(-1, .{ -1, elem_per_bytes }));
 
