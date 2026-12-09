@@ -129,6 +129,7 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k_cache: zml.Tensor
                 .sliding_window = sliding_window,
                 .has_window = sliding_window >= 0,
                 .scale = scale,
+                .is_prefill = parameters.options_.is_prefill,
                 .max_seqlen_q = parameters.options_.max_seqlen_q,
                 .total_q_tokens = @intCast(qh.dim(0)),
                 .num_heads = @intCast(qh.dim(1)),
@@ -170,6 +171,7 @@ const Ctx = struct {
     sliding_window: i32,
     has_window: bool,
     scale: f32,
+    is_prefill: bool,
     /// Maximum query tokens per sequence; picks the NAX query tile.
     max_seqlen_q: usize,
     total_q_tokens: i32,
@@ -191,7 +193,8 @@ fn dispatch(ctx: Ctx) zml.Tensor {
         32, 64, 128, 256, 512 => true,
         else => false,
     };
-    const is_single_tok_decode = ctx.causal and ctx.total_q_tokens == ctx.num_seqs and decode_head_dim;
+    const is_single_tok_decode = ctx.causal and decode_head_dim and
+        (ctx.total_q_tokens == ctx.num_seqs or (!ctx.is_prefill and ctx.max_seqlen_q == 1));
 
     if (is_single_tok_decode) {
         const kv_capacity = ctx.max_blocks * ctx.block_size;
@@ -207,7 +210,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
 
         // With one query head per KV head there is nothing to share:
         // fa_vec_paged reads K/V straight into registers.
-        const nrows = ctx.total_q_tokens * ctx.num_heads;
+        const nrows = ctx.num_seqs * ctx.num_heads;
         const launch = attention.vecLaunch(nrows, 1, span, core_count);
         const cfg: paged_attn.FaVecPaged.Cfg = .{
             .head_dim = ctx.head_dim,
@@ -381,12 +384,14 @@ const GqaDecodeLaunch = struct {
 };
 
 /// Picks `heads`, the largest divisor of `group` up to 8, and `splits`, a
-/// power of two up to 64 aiming at four threadgroups per GPU core.
+/// power of two up to 64 aiming at four threadgroups per GPU core (eight when splitting).
 fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32, cores: i32) GqaDecodeLaunch {
     var heads: i32 = @min(group, 8);
     while (@rem(group, heads) != 0) heads -= 1;
     const kv_work = @max(1, num_seqs * @divExact(num_heads, heads));
-    const target_tgs = 4 * cores;
+    // Only split beyond `4 * cores` when we already need a split-reduce pass;
+    // keep `kv_work >= 4 * cores` at `splits = 1` to avoid launching reduce.
+    const target_tgs = if (kv_work >= 4 * cores) 4 * cores else 8 * cores;
     const want_raw = @divFloor(target_tgs + kv_work - 1, kv_work);
     const chunks = @max(1, @divFloor(span + bk - 1, bk));
     const cap = @min(@as(i32, 64), chunks);

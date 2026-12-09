@@ -121,6 +121,8 @@ pub fn attend(
 
     const bounds: attention.Bounds = .of(blk);
     const kb_start, const kb_end = bounds.tiles(b, TILE_KV);
+    const sg_row = th.sg.mul(8).to(.int);
+    const sg_active = sg_row.lt(valid_q);
 
     const T2: Type = .vec(scalar, 2);
     const VEC_BYTES: i32 = if (HEAD_SIZE >= 256) 16 else 8;
@@ -165,65 +167,69 @@ pub fn attend(
         }
         b.threadgroupBarrier(.mem_threadgroup);
 
-        s_tile.clear();
-        inline for (0..TD) |d| {
-            const q_frag = b.matrix(scalar, q_tile.getFrag(0, d));
-            inline for (0..TK) |kk| {
-                const k_frag = b.simdgroupLoad(K_smem.add(@as(i32, @intCast(kk * 8 * LD + d * 8))), LD, .{ .transpose = true });
-                const s_frag = b.matrix(.float, s_tile.getFrag(0, kk));
-                s_tile.setFrag(0, kk, b.simdgroupMultiplyAccumulate(q_frag, k_frag, s_frag).threadElements());
+        var active_sg = b.openIf(sg_active);
+        {
+            s_tile.clear();
+            inline for (0..TD) |d| {
+                const q_frag = b.matrix(scalar, q_tile.getFrag(0, d));
+                inline for (0..TK) |kk| {
+                    const k_frag = b.simdgroupLoad(K_smem.add(@as(i32, @intCast(kk * 8 * LD + d * 8))), LD, .{ .transpose = true });
+                    const s_frag = b.matrix(.float, s_tile.getFrag(0, kk));
+                    s_tile.setFrag(0, kk, b.simdgroupMultiplyAccumulate(q_frag, k_frag, s_frag).threadElements());
+                }
             }
-        }
 
-        const q_abs_pos = blk.context_len.add(blk.q_pos_start).add(th.sg.mul(8)).add(coord.row).to(.int);
-        const tile_no_mask = if (blk.rel_bias != null) b.constant(.bool, false) else bounds.tileUnmasked(tile_start, TILE_KV);
-        var masking = b.openIfElse(tile_no_mask, .{});
-        {
-            s_tile.scale(b, scale_log2);
-            masking.elseBranch();
-        }
-        {
+            const q_abs_pos = blk.context_len.add(blk.q_pos_start).add(sg_row).add(coord.row).to(.int);
+            const tile_no_mask = if (blk.rel_bias != null) b.constant(.bool, false) else bounds.tileUnmasked(tile_start, TILE_KV);
+            var masking = b.openIfElse(tile_no_mask, .{});
+            {
+                s_tile.scale(b, scale_log2);
+                masking.elseBranch();
+            }
+            {
+                inline for (0..TK) |kk| {
+                    const sv = s_tile.getFrag(0, kk);
+                    var elems: [2]Value = undefined;
+                    inline for (0..2) |jj| {
+                        var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
+                        const kv_pos = tile_start.add(@as(i32, @intCast(kk * 8 + jj))).add(coord.col);
+                        if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent).mul(log2e));
+                        elems[jj] = b.ternary(bounds.masked(kv_pos, q_abs_pos), masked_score, s);
+                    }
+                    s_tile.setFrag(0, kk, b.vec(.float2, .{ elems[0], elems[1] }));
+                }
+                masking.close();
+            }
+
+            var local_max = b.constant(.float, masked_score);
             inline for (0..TK) |kk| {
                 const sv = s_tile.getFrag(0, kk);
-                var elems: [2]Value = undefined;
-                inline for (0..2) |jj| {
-                    var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
-                    const kv_pos = tile_start.add(@as(i32, @intCast(kk * 8 + jj))).add(coord.col);
-                    if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent).mul(log2e));
-                    elems[jj] = b.ternary(bounds.masked(kv_pos, q_abs_pos), masked_score, s);
+                local_max = b.max(local_max, b.max(sv.x(), sv.y()));
+            }
+            const row_max = steel.Coord.rowReduce(b, .max, local_max);
+
+            const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
+
+            var local_sum = b.constant(.float, 0.0);
+            inline for (0..TK) |kk| {
+                const sv = s_tile.getFrag(0, kk);
+                const p0 = b.ternary(sv.x().le(masked_score), 0.0, b.fast().exp2(sv.x().sub(new_max)));
+                const p1 = b.ternary(sv.y().le(masked_score), 0.0, b.fast().exp2(sv.y().sub(new_max)));
+                s_tile.setFrag(0, kk, b.vec(.float2, .{ p0, p1 }));
+                local_sum = local_sum.add(p0).add(p1);
+            }
+            sum_score.assign(sum_score.mul(factor).add(steel.Coord.rowReduce(b, .sum, local_sum)));
+            o_tile.scale(b, factor);
+
+            inline for (0..TK) |kk| {
+                const p_frag = b.matrix(scalar, s_tile.getFrag(0, kk).to(T2));
+                inline for (0..TD) |d| {
+                    const v_frag = b.simdgroupLoad(V_smem.add(@as(i32, @intCast(kk * 8 * LD + d * 8))), LD, .{});
+                    const o_frag = b.matrix(.float, o_tile.getFrag(0, d));
+                    o_tile.setFrag(0, d, b.simdgroupMultiplyAccumulate(p_frag, v_frag, o_frag).threadElements());
                 }
-                s_tile.setFrag(0, kk, b.vec(.float2, .{ elems[0], elems[1] }));
             }
-            masking.close();
-        }
-
-        var local_max = b.constant(.float, masked_score);
-        inline for (0..TK) |kk| {
-            const sv = s_tile.getFrag(0, kk);
-            local_max = b.max(local_max, b.max(sv.x(), sv.y()));
-        }
-        const row_max = steel.Coord.rowReduce(b, .max, local_max);
-
-        const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
-
-        var local_sum = b.constant(.float, 0.0);
-        inline for (0..TK) |kk| {
-            const sv = s_tile.getFrag(0, kk);
-            const p0 = b.ternary(sv.x().le(masked_score), 0.0, b.fast().exp2(sv.x().sub(new_max)));
-            const p1 = b.ternary(sv.y().le(masked_score), 0.0, b.fast().exp2(sv.y().sub(new_max)));
-            s_tile.setFrag(0, kk, b.vec(.float2, .{ p0, p1 }));
-            local_sum = local_sum.add(p0).add(p1);
-        }
-        sum_score.assign(sum_score.mul(factor).add(steel.Coord.rowReduce(b, .sum, local_sum)));
-        o_tile.scale(b, factor);
-
-        inline for (0..TK) |kk| {
-            const p_frag = b.matrix(scalar, s_tile.getFrag(0, kk).to(T2));
-            inline for (0..TD) |d| {
-                const v_frag = b.simdgroupLoad(V_smem.add(@as(i32, @intCast(kk * 8 * LD + d * 8))), LD, .{});
-                const o_frag = b.matrix(.float, o_tile.getFrag(0, d));
-                o_tile.setFrag(0, d, b.simdgroupMultiplyAccumulate(p_frag, v_frag, o_frag).threadElements());
-            }
+            active_sg.close();
         }
 
         b.threadgroupBarrier(.mem_threadgroup);
