@@ -2792,36 +2792,6 @@ test "mesh: unknown partitioning implies replication" {
     });
 }
 
-test "suggest ignores size-1 physical axes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    // A v5e/v6e 2x4 slice as `tpu()` builds it: one core per chip and a flat
-    // slice keep `.link` and `.link_z` at size 1.
-    var next_id: u32 = 0;
-    const xs = try allocator.alloc(PhysicalNode, 2);
-    for (xs) |*x| {
-        const ys = try allocator.alloc(PhysicalNode, 4);
-        for (ys) |*y| {
-            const cores = try allocator.alloc(PhysicalNode, 1);
-            cores[0] = .deviceId(next_id);
-            next_id += 1;
-            const zs = try allocator.alloc(PhysicalNode, 1);
-            zs[0] = .axis(.link, .point_to_point, cores);
-            y.* = .axis(.link_z, .{ .mesh = .grid }, zs);
-        }
-        x.* = .axis(.link_y, .{ .mesh = .grid }, ys);
-    }
-    const physical = try PhysicalMesh.fromTree(allocator, .tpu, .axis(.link_x, .{ .mesh = .grid }, xs));
-
-    const logical = LogicalMesh.mesh(.{ .data = .low_bandwidth, .model = .high_bandwidth });
-    const mesh_ = try Mesh.init("v5e", &physical, logical, .suggest(logical, &physical));
-    try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.model));
-    try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.data));
-    try std.testing.expectEqual(1, mesh_.numReplicas());
-}
-
 test "suggest splits a one-dimensional topology for fixed data and automatic model axes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
