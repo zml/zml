@@ -10,6 +10,7 @@ const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
 const Role = domain.Role;
 const RaggedIndices = domain.RaggedIndices;
+const TwoStreamsTensor = domain.TwoStreamsTensor;
 
 pub const Context = struct {
     pub const Masks = struct {
@@ -39,24 +40,28 @@ pub const Window = struct {
     ///
     /// The encoder is causal; every decoder token reads the whole valid context and its
     /// own causal decoder chain; the context never reads the horizon.
-    pub fn forward(attended: Tensor, horizon_patches: u32) Tensor {
+    pub fn forward(attended: Tensor, horizon_patches: u32) TwoStreamsTensor {
         assertTags(attended, .{ .row, .token });
         const rows = attended.dim(.row);
-        const n_past = attended.dim(.token);
         const n_fut = horizon_patches;
 
         const key_valid_mask = keyValidityAsMask(attended);
-        const enc_enc = assertedTags(encoderCausalMask(key_valid_mask), .{ .row, .token_q, .token_k });
-        const enc_dec: Tensor = .zeroes(.init(.{ .row = rows, .token_q = n_past, .token_k = n_fut }, .bool));
-        const dec_enc = attended.broad(attended.shape().insert(.token, .{ .token_q = n_fut }))
+        const dec_to_enc = attended.broad(attended.shape().insert(.token, .{ .token_q = n_fut }))
             .renameTag(.token, .token_k);
-        var dec_dec = zml.nn.causalAttnMask(.{ .token_q = n_fut, .token_k = n_fut }, .bool, null);
-        dec_dec = dec_dec.broad(dec_dec.shape().insert(.token_q, .{ .row = rows }));
+        const dec_to_dec = t: {
+            const dec_dec = zml.nn.causalAttnMask(.{ .token_q = n_fut, .token_k = n_fut }, .bool, null);
+            break :t dec_dec.broad(dec_dec.shape().insert(.token_q, .{ .row = rows }));
+        };
 
-        const top: Tensor = .concatenate(&.{ enc_enc, enc_dec }, .token_k);
-        const bottom: Tensor = .concatenate(&.{ dec_enc, dec_dec }, .token_k);
-        const out: Tensor = .concatenate(&.{ top, bottom }, .token_q);
-        return assertedTags(out, .{ .row, .token_q, .token_k });
+        const out: TwoStreamsTensor = .{
+            .enc_to_enc = encoderCausalMask(key_valid_mask),
+            .dec_to_enc = dec_to_enc,
+            .dec_to_dec = dec_to_dec,
+        };
+        assertTags(out.enc_to_enc, .{ .row, .token_q, .token_k });
+        assertTags(out.dec_to_enc, .{ .row, .token_q, .token_k });
+        assertTags(out.dec_to_dec, .{ .row, .token_q, .token_k });
+        return out;
     }
 
     /// Causal encoder-encoder mask `(R, L, L)` over valid keys, with the diagonal always open.
