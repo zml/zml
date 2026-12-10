@@ -722,13 +722,10 @@ pub const MemoryWriter = union(enum) {
             .cuda, .rocm, .oneapi, .furiosa => .{
                 .direct = try .init(allocator, io, platform, pools, dma_allocators, dma_chunk_size, shape, buffer, memory),
             },
-            .tpu => .{
-                .buffered = try .init(allocator, io, platform, shape, buffer, memory),
-            },
-            .neuron, .cpu, .metal => if (memory == .host_pinned)
+            .tpu, .neuron, .cpu, .metal => if (memory == .host_pinned)
                 std.debug.panic("Host pinned memory is not supported on {}", .{platform.target})
             else
-                .{ .buffered = try .init(allocator, io, platform, shape, buffer, .default) },
+                .{ .buffered = try .init(allocator, io, platform, shape, buffer) },
         };
     }
 
@@ -759,31 +756,16 @@ pub const BufferedMemoryWriter = struct {
     platform: *const Platform,
     shape: Shape,
     buffer: *Buffer,
-    memory: Memory.Kind,
     interface: std.Io.Writer,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer, memory: Memory.Kind) !BufferedMemoryWriter {
-        if (memory != .default) {
-            for (platform.devices) |*device| {
-                const destination = device.memory(memory) orelse return error.MemoryNotFound;
-                // Some backends alias all memory kinds to their only memory space.
-                if (memory == .host_pinned and !std.mem.eql(u8, destination.kind(), "pinned_host")) {
-                    return error.MemoryNotFound;
-                }
-            }
-        }
-
-        const staging = try allocator.alloc(u8, shape.byteSize());
-        // A caller can unwind a failed checkpoint read before flush creates the PJRT shards.
-        buffer.* = .{ ._platform = platform, ._shape = shape, ._shards = .empty };
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer) !BufferedMemoryWriter {
         return .{
             .io = io,
             .platform = platform,
             .shape = shape,
             .buffer = buffer,
-            .memory = memory,
             .interface = .{
-                .buffer = staging,
+                .buffer = try allocator.alloc(u8, shape.byteSize()),
                 .vtable = &.{
                     .drain = std.Io.Writer.fixedDrain,
                     .flush = flush,
@@ -802,12 +784,12 @@ pub const BufferedMemoryWriter = struct {
     pub fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *BufferedMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
 
-        self.buffer.* = Buffer.fromBytesOpts(
+        self.buffer.* = Buffer.from(
             self.io,
             self.platform,
             self.shape,
-            self.interface.buffer,
-            .{ .memory = self.memory, .wait = true },
+            @ptrCast(self.interface.buffer),
+            .{ .wait = true },
         ) catch return std.Io.Writer.Error.WriteFailed;
     }
 };
