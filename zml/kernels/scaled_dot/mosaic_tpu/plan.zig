@@ -38,6 +38,8 @@ fn scopedVmemLimit(v_need: i64, cap: i64) i64 {
     return std.mem.alignForward(i64, @min(cap, @max(min_limit, @divCeil(v_need * 5, 4))), MiB);
 }
 
+/// Target-specific row alignment for a tile of this dtype. With full 32-bit packing,
+/// 8 VPU sublanes span 8 x 2 = 16 BF16 rows or 8 x 4 = 32 FP8 rows.
 fn sublaneTile(capability: Capability, dt: mtt.DType) i64 {
     return @intCast(capability.sublaneTiling(zml.kernel.mosaic_tpu.toDataType(dt)));
 }
@@ -201,6 +203,7 @@ pub fn selectPlan(
 ) Plan {
     const mxu_cols: i64 = capability.mxuColumnSize();
     const vmem_limit = vmemLimitBytes(capability);
+    // Include BF16 because FP8 activations are converted to BF16 before the MXU multiply.
     const min_bm: i64 = @max(
         sublaneTile(capability, lhs_dt),
         @max(
@@ -208,27 +211,27 @@ pub fn selectPlan(
             @max(sublaneTile(capability, .bf16), if (lhs_block_k > 0) sublaneTile(capability, lhs_scale_dt) else @as(i64, 1)),
         ),
     );
+    // Each MXU accumulator slot covers one group of numSublanes() FP32 result rows.
     const max_dual_bm: i64 = if (capability.numAccumulators()) |acc| @as(i64, acc) * capability.numSublanes() else 0;
+
+    // M = 8, batch_size = 1. Both cases use FP8 weights and produce BF16 output.
+    // The BF16 activations have no LHS scale.
+    //
+    // Activation matrix    Pipeline loads        MXU computes         Kernel stores
+    // 8 BF16 rows       -> 8 real rows        -> 8 real + 8 zero   -> 8 rows
+    //                      bm = 8                bm_vec = 16
+    //
+    // 8 FP8 rows        -> 8 real + 24 zero   -> 8 real + 24 zero  -> 32 rows
+    //                      bm = 32               bm_vec = 32
+    //
+    // For FP8, the caller pads before the load and slices the output back to 8 rows.
+    // The kernel widens the FP8 activations to FP32, multiplies by the LHS scale if present, then rounds to BF16. The MXU consumes all 32 rows (8 real + 24 zero).
     const unpadded_m = (batch_size == 1 and m < min_bm and lhs_dt == .bf16 and lhs_block_k == 0);
     const m_aligned = if (unpadded_m) m else std.mem.alignForwardAnyAlign(i64, m, min_bm);
     const k_aligned = std.mem.alignForwardAnyAlign(i64, k, mxu_cols);
     const bn_order = pickBnOrder(n);
 
-    // Prefer single K step (`in_blk == k_aligned`), then exact power-of-two divisors of `k_aligned`.
-    var in_blks: [6]i64 = undefined;
-    var in_blk_count: usize = 0;
-    if (k_aligned <= 9216) {
-        in_blks[in_blk_count] = k_aligned;
-        in_blk_count += 1;
-    }
-    for ([_]i64{ 4096, 2048, 1024, 512, 256 }) |cand| {
-        if (cand < k_aligned and @mod(k_aligned, cand) == 0) {
-            in_blks[in_blk_count] = cand;
-            in_blk_count += 1;
-        }
-    }
-
-    // Prefer single M tile when `m_aligned <= 1024`, then powers of two down to `min_bm`.
+    // Build tile height candidates: prefer single M tile when `m_aligned <= 1024`, then powers of two down to `min_bm`.
     var bm_cands: [9]i64 = undefined;
     var bm_count: usize = 0;
     if (m_aligned <= 1024) {
@@ -244,7 +247,19 @@ pub fn selectPlan(
         }
     }
 
-    for (in_blks[0..in_blk_count]) |in_blk| {
+    // Try full aligned K first. If no M/N tile fits the VMEM budget, try smaller
+    // MXU-aligned divisors, widest first, so all pipeline blocks have equal width.
+    //
+    // With 256-column MXU steps, K = 17919 pads to 17920.
+    //
+    //                  0                8960              17920
+    // full K first     |------------- 70 x 256 --------------|
+    // next divisor     |---- 35 x 256 ----|---- 35 x 256 ----|
+    // split output          partial 0     +     partial 1       (FP32)
+    var in_blk = k_aligned;
+    while (in_blk >= mxu_cols) : (in_blk -= mxu_cols) {
+        if (@mod(k_aligned, in_blk) != 0) continue;
+
         for (bm_cands[0..bm_count]) |bm| {
             const m_pad = std.mem.alignForwardAnyAlign(i64, m, bm);
             if (m_pad > m_aligned and (m_pad - m) * 4 > m) continue;
