@@ -3,10 +3,12 @@ const zml = @import("zml");
 const stdx = zml.stdx;
 
 const debug = @import("./debug.zig");
+const domain = @import("./domain.zig");
 
 const assertTags = debug.assertTags;
 const assertedTags = debug.assertedTags;
 const Tensor = zml.Tensor;
+const TwoStreamsTensor = domain.TwoStreamsTensor;
 
 pub const RmsNorm = struct {
     /// `{.hidden}` learned scale.
@@ -147,8 +149,16 @@ pub const FusedSwiGlu = struct {
 pub const Attention = struct {
     pub const AttentionGate = enum { none, sdpa_sigmoid };
 
+    const AnyMask = union(enum) {
+        mask: Tensor,
+        two_stream_mask: TwoStreamsTensor,
+    };
+
     const Options = struct {
         num_heads: u32,
+        /// With a two-stream mask, attend the encoder and decoder queries separately
+        /// instead of computing the full (encoder + decoder)² scores.
+        split_context_horizon_attn: bool,
     };
 
     options: Options,
@@ -195,7 +205,7 @@ pub const Attention = struct {
     pub fn forward(
         self: Attention,
         x: Tensor,
-        mask: Tensor,
+        mask: AnyMask,
         seq_axis: anytype,
         hidden_axis: anytype,
         rope: ?SinCosRope.CosSin,
@@ -212,8 +222,31 @@ pub const Attention = struct {
         qkv.k = qkv.k.renameTag(seq_axis, .k);
         qkv.v = qkv.v.renameTag(seq_axis, .k);
 
-        // TODO: apply config.split_context_horizon_attn to reduce size of attention matrix
-        var h = sdpa(qkv, mask).mergeTranspose(.{ .h, .hd }, .d).renameTag(.q, seq_axis);
+        var h: Tensor = switch (mask) {
+            .mask => |m| sdpa(qkv, m),
+            .two_stream_mask => |m| t: {
+                if (!self.options.split_context_horizon_attn) break :t sdpa(qkv, m.all(.k, .q));
+
+                const n = m.enc_to_enc.dim(.k);
+
+                const enc_qkv: QKV = .{
+                    .q = qkv.q.slice(.q, .{ .end = n }),
+                    .k = qkv.k.slice(.k, .{ .end = n }),
+                    .v = qkv.v.slice(.k, .{ .end = n }),
+                };
+                const enc = sdpa(enc_qkv, m.enc_to_enc);
+
+                const dec_qkv: QKV = .{
+                    .q = qkv.q.slice(.q, .{ .start = n }),
+                    .k = qkv.k,
+                    .v = qkv.v,
+                };
+                const dec = sdpa(dec_qkv, m.decToAll(.k));
+
+                break :t .concatenate(&.{ enc, dec }, .q);
+            },
+        };
+        h = h.mergeTranspose(.{ .h, .hd }, .d).renameTag(.q, seq_axis);
 
         if (self.gate) |gate| {
             const g = gate.forward(x.renameTag(hidden_axis, .in), x.dtype());
@@ -284,7 +317,7 @@ pub const TransformerBlock = struct {
     pub const Kind = enum { time, variate };
 
     pub const Mask = struct {
-        time: Tensor,
+        time: TwoStreamsTensor,
         variate: Tensor,
     };
 
@@ -334,17 +367,17 @@ pub const TransformerBlock = struct {
             rope: SinCosRope.CosSin,
         ) Tensor {
             assertTags(x, .{ .row, .token, .hidden });
-            assertTags(mask.time, .{ .row, .token_q, .token_k });
+            assertTags(mask.time.enc_to_enc, .{ .row, .token_q, .token_k });
             assertTags(mask.variate, .{ .token, .row_q, .row_k });
             assertTags(rope.cos, .{ .row, .token, .hd });
 
             var h: Tensor = self.norm.forward(x);
             if (self.kind == .time) {
-                const msk = mask.time.renameTag(.token_q, .q).renameTag(.token_k, .k);
-                h = self.attention.forward(h, msk, .token, .hidden, rope);
+                const msk = mask.time.renameTag(.token_k, .k).renameTag(.token_q, .q);
+                h = self.attention.forward(h, .{ .two_stream_mask = msk }, .token, .hidden, rope);
             } else {
                 const msk = mask.variate.renameTag(.row_q, .q).renameTag(.row_k, .k);
-                h = self.attention.forward(h, msk, .row, .hidden, null);
+                h = self.attention.forward(h, .{ .mask = msk }, .row, .hidden, null);
             }
 
             const out: Tensor = .add(x, h);
@@ -361,6 +394,7 @@ pub const TransformerBlock = struct {
     pub const Options = struct {
         num_heads: u32,
         eps: f32,
+        split_context_horizon_attn: bool,
     };
 
     pub fn init(store: zml.io.TensorStore.View, options: Options, kinds: KindList) TransformerBlock {
@@ -370,7 +404,10 @@ pub const TransformerBlock = struct {
         for (kinds.inner.slice(), 0..) |kd, i| {
             const attention: Attention = .init(
                 attns_store.withLayer(i),
-                .{ .num_heads = options.num_heads },
+                .{
+                    .num_heads = options.num_heads,
+                    .split_context_horizon_attn = options.split_context_horizon_attn,
+                },
             );
             const norm: RmsNorm = .init(attn_norms_store.withLayer(i), options.eps);
             attns.appendAssumeCapacity(.{ .attention = attention, .norm = norm, .kind = kd });

@@ -104,17 +104,26 @@ pub fn main(init: std.process.Init) !void {
         {},
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[0] },
+        TransformerBlockTest{
+            .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[0],
+            .horizon_patches = loaded.loaded.inner.autoregressor.model.attn_planner.horizon_patches,
+        },
         "model.transformer.layers.0",
         .{ .inner = loaded.weights.autoregressor.model.transformer.layers[0] },
     );
     try ctx.testLayer(
-        TransformerBlockTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[3] },
+        TransformerBlockTest{
+            .inner = loaded.loaded.inner.autoregressor.model.transformer.layers[3],
+            .horizon_patches = loaded.loaded.inner.autoregressor.model.attn_planner.horizon_patches,
+        },
         "model.transformer.layers.3",
         .{ .inner = loaded.weights.autoregressor.model.transformer.layers[3] },
     );
     try ctx.testLayer(
-        TransformerTest{ .inner = loaded.loaded.inner.autoregressor.model.transformer },
+        TransformerTest{
+            .inner = loaded.loaded.inner.autoregressor.model.transformer,
+            .horizon_patches = loaded.loaded.inner.autoregressor.model.attn_planner.horizon_patches,
+        },
         "model.transformer",
         .{ .inner = loaded.weights.autoregressor.model.transformer },
     );
@@ -229,13 +238,13 @@ const AttentionTest = struct {
         const tagged_x = x.withTags(.{ .row, .token, .hidden });
         if (self.is_time) {
             const tagged_mask = mask.squeeze(1).withTags(.{ .row, .q, .k });
-            return self.inner.forward(tagged_x, tagged_mask, .token, .hidden, .{
+            return self.inner.forward(tagged_x, .{ .mask = tagged_mask }, .token, .hidden, .{
                 .cos = cos.withTags(.{ .row, .token, .hd }),
                 .sin = sin.withTags(.{ .row, .token, .hd }),
             });
         } else {
             const tagged_mask = mask.squeeze(1).withTags(.{ .token, .q, .k });
-            return self.inner.forward(tagged_x, tagged_mask, .row, .hidden, null);
+            return self.inner.forward(tagged_x, .{ .mask = tagged_mask }, .row, .hidden, null);
         }
     }
 };
@@ -278,23 +287,48 @@ const PatchRepresentationTest = struct {
 const AttentionPlannerTest = struct {
     inner: model.AttentionPlanner,
 
-    pub fn forward(self: AttentionPlannerTest, observed: Tensor, groups: Tensor, roles: Tensor) model.AttentionPlanner.Plan {
+    /// Same layout as the reference: the time mask as one full `{.row, .token_q, .token_k}` tensor.
+    const Plan = struct {
+        time_mask: Tensor,
+        variate_mask: Tensor,
+        positions: Tensor,
+    };
+
+    pub fn forward(self: AttentionPlannerTest, observed: Tensor, groups: Tensor, roles: Tensor) Plan {
         const ragged: domain.RaggedIndices = .{
             .groups = groups.withTags(.{.row}),
             .roles = roles.withTags(.{.row}).convert(.u8),
         };
-        return self.inner.forward(observed.withTags(.{ .row, .token, .patch_time }), ragged);
+        const plan = self.inner.forward(observed.withTags(.{ .row, .token, .patch_time }), ragged);
+        return .{
+            .time_mask = plan.time_mask.all(.token_k, .token_q),
+            .variate_mask = plan.variate_mask,
+            .positions = plan.positions,
+        };
     }
 };
 
+/// Split a full `{.row, .token_q, .token_k}` time mask into its encoder/decoder streams.
+fn splitTimeMask(full: Tensor, horizon_patches: u32) domain.TwoStreamsTensor {
+    const n = full.dim(.token_k) - horizon_patches;
+    const enc_q = full.slice(.token_q, .{ .end = n });
+    const dec_q = full.slice(.token_q, .{ .start = n });
+    return .{
+        .enc_to_enc = enc_q.slice(.token_k, .{ .end = n }),
+        .dec_to_enc = dec_q.slice(.token_k, .{ .end = n }),
+        .dec_to_dec = dec_q.slice(.token_k, .{ .start = n }),
+    };
+}
+
 const TransformerBlockTest = struct {
     inner: layer.TransformerBlock,
+    horizon_patches: u32,
 
     pub fn forward(self: TransformerBlockTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, cos: Tensor, sin: Tensor) Tensor {
         return self.inner.forward(
             x.withTags(.{ .row, .token, .hidden }),
             .{
-                .time = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
+                .time = splitTimeMask(time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }), self.horizon_patches),
                 .variate = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
             },
             .{
@@ -307,10 +341,11 @@ const TransformerBlockTest = struct {
 
 const TransformerTest = struct {
     inner: model.Transformer,
+    horizon_patches: u32,
 
     pub fn forward(self: TransformerTest, x: Tensor, time_mask: Tensor, variate_mask: Tensor, positions: Tensor) Tensor {
         return self.inner.forward(x.withTags(.{ .row, .token, .hidden }), .{
-            .time_mask = time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }),
+            .time_mask = splitTimeMask(time_mask.squeeze(1).withTags(.{ .row, .token_q, .token_k }), self.horizon_patches),
             .variate_mask = variate_mask.squeeze(1).withTags(.{ .token, .row_q, .row_k }),
             .positions = positions.withTags(.{ .row, .token }),
         });
