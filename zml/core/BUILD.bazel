@@ -36,7 +36,6 @@ zig_library(
         "mem.zig",
         "mlirx.zig",
         "ops.zig",
-        "ops/host_call.zig",
         "ops/manual_computation.zig",
         "pjrtx.zig",
         "platform.zig",

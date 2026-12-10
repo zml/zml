@@ -16,8 +16,6 @@ const Compiler = @import("Compiler.zig");
 const CustomCallBuffer = @import("pjrtx.zig").CustomCallBuffer;
 const DataType = @import("dtype.zig").DataType;
 const mlirx = @import("mlirx.zig");
-pub const host_call = @import("ops/host_call.zig");
-pub const HostCall = host_call.HostCall;
 const manual_computation = @import("ops/manual_computation.zig");
 pub const manualComputation = manual_computation.manualComputation;
 pub const ManualPartitioning = manual_computation.ManualPartitioning;
@@ -32,7 +30,6 @@ const Tensor = @import("tensor.zig").Tensor;
 const TensorToCustomCallBuffer = @import("pjrtx.zig").TensorToCustomCallBuffer;
 
 test {
-    _ = host_call;
     _ = manual_computation;
 }
 
@@ -2500,7 +2497,6 @@ pub const CustomCallOptions = struct {
     has_side_effect: bool,
     output_operand_aliases: ?[]const stablehlo.CustomCallOpts.OutputOperandAlias = null,
     compute_on_host: bool = false,
-    extra_attributes: []const mlir.NamedAttribute = &.{},
 };
 
 fn customCallAdditionalAttributes(ctx: *Compiler, opts: CustomCallOptions) []const mlir.NamedAttribute {
@@ -2899,8 +2895,8 @@ pub fn typedCustomCall(
     };
 
     var metadata_attribute_list = switch (@typeInfo(Attributes)) {
-        .void => std.ArrayList(mlir.NamedAttribute).initCapacity(allocator, 2 + opts.extra_attributes.len) catch unreachable,
-        .@"struct" => |struct_info| std.ArrayList(mlir.NamedAttribute).initCapacity(allocator, struct_info.field_names.len + 2 + opts.extra_attributes.len) catch unreachable,
+        .void => std.ArrayList(mlir.NamedAttribute).initCapacity(allocator, 2) catch unreachable,
+        .@"struct" => |struct_info| std.ArrayList(mlir.NamedAttribute).initCapacity(allocator, struct_info.field_names.len + 2) catch unreachable,
         else => @compileError("Unsupported type: " ++ @typeName(Attributes)),
     };
     if (@typeInfo(Attributes) == .@"struct") {
@@ -2914,7 +2910,6 @@ pub fn typedCustomCall(
         .named(ctx.mlir_ctx, "pjrt_api", .int(ctx.mlir_ctx, .u64, @as(u64, @bitCast(@intFromPtr(ctx.platform.pjrt_api))))),
         .named(ctx.mlir_ctx, "pjrt_client", .int(ctx.mlir_ctx, .u64, @as(u64, @bitCast(@intFromPtr(ctx.platform.pjrt_client))))),
     });
-    metadata_attribute_list.appendSliceAssumeCapacity(opts.extra_attributes);
 
     const values = allocator.alloc(*const mlir.Value, input_tensors.len) catch unreachable;
     const input_shapes = allocator.alloc(Shape, input_tensors.len) catch unreachable;
@@ -2980,7 +2975,7 @@ pub fn typedCustomCall(
     }
 }
 
-pub fn customCallArgsFromPjrtCallFrame(I: type, O: type, A: type, call_frame: *pjrt.ffi.CallFrame) struct {
+fn customCallArgsFromPjrtCallFrame(I: type, O: type, A: type, call_frame: *pjrt.ffi.CallFrame) struct {
     TensorToCustomCallBuffer(I),
     ShapeToCustomCallBuffer(O),
     A,
