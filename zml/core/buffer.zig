@@ -366,20 +366,36 @@ pub const Buffer = struct {
 
         const placement = placementOrPanic(self._platform, self._shape);
         try self.checkLocallyReadable(placement);
+        const api = self._platform.pjrt_api;
+
+        // Start every copy before awaiting any, so they overlap. The copies in
+        // flight write into `slice`: await them even when starting another fails.
+        var events: stdx.BoundedArray(*pjrt.Event, Platform.MAX_NUM_DEVICES) = .empty;
+        defer for (events.constSlice()) |event| event.deinit(api);
+        errdefer for (events.constSlice()) |event| event.await(api, io) catch |err| {
+            log.warn("Copy to host failed while returning an earlier error: {}", .{err});
+        };
+
+        var copied: stdx.BoundedArray(Sharding.Placement.Slices, Platform.MAX_NUM_DEVICES) = .empty;
         for (self._platform.devices, 0..) |device, shard_index| {
-            // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
-            const sub_slice = placement.shardSlice(placement.deviceIndex(device.id()), slice);
+            const device_index = placement.deviceIndex(device.id());
+            // Replicated shards hold the same region: copy it once.
+            const region = placement.slices(device_index, self._shape);
+            const already_copied = for (copied.constSlice()) |other| {
+                if (sameShardRegion(region, other)) break true;
+            } else false;
+            if (already_copied) continue;
+            copied.appendAssumeCapacity(region);
+
+            const sub_slice = placement.shardSlice(device_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
             const size_bytes = placement.localShape(self._shape).byteSize();
             const destination = sub_slice.data()[0..size_bytes];
-            const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, destination);
-
-            if (maybe_event) |event| {
-                defer event.deinit(self._platform.pjrt_api);
-                try event.await(self._platform.pjrt_api, io);
-            }
+            if (try self._shards.get(shard_index).toHostBuffer(api, destination)) |event| events.appendAssumeCapacity(event);
         }
+
+        for (events.constSlice()) |event| try event.await(api, io);
     }
 
     /// Copies the content of the Buffer to the provided slice.
