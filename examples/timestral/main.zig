@@ -123,10 +123,10 @@ pub fn main(init: std.process.Init) !void {
 
     const stddev = @sqrt(m2 / @as(f64, @floatFromInt(args.repeat)));
     std.debug.print(
-        "Inference took {f} ± {f} over {d} runs (warmup: {d}, rows: {d}, context: {d}, horizon: {d})\n",
+        "Inference took {f} ± {d:.1}% over {d} runs (warmup: {d}, rows: {d}, context: {d}, horizon: {d})\n",
         .{
             std.Io.Duration.fromNanoseconds(@intFromFloat(mean)),
-            std.Io.Duration.fromNanoseconds(@intFromFloat(stddev)),
+            100 * stddev / mean,
             args.repeat,
             args.warmup,
             ragged_batch_size,
