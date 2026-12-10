@@ -116,7 +116,7 @@ pub const Error = std.mem.Allocator.Error ||
     mlir.Error ||
     upb.SerializeError ||
     pjrtx.Client.CompileError ||
-    error{ MissingDeviceInTile, OpenShardingAtBoundaries };
+    error{OpenShardingAtBoundaries};
 
 pub const Donation = union(enum) {
     implicit: u32,
@@ -525,7 +525,6 @@ pub fn compileInternal(
     // Mesh replication is encoded in shardings within one SPMD executable.
     const num_partitions = compiler.meshes[0].numDevices();
     const num_replicas = 1;
-    const num_devices = num_partitions * num_replicas;
 
     compiler.module.operation().setAttributeByName(
         "mhlo.num_partitions",
@@ -555,8 +554,6 @@ pub fn compileInternal(
         allocator,
         platform,
         loaded_executable,
-        num_devices,
-        num_partitions,
         // This will get copied into exe
         result.input_info.items(.shape),
         result.output_info.items(.shape),
@@ -1021,7 +1018,11 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_update_mode", "SKIP_TEMP", upb_arena);
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_collective_kernels", "COLLECTIVE_KERNEL_ALL_REDUCE", upb_arena);
                 // Add collectives to the default list
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
+                // TEMP: Override the flags easily
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", if (std.c.getenv("ZML_CMDBUF_COLLECTIVES")) |s|
+                    std.mem.span(s)
+                else
+                    "COLLECTIVES_KERNEL,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,FUSION", upb_arena);
                 // With SKIP_TEMP, captured NCCL collectives can retain stale physical mappings
                 // if VMM reclaims their backing under memory pressure, causing silent corruption.
                 // Enable user buffers to assign color 1 and receive the reclaim exemption:
