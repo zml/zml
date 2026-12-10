@@ -146,7 +146,6 @@ pub const Buffer = struct {
         data_: []const u8,
         opts: FromOptions,
     ) !Buffer {
-        var pjrt_shards: Shards = .empty;
         var packed_shape = shape_.packedShape();
         if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
         const byte_strides = packed_shape.computeByteStrides();
@@ -154,31 +153,98 @@ pub const Buffer = struct {
             @branchHint(.cold);
             std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ packed_shape, err });
         };
-        const ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype());
-        const layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype());
-
-        errdefer for (pjrt_shards.slice()) |shard| {
-            shard.deinit(platform.pjrt_api);
-        };
 
         const byte_size: usize = if (packed_shape.rank() == 0)
             packed_shape.dtype().sizeOf()
         else
             @intCast(packed_shape.dim(0) * byte_strides.get(0));
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
-        const base_ptr = data_.ptr;
+
+        return upload(io, platform, shape_, packed_shape, &placement, &placement, byte_strides.constSlice(), data_.ptr, opts);
+    }
+
+    /// Builds the global buffer of which `local` is this process's part, like JAX's
+    /// `host_local_array_to_global_array`. `local.shape` carries the sharding of the
+    /// global array, and its dims are those of the block of the array held by this
+    /// process's devices: the local mesh (`PhysicalMesh.localMesh`, which fails when
+    /// those devices aren't a sub-block of the mesh) partitions it like the mesh
+    /// partitions the global array. Each process passes its own values; the
+    /// returned buffer has the global dims, e.g. `{processes * n}` for a local
+    /// `{n}` sharded over a `processes` axis, like JAX's `mesh_local_to_global`.
+    /// When every device of the mesh is local, this is `from`.
+    pub fn fromProcessLocal(io: std.Io, allocator: std.mem.Allocator, platform: *const Platform, local: Slice, opts: FromOptions) !Buffer {
+        var global_shape = local.shape;
+        if (global_shape._sharding.mesh == null) global_shape._sharding.mesh = platform.replicated_mesh;
+        const mesh = global_shape._sharding.mesh.?;
+        if (platform.devices.len == mesh.numDevices()) {
+            return from(io, platform, local.shape, local.constData(), opts);
+        }
+
+        var local_physical = try mesh.physical.localMesh(allocator, @intCast(platform.processIndex()));
+        defer local_physical.deinit(allocator);
+        const local_mesh = try mesh.withPhysical(&local_physical);
+
+        // Each partitioned dim spans the local partitions of its axis locally, and
+        // all of them globally.
+        for (0..global_shape.rank()) |ax| {
+            const logical_axis = global_shape.partition(ax).meshAxis() orelse continue;
+            const local_partitions = local_mesh.grid.axis_sizes[logical_axis];
+            const local_dim = global_shape.dim(ax);
+            if (@rem(local_dim, local_partitions) != 0) return error.IncompatibleSharding;
+            global_shape = global_shape.setDim(ax, @divExact(local_dim, local_partitions) * mesh.grid.axis_sizes[logical_axis]);
+        }
+
+        var local_packed = local.shape.packedShape();
+        local_packed._sharding.mesh = &local_mesh;
+        const local_strides = local_packed.computeByteStrides();
+        const local_placement = try Sharding.Placement.initWithByteStrides(&local_packed, local_strides.constSlice());
+        stdx.debug.assert(local.constData().len == local_packed.byteSize(), "Expected data length {}, got {}", .{ local_packed.byteSize(), local.constData().len });
+
+        var global_packed = global_shape.packedShape();
+        global_packed._sharding.mesh = mesh;
+        const placement = try Sharding.Placement.init(&global_packed);
+        std.debug.assert(std.mem.eql(i64, placement.local_dims.constSlice(), local_placement.local_dims.constSlice()));
+
+        // Keep the caller's sharding, like `from`: a shape without a mesh stays replicated.
+        var result_shape = global_shape;
+        result_shape._sharding.mesh = local.shape._sharding.mesh;
+        return upload(io, platform, result_shape, global_packed, &placement, &local_placement, local_strides.constSlice(), local.constData().ptr, opts);
+    }
+
+    /// Uploads one shard per local device. A device's shard is read at its position
+    /// in `data_placement`'s mesh, which holds the same devices as `placement`'s mesh
+    /// or this process's part of them, from `data_ptr` laid out with `byte_strides`.
+    fn upload(
+        io: std.Io,
+        platform: *const Platform,
+        shape_: Shape,
+        /// `shape_` as PJRT sees it, see `Shape.packedShape`.
+        packed_shape: Shape,
+        placement: *const Sharding.Placement,
+        data_placement: *const Sharding.Placement,
+        byte_strides: []const i64,
+        data_ptr: [*]const u8,
+        opts: FromOptions,
+    ) !Buffer {
+        const ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype());
+        const layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype());
+
+        var pjrt_shards: Shards = .empty;
+        errdefer for (pjrt_shards.slice()) |shard| {
+            shard.deinit(platform.pjrt_api);
+        };
 
         for (platform.devices) |*device| {
             const memory = shardMemory(device, opts.memory);
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
-                .data = placement.shardPtr(placement.deviceIndex(device.id()), base_ptr),
+                .data = data_placement.shardPtr(data_placement.deviceIndex(device.id()), data_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
                 .layout = layout,
                 .dims = placement.local_dims.constSlice(),
                 .buffer_type = ty,
-                .byte_strides = byte_strides.constSlice(),
+                .byte_strides = byte_strides,
                 .host_buffer_semantics = .ImmutableUntilTransferCompletes,
             };
 

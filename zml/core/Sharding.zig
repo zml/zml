@@ -907,6 +907,78 @@ pub const PhysicalMesh = struct {
         self.* = undefined;
     }
 
+    /// The smallest sub-block of this mesh holding the devices of `process_index`,
+    /// like JAX's `_get_local_mesh(global_mesh, process_index)`: along each axis,
+    /// the range of positions spanned by that process's devices. Axes keep their
+    /// tag, so a `.network` axis between processes shrinks to size 1. Fails with
+    /// `error.LocalDevicesNotSubcube` when that block holds other devices.
+    pub fn localMesh(self: *const PhysicalMesh, allocator: std.mem.Allocator, process_index: u32) !PhysicalMesh {
+        const Ranges = struct {
+            lo: [MAX_MESH_RANK]usize = @splat(std.math.maxInt(usize)),
+            hi: [MAX_MESH_RANK]usize = @splat(0),
+
+            fn span(ranges: *@This(), node: PhysicalNode, process: u32, path: *[MAX_MESH_RANK]usize, depth: usize) void {
+                switch (node) {
+                    .leaf => |d| if (d.process_index == process) {
+                        for (0..depth) |i| {
+                            ranges.lo[i] = @min(ranges.lo[i], path[i]);
+                            ranges.hi[i] = @max(ranges.hi[i], path[i]);
+                        }
+                    },
+                    .branch => |b| for (b.children, 0..) |child, i| {
+                        path[depth] = i;
+                        ranges.span(child, process, path, depth + 1);
+                    },
+                }
+            }
+
+            fn prune(ranges: *const @This(), allocator_: std.mem.Allocator, node: PhysicalNode, process: u32, depth: usize) !PhysicalNode {
+                switch (node) {
+                    .leaf => |d| {
+                        if (d.process_index != process) return error.LocalDevicesNotSubcube;
+                        // Fresh coords: `fromOwnedTree` assigns them in the sub-block.
+                        var leaf = d;
+                        leaf.coords = Device.undefined_coords;
+                        return .{ .leaf = leaf };
+                    },
+                    .branch => |b| {
+                        // Children of an irregular tree can stop short of the range.
+                        const lo = ranges.lo[depth];
+                        if (lo >= b.children.len) return error.LocalDevicesNotSubcube;
+                        const hi = @min(ranges.hi[depth], b.children.len - 1);
+                        const children = try allocator_.alloc(PhysicalNode, hi + 1 - lo);
+                        var built: usize = 0;
+                        errdefer {
+                            for (children[0..built]) |child| freeNode(allocator_, child);
+                            allocator_.free(children);
+                        }
+                        for (children, b.children[lo .. hi + 1]) |*child, original| {
+                            child.* = try ranges.prune(allocator_, original, process, depth + 1);
+                            built += 1;
+                        }
+                        // A sub-block of a ring or torus doesn't wrap around.
+                        const geometry_: AxisGeometry = if (children.len == b.children.len) b.geometry else switch (b.geometry) {
+                            .ring => if (children.len == 1) .tree else .{ .ring = .linear },
+                            .mesh => .{ .mesh = .grid },
+                            .point_to_point, .tree, .isolated => b.geometry,
+                        };
+                        return .axis(b.tag, geometry_, children);
+                    },
+                }
+            }
+        };
+
+        for (self.devices_in_canonical_order) |device| {
+            if (device.process_index == process_index) break;
+        } else return error.MissingDevices;
+        var ranges: Ranges = .{};
+        var path: [MAX_MESH_RANK]usize = @splat(0);
+        ranges.span(self.root, process_index, &path, 0);
+        const root = try ranges.prune(allocator, self.root, process_index, 0);
+        errdefer freeNode(allocator, root);
+        return fromOwnedTree(allocator, self.target, root);
+    }
+
     fn validateGeometry(node: PhysicalNode, depth: usize) !void {
         switch (node) {
             .leaf => return,
@@ -1980,6 +2052,20 @@ pub const Mesh = struct {
         return ids;
     }
 
+    /// The same logical mesh over `physical`, e.g. the `PhysicalMesh.localMesh` of
+    /// this mesh's physical mesh, like JAX's `Mesh.local_mesh`. Logical axes keep
+    /// their whole-axis bindings, so their sizes become the sizes of `physical`;
+    /// fixed logical dimensions, partial bindings and folds are not carried over.
+    pub fn withPhysical(self: *const Mesh, physical: *const PhysicalMesh) !Mesh {
+        var logical = self.logical;
+        logical.dimensions = @splat(-1);
+        var strategy: Strategy = .init;
+        for (logical.axes.constSlice(), self.bindings.constSlice()) |logical_axis, physical_axes| {
+            for (physical_axes.constSlice()) |physical_axis| strategy.addBinding(logical_axis, physical_axis);
+        }
+        return .init(self.name, physical, logical, strategy);
+    }
+
     pub fn deviceAssignment(self: *const Mesh, allocator: std.mem.Allocator) ![]u32 {
         const devices = self.devicesInCanonicalOrder();
         const ids = try allocator.alloc(u32, devices.len);
@@ -2734,6 +2820,70 @@ test "suggest ignores size-1 physical axes" {
     try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.data));
     try std.testing.expectEqual(1, mesh_.numReplicas());
+}
+
+test "PhysicalMesh.localMesh takes the sub-block holding a process's devices" {
+    const allocator = std.testing.allocator;
+
+    // Two hosts of four devices, as `PhysicalMesh.auto` builds them; `owners[id]`
+    // is the process owning device `id`.
+    const Topology = struct {
+        hosts: [2][4]PhysicalNode,
+        links: [2]PhysicalNode,
+
+        fn build(self: *@This(), alloc: std.mem.Allocator, owners: [8]u32) !PhysicalMesh {
+            for (&self.hosts, 0..) |*host, h| {
+                for (host, 0..) |*node, d| {
+                    node.* = .deviceId(@intCast(4 * h + d));
+                    node.leaf.process_index = owners[4 * h + d];
+                }
+            }
+            self.links = .{ .axis(.link, .point_to_point, &self.hosts[0]), .axis(.link, .point_to_point, &self.hosts[1]) };
+            return .fromTree(alloc, .cuda, .axis(.network, .tree, &self.links));
+        }
+    };
+    var topology: Topology = undefined;
+
+    {
+        // One process per host: the `.network` axis shrinks to 1.
+        var global = try topology.build(allocator, .{ 0, 0, 0, 0, 1, 1, 1, 1 });
+        defer global.deinit(allocator);
+        var local = try global.localMesh(allocator, 1);
+        defer local.deinit(allocator);
+        try std.testing.expectEqualSlices(PhysicalAxisTag, &.{ .network, .link }, local.axisOrder().constSlice());
+        try std.testing.expectEqual(1, local.axis(.network));
+        try std.testing.expectEqual(4, local.axis(.link));
+        for (local.devices_in_canonical_order, 4..) |device, id| {
+            try std.testing.expectEqual(id, device.id);
+            try std.testing.expectEqual(1, device.process_index);
+        }
+
+        // Logical axes keep their bindings, with the local sizes.
+        const logical: LogicalMesh = .mesh(.{ .data = .low_bandwidth, .model = .high_bandwidth });
+        const local_mesh: Mesh = try .init("dp_mp", &local, logical, .parseBindings(.{ .data = .network, .model = .link }));
+        try std.testing.expectEqual(1, local_mesh.numPartitionsForLogicalAxis(.data));
+        try std.testing.expectEqual(4, local_mesh.numPartitionsForLogicalAxis(.model));
+
+        // A process with no device in the mesh has no local mesh.
+        try std.testing.expectError(error.MissingDevices, global.localMesh(allocator, 2));
+    }
+    {
+        // Processes spanning both hosts, e.g. one NVLink fabric across hosts split by process.
+        var global = try topology.build(allocator, .{ 0, 0, 1, 1, 0, 0, 1, 1 });
+        defer global.deinit(allocator);
+        var local = try global.localMesh(allocator, 1);
+        defer local.deinit(allocator);
+        try std.testing.expectEqual(2, local.axis(.network));
+        try std.testing.expectEqual(2, local.axis(.link));
+        const ids: [4]u32 = .{ 2, 3, 6, 7 };
+        for (local.devices_in_canonical_order, ids) |device, id| try std.testing.expectEqual(id, device.id);
+    }
+    {
+        // Like JAX, a process whose devices don't form a sub-block is an error.
+        var global = try topology.build(allocator, .{ 0, 0, 0, 1, 0, 1, 1, 1 });
+        defer global.deinit(allocator);
+        try std.testing.expectError(error.LocalDevicesNotSubcube, global.localMesh(allocator, 0));
+    }
 }
 
 test "suggest splits a one-dimensional topology for fixed data and automatic model axes" {

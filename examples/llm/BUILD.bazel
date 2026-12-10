@@ -10,7 +10,10 @@ zig_binary(
     srcs = glob(["**/*.zig"]),
     main = "main.zig",
     visibility = ["//visibility:public"],
-    deps = ["//zml", "@linenoise"],
+    deps = [
+        "//zml",
+        "@linenoise",
+    ],
 )
 
 zig_binary(
@@ -18,7 +21,21 @@ zig_binary(
     srcs = glob(["**/*.zig"]),
     main = "distributed.zig",
     visibility = ["//visibility:public"],
-    deps = ["//zml", "@linenoise"],
+    deps = [
+        "//zml",
+        "@linenoise",
+    ],
+)
+
+zig_binary(
+    name = "llm_jax_distributed",
+    srcs = glob(["**/*.zig"]),
+    main = "jax_distributed.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//zml",
+        "@linenoise",
+    ],
 )
 
 zig_binary(
@@ -42,13 +59,14 @@ build_test(
     targets = [
         ":llm",
         ":llm_distributed",
+        ":llm_jax_distributed",
     ],
 )
 
 mtree_spec(
     name = "mtree",
     srcs = [":llm"],
-    tags = ["manual"]
+    tags = ["manual"],
 )
 
 tar(
@@ -63,19 +81,19 @@ tar(
     ],
     compress = "zstd",
     mtree = ":mtree",
-    tags = ["manual"]
+    tags = ["manual"],
 )
 
 oci_image(
     name = "image_",
     base = "@distroless_cc_debian12",
     entrypoint = ["./{}/llm".format(package_name())],
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],
     tars = [":archive"],
-    tags = ["manual"]
 )
 
 platform_transition_filegroup(
@@ -100,17 +118,16 @@ oci_push(
     tags = ["manual"],
 )
 
-
 oci_image(
     name = "image_debug_",
     base = "@debian_12",
     entrypoint = ["./examples/llm/llm"],
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],
     tars = [":archive"],
-    tags = ["manual"],
 )
 
 platform_transition_filegroup(
