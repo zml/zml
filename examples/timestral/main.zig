@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     defer forecaster.unloadBuffers(&buffers, allocator);
 
     const config = forecaster.parsed_config.value;
-    const max_context = args.max_context orelse (std.math.divCeil(u32, input.timeSteps(), config.patch_size) catch unreachable) * config.patch_size;
+    const max_context = args.max_context orelse defaultMaxContext(config, input.timeSteps(), forecaster.inner.forecast_steps);
     if (max_context % config.patch_size != 0) return error.InvalidMaxContext;
     const ragged_batch_size = args.ragged_batch_size orelse input.rows();
 
@@ -138,6 +138,18 @@ pub fn main(init: std.process.Init) !void {
     if (args.output) |output| {
         try writeSafetensors(allocator, io, output, &.{ "inputs", "outputs" }, &.{ series._values, quantiles_slice });
     }
+}
+
+/// Context window sized so the sliding decoding never drops input steps.
+///
+/// Each decoding block drops the oldest `block_size * patch_size` steps and appends as many
+/// forecast steps, so the window holds the input plus every block's feedback but the last one.
+/// It must be longer than one block, and is capped at the trained `context_length`.
+fn defaultMaxContext(config: model.Config, time_steps: u32, forecast_steps: u32) u32 {
+    const block_steps = config.block_size * config.patch_size;
+    const input = std.mem.alignForward(u32, time_steps, config.patch_size);
+    const needed = @max(input + forecast_steps -| block_steps, block_steps + config.patch_size);
+    return @min(needed, config.context_length);
 }
 
 /// Writes the given slices as a safetensors file at `path`.
