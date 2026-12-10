@@ -18,7 +18,6 @@ const stdx = @import("stdx");
 
 const Buffer = @import("../buffer.zig").Buffer;
 const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
-const KiB = @import("../core.zig").KiB;
 const Platform = @import("../platform.zig").Platform;
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
@@ -421,42 +420,12 @@ pub fn View(comptime T: type) type {
             }
         }
 
-        // Below ~256 KiB per block, `std.Io.Group` dispatch overhead exceeds copy
-        // savings (on 8x TPU7x: 96 KiB regresses, 384 KiB is ~1.6-2x faster).
-        const parallel_replica_min_bytes: usize = 256 * KiB;
-
         pub fn copyFrom(self: Self, values: []const T) void {
             std.debug.assert(values.len == self.len);
             var iterator = self.blocks();
             while (iterator.next()) |block| {
                 for (0..block.replicas.len) |i| @memcpy(block.replica(i), values[block.offset..][0..block.len]);
             }
-        }
-
-        /// Like `copyFrom`, fanning out replica writes in parallel via `io` for
-        /// blocks with multiple replicas at or above `parallel_replica_min_bytes`.
-        /// Passing cached host memory in `values` keeps host-pinned replicas
-        /// write-only. `values` must not alias any replica in `self`.
-        pub fn copyFromParallel(self: Self, io: std.Io, values: []const T) void {
-            std.debug.assert(values.len == self.len);
-            var iterator = self.blocks();
-            while (iterator.next()) |block| {
-                const src = values[block.offset..][0..block.len];
-                if (block.replicas.len > 1 and src.len * @sizeOf(T) >= parallel_replica_min_bytes) {
-                    const prev = io.swapCancelProtection(.blocked);
-                    defer _ = io.swapCancelProtection(prev);
-                    var group: std.Io.Group = .init;
-                    for (1..block.replicas.len) |i| group.async(io, copySlice, .{ block.replica(i), src });
-                    @memcpy(block.replica(0), src);
-                    group.await(io) catch unreachable;
-                } else {
-                    for (0..block.replicas.len) |i| @memcpy(block.replica(i), src);
-                }
-            }
-        }
-
-        fn copySlice(dst: []T, src: []const T) void {
-            @memcpy(dst, src);
         }
 
         pub fn copyTo(self: Self, values: []T) void {
@@ -1997,83 +1966,6 @@ test "HostAccessible.View.edit writes contiguous buffers in place and commits ev
 
     const none: HostAccessible.View(i32) = .empty;
     none.edit(&.{}).commit();
-}
-
-test "HostAccessible.View.copyFromParallel fans out dense and 1D tiled replicas and falls back cleanly" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    const sentinel: u32 = 0xdead_beef;
-    const n: usize = 70_000; // ~273 KiB > 256 KiB parallel fan-out threshold.
-    const padded: usize = 70_656; // Next multiple of 1024 (69 * 1024).
-
-    const src = try allocator.alloc(u32, n);
-    defer allocator.free(src);
-    for (src, 0..) |*v, i| v.* = @intCast(i * 3 + 7);
-
-    // Dense multi-replica sub-slice hitting the parallel fan-out path.
-    const dense_buf = try allocator.alloc(u32, 4 * (n + 2));
-    defer allocator.free(dense_buf);
-    @memset(dense_buf, sentinel);
-    const dense_ptrs = [_][*]u8{
-        @ptrCast(dense_buf[0 * (n + 2) ..].ptr),
-        @ptrCast(dense_buf[1 * (n + 2) ..].ptr),
-        @ptrCast(dense_buf[2 * (n + 2) ..].ptr),
-        @ptrCast(dense_buf[3 * (n + 2) ..].ptr),
-    };
-    const dense_shape = Shape.init(.{n + 2}, .u32);
-    const dense_pinned = try HostAccessible.initForTests(allocator, dense_shape, dense_shape, .{ .strides = .{ .byte_strides = &.{4} } }, &.{ 0, 0, 0, 0 }, &dense_ptrs);
-    defer dense_pinned.deinit(allocator);
-    dense_pinned.view(u32).slice(1, n).copyFromParallel(io, src);
-    for (0..4) |r| {
-        const rep = dense_buf[r * (n + 2) ..][0 .. n + 2];
-        try std.testing.expectEqual(sentinel, rep[0]);
-        try std.testing.expectEqualSlices(u32, src, rep[1 .. 1 + n]);
-        try std.testing.expectEqual(sentinel, rep[1 + n]);
-    }
-
-    // 1D tiled (e.g. TPU `{0:T(1024)}`) is not marked `contiguous`, yet yields one contiguous block.
-    const tiled_buf = try allocator.alloc(u32, 3 * padded);
-    defer allocator.free(tiled_buf);
-    @memset(tiled_buf, sentinel);
-    const tiled_ptrs = [_][*]u8{
-        @ptrCast(tiled_buf[0 * padded ..].ptr),
-        @ptrCast(tiled_buf[1 * padded ..].ptr),
-        @ptrCast(tiled_buf[2 * padded ..].ptr),
-    };
-    const tiled_shape = Shape.init(.{n}, .u32);
-    const tiled_layout: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{0}, .tile_dims = &.{1024}, .tile_dims_sizes = &.{1} } };
-    const tiled_pinned = try HostAccessible.initForTests(allocator, tiled_shape, tiled_shape, tiled_layout, &.{ 0, 0, 0 }, &tiled_ptrs);
-    defer tiled_pinned.deinit(allocator);
-    try std.testing.expect(!tiled_pinned.mapping.contiguous);
-    var it = tiled_pinned.view(u32).blocks();
-    try std.testing.expectEqual(n, it.next().?.len);
-    try std.testing.expectEqual(null, it.next());
-    tiled_pinned.view(u32).copyFromParallel(io, src);
-    for (0..3) |r| {
-        const rep = tiled_buf[r * padded ..][0..padded];
-        try std.testing.expectEqualSlices(u32, src, rep[0..n]);
-        for (rep[n..]) |v| try std.testing.expectEqual(sentinel, v);
-    }
-
-    // Small (< 256 KiB) multi-replica fallback.
-    var small: [2][4]u32 = @splat(@splat(0));
-    const small_ptrs = [_][*]u8{ @ptrCast(&small[0]), @ptrCast(&small[1]) };
-    const small_shape = Shape.init(.{4}, .u32);
-    const small_pinned = try HostAccessible.initForTests(allocator, small_shape, small_shape, .{ .strides = .{ .byte_strides = &.{4} } }, &.{ 0, 0 }, &small_ptrs);
-    defer small_pinned.deinit(allocator);
-    small_pinned.view(u32).copyFromParallel(io, &.{ 10, 20, 30, 40 });
-    for (small) |rep| try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30, 40 }, &rep);
-
-    // Non-contiguous transposed fallback.
-    const mat_shape = Shape.init(.{ 2, 3 }, .i32);
-    var column_major: [6]i32 = @splat(0);
-    const transposed: pjrt.MemoryLayout = .{ .tiled = .{ .minor_to_major = &.{ 0, 1 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} } };
-    const transposed_pinned = try HostAccessible.initForTests(allocator, mat_shape, mat_shape, transposed, &.{0}, &.{@ptrCast(&column_major)});
-    defer transposed_pinned.deinit(allocator);
-    transposed_pinned.view(i32).slice(1, 4).copyFromParallel(io, &.{ 1, 2, 3, 4 });
-    try std.testing.expectEqualSlices(i32, &.{ 0, 3, 1, 4, 2, 0 }, &column_major);
-
-    HostAccessible.View(u32).empty.copyFromParallel(io, &.{});
 }
 
 test "HostAccessible.View.indexOfScalar and indexOfAny search blocks in row-major order" {
