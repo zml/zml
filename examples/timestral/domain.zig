@@ -33,3 +33,32 @@ pub const RaggedIndices = struct {
     /// Increasing within each group.
     roles: Tensor,
 };
+
+pub const TwoStreamsTensor = struct {
+    enc_to_enc: Tensor,
+    dec_to_enc: Tensor,
+    dec_to_dec: Tensor,
+
+    pub fn renameTag(self: TwoStreamsTensor, from: anytype, to: anytype) TwoStreamsTensor {
+        return .{
+            .enc_to_enc = self.enc_to_enc.renameTag(from, to),
+            .dec_to_enc = self.dec_to_enc.renameTag(from, to),
+            .dec_to_dec = self.dec_to_dec.renameTag(from, to),
+        };
+    }
+
+    pub fn decToAll(self: TwoStreamsTensor, k_axis: anytype) Tensor {
+        return .concatenate(&.{ self.dec_to_enc, self.dec_to_dec }, k_axis);
+    }
+
+    pub fn encToAll(self: TwoStreamsTensor, k_axis: anytype) Tensor {
+        const n_fut = self.dec_to_dec.dim(k_axis);
+        const enc_to_dec_shape = self.enc_to_enc.shape().setDim(k_axis, n_fut);
+        const enc_to_dec: Tensor = .zeroes(enc_to_dec_shape);
+        return .concatenate(&.{ self.enc_to_enc, enc_to_dec }, k_axis);
+    }
+
+    pub fn all(self: TwoStreamsTensor, k_axis: anytype, q_axis: anytype) Tensor {
+        return .concatenate(&.{ self.encToAll(k_axis), self.decToAll(k_axis) }, q_axis);
+    }
+};

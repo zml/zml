@@ -16,6 +16,7 @@ const Tensor = zml.Tensor;
 const Role = domain.Role;
 const MaskedTensor = domain.MaskedTensor;
 const RaggedIndices = domain.RaggedIndices;
+const TwoStreamsTensor = domain.TwoStreamsTensor;
 
 pub const Config = struct {
     pub const KindList = layer.TransformerBlock.KindList;
@@ -305,7 +306,7 @@ pub const AttentionPlanner = struct {
 
     pub const Plan = struct {
         /// Attention mask across time tokens within a row, shape `{.row, .token_q, .token_k}`.
-        time_mask: Tensor,
+        time_mask: TwoStreamsTensor,
         /// Attention mask across rows of the same group at each token, shape `{.token, .row_q, .row_k}`.
         variate_mask: Tensor,
         /// Integer time positions used for RoPE, shape `{.row, .token}`.
@@ -322,7 +323,7 @@ pub const AttentionPlanner = struct {
         const positions = masking.Position.forward(observed_patches, ragged.groups, self.horizon_patches);
 
         return .{
-            .time_mask = assertedTags(time_mask, .{ .row, .token_q, .token_k }),
+            .time_mask = time_mask,
             .variate_mask = assertedTags(variate_mask, .{ .token, .row_q, .row_k }),
             .positions = assertedTags(positions, .{ .row, .token }),
         };
@@ -336,6 +337,7 @@ pub const Transformer = struct {
         rope_dim: u32,
         num_heads: u32,
         norm_eps: f32,
+        split_context_horizon_attn: bool,
         block_schedule: []const layer.TransformerBlock.KindList,
     };
 
@@ -353,7 +355,11 @@ pub const Transformer = struct {
         for (layers, options.block_schedule, 0..) |*lay, *bs, i| {
             lay.* = .init(
                 layer_store.withLayer(i),
-                .{ .num_heads = options.num_heads, .eps = options.norm_eps },
+                .{
+                    .num_heads = options.num_heads,
+                    .eps = options.norm_eps,
+                    .split_context_horizon_attn = options.split_context_horizon_attn,
+                },
                 bs.*,
             );
         }
@@ -387,7 +393,7 @@ pub const Transformer = struct {
         assertTags(inputs, .{ .row, .token, .hidden });
         assertTags(plan.positions, .{ .row, .token });
         assertTags(plan.variate_mask, .{ .token, .row_q, .row_k });
-        assertTags(plan.time_mask, .{ .row, .token_q, .token_k });
+        assertTags(plan.time_mask.enc_to_enc, .{ .row, .token_q, .token_k });
 
         const cos_sin = self.rope.forward(plan.positions, .hd);
         assertTags(cos_sin.cos, .{ .row, .token, .hd });
@@ -691,11 +697,11 @@ pub const Model = struct {
         assertTags(x_dec, .{ .row, .token, .hidden });
 
         // Whole window tokens (past+future) passed through transformer
-        const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
         const attn_plan = self.attn_planner.forward(
             patches.rows.mask,
             in.ragged,
         );
+        const x: Tensor = .concatenate(&.{ x_enc, x_dec }, .token);
         const h = self.transformer.forward(x, attn_plan);
         assertTags(h, .{ .row, .token, .hidden });
 
