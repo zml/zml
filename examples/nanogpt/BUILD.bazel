@@ -21,8 +21,33 @@ zig_binary(
     name = "infer",
     main = "inference.zig",
     srcs = SRCS,
-    args = ["$(location weights/config.json)", "$(location weights/nanogpt.init.safetensors)"],
-    data = ["weights/config.json", "weights/nanogpt.init.safetensors"],
+    args = ["$(location weights/config.json)"],
+    data = ["weights/config.json", "weights/train.bin", "weights/val.bin"],
+    deps = ["@zml//zml"],
+)
+
+zig_binary(
+    name = "eval",
+    main = "eval.zig",
+    srcs = SRCS,
+    args = ["$(location weights/config.json)", "$(location weights/train.bin)", "$(location weights/val.bin)"],
+    data = ["weights/config.json", "weights/train.bin", "weights/val.bin"],
+    deps = ["@zml//zml"],
+)
+
+zig_binary(
+    name = "validate",
+    main = "validate.zig",
+    srcs = SRCS,
+    args = [
+        "$(location weights/nanogpt.safetensors)",
+        "$(location weights/nanogpt.backward.safetensors)",
+    ],
+    data = [
+        "weights/config.json",
+        "weights/nanogpt.safetensors",
+        "weights/nanogpt.backward.safetensors",
+    ],
     deps = ["@zml//zml"],
 )
 
