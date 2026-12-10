@@ -43,21 +43,21 @@ def _cpu_plugin_impl(mctx):
         name = "libzml_cpu_linux_amd64",
         build_file_content = _BUILD_FILE_DEFAULT_VISIBILITY + _BUILD_LINUX,
         sha256 = "136baca1f7e310bcace31b90a1efbbfc1f07816e30bc2f304c15ccb3678aa0d1",
-        url = "https://mirror.zml.ai/plugins/202612100055.439.1.40c95c53933d/zml-cpu-linux-amd64.tar.zst",
+        url = "https://mirror.zml.ai/plugins/202612101613.441.1.0430e1b380fa/zml-cpu-linux-amd64.tar.zst",
     )
 
     http_archive(
         name = "libzml_cpu_darwin_amd64",
         build_file_content = _BUILD_FILE_DEFAULT_VISIBILITY + _BUILD_DARWIN,
         sha256 = "2a5762324c6895006e91e11c39b80910bb1038e3361161ad2d4c1e38025c6987",
-        url = "https://mirror.zml.ai/plugins/202612100055.439.1.40c95c53933d/zml-cpu-darwin-amd64.tar.zst",
+        url = "https://mirror.zml.ai/plugins/202612101613.441.1.0430e1b380fa/zml-cpu-darwin-amd64.tar.zst",
     )
 
     http_archive(
         name = "libzml_cpu_darwin_arm64",
         build_file_content = _BUILD_FILE_DEFAULT_VISIBILITY + _BUILD_DARWIN,
         sha256 = "7b08183112d560a519360008708b5d3175c3538a4f8f233efad9405e24576243",
-        url = "https://mirror.zml.ai/plugins/202612100055.439.1.40c95c53933d/zml-cpu-darwin-arm64.tar.zst",
+        url = "https://mirror.zml.ai/plugins/202612101613.441.1.0430e1b380fa/zml-cpu-darwin-arm64.tar.zst",
     )
 
     return mctx.extension_metadata(
