@@ -7,18 +7,17 @@
 
 const std = @import("std");
 
+const attention = @import("zml/kernels/attention/metal");
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
-const attention = @import("zml/kernels/attention/metal");
-
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const masked_score = attention.masked_score;
-const log2e = attention.log2e;
-const simd_width = attention.simd_width;
 const max_splits_limit: i32 = 4 * simd_width;
 const min_chunks_per_split: i32 = 2;
 const min_auto_splits: i32 = 4;
@@ -419,7 +418,7 @@ pub const SparseVecPaged = struct {
                         qk.close();
                     }
 
-                    // 5. Fast-math-safe log2 online softmax per head.
+                    // 5. Log2 online softmax per head.
                     var vs: [max_hpt_limit]Value = undefined;
                     for (0..@intCast(HPT)) |hh| {
                         const logit = s[hh].mul(scale_log2);
@@ -428,7 +427,6 @@ pub const SparseVecPaged = struct {
                         const m_old = M[hh].rvalue();
                         const has_prev = S[hh].gt(0.0);
                         const m_new = b.ternary(has_prev, b.max(m_old, tile_max), tile_max);
-                        // Keep all exp2 arguments <= 0 and finite even on masked lanes.
                         const m_diff = b.ternary(has_prev, m_old.sub(m_new), b.constant(.float, 0.0));
                         const ms = b.ternary(has_prev, b.fast().exp2(m_diff), b.constant(.float, 0.0));
                         const diff = b.ternary(valid_lane, logit.sub(m_new), b.constant(.float, 0.0));
