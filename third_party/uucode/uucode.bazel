@@ -24,7 +24,7 @@ zig_library(
 zig_library(
     name = "build_config",
     import_name = "build_config",
-    main = "@zml//third_party/uucode:build_config.zig",
+    main = "@zml//third_party/uucode:build_config",
     deps = [":config"],
 )
 

@@ -6,3 +6,13 @@ exports_files(
 exports_files([
     "uucode.bazel",
 ])
+
+# Downstream consumers can select their own config with
+# --@zml//third_party/uucode:build_config=//path:build_config.zig
+# The table generator (exec configuration) and library must use the same file.
+label_flag(
+    name = "build_config",
+    build_setting_default = ":build_config.zig",
+    scope = "universal",
+    visibility = ["//visibility:public"],
+)
