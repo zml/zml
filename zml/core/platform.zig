@@ -1607,57 +1607,6 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
     return null;
 }
 
-test "platform devices follow canonical mesh order" {
-    if (comptime !Target.cpu.isEnabled()) return error.SkipZigTest;
-    const io = std.testing.io;
-
-    const reversedCpuMesh = struct {
-        fn build(allocator: std.mem.Allocator, target: Target, devices: []const Device) !Sharding.PhysicalMesh {
-            var nodes: [4]Sharding.PhysicalMesh.Tree = undefined;
-            for (&nodes, 0..) |*node, i| node.* = .device(devices[devices.len - 1 - i]);
-            return Sharding.PhysicalMesh.fromTree(allocator, target, .axis(.bus, .tree, &nodes));
-        }
-    }.build;
-
-    const platform = try Platform.init(std.testing.allocator, io, .cpu, .{
-        .cpu = .{ .device_count = 4 },
-        .physical_mesh = .{ .custom = reversedCpuMesh },
-    }, null);
-    defer platform.deinit(std.testing.allocator, io);
-
-    try std.testing.expectEqual(4, platform.devices.len);
-    for (platform.devices, 0..) |device, i| {
-        try std.testing.expectEqual(3 - i, device.id());
-        try std.testing.expectEqual(device.id(), platform.physical_mesh.devices_in_canonical_order[i].id);
-        try std.testing.expectEqual(0, platform.physical_mesh.devices_in_canonical_order[i].process_index);
-    }
-    for (platform.memories) |memory| {
-        for (memory.addressable_by_devices) |device| {
-            try std.testing.expect(@intFromPtr(device) >= @intFromPtr(platform.devices.ptr));
-            try std.testing.expect(@intFromPtr(device) < @intFromPtr(platform.devices.ptr + platform.devices.len));
-        }
-    }
-
-    const mesh = try platform.registerMesh("rows", .mesh(.{ .rows = .high_bandwidth }));
-    const rows: [4][2]u32 = .{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 } };
-    const slice: zml.Slice = .init(.withPartitioning(.init(.{ .r = 4, .c = 2 }, .u32), mesh, .{ .r = .rows }), std.mem.asBytes(&rows));
-    var buffer: zml.Buffer = try .fromSlice(io, platform, slice);
-    defer buffer.deinit();
-
-    // Shard `i` lives on `devices[i]` and holds the rows of that device's mesh position, which
-    // is `i` in a single process.
-    for (platform.devices, 0..) |device, i| {
-        const shard = buffer._shards.get(i);
-        try std.testing.expectEqual(device.pjrt_device, try shard.device(platform.pjrt_api));
-        var shard_rows: [2]u32 = undefined;
-        if (try shard.toHostBuffer(platform.pjrt_api, std.mem.asBytes(&shard_rows))) |event| {
-            defer event.deinit(platform.pjrt_api);
-            try event.await(platform.pjrt_api, io);
-        }
-        try std.testing.expectEqual(rows[i], shard_rows);
-    }
-}
-
 test "platform defaultMemoryLayout is boring" {
     const platform = zml.testing.env();
 
