@@ -2386,11 +2386,7 @@ pub const LoweringCompatibility = struct {
         if (active_lanes) |active| replaceInactiveIndirectIndices(indices, active);
 
         inline for (updates, 0..) |update, i| {
-            const update_tensor = if (active_lanes) |active| blk: {
-                const mask = active.broad(update.shape().withDtype(.bool));
-                const zero = Tensor.constant(update.dtype().zero()).broad(update.shape());
-                break :blk mask.select(update, zero);
-            } else update;
+            const update_tensor = if (active_lanes) |active| update.mask(active, 0) else update;
             update_values[i] = update_tensor.value();
         }
     }
@@ -2409,16 +2405,16 @@ pub const LoweringCompatibility = struct {
 
             const idx_active = switch (idx.dtype()) {
                 .i64 => blk: {
-                    const zero = Tensor.scalar(@as(i64, 0), .i64).broad(idx.shape());
-                    const max_i32 = Tensor.scalar(@as(i64, std.math.maxInt(i32)), .i64).broad(idx.shape());
+                    const zero = Tensor.scalar(@as(i64, 0), .i64);
+                    const max_i32 = Tensor.scalar(@as(i64, std.math.maxInt(i32)), .i64);
                     break :blk idx.cmp(.GE, zero).logical(.AND, idx.cmp(.LE, max_i32));
                 },
                 .u64 => blk: {
-                    const max_i32 = Tensor.scalar(@as(u64, std.math.maxInt(i32)), .u64).broad(idx.shape());
+                    const max_i32 = Tensor.scalar(@as(u64, std.math.maxInt(i32)), .u64);
                     break :blk idx.cmp(.LE, max_i32);
                 },
                 inline .i2, .i4, .i8, .i16, .i32, .u2, .u4, .u8, .u16, .u32 => blk: {
-                    const sentinel = Tensor.constant(idx.dtype().maxValue()).broad(idx.shape());
+                    const sentinel = Tensor.constant(idx.dtype().maxValue());
                     break :blk idx.cmp(.NE, sentinel);
                 },
                 .bool, .f4e2m1, .f8e3m4, .f8e4m3, .f8e4m3b11fnuz, .f8e4m3fn, .f8e4m3fnuz, .f8e5m2, .f8e5m2fnuz, .f8e8m0, .bf16, .f16, .f32, .f64, .c64, .c128 => unreachable,
@@ -2438,7 +2434,7 @@ pub const LoweringCompatibility = struct {
         for (indices) |*idx| {
             if (!idx.dtype().isInteger()) continue;
 
-            const safe_index = Tensor.constant(idx.dtype().zero()).broad(idx.shape());
+            const safe_index = Tensor.constant(idx.dtype().zero());
             idx.* = active_lanes.select(idx.*, safe_index);
         }
     }

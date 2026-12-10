@@ -613,7 +613,7 @@ pub const Tensor = struct {
     ///
     /// See https://pytorch.org/docs/stable/generated/torch.fmod.html for more details.
     pub fn fmod(self: Tensor, divisor: f32) Tensor {
-        return self.remainder(scalar(divisor, .f32).broadcast(self._shape, &.{}));
+        return self.remainder(scalar(divisor, .f32));
     }
 
     test fmod {
@@ -925,7 +925,7 @@ pub const Tensor = struct {
                 ) struct { Rng, Stats } {
                     const rng, const data = rand.uniform(shape_, .{ .min = opts.min, .max = opts.max });
                     const mean_ = data.mean(0);
-                    const variance = data.sub(mean_.broad(data.shape())).pow(Tensor.scalar(2, .f32)).mean(0);
+                    const variance = data.sub(mean_).pow(Tensor.scalar(2, .f32)).mean(0);
                     return .{ rng, .{
                         .mean = mean_,
                         .variance = variance,
@@ -1020,7 +1020,7 @@ pub const Tensor = struct {
                     const rng, const data = rand.gumbel(s);
                     const flat = data.flatten();
                     const mean_ = flat.mean(0);
-                    const variance = flat.sub(mean_.broad(flat.shape())).pow(Tensor.scalar(2, .f32)).mean(0);
+                    const variance = flat.sub(mean_).pow(Tensor.scalar(2, .f32)).mean(0);
 
                     // Test out the gumbel reparametrization trick
                     var x = target_dist.log().withTags(.{.d}).broad(s);
@@ -1706,7 +1706,7 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing the ReLU activation function applied to each element of the input Tensor.
     pub fn relu(self: Tensor) Tensor {
-        return self.maximum(Tensor.constant(self.dtype().zero()).broad(.init(self.dims(), self.dtype())));
+        return self.maximum(.constant(self.dtype().zero()));
     }
 
     /// Returns a Tensor containing the leaky-ReLU activation function applied to each element of the input Tensor.
@@ -1950,7 +1950,7 @@ pub const Tensor = struct {
 
         // If a row is full -inf return full 0 instead of full nan,
         // this fix attention when mask hides a full row.
-        return row_mask.broad(self.shape()).select(res, .scalar(0, self.dtype()));
+        return row_mask.select(res, .scalar(0, self.dtype()));
     }
 
     /// Computes softmax, but adds a bias to the sum of exponentiel.
@@ -1974,7 +1974,7 @@ pub const Tensor = struct {
         const a = self.axis(axis_);
         // stabilization: shift `self` by it's max value before passing to exponent.
         const max_ = self.max(a);
-        const log_sum_exp = log(sum(exp(self.sub(max_.broad(self._shape))), a));
+        const log_sum_exp = log(sum(exp(self.sub(max_)), a));
         // restore the shift again
         return max_.add(log_sum_exp);
     }

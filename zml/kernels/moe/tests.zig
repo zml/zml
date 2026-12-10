@@ -383,11 +383,11 @@ fn forward(input: Tensor, c: Case) Outputs {
             .input_quantization = input_quantization,
         }).convert(.f32);
         const route_scale = switch (norm.scale) {
-            .unscaled => Tensor.scalar(1, .f32).broad(rows.shape()),
+            .unscaled => Tensor.scalar(1, .f32),
             .shared => scale.?.broad(rows.shape()),
             .per_expert => scale.?.gather(.{ .expert = ids.maximum(Tensor.scalar(0, .i32)) }, .{}),
         };
-        const normalized = rows.div(rows.mul(rows).mean(.d).addConstant(norm.eps).sqrt().broad(rows.shape())).mul(route_scale);
+        const normalized = rows.div(rows.mul(rows).mean(.d).addConstant(norm.eps).sqrt()).mul(route_scale);
         const expected = normalized.convert(input.dtype()).convert(.f32)
             .mul(weights.broad(rows.shape()))
             .mask(ids.cmp(.GE, Tensor.scalar(0, .i32)), 0)

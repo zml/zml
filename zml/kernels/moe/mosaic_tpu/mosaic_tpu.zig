@@ -229,7 +229,7 @@ pub fn fusedExperts(
 
     const flat_ids_local, const local_route_mask = if (expert_map_) |expert_map| blk: {
         const mapped = expert_map.gather(.{ .expert = flat_ids_global }, .{}).withTags(.{.route});
-        const route_mask = mapped.cmp(.GE, Tensor.scalar(0, .i32).broad(mapped.shape()));
+        const route_mask = mapped.cmp(.GE, Tensor.scalar(0, .i32));
         const safe_ids = route_mask.select(mapped, Tensor.zeroes(mapped.shape()));
         break :blk .{ safe_ids, route_mask };
     } else .{

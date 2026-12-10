@@ -53,7 +53,7 @@ pub fn sumNormalizedRoutes(x: Tensor, routing: LocalRouting, norm: Norm) Tensor 
     const xf = x.convert(.f32);
     const normalized = switch (norm) {
         .rms => |rms| b: {
-            var y = xf.mul(xf.mul(xf).mean(.d).addConstant(rms.eps).rsqrt().broad(xf.shape()));
+            var y = xf.mul(xf.mul(xf).mean(.d).addConstant(rms.eps).rsqrt());
             if (rms.scale) |scale| y = y.mul(if (scale.shape().hasTag(.expert) != null)
                 // Dropped routes read expert zero.
                 scale.convert(.f32).gather(.{ .expert = local_ids.maximum(.scalar(0, .i32)) }, .{})

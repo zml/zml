@@ -118,7 +118,7 @@ fn applyGlobalScaleHlo(output: Tensor, linear: nn.Linear, expert_ids: Tensor) Te
     const out = output.convert(.f32);
     const gs = (linear.quantization orelse return out).global_scale orelse return out;
     const scale = gs.asMultiplier();
-    if (scale.rank() == 0) return out.mul(scale.broad(out.shape()));
+    if (scale.rank() == 0) return out.mul(scale);
     const pair = scale.rank() == 2;
     const safe_ids = expert_ids.maximum(.scalar(0, .i32));
     const tagged_scale = if (pair) scale.withTags(.{ .expert, .proj }) else scale.withTags(.{.expert});
@@ -150,12 +150,12 @@ fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalSc
             const blocks = rows.div(global).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
             const scale = blocks.abs().max(.blk).scale(1.0 / 6.0)
                 .minimum(.scalar(448, .f32))
-                .convert(.f8e4m3fn).optimizationBarrier().convert(.f32).broad(blocks.shape());
-            const divisor = scale.cmp(.NE, .scalar(0, .f32)).select(scale, Tensor.scalar(1, .f32).broad(scale.shape()));
+                .convert(.f8e4m3fn).optimizationBarrier().convert(.f32);
+            const divisor = scale.cmp(.NE, .scalar(0, .f32)).select(scale, Tensor.scalar(1, .f32));
             return quantization.roundE2m1(blocks.div(divisor)).mul(scale).reshape(rows.shape()).mul(global);
         }
     }
-    const row_scale = quantization.nvfp4RowScale(rows, axis).broad(rows.shape());
+    const row_scale = quantization.nvfp4RowScale(rows, axis);
     const blocks = rows.div(row_scale).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
     const six = nvfp4Candidate(blocks, 6);
     const values = switch (strategy) {
@@ -170,14 +170,14 @@ fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalSc
 
 fn nvfp4Candidate(blocks: Tensor, value_max: f32) struct { values: Tensor, err: Tensor } {
     const amax = blocks.abs().max(.blk).scale(1.0 / value_max);
-    const scale = quantization.roundE4m3Normal(amax.clamp(.scalar(0x1p-6, .f32), .scalar(448, .f32))).broad(blocks.shape());
+    const scale = quantization.roundE4m3Normal(amax.clamp(.scalar(0x1p-6, .f32), .scalar(448, .f32)));
     const values = quantization.roundE2m1(blocks.div(scale)).mul(scale);
     return .{ .values = values, .err = values.sub(blocks).abs().sum(.blk) };
 }
 
 fn emulateMxfp8(rows: Tensor, axis: anytype) Tensor {
     const blocks = rows.splitAxis(axis, .{ .sc = -1, .blk = quantization.mx_block_size });
-    const scale = quantization.ceilPowerOfTwo(blocks.abs().max(.blk).maximum(.scalar(1e-10, .f32)).scale(1.0 / 448.0)).broad(blocks.shape());
+    const scale = quantization.ceilPowerOfTwo(blocks.abs().max(.blk).maximum(.scalar(1e-10, .f32)).scale(1.0 / 448.0));
     const values = blocks.div(scale).clamp(.scalar(-448, .f32), .scalar(448, .f32)).convert(.f8e4m3fn).optimizationBarrier().convert(.f32);
     return values.mul(scale).reshape(rows.shape());
 }

@@ -563,7 +563,7 @@ const SelfAttn = struct {
 
         // In self-attention, .s axis is used both for keys and queries.
         const pos_index = b: {
-            const temp = zml.Tensor.arange(.{ .end = x.dim(.s) }, token_index.dtype()).withTags(.{.s}).broad(zml.Shape.init(.{ .s = x.dim(.s) }, token_index.dtype()));
+            const temp = zml.Tensor.arange(.{ .end = x.dim(.s) }, token_index.dtype()).withTags(.{.s});
             break :b temp.add(token_index.broad(temp.shape()));
         };
 

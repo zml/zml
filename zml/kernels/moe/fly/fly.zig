@@ -195,7 +195,7 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, rout
 fn scaleRoutes(x: Tensor, scale: ?Tensor) Tensor {
     const result = x.convert(.f32);
     const factor = scale orelse return result;
-    return result.mul(factor.reshape(result.shape().setDim(-1, 1).withDtype(.f32)).broad(result.shape()));
+    return result.mul(factor.reshape(result.shape().setDim(-1, 1).withDtype(.f32)));
 }
 
 pub const GemmOptions = struct {
@@ -345,8 +345,8 @@ test "RoundMxfp8 rounds to E4M3 over power-of-two block scales" {
         fn forward(x: Tensor) [2]Tensor {
             const blocks = x.convert(.f32).splitAxis(.in, .{ .block = -1, .value = 32 });
             const scales = quantization.ceilPowerOfTwo(blocks.abs().max(.value).maximum(.scalar(1e-10, .f32)).scale(1.0 / 448.0));
-            const values = blocks.div(scales.broad(blocks.shape())).convert(.f8e4m3fn).convert(.f32);
-            const expected = values.mul(scales.broad(values.shape())).merge(.{ .in = .{ .block, .value } }).convert(.bf16);
+            const values = blocks.div(scales).convert(.f8e4m3fn).convert(.f32);
+            const expected = values.mul(scales).merge(.{ .in = .{ .block, .value } }).convert(.bf16);
             return .{ expected, fly.RoundMxfp8.call(x) };
         }
     };

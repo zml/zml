@@ -25,7 +25,7 @@ pub fn gelu(x: Tensor) Tensor {
 }
 
 fn expandScales(scales: Tensor, shape: Shape) Tensor {
-    if (scales.count() == 1) return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
+    if (scales.count() == 1) return scales.asScalar().convert(.f32);
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
     var result = scales.convert(.f32);
     for (0..shape.rank()) |axis| {
@@ -67,8 +67,8 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
             .splitAxis(.in, .{ .group = @divExact(x.dim(.in), 16), .element = 16 });
         const scale = grouped.abs().max(.element).scale(1.0 / 6.0)
             .minimum(Tensor.scalar(448, .f32))
-            .convert(.f8e4m3fn).optimizationBarrier().convert(.f32).broad(grouped.shape());
-        const divisor = scale.cmp(.NE, Tensor.scalar(0, .f32)).select(scale, Tensor.scalar(1, .f32).broad(scale.shape()));
+            .convert(.f8e4m3fn).optimizationBarrier().convert(.f32);
+        const divisor = scale.cmp(.NE, Tensor.scalar(0, .f32)).select(scale, Tensor.scalar(1, .f32));
         return roundE2m1(grouped.mul(Tensor.scalar(1, .f32).div(divisor))).mul(scale)
             .reshape(x.shape().withDtype(.f32)).mul(global.asScalar());
     }
@@ -86,9 +86,8 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
     const max_value: f32 = if (output_dtype == .f8e4m3fnuz) 224 else 448;
     var scale = grouped.abs().max(.element).maximum(Tensor.scalar(epsilon, .f32)).scale(1 / max_value);
     if (scheme == .mxfp8 or scheme == .fp8_block32) scale = ceilPowerOfTwo(scale);
-    const broad = scale.broad(grouped.shape());
-    return grouped.div(broad).clamp(Tensor.scalar(-max_value, .f32), Tensor.scalar(max_value, .f32))
-        .convert(output_dtype).optimizationBarrier().convert(.f32).mul(broad).reshape(x.shape().withDtype(.f32));
+    return grouped.div(scale).clamp(Tensor.scalar(-max_value, .f32), Tensor.scalar(max_value, .f32))
+        .convert(output_dtype).optimizationBarrier().convert(.f32).mul(scale).reshape(x.shape().withDtype(.f32));
 }
 
 /// The smallest power of two not below each positive normal FP32 value.
