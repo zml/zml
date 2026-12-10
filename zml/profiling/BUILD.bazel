@@ -61,7 +61,6 @@ zig_library(
     deps = [
         ":profiler_options",
         ":profiling_traceme_lib",
-        "//bazel",
         "//ffi:zig",
         "//pjrt",
         "//platforms",
