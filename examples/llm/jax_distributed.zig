@@ -158,9 +158,9 @@ pub fn main(init: std.process.Init) !void {
 
     // The executables broadcasting process 0's seed and turns to every process.
     const devices_mesh = try devicesMesh(platform);
-    var seed_broadcast: BroadcastOneToAll = try .init(allocator, io, platform, devices_mesh, is_source, 4);
+    const seed_broadcast = try compileBroadcastOneToAll(allocator, io, platform, devices_mesh, 4);
     defer seed_broadcast.deinit();
-    var turn_broadcast: BroadcastOneToAll = try .init(allocator, io, platform, devices_mesh, is_source, args.seqlen + 1);
+    const turn_broadcast = try compileBroadcastOneToAll(allocator, io, platform, devices_mesh, args.seqlen + 1);
     defer turn_broadcast.deinit();
 
     // Load buffers after the model compilation to be sure to give enough room to the autotune.
@@ -177,13 +177,13 @@ pub fn main(init: std.process.Init) !void {
     // Sampling must pick the same token on every process, so every process
     // samples with process 0's seed.
     var seed: [4]u32 = @bitCast(@as(u128, if (is_source) @intCast(std.Io.Clock.now(.real, io).toNanoseconds()) else 0));
-    try seed_broadcast.run(allocator, io, &seed);
+    try broadcastOneToAll(allocator, io, platform, &seed_broadcast, is_source, &seed);
     log.info("Sampling seed from process 0: {x}", .{@as(u128, @bitCast(seed))});
 
     var session = try compiled_model.newSession(allocator, io, platform, &model_buffers, tokenizer, @bitCast(seed));
     defer session.deinit();
 
-    var follower_chat: FollowerChat = try .init(allocator, io, &session, &turn_broadcast, args.prompt);
+    var follower_chat: FollowerChat = try .init(allocator, io, platform, &session, &turn_broadcast, is_source, args.prompt);
     defer follower_chat.deinit();
     try follower_chat.run();
 }
@@ -196,80 +196,62 @@ fn devicesMesh(platform: *zml.Platform) !*const zml.Mesh {
     return platform.registerMeshWithStrategy("devices", .mesh(.{ .devices = .high_bandwidth }), strategy);
 }
 
-/// Copies host values of process 0 to every process with a collective, like
-/// JAX's `multihost_utils.broadcast_one_to_all`: summing the rows of a
-/// `{devices, n}` array where process 0 contributes its values in one row and
-/// zeros everywhere else gives every process the values of process 0.
+/// Compiles the sum behind `broadcastOneToAll` for `len` values: a `{devices, len}`
+/// array sharded over `devices`, summed into a replicated `{len}`. Like JAX's
+/// `_psum` with `out_shardings=P()`.
+fn compileBroadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, mesh: *const zml.Mesh, len: u32) !zml.Exe {
+    const input: zml.Tensor = .withPartitioning(.init(.{ .devices = mesh.numDevices(), .n = len }, .u32), mesh, .{ .devices = .devices });
+    return platform.compileFn(allocator, io, struct {
+        fn psum(x: zml.Tensor) zml.Tensor {
+            return x.sum(.devices).squeeze(.devices).withPartitioning(x.shape()._sharding.mesh.?, .{ .n = .replicated });
+        }
+    }.psum, .{input}, .{
+        .program_name = "broadcast_one_to_all",
+        .meshes = &.{mesh},
+    });
+}
+
+/// Replaces `values` by the `values` of process 0, like JAX's
+/// `multihost_utils.broadcast_one_to_all`: summing the rows of a `{devices, n}`
+/// array where process 0 contributes its values in one row and zeros everywhere
+/// else gives every process the values of process 0. `exe` comes from
+/// `compileBroadcastOneToAll`. Every process must call it in the same order,
+/// since it runs a collective.
 ///
 /// JAX shards its rows over a `processes` axis, from a mesh grouping devices by
 /// process, so that each process contributes one row. Here each device holds
 /// one row, which needs no such mesh: process 0's first row carries the values.
-const BroadcastOneToAll = struct {
-    platform: *const zml.Platform,
-    exe: zml.Exe,
-    /// The `{devices, n}` input of `exe`, sharded over `devices`.
-    input_shape: zml.Shape,
-    is_source: bool,
+fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, exe: *const zml.Exe, is_source: bool, values: []u32) !void {
+    const input_shape = exe.input_shapes[0];
+    const len: usize = @intCast(input_shape.dim(.n));
+    stdx.debug.assert(values.len == len, "broadcastOneToAll of {d} values got {d}", .{ len, values.len });
 
-    fn init(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        platform: *const zml.Platform,
-        mesh: *const zml.Mesh,
-        is_source: bool,
-        len: u32,
-    ) !BroadcastOneToAll {
-        const input: zml.Tensor = .withPartitioning(.init(.{ .devices = mesh.numDevices(), .n = len }, .u32), mesh, .{ .devices = .devices });
-        return .{
-            .platform = platform,
-            .exe = try platform.compileFn(allocator, io, psum, .{input}, .{
-                .program_name = "broadcast_one_to_all",
-                .meshes = &.{mesh},
-            }),
-            .input_shape = input.shape(),
-            .is_source = is_source,
-        };
-    }
+    // This process's rows, one per local device, like JAX's
+    // `host_local_array_to_global_array`.
+    const local_rows = platform.devices.len;
+    const rows = try allocator.alloc(u32, local_rows * len);
+    defer allocator.free(rows);
+    @memset(rows, 0);
+    if (is_source) @memcpy(rows[0..len], values);
+    const local_shape = input_shape.setDim(.devices, @intCast(local_rows));
 
-    fn deinit(self: *BroadcastOneToAll) void {
-        self.exe.deinit();
-    }
-
-    /// Like JAX's `_psum` with `out_shardings=P()`: a replicated sum of the rows.
-    fn psum(x: zml.Tensor) zml.Tensor {
-        return x.sum(.devices).squeeze(.devices).withPartitioning(x.shape()._sharding.mesh.?, .{ .n = .replicated });
-    }
-
-    /// Replaces `values` by the `values` of process 0. Every process must call it
-    /// in the same order, since it runs a collective.
-    fn run(self: *const BroadcastOneToAll, allocator: std.mem.Allocator, io: std.Io, values: []u32) !void {
-        const len: usize = @intCast(self.input_shape.dim(.n));
-        stdx.debug.assert(values.len == len, "BroadcastOneToAll of {d} values got {d}", .{ len, values.len });
-
-        // This process's rows, one per local device, like JAX's
-        // `host_local_array_to_global_array`.
-        const local_rows = self.platform.devices.len;
-        const rows = try allocator.alloc(u32, local_rows * len);
-        defer allocator.free(rows);
-        @memset(rows, 0);
-        if (self.is_source) @memcpy(rows[0..len], values);
-        const local_shape = self.input_shape.setDim(.devices, @intCast(local_rows));
-
-        var input: zml.Buffer = try .fromProcessLocal(io, allocator, self.platform, .init(local_shape, std.mem.sliceAsBytes(rows)), .{});
-        defer input.deinit();
-        var output = try self.exe.eval(allocator, io, .{input});
-        defer output.deinit();
-        try output.toSlice(io, .init(output.shape(), std.mem.sliceAsBytes(values)));
-    }
-};
+    var input: zml.Buffer = try .fromProcessLocal(io, allocator, platform, .init(local_shape, std.mem.sliceAsBytes(rows)), .{});
+    defer input.deinit();
+    var output = try exe.eval(allocator, io, .{input});
+    defer output.deinit();
+    try output.toSlice(io, .init(output.shape(), std.mem.sliceAsBytes(values)));
+}
 
 /// Runs the chat turns of process 0 on every process: process 0 reads and
 /// tokenizes each turn, then every process receives it from `turns` and runs it.
 const FollowerChat = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    platform: *const zml.Platform,
     session: *models.Session,
-    turns: *const BroadcastOneToAll,
+    /// `compileBroadcastOneToAll` of a `message`.
+    turns: *const zml.Exe,
+    is_source: bool,
     /// The prompt of a single-turn run, or null for an interactive chat.
     prompt: ?[]const u8,
     tokens: std.ArrayList(u32),
@@ -278,7 +260,7 @@ const FollowerChat = struct {
 
     const end_of_chat = std.math.maxInt(u32);
 
-    fn init(allocator: std.mem.Allocator, io: std.Io, session: *models.Session, turns: *const BroadcastOneToAll, prompt: ?[]const u8) !FollowerChat {
+    fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, session: *models.Session, turns: *const zml.Exe, is_source: bool, prompt: ?[]const u8) !FollowerChat {
         var tokens: std.ArrayList(u32) = try .initCapacity(allocator, session.maxTokens());
         errdefer tokens.deinit(allocator);
         const message = try allocator.alloc(u32, session.maxTokens() + 1);
@@ -286,8 +268,10 @@ const FollowerChat = struct {
         return .{
             .allocator = allocator,
             .io = io,
+            .platform = platform,
             .session = session,
             .turns = turns,
+            .is_source = is_source,
             .prompt = prompt,
             .tokens = tokens,
             .message = message,
@@ -303,14 +287,14 @@ const FollowerChat = struct {
         // Only process 0 talks to the user.
         var stdout = std.Io.File.stdout().writerStreaming(self.io, &.{});
         var discarding: std.Io.Writer.Discarding = .init(&.{});
-        const out: *std.Io.Writer = if (self.turns.is_source) &stdout.interface else &discarding.writer;
+        const out: *std.Io.Writer = if (self.is_source) &stdout.interface else &discarding.writer;
 
-        if (self.turns.is_source and self.prompt == null) chat.initHistory();
+        if (self.is_source and self.prompt == null) chat.initHistory();
 
         var turn: usize = 0;
         while (true) : (turn += 1) {
-            if (self.turns.is_source) try self.readTurn(turn);
-            try self.turns.run(self.allocator, self.io, self.message);
+            if (self.is_source) try self.readTurn(turn);
+            try broadcastOneToAll(self.allocator, self.io, self.platform, self.turns, self.is_source, self.message);
             if (self.message[0] == end_of_chat) return;
             const turn_tokens = self.message[1..][0..self.message[0]];
             log.info("Turn {d} from process 0: {d} tokens, first {any}", .{ turn, turn_tokens.len, turn_tokens[0..@min(turn_tokens.len, 8)] });
