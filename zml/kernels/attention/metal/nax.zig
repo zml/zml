@@ -510,7 +510,7 @@ fn softmaxAndUpdate(
                 inline for (0..4) |jj| {
                     const kv_pos = tile_start.add(@as(i32, @intCast(ik * 16 + jj))).add(coord.col);
                     var s = row_v.at(@as(i32, @intCast(jj))).mul(sc.scale_log2);
-                    if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, sc.row_head.?[ii].rvalue(), q_abs.sub(kv_pos), blk.bias_extent).mul(log2e));
+                    if (blk.rel_bias) |bias| s = attention.addRelativeBias(b, s, bias, sc.row_head.?[ii].rvalue(), q_abs.sub(kv_pos), blk.bias_extent);
                     elems[jj] = b.ternary(sc.bounds.masked(kv_pos, q_abs), masked_v, s);
                 }
                 s_tile.setRow(0, ik, ii, b.vec(.float4, .{ elems[0], elems[1], elems[2], elems[3] }));

@@ -238,12 +238,12 @@ pub const PagedDecodeGqa = struct {
             const pos = ic.add(lane_i);
             const in_kv = lane_i.lt(BK).bitAnd(pos.lt(seq.kv_len)).bitAnd(pos.ge(seq.kv_lo));
             const logit = b.local(.float, s.mul(scale_log2));
-            if (cfg.bias_extent > 0) logit.assign(logit.add(attention.relativeBias(b, a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), cfg.bias_extent).mul(log2e)));
+            if (cfg.bias_extent > 0) logit.assign(attention.addRelativeBias(b, logit.rvalue(), a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), cfg.bias_extent));
             const score = b.ternary(in_kv, logit.rvalue(), b.constant(.float, masked_score));
 
             const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score), sinked);
 
-            const vs = b.ternary(in_kv, b.fast().exp2(score.sub(eff_m)), 0.0);
+            const vs = b.ternary(score.le(masked_score), 0.0, b.fast().exp2(score.sub(eff_m)));
             S.assign(S.mul(ms).add(b.simdSum(vs)));
 
             var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);

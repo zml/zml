@@ -133,11 +133,17 @@ pub fn zeroRows(b: *Builder, base: Value, rows: Value, stride: Value, comptime h
     }
 }
 
-/// The bias `rel_bias[row, distance]` of the key `distance` positions before the
-/// query, for distances below `extent`; 0 otherwise.
-pub fn relativeBias(b: *Builder, rel_bias: Value, row: Value, distance: Value, extent: i32) Value {
+/// Adds the bias for distances in range. Non-finite biases mask the score.
+pub fn addRelativeBias(b: *Builder, score: Value, rel_bias: Value, row: Value, distance: Value, extent: i32) Value {
     const bias = rel_bias.load(row.mul(extent).add(b.clamp(distance, 0, extent - 1))).to(.float);
-    return b.ternary(distance.ge(0).bitAnd(distance.lt(extent)), bias, b.constant(.float, 0));
+    const in_range = distance.ge(0).bitAnd(distance.lt(extent));
+    const bits = b.ternary(in_range, bias.asType(.uint), b.constant(.uint, 0));
+    const exp_mask = b.constant(.uint, 0x7F800000);
+    const finite = bits.bitAnd(exp_mask).ne(exp_mask);
+    const safe_bias = b.ternary(finite, bits, b.constant(.uint, 0)).asType(.float);
+    const limit = std.math.floatMax(f32) / 4.0;
+    const biased_score = score.add(b.clamp(safe_bias, -limit, limit).mul(log2e));
+    return b.ternary(finite, biased_score, b.constant(.float, masked_score));
 }
 
 /// Lane layout for vectorized Q/K/V row access: uses single 128-bit `uint4`
@@ -333,13 +339,13 @@ pub const VecDecode = struct {
             var in_kv = pos.lt(d.kv_len);
             if (d.kv_lo) |lo| in_kv = in_kv.bitAnd(pos.ge(lo));
             var logit = s.mul(scale_log2);
-            if (d.rel_bias) |bias| logit = logit.add(relativeBias(b, bias, d.row, d.kv_len.sub(1).sub(pos), d.bias_extent).mul(log2e));
+            if (d.rel_bias) |bias| logit = addRelativeBias(b, logit, bias, d.row, d.kv_len.sub(1).sub(pos), d.bias_extent);
             const score = b.ternary(in_kv, logit, b.constant(.float, masked_score));
 
             const m = M.rvalue();
             M.assign(b.simdMax(b.max(m, score)));
             const ms = b.ternary(m.le(masked_score), 0.0, b.fast().exp2(m.sub(M)));
-            const vs = b.ternary(in_kv, b.fast().exp2(score.sub(M)), 0.0);
+            const vs = b.ternary(score.le(masked_score), 0.0, b.fast().exp2(score.sub(M)));
             S.assign(S.mul(ms).add(b.simdSum(vs)));
 
             var rescale = b.openForOpts(b.constant(.short, 0), NI, 1, full);

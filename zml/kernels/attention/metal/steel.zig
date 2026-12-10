@@ -193,7 +193,7 @@ pub fn attend(
                     inline for (0..2) |jj| {
                         var s = sv.at(@as(i32, @intCast(jj))).mul(scale_log2);
                         const kv_pos = tile_start.add(@as(i32, @intCast(kk * 8 + jj))).add(coord.col);
-                        if (blk.rel_bias) |bias| s = s.add(attention.relativeBias(b, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent).mul(log2e));
+                        if (blk.rel_bias) |bias| s = attention.addRelativeBias(b, s, bias, row_head.?, q_abs_pos.sub(kv_pos), blk.bias_extent);
                         elems[jj] = b.ternary(bounds.masked(kv_pos, q_abs_pos), masked_score, s);
                     }
                     s_tile.setFrag(0, kk, b.vec(.float2, .{ elems[0], elems[1] }));
