@@ -172,6 +172,14 @@ test "metal paged attention matches stablehlo reference" {
 }
 
 test "metal paged attention handles non-finite relative biases" {
+    try checkMaskedAttention(false);
+}
+
+test "metal paged attention handles non-finite sinks" {
+    try checkMaskedAttention(true);
+}
+
+fn checkMaskedAttention(with_sinks: bool) !void {
     const platform = zml.testing.env();
     if (platform.target != .metal) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -195,6 +203,7 @@ test "metal paged attention handles non-finite relative biases" {
         const q_shape: zml.Shape = .init(.{ .b = total_q, .hkv = 1, .hg = c.hg, .hd = hd }, .bf16);
         const kv_shape: zml.Shape = .init(.{ .page = c.pages, .k_chunk = page_size, .hkv = 1, .hd = hd }, .bf16);
         const bias_shape: zml.Shape = .init(.{ .b = total_q, .h = c.hg, .distance = seq_len }, .bf16);
+        const sink_shape: zml.Shape = .init(.{ .b = total_q, .h = c.hg }, .f32);
 
         const q: [batch_size * 2 * 2 * hd]bf16 = @splat(.fromF32(0));
         const k: [4 * page_size * hd]bf16 = @splat(.fromF32(0));
@@ -216,10 +225,16 @@ test "metal paged attention handles non-finite relative biases" {
             biases[row * seq_len + 3] = .inf;
         }
         // The second sequence is entirely masked.
-        const opts: AttentionOptions = .{ .rel_bias = .fromShape(bias_shape) };
+        const sink_values = [_]f32{ -std.math.inf(f32), 0.0, std.math.nan(f32), std.math.inf(f32) };
+        var sinks: [batch_size * 2 * 2]f32 = undefined;
+        for (sinks[0 .. total_q * c.hg], 0..) |*sink, row| sink.* = sink_values[row % sink_values.len];
+        const opts: AttentionOptions = .{
+            .rel_bias = .fromShape(bias_shape),
+            .sink = if (with_sinks) .fromShape(sink_shape) else null,
+        };
         var opts_d: zml.Bufferized(AttentionOptions) = .{
             .mask = .{ .standard = {} },
-            .sink = null,
+            .sink = if (with_sinks) try .fromBytes(io, platform, sink_shape, std.mem.sliceAsBytes(sinks[0 .. total_q * c.hg])) else null,
             .rel_bias = try .fromBytes(io, platform, bias_shape, std.mem.sliceAsBytes(biases[0 .. total_q * c.hg * seq_len])),
         };
         defer zml.Buffer.deinitAll(AttentionOptions, &opts_d);
@@ -256,7 +271,8 @@ test "metal paged attention handles non-finite relative biases" {
             const seq = token / c.q;
             const pos = seq_len - c.q + token % c.q;
             const sign: f32 = if (pos % 2 == 0) -1 else 1;
-            const expected = if (seq == 1) 0 else sign * (weight - 1) / (weight + 1);
+            const sink_weight: f32 = if (with_sinks and std.math.isFinite(sinks[i / hd])) 1.0 else 0.0;
+            const expected = if (seq == 1) 0 else sign * (weight - 1) / (weight + 1 + sink_weight);
             try std.testing.expect(std.math.isFinite(value.toF32()));
             try std.testing.expectApproxEqAbs(expected, value.toF32(), 0.005);
         }

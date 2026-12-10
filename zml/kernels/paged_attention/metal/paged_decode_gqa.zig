@@ -195,8 +195,9 @@ pub const PagedDecodeGqa = struct {
 
         const scale_log2 = scale.mul(log2e);
         const sinked = cfg.has_sinks and (cfg.splits == 1);
-        const S = b.local(.float, @as(f32, if (sinked) 1.0 else 0.0));
-        const M = if (sinked) b.local(.float, a.sinks.load(rid).mul(log2e)) else b.local(.float, masked_score);
+        const sink = attention.sinkState(b, if (sinked) a.sinks else null, rid);
+        const S = b.local(.float, sink.sum);
+        const M = b.local(.float, sink.max);
 
         const kv_smem = a.shared_mem.to(T);
         const ic0 = b.local(.int, seq.kv_lo.div(BK).add(iwg));
@@ -241,7 +242,7 @@ pub const PagedDecodeGqa = struct {
             if (cfg.bias_extent > 0) logit.assign(attention.addRelativeBias(b, logit.rvalue(), a.rel_bias, rid, seq.kv_len.sub(1).sub(pos), cfg.bias_extent));
             const score = b.ternary(in_kv, logit.rvalue(), b.constant(.float, masked_score));
 
-            const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score), sinked);
+            const ms, const eff_m = attention.onlineMax(b, M, b.simdMax(score));
 
             const vs = b.ternary(score.le(masked_score), 0.0, b.fast().exp2(score.sub(eff_m)));
             S.assign(S.mul(ms).add(b.simdSum(vs)));

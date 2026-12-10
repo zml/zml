@@ -113,8 +113,9 @@ pub fn attend(
         at.first.add(b.min(th.sg.mul(8).add(coord.row).to(.int), valid_q.sub(1))).to(.long).mul(at.num_heads).add(at.head)
     else
         null;
-    const max_score = if (blk.sinks) |sinks| b.local(.float, sinks.load(row_head.?).mul(log2e)) else b.local(.float, masked_score);
-    const sum_score = b.local(.float, @as(f32, if (blk.sinks != null) 1.0 else 0.0));
+    const sink = attention.sinkState(b, blk.sinks, row_head);
+    const max_score = b.local(.float, sink.max);
+    const sum_score = b.local(.float, sink.sum);
 
     const o_tile = steel.Tile(.float, 1, TD).initZero(b);
     const s_tile = steel.Tile(.float, 1, TK).initUndefined(b);
@@ -208,7 +209,7 @@ pub fn attend(
             }
             const row_max = steel.Coord.rowReduce(b, .max, local_max);
 
-            const factor, const new_max = attention.onlineMax(b, max_score, row_max, blk.sinks != null);
+            const factor, const new_max = attention.onlineMax(b, max_score, row_max);
 
             var local_sum = b.constant(.float, 0.0);
             inline for (0..TK) |kk| {

@@ -106,13 +106,13 @@ pub const Bounds = struct {
 
 /// Raises the running maximum `max_score`, a local, to `tile_max`. Returns the
 /// factor rescaling the running sum and output, and the maximum to subtract
-/// from the tile's scores: both 0 while every score so far is masked, unless
-/// a sink started the maximum.
-pub fn onlineMax(b: *Builder, max_score: Value, tile_max: Value, sinked: bool) struct { Value, Value } {
+/// from the tile's scores. The effective maximum is 0 until an unmasked
+/// score or an active sink contributes to the row.
+pub fn onlineMax(b: *Builder, max_score: Value, tile_max: Value) struct { Value, Value } {
     const prev_max = max_score.rvalue();
     const grown_max = b.max(prev_max, tile_max.rvalue());
     const grew = grown_max.gt(prev_max);
-    const was_empty = if (sinked) b.constant(.bool, false) else prev_max.le(masked_score);
+    const was_empty = prev_max.le(masked_score);
     const factor = b.ternary(grew, b.ternary(was_empty, 0.0, b.fast().exp2(prev_max.sub(grown_max))), 1.0);
     const max = b.ternary(grew.eq(false).bitAnd(was_empty), 0.0, grown_max);
     max_score.assign(grown_max);
@@ -133,17 +133,42 @@ pub fn zeroRows(b: *Builder, base: Value, rows: Value, stride: Value, comptime h
     }
 }
 
+const Logit = struct {
+    active: Value,
+    log2: Value,
+};
+
+// Classify non-finite logits using integer bits before doing any arithmetic.
+fn finiteLogit(b: *Builder, bits: Value) Logit {
+    const exp_mask = b.constant(.uint, 0x7F800000);
+    const active = bits.bitAnd(exp_mask).ne(exp_mask);
+    const safe = b.ternary(active, bits, b.constant(.uint, 0)).asType(.float);
+    const limit = std.math.floatMax(f32) / 4.0;
+    return .{ .active = active, .log2 = b.clamp(safe, -limit, limit).mul(log2e) };
+}
+
+pub fn loadSinkLog2(b: *Builder, sinks: Value, row: Value) Logit {
+    return finiteLogit(b, sinks.to(.uint).load(row));
+}
+
+/// A non-finite sink is absent, not an extra term in the softmax.
+pub fn sinkState(b: *Builder, sinks: ?Value, row: ?Value) struct { max: Value, sum: Value } {
+    if (sinks) |s| {
+        const sink = loadSinkLog2(b, s, row.?);
+        return .{
+            .max = b.ternary(sink.active, sink.log2, b.constant(.float, masked_score)),
+            .sum = b.ternary(sink.active, b.constant(.float, 1.0), b.constant(.float, 0.0)),
+        };
+    }
+    return .{ .max = b.constant(.float, masked_score), .sum = b.constant(.float, 0.0) };
+}
+
 /// Adds the bias for distances in range. Non-finite biases mask the score.
 pub fn addRelativeBias(b: *Builder, score: Value, rel_bias: Value, row: Value, distance: Value, extent: i32) Value {
     const bias = rel_bias.load(row.mul(extent).add(b.clamp(distance, 0, extent - 1))).to(.float);
     const in_range = distance.ge(0).bitAnd(distance.lt(extent));
-    const bits = b.ternary(in_range, bias.asType(.uint), b.constant(.uint, 0));
-    const exp_mask = b.constant(.uint, 0x7F800000);
-    const finite = bits.bitAnd(exp_mask).ne(exp_mask);
-    const safe_bias = b.ternary(finite, bits, b.constant(.uint, 0)).asType(.float);
-    const limit = std.math.floatMax(f32) / 4.0;
-    const biased_score = score.add(b.clamp(safe_bias, -limit, limit).mul(log2e));
-    return b.ternary(finite, biased_score, b.constant(.float, masked_score));
+    const logit = finiteLogit(b, b.ternary(in_range, bias.asType(.uint), b.constant(.uint, 0)));
+    return b.ternary(logit.active, score.add(logit.log2), b.constant(.float, masked_score));
 }
 
 /// Lane layout for vectorized Q/K/V row access: uses single 128-bit `uint4`
@@ -299,8 +324,9 @@ pub const VecDecode = struct {
         const scale_log2 = d.args.field("scale").mul(log2e);
         // A sink is one more logit with a zero value.
         const sinks = if (NWG == 1) d.sinks else null;
-        const S = b.local(.float, @as(f32, if (sinks != null) 1.0 else 0.0));
-        const M = if (sinks) |s| b.local(.float, s.load(d.row).mul(log2e)) else b.local(.float, masked_score);
+        const sink = sinkState(b, sinks, d.row);
+        const S = b.local(.float, sink.sum);
+        const M = b.local(.float, sink.max);
 
         const qr = b.array(.float4, @intCast(NI));
         vec.loadToFloat4(b, d.q.add(d.row.mul(D).mul(2)), qr);
@@ -443,8 +469,8 @@ pub const MergeSplits = struct {
             }
             load.close();
         }
-        const sink = if (m.sinks) |s| s.load(m.row).mul(log2e) else null;
-        const max = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x) else b.simdMax(mx.rvalue());
+        const sink = if (m.sinks != null) sinkState(b, m.sinks, m.row) else null;
+        const max = if (sink) |x| b.max(b.simdMax(mx.rvalue()), x.max) else b.simdMax(mx.rvalue());
         const sum = b.local(.float, 0.0);
         var weigh = b.openForOpts(b.constant(.short, 0), NP, 1, full);
         {
@@ -453,7 +479,7 @@ pub const MergeSplits = struct {
             sum.assign(sum.add(Sj.load(j).mul(Mj.load(j))));
             weigh.close();
         }
-        const S = if (sink) |x| b.simdSum(sum.rvalue()).add(b.fast().exp2(x.sub(max))) else b.simdSum(sum.rvalue());
+        const S = if (sink) |x| b.simdSum(sum.rvalue()).add(x.sum.mul(b.fast().exp2(x.max.sub(max)))) else b.simdSum(sum.rvalue());
         const inv_sum = b.ternary(S.eq(0.0), 0.0, b.lift(1.0).div(S));
 
         const htmp4 = m.htmp.to(.float4).add(m.row.mul(DV4).mul(NWG));

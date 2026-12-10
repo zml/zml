@@ -16,7 +16,6 @@ const Builder = metal.Builder;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const flt_max = std.math.floatMax(f32);
 const masked_score = attention.masked_score;
 const log2e = attention.log2e;
 const simd_width = attention.simd_width;
@@ -125,25 +124,7 @@ fn findSeqIdx(b: *Builder, cu_seqlens_q: Value, num_seqs: Value, r: Value) Value
     return first_seq.rvalue();
 }
 
-const SinkInfo = struct {
-    active: Value,
-    log2: Value,
-};
-
-/// Loads a sink logit via integer bitcast so fast-math float ops never see
-/// `-inf` (disabled sink) or `NaN`.
-fn loadSinkLog2(b: *Builder, sinks: Value, rid: Value) SinkInfo {
-    const bits = sinks.to(.uint).load(rid);
-    const exp_mask = b.constant(.uint, 0x7F800000);
-    // Finite iff exponent bits are not all 1s (excludes -inf, +inf, and NaN).
-    const active = bits.bitAnd(exp_mask).ne(exp_mask);
-    const safe_f32 = b.ternary(active, bits, b.constant(.uint, 0)).asType(.float);
-    const clamped = b.clamp(safe_f32, -flt_max / 4.0, flt_max / 4.0);
-    return .{
-        .active = active,
-        .log2 = clamped.mul(log2e),
-    };
-}
+const loadSinkLog2 = attention.loadSinkLog2;
 
 fn cacheElemOffsetFromSlot(b: *Builder, slot: Value, position_stride: i32) Value {
     return slot.to(.ulong).mul(b.constant(.ulong, @as(u64, @intCast(position_stride))));

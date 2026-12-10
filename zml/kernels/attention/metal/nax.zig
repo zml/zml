@@ -191,8 +191,9 @@ pub fn attend(
                 const rh = at.first.add(local_q).to(.ulong).mul(num_heads_u).add(head_u);
                 heads[ii].assign(rh);
                 if (blk.sinks) |sinks| {
-                    max_score[ii].assign(sinks.load(rh).mul(log2e));
-                    sum_score[ii].assign(1.0);
+                    const sink = attention.sinkState(b, sinks, rh);
+                    max_score[ii].assign(sink.max);
+                    sum_score[ii].assign(sink.sum);
                 }
             }
             if (comptime !no_barriers) active_rh.close();
@@ -523,7 +524,7 @@ fn softmaxAndUpdate(
     var factor: [2]Value = undefined;
     var eff_max: [2]Value = undefined;
     inline for (0..2) |r| {
-        factor[r], eff_max[r] = attention.onlineMax(b, sc.max_score[r], tile_max[r], blk.sinks != null);
+        factor[r], eff_max[r] = attention.onlineMax(b, sc.max_score[r], tile_max[r]);
     }
 
     const zero4 = b.constant(.float4, 0.0);
