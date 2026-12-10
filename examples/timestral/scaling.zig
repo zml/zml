@@ -68,22 +68,6 @@ pub fn broadcastLast(x: Tensor, axis: anytype) Tensor {
     return last.broad(x.shape());
 }
 
-/// Element-wise log(1 + x), accurate for x close to zero.
-///
-/// TODO: Metal support for `log1p` is under way; drop this wrapper once it lands.
-/// Until then, Metal uses log1p(x) = x * log(u) / (u - 1) with u = 1 + x, where the
-/// rounding error of u cancels out between numerator and denominator.
-pub fn log1p(x: Tensor) Tensor {
-    switch (zml.Compiler.current().platform.target) {
-        .metal => {
-            const u = x.addConstant(1);
-            const approx: Tensor = .div(.mul(x, u.log()), u.subConstant(1));
-            return u.cmp(.EQ, .scalar(1, x.dtype())).select(x, approx);
-        },
-        else => return x.log1p(),
-    }
-}
-
 /// Element-wise inverse hyperbolic sine (StableHLO has no asinh op).
 ///
 /// Uses asinh(x) = sign(x) * log1p(|x| + x² / (1 + sqrt(1 + x²))), which avoids the
@@ -93,7 +77,7 @@ pub fn asinh(x: Tensor) Tensor {
     const dtype = x.dtype();
     const a = x.abs();
     const a2: Tensor = .mul(a, a);
-    const small = log1p(.add(a, .div(a2, a2.addConstant(1).sqrt().addConstant(1))));
+    const small = Tensor.add(a, .div(a2, a2.addConstant(1).sqrt().addConstant(1))).log1p();
     const large = a.log().addConstant(std.math.ln2);
     const threshold: f64 = 1.0 / @sqrt(@as(f64, std.math.floatEps(f32)));
     const is_large = a.cmp(.GT, .scalar(threshold, dtype));
