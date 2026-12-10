@@ -247,18 +247,16 @@ pub fn selectPlan(
         }
     }
 
-    // With 256-column MXU steps, K = 17919 pads to 17920. The widest eligible block is 8960.
+    // Try full aligned K first. If no M/N tile fits the VMEM budget, try smaller
+    // MXU-aligned divisors, widest first, so all pipeline blocks have equal width.
     //
-    //               0                 8960              17920
-    // aligned K     |------------------|------------------|
-    // pipeline      |     block 0      |     block 1      |
-    // MXU steps     |     35 x 256     |     35 x 256     |
-    // output tile        partial 0     +     partial 1       (FP32)
+    // With 256-column MXU steps, K = 17919 pads to 17920.
     //
-    // Try equal block widths widest first, including full K when within the bound.
-    // For each width, try M/N tiles against the VMEM budget before reducing the width.
-    const max_in_block_size = 15360;
-    var in_blk: i64 = @min(k_aligned, max_in_block_size);
+    //                  0                8960              17920
+    // full K first     |------------- 70 x 256 --------------|
+    // next divisor     |---- 35 x 256 ----|---- 35 x 256 ----|
+    // split output          partial 0     +     partial 1       (FP32)
+    var in_blk = k_aligned;
     while (in_blk >= mxu_cols) : (in_blk -= mxu_cols) {
         if (@mod(k_aligned, in_blk) != 0) continue;
 
