@@ -4,9 +4,8 @@ const log = std.log;
 const zml = @import("zml");
 
 const backward = @import("backward.zig");
-const inference = @import("inference.zig");
+const common = @import("common.zig");
 const model = @import("model.zig");
-const optim = @import("optim.zig");
 
 pub const std_options: std.Options = .{ .log_level = .info };
 
@@ -627,38 +626,20 @@ pub fn main(init: std.process.Init) !void {
     defer activations_store.deinit();
 
     const arena = init.arena.allocator(); // USE GPA
-    // const gpt = try model.Gpt.init(arena, model_store.view(), config);
-    // var gpt_weights = try loadWeights(
-    //     model.Gpt,
-    //     &gpt,
-    //     arena,
-    //     io,
-    //     platform,
-    //     &model_store,
-    // );
-    // defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt_weights); // MUST DIE
+    const gpt = try model.Gpt.init(arena, model_store.view(), config);
+    var gpt_weights = try common.loadWeights(
+        model.Gpt,
+        &gpt,
+        arena,
+        io,
+        platform,
+        &model_store,
+    );
+    defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt_weights); // MUST DIE
+    log.info("{s:_^64}", .{" forward "});
+    try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
+    try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
 
-    // log.info("{s:_^64}", .{" forward "});
-    // try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
-    // try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
-    //
-    // log.info("{s:_^64}", .{" cross-entropy-loss "});
-    // try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
-
-    var init_registry = try zml.safetensors.TensorRegistry.fromPath(allocator, io, "examples/nanogpt/weights/nanogpt.init.safetensors");
-    defer init_registry.deinit();
-    var init_store: zml.io.TensorStore = .fromRegistry(allocator, &init_registry, &.{});
-    defer init_store.deinit();
-
-    const gpt0 = try model.Gpt.init(arena, init_store.view(), config);
-    const gpt0_weights = try loadWeights(model.Gpt, &gpt0, arena, io, platform, &init_store);
-    //defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt0_weights);
-
-    log.info("{s:_^64}", .{" train "});
-
-    var trained = try trainBatch(allocator, arena, io, platform, init_store.view(), config, gpt0, gpt0_weights, 5000);
-    defer allocator.free(trained.transformer.h);
-    defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &trained);
-
-    try inference.generate(arena, io, gpt0, platform, "CORIOLANUS:\nThat haz a straight stoop to his good behold! this come;\n", trained, config);
+    log.info("{s:_^64}", .{" cross-entropy-loss "});
+    try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
 }
