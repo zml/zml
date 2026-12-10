@@ -61,6 +61,7 @@ pub fn fusedExperts(
     // Fly kernels only read the row block size, which both projections share.
     const launch_config = launchConfigForTokens(num_tokens);
 
+    // TODO: Remove `withTags`
     const hidden = hidden_states.reshape(.{ .token = num_tokens, .in = hidden_states.dim(.d) }).withTags(.{ .token, .in });
     const routing_weights = routing_.weights.reshape(.{ .token = num_tokens, .in = routing_.weights.dim(.topk) }).withTags(.{ .token, .topk });
     const ids = local_routing.ids.reshape(.{ .token = num_tokens, .in = local_routing.ids.dim(.topk) }).withTags(.{ .token, .topk });
@@ -214,7 +215,7 @@ pub const GemmOptions = struct {
 pub fn gemm(opts: GemmOptions) zml.Tensor {
     const scheme_supported = opts.quant_scheme == .mxfp4 or opts.quant_scheme == .nvfp4 or
         (opts.quant_scheme == .mxfp8 and opts.routing.naive_block_assignment);
-    stdx.debug.assert(scheme_supported and opts.bias == null and opts.routing_weights == null, "Fly MoE requires MXFP4 or NVFP4 weights, or MXFP8 weights for decode, BF16 activations and routing weights before the down projection", .{});
+    stdx.debug.assert(scheme_supported and opts.bias == null, "Fly MoE requires MXFP4 or NVFP4 weights, or MXFP8 weights for decode, and no bias", .{});
     const weight = switch (opts.weight.dtype()) {
         .f4e2m1 => opts.weight.reshape(opts.weight.shape().setDim(2, @divExact(opts.weight.dim(2), 2)).append(.{ .nibble = 2 })).bitCast(.u8),
         .f8e4m3fn => opts.weight.bitCast(.u8),
@@ -226,7 +227,19 @@ pub fn gemm(opts: GemmOptions) zml.Tensor {
         bytes.reshape(bytes.shape().setDim(2, @divExact(bytes.dim(2), 2)).append(.{ .pair = 2 })).bitCast(.i16)
     else
         bytes;
-    return fly.Mfma.call(opts.input, weight, scales, opts.routing.sorted_token_ids, opts.expert_ids, opts.routing.num_tokens_post_padded, opts.output_shape, opts.top_k, opts.routing.naive_block_assignment, opts.launch_config.block_size_m);
+    return fly.Mfma.call(
+        opts.input,
+        weight,
+        scales,
+        opts.routing_weights,
+        opts.routing.sorted_token_ids,
+        opts.expert_ids,
+        opts.routing.num_tokens_post_padded,
+        opts.output_shape,
+        opts.top_k,
+        opts.routing.naive_block_assignment,
+        opts.launch_config.block_size_m,
+    );
 }
 
 pub const Routing = struct {
