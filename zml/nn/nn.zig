@@ -420,7 +420,7 @@ pub fn rmsNorm(x_: Tensor, axis: anytype, eps: f32) Tensor {
     var x = x_.convert(.f32);
     const variance = x.powByConst(2).mean(ax);
     const rsqrt = Tensor.rsqrt(variance.addConstant(eps));
-    return x.mul(rsqrt.broad(x.shape())).convert(x_.dtype());
+    return x.mul(rsqrt).convert(x_.dtype());
 }
 
 /// Center and scale by the variance.

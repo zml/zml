@@ -34,7 +34,7 @@ pub const Quantization = struct {
 
             return switch (self.operation) {
                 .multiply => flat,
-                .divide => Tensor.scalar(1.0, .f32).broad(flat.shape()).div(flat),
+                .divide => Tensor.scalar(1.0, .f32).div(flat),
             };
         }
     };
@@ -155,7 +155,7 @@ pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
     const scales = ceilPowerOfTwo(raw_scale);
 
     return .{
-        .values = grouped.div(scales.broad(grouped.shape()))
+        .values = grouped.div(scales)
             .clamp(.scalar(-6, .f32), .scalar(6, .f32))
             .convert(.f4e2m1)
             .reshape(x.shape().withDtype(.f4e2m1)),
@@ -191,12 +191,12 @@ pub fn ceilPowerOfTwo(raw_scale: Tensor) Tensor {
 /// Even encoding indices win midpoint ties; magnitudes above 5 round to 6.
 pub fn roundE2m1(x: Tensor) Tensor {
     const magnitude = x.abs();
-    var rounded = Tensor.scalar(6, .f32).broad(x.shape());
+    var rounded = Tensor.scalar(6, .f32);
     const thresholds = [_]f32{ 5, 3.5, 2.5, 1.75, 1.25, 0.75, 0.25 };
     const values = [_]f32{ 4, 3, 2, 1.5, 1, 0.5, 0 };
     inline for (thresholds, values, 0..) |threshold, value, i| {
-        rounded = magnitude.cmp(if (i % 2 == 0) .LE else .LT, Tensor.scalar(threshold, .f32))
-            .select(Tensor.scalar(value, .f32).broad(x.shape()), rounded);
+        rounded = magnitude.cmp(if (i % 2 == 0) .LE else .LT, .scalar(threshold, .f32))
+            .select(.scalar(value, .f32), rounded);
     }
     return x.cmp(.LT, Tensor.scalar(0, .f32)).select(rounded.negate(), rounded);
 }
@@ -239,7 +239,7 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
         },
         else => stdx.debug.panic("expected F32 or E8M0 scale dtype, got {s}", .{@tagName(scale_dtype)}),
     };
-    const values = grouped.div(scales.broad(grouped.shape()))
+    const values = grouped.div(scales)
         .clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32))
         .convert(dtype)
         .reshape(x.shape().withDtype(dtype));
@@ -324,8 +324,7 @@ fn nvfp4Candidate(grouped: Tensor, value_max: f32) Nvfp4Candidate {
     const scales = amax.convert(.f8e4m3fn).optimizationBarrier();
 
     const divisor = scales.convert(dt)
-        .maximum(.scalar(scale_min_normal, dt))
-        .broad(grouped.shape());
+        .maximum(.scalar(scale_min_normal, dt));
 
     return .{ .values = grouped.div(divisor).convert(.f4e2m1), .scales = scales, .divisor = divisor };
 }
@@ -544,7 +543,7 @@ test "NVFP4 four-or-six keeps the block scale with the lower error" {
         fn reconstruct(q: QuantizedInput) Tensor {
             const blocks = q.values.optimizationBarrier().convert(.f32).splitAxis(.k, .{ .sc = -1, .blk = nvfp4_block_size });
             const scales = q.scales.optimizationBarrier().convert(.f32).appendAxes(.{.blk});
-            return blocks.mul(scales.broad(blocks.shape())).merge(.{ .k = .{ .sc, .blk } });
+            return blocks.mul(scales).merge(.{ .k = .{ .sc, .blk } });
         }
 
         fn forward(x: Tensor) Outputs {
