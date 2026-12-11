@@ -249,8 +249,6 @@ pub const HF = struct {
         uri: []const u8,
         pos: u64,
         size: u64,
-        // Directory handles borrow the selected subtree from the immutable cached tree.
-        children: []const TreeNode = &.{},
 
         pub fn init(allocator: std.mem.Allocator, handle_type: Type, uri: []const u8, size: u64) !Handle {
             return .{
@@ -435,7 +433,7 @@ pub const HF = struct {
         return try std.fmt.bufPrint(out_buffer, "{s}/{s}", .{ trimmed_uri, trimmed_sub_path });
     }
 
-    fn getOrFetchTree(self: *HF, repo: Repo) !std.ArrayList(TreeNode) {
+    fn getOrFetchTree(self: *HF, repo: Repo) ![]const TreeNode {
         const key = repo.toKey();
 
         var cache_key_buffer: [512]u8 = undefined;
@@ -445,9 +443,8 @@ pub const HF = struct {
         self.mutex.lockUncancelable(self.base.inner);
         defer self.mutex.unlock(self.base.inner);
 
-        // The tree's backing storage is immutable; return a copy of the list
-        // rather than a pointer into the hash map that can move on insertion.
-        if (self.trees.get(cache_key_lookup)) |tree| return tree;
+        // The cached tree's backing storage is immutable, even when the map grows.
+        if (self.trees.get(cache_key_lookup)) |tree| return tree.items;
 
         const cache_key = try key.allocFormat(self.allocator);
         errdefer self.allocator.free(cache_key);
@@ -458,20 +455,17 @@ pub const HF = struct {
         }
         try self.trees.put(self.allocator, cache_key, tree_root);
 
-        return tree_root;
+        return tree_root.items;
     }
 
     fn fetchTreeFromAPI(self: *HF, key: RepoKey) !std.ArrayList(TreeNode) {
         var url_buffer: [8 * 1024]u8 = undefined;
-        return self.fetchTree(try key.treeUrl(&url_buffer));
-    }
 
-    fn fetchTree(self: *HF, first_url: []const u8) !std.ArrayList(TreeNode) {
-        const origin = try std.Uri.parse(first_url);
-        var origin_host_buffer: [256]u8 = undefined;
-        const origin_host = try (origin.host orelse return error.InvalidURI).toRaw(&origin_host_buffer);
+        const first_url = try key.treeUrl(&url_buffer);
+
         var next_url: ?[]u8 = try self.allocator.dupe(u8, first_url);
         defer if (next_url) |url| self.allocator.free(url);
+
         var tree_root: std.ArrayList(TreeNode) = .empty;
         errdefer {
             for (tree_root.items) |*node| node.deinit(self.allocator);
@@ -481,13 +475,11 @@ pub const HF = struct {
         while (next_url) |url| {
             next_url = null;
             defer self.allocator.free(url);
-            const uri = try std.Uri.parse(url);
-            var host_buffer: [256]u8 = undefined;
-            const host = try (uri.host orelse return error.InvalidURI).toRaw(&host_buffer);
+
             // Pagination must not forward the HF authorization header to a different origin.
-            if (!std.ascii.eqlIgnoreCase(origin.scheme, uri.scheme) or
-                !std.ascii.eqlIgnoreCase(origin_host, host) or origin.port != uri.port)
-                return error.InvalidPaginationUrl;
+            if (!std.mem.startsWith(u8, url, "https://huggingface.co/")) return error.InvalidPaginationUrl;
+
+            const uri = try std.Uri.parse(url);
             log.info("Fetching from HF: {s}", .{url});
 
             var req = try self.client.request(.GET, uri, .{
@@ -552,34 +544,10 @@ pub const HF = struct {
     }
 
     fn findDirChildren(tree_items: []const TreeNode, dir_path: []const u8) ?[]const TreeNode {
-        if (dir_path.len == 0) {
-            return tree_items;
-        }
-
-        var parts = std.mem.tokenizeScalar(u8, dir_path, '/');
-        var current = tree_items;
-
-        while (parts.next()) |part| {
-            var found: ?*const TreeNode = null;
-            for (current) |*node| {
-                if (std.mem.eql(u8, node.name, part)) {
-                    found = node;
-                    break;
-                }
-            }
-
-            if (found) |node| {
-                if (node.children) |children| {
-                    current = children.items;
-                } else {
-                    return null;
-                }
-            } else {
-                return null;
-            }
-        }
-
-        return current;
+        if (dir_path.len == 0) return tree_items;
+        const node = findNode(tree_items, dir_path) orelse return null;
+        const children = node.children orelse return null;
+        return children.items;
     }
 
     fn findNode(tree_items: []const TreeNode, path: []const u8) ?*const TreeNode {
@@ -614,16 +582,16 @@ pub const HF = struct {
         return null;
     }
 
-    fn getSizeFromTree(tree: std.ArrayList(TreeNode), path: []const u8) ?u64 {
+    fn getSizeFromTree(tree: []const TreeNode, path: []const u8) ?u64 {
         if (path.len == 0) {
             var total: u64 = 0;
-            for (tree.items) |*node| {
+            for (tree) |*node| {
                 if (node.kind == .file) total += node.size;
             }
             return total;
         }
 
-        const node = findNode(tree.items, path) orelse return null;
+        const node = findNode(tree, path) orelse return null;
         return node.size;
     }
 
@@ -711,11 +679,10 @@ pub const HF = struct {
         const repo = Repo.parse(full_path) catch return std.Io.Dir.OpenError.BadPathName;
         const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.OpenError.Unexpected;
         const size = getSizeFromTree(tree, repo.path) orelse return std.Io.Dir.OpenError.FileNotFound;
-        const children = findDirChildren(tree.items, repo.path) orelse return std.Io.Dir.OpenError.NotDir;
+        if (findDirChildren(tree, repo.path) == null) return std.Io.Dir.OpenError.NotDir;
 
         const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
         handle.* = Handle.init(self.allocator, .directory, full_path, size) catch return std.Io.Dir.OpenError.Unexpected;
-        handle.children = children;
 
         return .{ .handle = @intCast(idx) };
     }
@@ -745,15 +712,14 @@ pub const HF = struct {
 
         const repo = Repo.parse(full_path) catch return std.Io.Dir.StatFileError.Unexpected;
         const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.StatFileError.Unexpected;
-        const node = findNode(tree.items, repo.path) orelse return std.Io.Dir.StatFileError.IsDir;
+        const node = findNode(tree, repo.path) orelse return std.Io.Dir.StatFileError.IsDir;
 
         if (node.kind == .directory) return std.Io.Dir.StatFileError.IsDir;
-        const size = getSizeFromTree(tree, repo.path) orelse return std.Io.Dir.StatFileError.FileNotFound;
 
         return .{
             .inode = @intCast(0),
             .nlink = 0,
-            .size = size,
+            .size = node.size,
             .permissions = .fromMode(0o444),
             .kind = .file,
             .atime = null,
@@ -774,7 +740,7 @@ pub const HF = struct {
 
         if (repo.path.len == 0) return;
 
-        const node = findNode(tree.items, repo.path);
+        const node = findNode(tree, repo.path);
         if (node == null) return std.Io.Dir.AccessError.FileNotFound;
     }
 
@@ -810,7 +776,9 @@ pub const HF = struct {
             _ = self.dir_read_states.remove(reader);
 
             const handle = self.getDirHandle(reader.dir);
-            const children = handle.children;
+            const repo = Repo.parse(handle.uri) catch return std.Io.Dir.Reader.Error.Unexpected;
+            const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.Reader.Error.Unexpected;
+            const children = findDirChildren(tree, repo.path) orelse return std.Io.Dir.Reader.Error.Unexpected;
 
             self.dir_read_states.put(self.allocator, reader, .{
                 .children = children,
@@ -1010,6 +978,7 @@ pub const HF = struct {
 
         const subdir = try std.Io.Dir.cwd().openDir(vfs_io, "hf://org/model@revision/subdir/", .{ .iterate = true });
         defer subdir.close(vfs_io);
+        try std.testing.expectEqual(@as(u64, 20), (try subdir.statFile(vfs_io, "config.json", .{})).size);
 
         var path_buffer: [256]u8 = undefined;
         const path_len = try subdir.realPath(vfs_io, &path_buffer);
