@@ -115,7 +115,7 @@ pub fn collectiveBroadcastOnAxis(input: Tensor, mesh: *const Sharding.Mesh, axis
     const ctx = Compiler.current();
     switch (ctx.platform.target) {
         .cuda, .rocm => {},
-        else => {
+        .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => {
             const is_first = axisIndex(mesh, axis).cmp(.EQ, Tensor.scalar(0, .u32)).broad(input.shape());
             return allReduceGroups(is_first.select(input, Tensor.scalar(0, input.dtype())), Tensor.add, groups[0..mesh.numDevices()], size);
         },
