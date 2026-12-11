@@ -58,7 +58,6 @@ zig_library(
         ":posix",
         ":xla_compile_options_upb",
         ":xla_data_upb",
-        "//bazel",
         "//dsl/cuda_tile:builder",
         "//dsl/cute:builder",
         "//dsl/fly:builder",
