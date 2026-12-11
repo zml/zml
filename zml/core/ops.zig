@@ -93,9 +93,51 @@ pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@
 /// `.parse(.{ .t = .data })` keeps tokens split across `.data` and declares the
 /// result replicated along `.experts`.
 pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
-    const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical reduction axis");
-    const size = mesh.grid.axis_sizes[logical_axis];
     var groups: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+    const size = groupsAlongAxis(mesh, axis, &groups);
+    return allReduceGroups(inputs, func_, groups[0..mesh.numDevices()], size);
+}
+
+/// Sends `input` from the first process of each group along `axis` in `mesh` to
+/// the other processes of the group, like `stablehlo.collective_broadcast`. Groups
+/// are formed as in `allReduceOnAxis`, and their first process is the one at
+/// coordinate 0 on `axis`. Use it inside a manual computation; the input of the
+/// other processes is ignored. An axis of size one returns `input` unchanged.
+///
+/// Only XLA:GPU implements `collective_broadcast`. Elsewhere, like JAX's
+/// `broadcast_one_to_all` and torch_tpu's `ProcessGroupTpu::broadcast`, the other
+/// processes contribute zeros to an all-reduce sum instead.
+pub fn collectiveBroadcastOnAxis(input: Tensor, mesh: *const Sharding.Mesh, axis: anytype) Tensor {
+    var groups: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+    const size = groupsAlongAxis(mesh, axis, &groups);
+    if (size <= 1) return input;
+
+    const ctx = Compiler.current();
+    switch (ctx.platform.target) {
+        .cuda, .rocm => {},
+        else => {
+            const is_first = axisIndex(mesh, axis).cmp(.EQ, Tensor.scalar(0, .u32)).broad(input.shape());
+            return allReduceGroups(is_first.select(input, Tensor.scalar(0, input.dtype())), Tensor.add, groups[0..mesh.numDevices()], size);
+        },
+    }
+    const mlir_ctx = ctx.mlir_ctx;
+    const device_count = mesh.numDevices();
+    const replica_groups_attr = mlir.Attribute.denseElements(
+        .rankedTensor(&.{ @intCast(device_count / size), @intCast(size) }, .int(mlir_ctx, .i64)),
+        groups[0..device_count],
+    );
+    const channel_handle_attr = stablehlo.channelHandleAttr(mlir_ctx, ctx.nextChannelId(), .collective);
+    const op = stablehlo.collectiveBroadcast(mlir_ctx, input.value(), replica_groups_attr, channel_handle_attr, ctx.location)
+        .appendTo(ctx.currentScope().block);
+    return Tensor._result(input.shape(), op.result(0));
+}
+
+/// Writes the process groups along `axis` in `mesh` to `groups`: processes with
+/// the same coordinates on every other axis, ordered by their coordinate on
+/// `axis`, separate replicas of the mesh in separate groups. Returns the group size.
+fn groupsAlongAxis(mesh: *const Sharding.Mesh, axis: anytype, groups: *[Platform.MAX_NUM_DEVICES]i64) usize {
+    const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical mesh axis");
+    const size = mesh.grid.axis_sizes[logical_axis];
     var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
     const replicas = mesh.numReplicas();
     for (0..mesh.numDevices()) |device| {
@@ -110,7 +152,7 @@ pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sh
         replica_indices[tile] += 1;
         groups[group * size + coords[logical_axis]] = @intCast(device);
     }
-    return allReduceGroups(inputs, func_, groups[0..mesh.numDevices()], size);
+    return size;
 }
 
 /// Reduces corresponding tensor elements independently within each process group.

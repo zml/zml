@@ -39,6 +39,17 @@ zig_binary(
 )
 
 zig_binary(
+    name = "llm_jax_distributed_manual",
+    srcs = glob(["**/*.zig"]),
+    main = "jax_distributed_manual.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//zml",
+        "@linenoise",
+    ],
+)
+
+zig_binary(
     name = "lfm2_tests",
     srcs = glob(["**/*.zig"]),
     main = "models/lfm2_tests.zig",
@@ -60,6 +71,7 @@ build_test(
         ":llm",
         ":llm_distributed",
         ":llm_jax_distributed",
+        ":llm_jax_distributed_manual",
     ],
 )
 

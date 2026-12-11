@@ -1631,6 +1631,28 @@ pub fn channelHandleAttr(
     ).ptr);
 }
 
+/// The first process of each group in `replica_groups` sends `operand` to the
+/// other processes of its group. With a `channel_handle`, the groups hold
+/// partition ids.
+pub fn collectiveBroadcast(
+    ctx: *mlir.Context,
+    operand: *const mlir.Value,
+    replica_groups: *const mlir.Attribute,
+    channel_handle: *const mlir.Attribute,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "stablehlo.collective_broadcast", .{
+        .operands = .{ .flat = &.{operand} },
+        .results = .{ .flat = &.{operand.type_()} },
+        .attributes = &.{
+            .named(ctx, "replica_groups", replica_groups),
+            .named(ctx, "channel_handle", channel_handle),
+        },
+        .verify = true,
+        .location = location,
+    });
+}
+
 pub fn allReduce(
     ctx: *mlir.Context,
     inputs: []const *const mlir.Value,
