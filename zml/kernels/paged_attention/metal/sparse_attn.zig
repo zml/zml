@@ -7,19 +7,17 @@
 
 const std = @import("std");
 
+const attention = @import("zml/kernels/attention/metal");
+const masked_score = attention.masked_score;
+const log2e = attention.log2e;
+const simd_width = attention.simd_width;
 const zml = @import("zml/core");
 const metal = zml.kernel.metal;
-const attention = @import("zml/kernels/attention/metal");
-
 const ArgSpec = metal.ArgSpec;
 const Builder = metal.Builder;
 const Type = metal.Type;
 const Value = metal.Value;
 
-const flt_max = std.math.floatMax(f32);
-const masked_score = attention.masked_score;
-const log2e = attention.log2e;
-const simd_width = attention.simd_width;
 const max_splits_limit: i32 = 4 * simd_width;
 const min_chunks_per_split: i32 = 2;
 const min_auto_splits: i32 = 4;
@@ -123,26 +121,6 @@ fn findSeqIdx(b: *Builder, cu_seqlens_q: Value, num_seqs: Value, r: Value) Value
         search.close();
     }
     return first_seq.rvalue();
-}
-
-const SinkInfo = struct {
-    active: Value,
-    log2: Value,
-};
-
-/// Loads a sink logit via integer bitcast so fast-math float ops never see
-/// `-inf` (disabled sink) or `NaN`.
-fn loadSinkLog2(b: *Builder, sinks: Value, rid: Value) SinkInfo {
-    const bits = sinks.to(.uint).load(rid);
-    const exp_mask = b.constant(.uint, 0x7F800000);
-    // Finite iff exponent bits are not all 1s (excludes -inf, +inf, and NaN).
-    const active = bits.bitAnd(exp_mask).ne(exp_mask);
-    const safe_f32 = b.ternary(active, bits, b.constant(.uint, 0)).asType(.float);
-    const clamped = b.clamp(safe_f32, -flt_max / 4.0, flt_max / 4.0);
-    return .{
-        .active = active,
-        .log2 = clamped.mul(log2e),
-    };
 }
 
 fn cacheElemOffsetFromSlot(b: *Builder, slot: Value, position_stride: i32) Value {
@@ -342,9 +320,8 @@ pub const SparseVecPaged = struct {
                     qr[hh][ii].assign(q4.load(@as(i32, @intCast(ii)) * NL).to(.float4));
                 }
                 if (sinked) {
-                    const sink_info = loadSinkLog2(b, a.sinks, rid_h);
-                    M[hh].assign(b.ternary(sink_info.active, sink_info.log2, b.constant(.float, masked_score)));
-                    S[hh].assign(b.ternary(sink_info.active, b.constant(.float, 1.0), b.constant(.float, 0.0)));
+                    M[hh].assign(a.sinks.load(rid_h).mul(log2e));
+                    S[hh].assign(1.0);
                 }
                 if (valid_h) |*scope| scope.close();
             }
@@ -441,7 +418,7 @@ pub const SparseVecPaged = struct {
                         qk.close();
                     }
 
-                    // 5. Fast-math-safe log2 online softmax per head.
+                    // 5. Log2 online softmax per head.
                     var vs: [max_hpt_limit]Value = undefined;
                     for (0..@intCast(HPT)) |hh| {
                         const logit = s[hh].mul(scale_log2);
@@ -450,7 +427,6 @@ pub const SparseVecPaged = struct {
                         const m_old = M[hh].rvalue();
                         const has_prev = S[hh].gt(0.0);
                         const m_new = b.ternary(has_prev, b.max(m_old, tile_max), tile_max);
-                        // Keep all exp2 arguments <= 0 and finite even on masked lanes.
                         const m_diff = b.ternary(has_prev, m_old.sub(m_new), b.constant(.float, 0.0));
                         const ms = b.ternary(has_prev, b.fast().exp2(m_diff), b.constant(.float, 0.0));
                         const diff = b.ternary(valid_lane, logit.sub(m_new), b.constant(.float, 0.0));
@@ -701,14 +677,8 @@ pub const SparseVecPagedReduce = struct {
 
         const split_m = b.simdMax(mx);
         var m = split_m;
-        var sink_active = b.constant(.bool, false);
-        var sink_log2 = b.constant(.float, 0.0);
-        if (cfg.sinks) {
-            const sink_info = loadSinkLog2(b, a.sinks, rid);
-            sink_active = sink_info.active;
-            sink_log2 = sink_info.log2;
-            m = b.ternary(sink_active, b.max(split_m, sink_log2), split_m);
-        }
+        const sink = if (cfg.sinks) a.sinks.load(rid).mul(log2e) else null;
+        if (sink) |x| m = b.max(split_m, x);
 
         var Wj: [max_np_limit]Value = undefined;
         var sum = b.constant(.float, 0.0);
@@ -719,11 +689,7 @@ pub const SparseVecPagedReduce = struct {
             sum = sum.add(Sj[j].mul(w));
         }
         var S = b.simdSum(sum);
-        if (cfg.sinks) {
-            const sink_diff = b.ternary(sink_active, sink_log2.sub(m), b.constant(.float, 0.0));
-            const sink_w = b.ternary(sink_active, b.fast().exp2(sink_diff), b.constant(.float, 0.0));
-            S = S.add(sink_w);
-        }
+        if (sink) |x| S = S.add(b.fast().exp2(x.sub(m)));
         const has_mass = S.gt(0.0);
         const safe_s = b.ternary(has_mass, S, b.constant(.float, 1.0));
         const inv_sum = b.ternary(has_mass, b.lift(1.0).div(safe_s), b.constant(.float, 0.0));
@@ -886,9 +852,8 @@ pub const SparseGeneralPaged = struct {
         const M = b.local(.float, masked_score);
         const S = b.local(.float, 0.0);
         if (cfg.sinks) {
-            const sink_info = loadSinkLog2(b, a.sinks, rid);
-            M.assign(b.ternary(sink_info.active, sink_info.log2, b.constant(.float, masked_score)));
-            S.assign(b.ternary(sink_info.active, b.constant(.float, 1.0), b.constant(.float, 0.0)));
+            M.assign(a.sinks.load(rid).mul(log2e));
+            S.assign(1.0);
         }
 
         const scale_log2 = a.args.field("scale").mul(log2e);
