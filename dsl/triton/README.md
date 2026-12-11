@@ -344,21 +344,23 @@ default; `.olt` / `.oge` / ... for floats.
 | int         | float            | `arith.sitofp`                |
 | **i1**      | **float**        | **`arith.uitofp`** (i1 is unsigned bool; sign-extending `1` would land at `-1.0`) |
 | float       | int              | `arith.fptosi`                |
-| float       | wider float      | `arith.extf` (no rounding)    |
+| float       | wider float      | fp8 involved → `tt.fp_to_fp` (no rounding); otherwise `arith.extf` |
+| float       | same-width float | `f16 ↔ bf16` → `tt.fp_to_fp` (rounding defaults to `rtne`); fp8 → `tt.fp_to_fp` (no rounding) |
 | float       | narrower float   | fp8 involved or custom rounding → `tt.fp_to_fp`; otherwise `arith.truncf` |
 | same type   | same type        | no-op (returns `self`)        |
 
-Triton's verifier rejects `tt.fp_to_fp` with a rounding attribute when the
-target is not strictly narrower than the source (e.g. `bf16 → f32`, or
-same-width `bf16 ↔ f16`). The DSL routes strict upcasts through
-`arith.extf` to match Python Triton's own lowering; only genuine
-downcasts carry the `rtne` rounding attribute.
+Triton's verifier requires a rounding attribute on `tt.fp_to_fp` for strict
+downcasts (`dst` narrower than `src`) and also accepts it on equal-width
+`f16 ↔ bf16` casts. The DSL routes strict non-fp8 upcasts through `arith.extf`
+and equal-width `f16 ↔ bf16` casts through `tt.fp_to_fp` (since `arith.truncf`
+requires a strictly narrower destination), defaulting to `rtne` and honoring
+`fp_downcast_rounding` when supplied.
 
 For narrowing FP→FP, the dispatch follows
 `triton/python/triton/language/semantic.py:cast()`: standard FP narrowing
 between fp64 / fp32 / fp16 / bf16 lowers to `arith.truncf` (rank-independent
-— scalar and tensor both), while `tt.fp_to_fp` is reserved for cases where
-fp8 is on either side or the caller requested a non-default
+— scalar and tensor both), while `tt.fp_to_fp` is used when fp8 is on either
+side, for `f16 ↔ bf16`, or when the caller requests a non-default
 `fp_downcast_rounding`.
 
 ### Constants
