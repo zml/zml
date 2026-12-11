@@ -970,7 +970,7 @@ pub const PhysicalMesh = struct {
             }
         };
 
-        for (self.devices_in_canonical_order) |device| {
+        for (self._devices) |device| {
             if (device.process_index == process_index) break;
         } else return error.MissingDevices;
         var ranges: Ranges = .{};
