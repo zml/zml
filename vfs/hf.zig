@@ -506,7 +506,7 @@ pub const HF = struct {
             }
 
             var transfer_buffer: [4096]u8 = undefined;
-            const body = try res.reader(&transfer_buffer).allocRemaining(self.allocator, .unlimited);
+            const body = try res.reader(&transfer_buffer).allocRemaining(self.allocator, .limited(8 * 1024 * 1024));
             defer self.allocator.free(body);
             const parsed = try std.json.parseFromSlice(
                 []API.Tree,
