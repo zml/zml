@@ -188,7 +188,7 @@ const GemvCtx = struct {
                 }
             },
 
-            .fp8_block128, .mxfp8 => {
+            .fp8_block128, .fp8_per_tensor, .mxfp8 => {
                 const nb_u64 = self.n_dim.add(127).div(128).to(.ulong);
                 const kb_u64 = self.k_dim.add(127).div(128).to(.ulong);
                 const kg_u64 = self.k_dim.div(32).to(.ulong);
@@ -199,11 +199,12 @@ const GemvCtx = struct {
                     const n = b.min(self.n0.add(@as(i32, c)), self.n_dim.sub(1));
                     const en = e_u64.mul(n_u64).add(n.to(.ulong));
                     wcol[c] = self.w.add(en.mul(k_u64));
-                    scol_off[c] = switch (self.mode) {
-                        .fp8_block128 => e_u64.mul(nb_u64).add(n.shr(7).to(.ulong)).mul(kb_u64),
-                        .mxfp8 => en.mul(kg_u64),
+                    switch (self.mode) {
+                        .fp8_block128 => scol_off[c] = e_u64.mul(nb_u64).add(n.shr(7).to(.ulong)).mul(kb_u64),
+                        .mxfp8 => scol_off[c] = en.mul(kg_u64),
+                        .fp8_per_tensor => {},
                         else => unreachable,
-                    };
+                    }
                 }
 
                 const k_vec_end = self.k_dim.bitAnd(~@as(i32, 15));
@@ -231,6 +232,9 @@ const GemvCtx = struct {
                                     const sc = common.loadF8Scale(self.act_cfg, self.scale, scol_off[c].add(k.shr(7).to(.ulong)));
                                     inline for (0..k_rows) |r| acc[r][c].assign(b.fma(sc, s[r], acc[r][c]));
                                 },
+                                .fp8_per_tensor => {
+                                    inline for (0..k_rows) |r| acc[r][c].assign(acc[r][c].add(s[r]));
+                                },
                                 .mxfp8 => {
                                     const sc = common.decE8m0Scale(b, self.scale.load(scol_off[c].add(k.shr(5).to(.ulong))), 1.0);
                                     inline for (0..k_rows) |r| acc[r][c].assign(b.fma(sc, s[r], acc[r][c]));
@@ -253,6 +257,7 @@ const GemvCtx = struct {
                                 switch (self.mode) {
                                     .fp8_block128 => v = v.mul(common.loadF8Scale(self.act_cfg, self.scale, scol_off[c].add(k.shr(7).to(.ulong)))),
                                     .mxfp8 => v = v.mul(common.decE8m0Scale(b, self.scale.load(scol_off[c].add(k.shr(5).to(.ulong))), 1.0)),
+                                    .fp8_per_tensor => {},
                                     else => unreachable,
                                 }
                                 inline for (0..k_rows) |r| acc[r][c].assign(b.fma(v, xv[r], acc[r][c]));
@@ -263,8 +268,11 @@ const GemvCtx = struct {
                     }
                 }
 
+                const factor = if (self.mode == .fp8_per_tensor)
+                    common.loadF8Scale(self.act_cfg, self.scale, e_u64).mul(256.0)
+                else
+                    b.constant(.float, 256.0);
                 inline for (0..kCOLS) |c| {
-                    const factor = b.constant(.float, 256.0);
                     inline for (0..k_rows) |r| acc[r][c].assign(acc[r][c].mul(factor));
                 }
             },
@@ -521,6 +529,7 @@ test "gemv kernels emit verified AIR across all formats" {
         .{ QuantMode.none, Scalar.half },
         .{ QuantMode.none, Scalar.float },
         .{ QuantMode.fp8_block128, Scalar.bfloat },
+        .{ QuantMode.fp8_per_tensor, Scalar.bfloat },
         .{ QuantMode.mxfp8, Scalar.bfloat },
         .{ QuantMode.nvfp4, Scalar.bfloat },
     }) |entry| {
