@@ -497,6 +497,23 @@ test "HTTP positional reads from full responses" {
                 var http: std.http.Server = .init(&reader.interface, &writer.interface);
                 var request = try http.receiveHead();
                 // Ignore Range, as servers without range support do.
+                if (std.mem.startsWith(u8, request.head.target, "/close")) {
+                    if (request.head.method == .HEAD) {
+                        try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{std.math.maxInt(u64)});
+                    } else {
+                        try writer.interface.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                        if (!std.mem.eql(u8, request.head.target, "/close-empty")) {
+                            try writer.interface.writeAll("01234567");
+                        }
+                    }
+                    try writer.interface.flush();
+                    continue;
+                }
+                if (request.head.method == .GET and std.mem.eql(u8, request.head.target, "/chunked")) {
+                    try writer.interface.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n01\r\n6\r\n234567\r\n0\r\n\r\n");
+                    try writer.interface.flush();
+                    continue;
+                }
                 if (request.head.method == .GET and std.mem.eql(u8, request.head.target, "/broken")) {
                     try writer.interface.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n");
                     try writer.interface.flush();
@@ -558,6 +575,28 @@ test "HTTP positional reads from full responses" {
     const broken_file = try std.Io.Dir.cwd().openFile(http_io, broken_path, .{});
     defer broken_file.close(http_io);
     try std.testing.expectEqual(0, try broken_file.readPositional(http_io, &.{buffer[0..0]}, 1));
+
+    for ([_][]const u8{ "/close", "/close-empty", "/chunked" }) |target| {
+        const response_path = try std.fmt.bufPrint(&path_buffer, "127.0.0.1:{d}{s}", .{ server.socket.address.getPort(), target });
+        const response_file = try std.Io.Dir.cwd().openFile(http_io, response_path, .{});
+        defer response_file.close(http_io);
+        const body = if (std.mem.eql(u8, target, "/close-empty")) "" else "01234567";
+        for ([_]u64{ 0, 1, 6, std.math.maxInt(u64) - 1 }) |offset| {
+            const start: usize = @intCast(@min(offset, body.len));
+            const expected = body[start..][0..@min(buffer.len, body.len - start)];
+            n = try response_file.readPositional(http_io, &.{&buffer}, offset);
+            try std.testing.expectEqual(expected.len, n);
+            try std.testing.expectEqualStrings(expected, buffer[0..n]);
+            try http_io.vtable.fileSeekTo(http_io.userdata, response_file, offset);
+            if (expected.len == 0) {
+                try std.testing.expectError(error.EndOfStream, response_file.readStreaming(http_io, &.{&buffer}));
+            } else {
+                n = try response_file.readStreaming(http_io, &.{&buffer});
+                try std.testing.expectEqual(expected.len, n);
+                try std.testing.expectEqualStrings(expected, buffer[0..n]);
+            }
+        }
+    }
 
     serving.cancel(process_io) catch |err| if (err != error.Canceled) return err;
 }
