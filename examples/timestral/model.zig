@@ -56,10 +56,6 @@ pub const Config = struct {
         return @intFromFloat(head_dim * self.rope_partial_factor);
     }
 
-    pub fn numQuantiles(self: Config) u32 {
-        return @intCast(self.quantile_knots.len);
-    }
-
     pub fn medianIndex(self: Config) u32 {
         const m = std.mem.findScalar(f32, self.quantile_knots, 0.5);
         if (m == null) @panic("Median level 0.5 is required");
@@ -261,15 +257,13 @@ pub const PatchBuilder = struct {
 
 /// Initial time-series embedding time patches into a neural-net hidden dimmension.
 pub const PatchRepresentation = struct {
-    patch_size: u32,
     patch_proj: layer.ResidualBlock,
     /// Learned embedding used as input token for each forecast patch, shape `{.hidden}`.
     forecast_query: Tensor,
 
-    pub fn init(store: zml.io.TensorStore.View, patch_size: u32) PatchRepresentation {
+    pub fn init(store: zml.io.TensorStore.View) PatchRepresentation {
         const query = store.createTensor("forecast_query", .{.hidden}, .replicated, .{ .hidden = .replicated });
         return .{
-            .patch_size = patch_size,
             .patch_proj = .init(store.withPrefix("patch_proj")),
             .forecast_query = query,
         };
@@ -410,7 +404,6 @@ pub const Transformer = struct {
 /// Map each decoder token to `patch_size` monotone quantile vectors in normalized space.
 pub const QuantileHead = struct {
     pub const Options = struct {
-        num_quantiles: u32,
         patch_size: u32,
         quantile_width_factor: f32,
         quantile_knots: []const f32,
@@ -439,7 +432,7 @@ pub const QuantileHead = struct {
         const raw = self.projection.forward(x.renameTag(.hidden, .in));
         const preds = raw.splitAxis(
             .out,
-            .{ .patch_time = self.opts.patch_size, .quantile = self.opts.num_quantiles },
+            .{ .patch_time = self.opts.patch_size, .quantile = self.opts.quantile_knots.len },
         );
 
         // Turn the quantiles gaps from the median into order sequence of normalized quantiles.
@@ -657,7 +650,7 @@ pub const Model = struct {
     ) Model {
         const stats_options = config.pick(scaling.CausalStatsOptions);
         return .{
-            .representation = .init(store.withPrefix("representation"), config.patch_size),
+            .representation = .init(store.withPrefix("representation")),
             .patch_builder = .{ .options = .{
                 .stats = stats_options,
                 .patch_size = config.patch_size,
