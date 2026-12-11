@@ -709,7 +709,7 @@ pub const HF = struct {
 
         const repo = Repo.parse(full_path) catch return std.Io.Dir.StatFileError.Unexpected;
         const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.StatFileError.Unexpected;
-        const node = findNode(tree, repo.path) orelse return std.Io.Dir.StatFileError.IsDir;
+        const node = findNode(tree, repo.path) orelse return std.Io.Dir.StatFileError.FileNotFound;
 
         if (node.kind == .directory) return std.Io.Dir.StatFileError.IsDir;
 
