@@ -157,7 +157,7 @@ const ParallelRead = struct {
 };
 
 pub const API = struct {
-    const TREE_URL_TEMPLATE = "https://huggingface.co/api/models/{[repo]s}/{[model]s}/tree/{[rev]s}/{[path]s}?expand=false&recursive=true&limit=1000";
+    const TREE_URL_TEMPLATE = "https://huggingface.co/api/models/{[repo]s}/{[model]s}/tree/{[rev]s}/?expand=false&recursive=true&limit=1000";
     const LFS_FILE_URL_TEMPLATE = "https://huggingface.co/{[repo]s}/{[model]s}/resolve/{[rev]s}/{[path]s}";
 
     pub const Tree = struct {
@@ -196,6 +196,10 @@ const RepoKey = struct {
 
     fn allocFormat(self: RepoKey, allocator: std.mem.Allocator) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}/{s}@{s}", .{ self.repo, self.model, self.rev });
+    }
+
+    fn treeUrl(self: RepoKey, buffer: []u8) ![]u8 {
+        return std.fmt.bufPrint(buffer, API.TREE_URL_TEMPLATE, self);
     }
 };
 
@@ -429,113 +433,118 @@ pub const HF = struct {
         return try std.fmt.bufPrint(out_buffer, "{s}/{s}", .{ trimmed_uri, trimmed_sub_path });
     }
 
-    fn getOrFetchTree(self: *HF, repo: Repo) !*std.ArrayList(TreeNode) {
+    fn getOrFetchTree(self: *HF, repo: Repo) ![]const TreeNode {
         const key = repo.toKey();
 
         var cache_key_buffer: [512]u8 = undefined;
 
         const cache_key_lookup = try key.format(&cache_key_buffer);
 
-        if (self.trees.getPtr(cache_key_lookup)) |tree_ptr| return tree_ptr;
-
-        const cache_key = try key.allocFormat(self.allocator);
-        errdefer self.allocator.free(cache_key);
-
         self.mutex.lockUncancelable(self.base.inner);
         defer self.mutex.unlock(self.base.inner);
 
-        const gop = try self.trees.getOrPut(self.allocator, cache_key);
-        errdefer _ = self.trees.remove(cache_key);
+        // The cached tree's backing storage is immutable, even when the map grows.
+        if (self.trees.get(cache_key_lookup)) |tree| return tree.items;
 
-        if (gop.found_existing) {
-            self.allocator.free(cache_key);
-            return gop.value_ptr;
+        const cache_key = try key.allocFormat(self.allocator);
+        errdefer self.allocator.free(cache_key);
+        var tree_root = try self.fetchTreeFromAPI(key);
+        errdefer {
+            for (tree_root.items) |*node| node.deinit(self.allocator);
+            tree_root.deinit(self.allocator);
         }
+        try self.trees.put(self.allocator, cache_key, tree_root);
 
-        const tree_root = try self.fetchTreeFromAPI(repo);
-        gop.value_ptr.* = tree_root;
-
-        return gop.value_ptr;
+        return tree_root.items;
     }
 
-    fn fetchTreeFromAPI(self: *HF, repo: Repo) !std.ArrayList(TreeNode) {
+    fn fetchTreeFromAPI(self: *HF, key: RepoKey) !std.ArrayList(TreeNode) {
         var url_buffer: [8 * 1024]u8 = undefined;
-        var redirect_buffer: [8 * 1024]u8 = undefined;
 
-        const url = try std.fmt.bufPrint(&url_buffer, API.TREE_URL_TEMPLATE, .{
-            .repo = repo.repo,
-            .model = repo.model,
-            .rev = repo.rev,
-            .path = "",
-        });
-        const uri = try std.Uri.parse(url);
-        log.info("Fetching from HF: {s}", .{url});
+        const first_url = try key.treeUrl(&url_buffer);
 
-        var req = try self.client.request(.GET, uri, .{
-            .headers = .{
-                .accept_encoding = .{ .override = "identity" },
-                .authorization = self.authorization,
-            },
-        });
-        defer req.deinit();
-
-        try req.sendBodiless();
-
-        var res = try req.receiveHead(&redirect_buffer);
-
-        if (res.head.status != .ok) {
-            log.err("Failed to fetch tree: status={}", .{res.head.status});
-            return error.RequestFailed;
-        }
-
-        const body = try res.reader(&.{}).readAlloc(self.allocator, res.head.content_length.?);
-        defer self.allocator.free(body);
-
-        const parsed = try std.json.parseFromSlice(
-            []API.Tree,
-            self.allocator,
-            body,
-            .{ .ignore_unknown_fields = true },
-        );
-        defer parsed.deinit();
+        var next_url: ?[]u8 = try self.allocator.dupe(u8, first_url);
+        defer if (next_url) |url| self.allocator.free(url);
 
         var tree_root: std.ArrayList(TreeNode) = .empty;
-        for (parsed.value) |item| {
-            try insertTreeNode(self.allocator, &tree_root, item);
+        errdefer {
+            for (tree_root.items) |*node| node.deinit(self.allocator);
+            tree_root.deinit(self.allocator);
         }
 
-        return tree_root;
-    }
+        while (next_url) |url| {
+            next_url = null;
+            defer self.allocator.free(url);
 
-    fn findDirChildren(tree_items: []const TreeNode, dir_path: []const u8) ?[]const TreeNode {
-        if (dir_path.len == 0) {
-            return tree_items;
-        }
+            const uri = try std.Uri.parse(url);
+            log.info("Fetching from HF: {s}", .{url});
 
-        var parts = std.mem.tokenizeScalar(u8, dir_path, '/');
-        var current = tree_items;
+            var req = try self.client.request(.GET, uri, .{
+                .headers = .{
+                    .accept_encoding = .{ .override = "identity" },
+                    .authorization = self.authorization,
+                },
+            });
+            defer req.deinit();
+            try req.sendBodiless();
 
-        while (parts.next()) |part| {
-            var found: ?*const TreeNode = null;
-            for (current) |*node| {
-                if (std.mem.eql(u8, node.name, part)) {
-                    found = node;
+            var redirect_buffer: [8 * 1024]u8 = undefined;
+            var res = try req.receiveHead(&redirect_buffer);
+            if (res.head.status != .ok) {
+                log.err("Failed to fetch tree: status={}", .{res.head.status});
+                return error.RequestFailed;
+            }
+
+            // The response header storage may be reused when reading the body.
+            var headers = res.head.iterateHeaders();
+            while (headers.next()) |header| {
+                if (!std.ascii.eqlIgnoreCase(header.name, "link")) continue;
+                if (nextPageUrl(header.value)) |next| {
+                    next_url = try self.allocator.dupe(u8, next);
                     break;
                 }
             }
 
-            if (found) |node| {
-                if (node.children) |children| {
-                    current = children.items;
-                } else {
-                    return null;
-                }
-            } else {
-                return null;
+            var transfer_buffer: [4096]u8 = undefined;
+            const body = try res.reader(&transfer_buffer).allocRemaining(self.allocator, .limited(8 * 1024 * 1024));
+            defer self.allocator.free(body);
+            const parsed = try std.json.parseFromSlice(
+                []API.Tree,
+                self.allocator,
+                body,
+                .{ .ignore_unknown_fields = true },
+            );
+            defer parsed.deinit();
+            for (parsed.value) |item| {
+                try insertTreeNode(self.allocator, &tree_root, item);
             }
         }
+        return tree_root;
+    }
 
-        return current;
+    fn nextPageUrl(link: []const u8) ?[]const u8 {
+        var rest = link;
+        while (std.mem.findScalar(u8, rest, '<')) |start| {
+            rest = rest[start + 1 ..];
+            const end = std.mem.findScalar(u8, rest, '>') orelse return null;
+            const target = rest[0..end];
+            rest = rest[end + 1 ..];
+            const separator = std.mem.findScalar(u8, rest, ',') orelse rest.len;
+            var params = std.mem.splitScalar(u8, rest[0..separator], ';');
+            while (params.next()) |param| {
+                const relation = std.mem.trim(u8, param, " \t");
+                if (std.mem.eql(u8, relation, "rel=\"next\"") or std.mem.eql(u8, relation, "rel=next")) return target;
+            }
+            rest = rest[separator..];
+        }
+        return null;
+    }
+
+    fn findDirChildren(tree_items: []const TreeNode, dir_path: []const u8) ?[]const TreeNode {
+        if (dir_path.len == 0) return tree_items;
+        const node = findNode(tree_items, dir_path) orelse return null;
+        const children = node.children orelse return null;
+        return children.items;
     }
 
     fn findNode(tree_items: []const TreeNode, path: []const u8) ?*const TreeNode {
@@ -570,16 +579,16 @@ pub const HF = struct {
         return null;
     }
 
-    fn getSizeFromTree(tree: *std.ArrayList(TreeNode), path: []const u8) ?u64 {
+    fn getSizeFromTree(tree: []const TreeNode, path: []const u8) ?u64 {
         if (path.len == 0) {
             var total: u64 = 0;
-            for (tree.items) |*node| {
+            for (tree) |*node| {
                 if (node.kind == .file) total += node.size;
             }
             return total;
         }
 
-        const node = findNode(tree.items, path) orelse return null;
+        const node = findNode(tree, path) orelse return null;
         return node.size;
     }
 
@@ -667,6 +676,7 @@ pub const HF = struct {
         const repo = Repo.parse(full_path) catch return std.Io.Dir.OpenError.BadPathName;
         const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.OpenError.Unexpected;
         const size = getSizeFromTree(tree, repo.path) orelse return std.Io.Dir.OpenError.FileNotFound;
+        if (findDirChildren(tree, repo.path) == null) return std.Io.Dir.OpenError.NotDir;
 
         const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
         handle.* = Handle.init(self.allocator, .directory, full_path, size) catch return std.Io.Dir.OpenError.Unexpected;
@@ -699,15 +709,14 @@ pub const HF = struct {
 
         const repo = Repo.parse(full_path) catch return std.Io.Dir.StatFileError.Unexpected;
         const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.StatFileError.Unexpected;
-        const node = findNode(tree.items, repo.path) orelse return std.Io.Dir.StatFileError.IsDir;
+        const node = findNode(tree, repo.path) orelse return std.Io.Dir.StatFileError.FileNotFound;
 
         if (node.kind == .directory) return std.Io.Dir.StatFileError.IsDir;
-        const size = getSizeFromTree(tree, repo.path) orelse return std.Io.Dir.StatFileError.FileNotFound;
 
         return .{
             .inode = @intCast(0),
             .nlink = 0,
-            .size = size,
+            .size = node.size,
             .permissions = .fromMode(0o444),
             .kind = .file,
             .atime = null,
@@ -728,7 +737,7 @@ pub const HF = struct {
 
         if (repo.path.len == 0) return;
 
-        const node = findNode(tree.items, repo.path);
+        const node = findNode(tree, repo.path);
         if (node == null) return std.Io.Dir.AccessError.FileNotFound;
     }
 
@@ -766,8 +775,7 @@ pub const HF = struct {
             const handle = self.getDirHandle(reader.dir);
             const repo = Repo.parse(handle.uri) catch return std.Io.Dir.Reader.Error.Unexpected;
             const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.Reader.Error.Unexpected;
-
-            const children = findDirChildren(tree.items, repo.path) orelse &.{};
+            const children = findDirChildren(tree, repo.path) orelse return std.Io.Dir.Reader.Error.Unexpected;
 
             self.dir_read_states.put(self.allocator, reader, .{
                 .children = children,
@@ -916,5 +924,92 @@ pub const HF = struct {
         if (batch.state.anyError()) |err| return err;
 
         return read_size;
+    }
+
+    test "HF pagination selects only the next link" {
+        const next = "https://huggingface.co/api/models/org/model/tree/main?cursor=page2";
+        try std.testing.expectEqualStrings(next, nextPageUrl("<previous>; rel=\"prev\", <" ++ next ++ ">; rel=\"next\"").?);
+        try std.testing.expectEqualStrings(next, nextPageUrl("<" ++ next ++ ">; rel=next").?);
+        try std.testing.expect(nextPageUrl("<previous>; rel=\"prev\"") == null);
+        try std.testing.expect(nextPageUrl("") == null);
+    }
+
+    test "HF metadata is fetched from and cached by repository root" {
+        const root = try Repo.parse("org/model@revision");
+        const nested = try Repo.parse("org/model@revision/subdir/child");
+        try std.testing.expectEqualDeep(root.toKey(), nested.toKey());
+        var buffer: [512]u8 = undefined;
+        try std.testing.expectEqualStrings("org/model@revision", try nested.toKey().format(&buffer));
+        try std.testing.expectEqualStrings("https://huggingface.co/api/models/org/model/tree/revision/?expand=false&recursive=true&limit=1000", try nested.toKey().treeUrl(&buffer));
+    }
+
+    test "HF directory handles are scoped to the requested subtree" {
+        const io_inner = std.testing.io;
+        const gpa = std.testing.allocator;
+
+        var client: std.http.Client = .{ .allocator = gpa, .io = io_inner };
+        defer client.deinit();
+        var backend = try HF.init(gpa, io_inner, &client, null, .{});
+        defer backend.deinit();
+
+        // Prepopulate the single repo-wide tree so this test needs no network.
+        const key = (try Repo.parse("org/model@revision")).toKey();
+        const cache_key = try key.allocFormat(gpa);
+        const tree = backend.trees.getOrPut(gpa, cache_key) catch |err| {
+            gpa.free(cache_key);
+            return err;
+        };
+        tree.value_ptr.* = .empty;
+        for ([_]API.Tree{
+            .{ .oid = "a", .path = "root.json", .type = "file", .size = 10 },
+            .{ .oid = "b", .path = "subdir/nested/model.safetensors", .type = "file", .size = 42 },
+            .{ .oid = "c", .path = "subdir/config.json", .type = "file", .size = 20 },
+            .{ .oid = "d", .path = "empty", .type = "directory", .size = 0 },
+        }) |item| try insertTreeNode(gpa, tree.value_ptr, item);
+
+        const VFS = @import("vfs.zig");
+        var vfs = try VFS.init(gpa, io_inner);
+        defer vfs.deinit();
+        try vfs.register("hf", backend.io());
+        const vfs_io = vfs.io();
+
+        const subdir = try std.Io.Dir.cwd().openDir(vfs_io, "hf://org/model@revision/subdir/", .{ .iterate = true });
+        defer subdir.close(vfs_io);
+        try std.testing.expectEqual(@as(u64, 20), (try subdir.statFile(vfs_io, "config.json", .{})).size);
+
+        var path_buffer: [256]u8 = undefined;
+        const path_len = try subdir.realPath(vfs_io, &path_buffer);
+        try std.testing.expectEqualStrings("hf://org/model@revision/subdir/", path_buffer[0..path_len]);
+
+        var it = subdir.iterate();
+        try std.testing.expectEqualStrings("nested", (try it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("config.json", (try it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try it.next(vfs_io));
+        try std.testing.expectError(error.FileNotFound, subdir.openFile(vfs_io, "root.json", .{}));
+        try std.testing.expectError(error.NotDir, subdir.openDir(vfs_io, "config.json", .{}));
+        try std.testing.expectError(error.FileNotFound, subdir.openDir(vfs_io, "missing", .{}));
+
+        const nested = try subdir.openDir(vfs_io, "nested", .{ .iterate = true });
+        defer nested.close(vfs_io);
+        var nested_it = nested.iterate();
+        try std.testing.expectEqualStrings("model.safetensors", (try nested_it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try nested_it.next(vfs_io));
+        const file = try nested.openFile(vfs_io, "model.safetensors", .{});
+        defer file.close(vfs_io);
+        try std.testing.expectEqual(@as(u64, 42), try file.length(vfs_io));
+
+        const root = try nested.openDir(vfs_io, "hf://org/model@revision", .{ .iterate = true });
+        defer root.close(vfs_io);
+        var root_it = root.iterate();
+        try std.testing.expectEqualStrings("root.json", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("subdir", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("empty", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try root_it.next(vfs_io));
+
+        const empty = try root.openDir(vfs_io, "empty", .{ .iterate = true });
+        defer empty.close(vfs_io);
+        var empty_it = empty.iterate();
+        try std.testing.expectEqual(null, try empty_it.next(vfs_io));
+        try std.testing.expectEqual(@as(usize, 1), backend.trees.count());
     }
 };
