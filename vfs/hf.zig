@@ -157,7 +157,7 @@ const ParallelRead = struct {
 };
 
 pub const API = struct {
-    const TREE_URL_TEMPLATE = "https://huggingface.co/api/models/{[repo]s}/{[model]s}/tree/{[rev]s}/{[path]s}?expand=false&recursive=true&limit=1000";
+    const TREE_URL_TEMPLATE = "https://huggingface.co/api/models/{[repo]s}/{[model]s}/tree/{[rev]s}/?expand=false&recursive=true&limit=1000";
     const LFS_FILE_URL_TEMPLATE = "https://huggingface.co/{[repo]s}/{[model]s}/resolve/{[rev]s}/{[path]s}";
 
     pub const Tree = struct {
@@ -196,6 +196,10 @@ const RepoKey = struct {
 
     fn allocFormat(self: RepoKey, allocator: std.mem.Allocator) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}/{s}@{s}", .{ self.repo, self.model, self.rev });
+    }
+
+    fn treeUrl(self: RepoKey, buffer: []u8) ![]u8 {
+        return std.fmt.bufPrint(buffer, API.TREE_URL_TEMPLATE, self);
     }
 };
 
@@ -452,22 +456,17 @@ pub const HF = struct {
             return gop.value_ptr;
         }
 
-        const tree_root = try self.fetchTreeFromAPI(repo);
+        const tree_root = try self.fetchTreeFromAPI(key);
         gop.value_ptr.* = tree_root;
 
         return gop.value_ptr;
     }
 
-    fn fetchTreeFromAPI(self: *HF, repo: Repo) !std.ArrayList(TreeNode) {
+    fn fetchTreeFromAPI(self: *HF, key: RepoKey) !std.ArrayList(TreeNode) {
         var url_buffer: [8 * 1024]u8 = undefined;
         var redirect_buffer: [8 * 1024]u8 = undefined;
 
-        const url = try std.fmt.bufPrint(&url_buffer, API.TREE_URL_TEMPLATE, .{
-            .repo = repo.repo,
-            .model = repo.model,
-            .rev = repo.rev,
-            .path = "",
-        });
+        const url = try key.treeUrl(&url_buffer);
         const uri = try std.Uri.parse(url);
         log.info("Fetching from HF: {s}", .{url});
 
@@ -505,6 +504,15 @@ pub const HF = struct {
         }
 
         return tree_root;
+    }
+
+    test "HF metadata is fetched from and cached by repository root" {
+        const root = try Repo.parse("org/model@revision");
+        const nested = try Repo.parse("org/model@revision/subdir/child");
+        try std.testing.expectEqualDeep(root.toKey(), nested.toKey());
+        var buffer: [512]u8 = undefined;
+        try std.testing.expectEqualStrings("org/model@revision", try nested.toKey().format(&buffer));
+        try std.testing.expectEqualStrings("https://huggingface.co/api/models/org/model/tree/revision/?expand=false&recursive=true&limit=1000", try nested.toKey().treeUrl(&buffer));
     }
 
     fn findDirChildren(tree_items: []const TreeNode, dir_path: []const u8) ?[]const TreeNode {
