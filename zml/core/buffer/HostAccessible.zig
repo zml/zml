@@ -254,10 +254,10 @@ pub fn init(
     var allocations: HostPinnedAllocations = .empty;
     errdefer allocations.deinit(allocator);
 
-    try allocations.entries.ensureTotalCapacity(allocator, platform.devices.len);
+    try allocations.entries.ensureTotalCapacity(allocator, platform.local_devices.len);
     errdefer allocations.deinitHandles(api, buffer._shards.constSlice());
 
-    for (platform.devices, 0..) |*device, shard_index| {
+    for (platform.local_devices, 0..) |*device, shard_index| {
         const memory = device.memory(.host_pinned).?.pjrt_memory;
         const origin: Coordinates = .ofShard(&metadata.placement, metadata.placement.deviceIndex(device.id()), metadata.shape);
         const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.shape)) else null;
@@ -1820,7 +1820,7 @@ test "HostAccessible devices holding a shard read one allocation" {
     const platform = testing.env();
     const tp = testing.tpMesh();
 
-    const shape_ = Shape.init(.{ .b = @as(i64, @intCast(platform.devices.len)), .d = 5 }, .i32);
+    const shape_ = Shape.init(.{ .b = @as(i64, @intCast(platform.local_devices.len)), .d = 5 }, .i32);
     try expectDevicesReadShards(platform, shape_);
     try expectDevicesReadShards(platform, shape_.withPartitioning(tp, .{ .b = .model }));
 }
@@ -1857,7 +1857,7 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     const placement: Sharding.Placement = try Sharding.Placement.init(&shape_);
     const expected_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => shape_.count() / placement.localShape(shape_).count(),
-        else => platform.devices.len,
+        else => platform.local_devices.len,
     };
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 

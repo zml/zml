@@ -7,7 +7,7 @@ const platforms = @import("platforms");
 const stdx = @import("stdx");
 
 const DataType = @import("dtype.zig").DataType;
-const Device = @import("platform.zig").Device;
+const LocalDevice = @import("platform.zig").LocalDevice;
 const mem = @import("mem.zig");
 const Memory = @import("platform.zig").Memory;
 const pjrtx = @import("pjrtx.zig");
@@ -28,7 +28,7 @@ test {
 /// Buffer is a multi-dimension array, whose memory is allocated on an accelerator.
 ///
 /// A Buffer only holds the shards of local devices: shard `i` lives on
-/// `platform.devices[i]`. In single-process jobs this is every device.
+/// `platform.local_devices[i]`. In single-process jobs this is every device.
 ///
 /// * contains a handle that the ZML runtime can use to convert into a physical address, but there is no guarantee this address is visible from the CPU.
 /// * loading weights from disk directly to the `device zml.aio.loadBuffers`
@@ -234,7 +234,7 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        for (platform.devices) |*device| {
+        for (platform.local_devices) |*device| {
             const memory = shardMemory(device, opts.memory);
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
@@ -318,7 +318,7 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        for (platform.devices) |*device| {
+        for (platform.local_devices) |*device| {
             const memory = shardMemory(device, opts.memory);
             const args: pjrt.Client.CreateUninitializedBufferArgs = .{
                 // Change for each device
@@ -377,7 +377,7 @@ pub const Buffer = struct {
         };
 
         var copied: stdx.BoundedArray(Sharding.Placement.Slices, Platform.MAX_NUM_DEVICES) = .empty;
-        for (self._platform.devices, 0..) |device, shard_index| {
+        for (self._platform.local_devices, 0..) |device, shard_index| {
             const device_index = placement.deviceIndex(device.id());
             // Replicated shards hold the same region: copy it once.
             const region = placement.slices(device_index, self._shape);
@@ -410,7 +410,7 @@ pub const Buffer = struct {
         var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
         defer shard_slice.free(allocator);
 
-        for (self._platform.devices, 0..) |device, shard_index| {
+        for (self._platform.local_devices, 0..) |device, shard_index| {
             const sub_slice = placement.shardSlice(placement.deviceIndex(device.id()), slice);
             const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
             if (maybe_event) |event| {
@@ -445,7 +445,7 @@ pub const Buffer = struct {
         if (!platform.isDistributed()) return;
         for (0..placement.mesh().?.devicesInCanonicalOrder().len) |device_index| {
             const region = placement.slices(device_index, self._shape);
-            for (platform.devices) |device| {
+            for (platform.local_devices) |device| {
                 if (sameShardRegion(region, placement.slices(placement.deviceIndex(device.id()), self._shape))) break;
             } else return error.GlobalReadRequiresGather;
         }
@@ -501,7 +501,7 @@ test "device round-trip" {
     ), std.mem.asBytes(&x));
     // no free: x_h is stack allocated
     const x_d: zml.Buffer = try .fromSlice(io, platform, x_h);
-    try std.testing.expectEqual(platform.devices.len, x_d.numShards());
+    try std.testing.expectEqual(platform.local_devices.len, x_d.numShards());
 
     {
         const x_h_reborn: zml.Slice = try x_d.toSliceAlloc(allocator, io);
@@ -547,7 +547,7 @@ pub const PjrtBufferMetadata = struct {
     }
 };
 
-fn shardMemory(device: *const Device, kind: Memory.Kind) *const Memory {
+fn shardMemory(device: *const LocalDevice, kind: Memory.Kind) *const Memory {
     return device.memory(kind) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), kind });
 }
 

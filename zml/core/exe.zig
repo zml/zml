@@ -32,7 +32,7 @@ pub const Exe = struct {
     /// argument and result lists passed to PJRT.
     ///
     /// On GPU this is the identity: XLA lists an executable's local devices in
-    /// device assignment order, which is our canonical order, like `platform.devices`:
+    /// device assignment order, which is our canonical order, like `platform.local_devices`:
     /// https://github.com/openxla/xla/blob/fc31477d352ed8edc223648524382f9b10a7699b/xla/pjrt/common_pjrt_client.cc#L1042-L1082
     /// libtpu's order can't be checked (closed source), hence the mapping.
     shard_indices: []const u16,
@@ -66,13 +66,10 @@ pub const Exe = struct {
         }
 
         const addressable_devices = exe.addressableDevices(platform.pjrt_api);
-        stdx.debug.assert(addressable_devices.len == platform.devices.len, "Executable runs on {d} local devices, platform has {d}", .{ addressable_devices.len, platform.devices.len });
+        stdx.debug.assert(addressable_devices.len == platform.local_devices.len, "Executable runs on {d} local devices, platform has {d}", .{ addressable_devices.len, platform.local_devices.len });
         const shard_indices = try arena.allocator().alloc(u16, addressable_devices.len);
         for (addressable_devices, shard_indices) |device, *shard_index| {
-            const id: u32 = @intCast(device.getDescription(platform.pjrt_api).id(platform.pjrt_api));
-            shard_index.* = for (platform.devices, 0..) |platform_device, i| {
-                if (platform_device.id() == id) break @intCast(i);
-            } else std.debug.panic("Executable device {d} is not addressable on process {d}", .{ id, platform.processIndex() });
+            shard_index.* = platform.localIndexFromPjrtDevice(device) orelse std.debug.panic("Executable device {d} is not addressable on process {d}", .{ device.getDescription(platform.pjrt_api).id(platform.pjrt_api), platform.processIndex() });
         }
 
         return .{

@@ -364,10 +364,10 @@ pub const Loader = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, platform: *const Platform, opts: Opts) error{OutOfMemory}!Loader {
-        const pool_count = platform.devices.len;
+        const pool_count = platform.local_devices.len;
         const dma_allocators = try allocator.alloc(mem.DmaAllocator, pool_count);
         errdefer allocator.free(dma_allocators);
-        for (platform.devices, 0..) |*device, i| {
+        for (platform.local_devices, 0..) |*device, i| {
             dma_allocators[i] = .init(allocator, device);
         }
 
@@ -1275,8 +1275,8 @@ const DirectMemoryWriter = struct {
         const placement = try Sharding.Placement.init(&placed_shape);
         const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
 
-        // Shard writer `i` feeds local shard `i`, i.e. `platform.devices[i]`.
-        var shard_writers = try allocator.alloc(DirectShardWriter, platform.devices.len);
+        // Shard writer `i` feeds local shard `i`, i.e. `platform.local_devices[i]`.
+        var shard_writers = try allocator.alloc(DirectShardWriter, platform.local_devices.len);
         errdefer allocator.free(shard_writers);
 
         const pjrt_api = platform.pjrt_api;
@@ -1293,7 +1293,7 @@ const DirectMemoryWriter = struct {
 
         const shard_shape = placement.localShape(placed_shape);
         const shape_spec: pjrt.ShapeSpec = .init(shard_shape.dims(), pjrtx.bufferTypeFromDtype(shard_shape.dtype()));
-        for (platform.devices, shard_writers, 0..) |*device, *writer, i| {
+        for (platform.local_devices, shard_writers, 0..) |*device, *writer, i| {
             const transfer_manager = try platform.pjrt_client.createBuffersForAsyncHostToDevice(pjrt_api, .{
                 .shape_specs = &.{shape_spec},
                 .memory = device.memory(memory).?.pjrt_memory,
@@ -1302,7 +1302,7 @@ const DirectMemoryWriter = struct {
 
             pjrt_buffers.appendAssumeCapacity(try transfer_manager.retrieveBuffer(pjrt_api, 0));
 
-            // `pools` and `dma_allocators` are indexed like `platform.devices`.
+            // `pools` and `dma_allocators` are indexed like `platform.local_devices`.
             writer.* = try .init(io, .{
                 .allocator = dma_allocators[i].allocator(),
                 .pjrt_api = pjrt_api,
@@ -1641,10 +1641,10 @@ const DirectMemoryWriterDeviceTest = struct {
             e.* = @as(f32, @floatFromInt(i));
         }
 
-        const pool_count = platform.devices.len;
+        const pool_count = platform.local_devices.len;
         const dma_allocators = try self.allocator.alloc(mem.DmaAllocator, pool_count);
         defer self.allocator.free(dma_allocators);
-        for (platform.devices, 0..) |*device, i| {
+        for (platform.local_devices, 0..) |*device, i| {
             dma_allocators[i] = .init(self.allocator, device);
         }
 
