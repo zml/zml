@@ -284,33 +284,6 @@ fn orderDevicesCanonically(arena: std.mem.Allocator, devices: []const GlobalDevi
     return ordered;
 }
 
-fn hashInt(hasher: *std.hash.Wyhash, value: anytype) void {
-    var bytes: [@sizeOf(@TypeOf(value))]u8 = undefined;
-    std.mem.writeInt(@TypeOf(value), &bytes, value, .big);
-    hasher.update(&bytes);
-}
-
-/// Digest of everything every process must agree on before compiling SPMD programs:
-/// the devices, in canonical order, and the mesh axes.
-fn topologyHash(platform: *const Platform) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update("zml-platform-topology-v1");
-    hashInt(&hasher, @as(u8, @intCast(@backingInt(platform.target))));
-    hashInt(&hasher, @as(u64, platform.processCount()));
-    for (platform.global_devices) |device| {
-        const kind = device.kind();
-        hashInt(&hasher, device.id());
-        hashInt(&hasher, device.processIndex());
-        hashInt(&hasher, @as(u32, @intCast(kind.len)));
-        hasher.update(kind);
-    }
-    for (platform.physical_mesh.axisOrder().slice()) |tag| {
-        hashInt(&hasher, @as(u8, @intCast(@backingInt(tag))));
-        hashInt(&hasher, @as(u64, @intCast(platform.physical_mesh.axis(tag))));
-    }
-    return hasher.final();
-}
-
 // State union tagged on target platform to handle related resources
 pub const State = union(Target) {
     cpu: void,
@@ -519,12 +492,6 @@ pub const Platform = struct {
                 },
             };
             platform.global_devices = try orderDevicesCanonically(arena, unordered_devices, &platform.physical_mesh);
-            if (distributed) |d| {
-                // All processes must agree on devices and mesh before compiling the same SPMD programs.
-                var digest: [8]u8 = undefined;
-                std.mem.writeInt(u64, &digest, topologyHash(platform), .big);
-                try d.consensus("platform-topology-v1", &digest);
-            }
             try platform.initLocalDevices(arena, pjrt_devices);
             // `Memory.addressable_by_devices` points into `platform.local_devices`.
             for (memories) |*platform_memory| {
