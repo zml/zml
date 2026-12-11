@@ -66,11 +66,6 @@ pub const Distributed = struct {
     pub fn barrier(self: *Distributed, name: []const u8) Error!void {
         return self.coordinator.barrier(name, self.coordinator.config.operation_timeout);
     }
-
-    /// Requires every process to publish the same value.
-    pub fn consensus(self: *Distributed, name: []const u8, value: []const u8) Error!void {
-        return self.coordinator.consensus(name, value, self.coordinator.config.operation_timeout);
-    }
 };
 
 test Distributed {
