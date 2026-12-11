@@ -380,7 +380,7 @@ pub const Platform = struct {
         if (distributed != null) {
             switch (target) {
                 .cuda, .rocm, .tpu => {},
-                else => return error.UnsupportedDistributedTarget,
+                .cpu, .neuron, .oneapi, .metal, .furiosa => return error.UnsupportedDistributedTarget,
             }
             if (options.physical_mesh != .auto) return error.UnsupportedDistributedPhysicalMesh;
         }
@@ -1030,7 +1030,7 @@ pub const CreateOptions = struct {
                 .init(.int64, "node_id", @intCast(d.processIndex())),
                 .init(.int64, "num_nodes", @intCast(d.processCount())),
             }),
-            else => {},
+            .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => {},
         };
         return values.items;
     }
