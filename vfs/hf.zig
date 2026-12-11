@@ -464,46 +464,151 @@ pub const HF = struct {
 
     fn fetchTreeFromAPI(self: *HF, key: RepoKey) !std.ArrayList(TreeNode) {
         var url_buffer: [8 * 1024]u8 = undefined;
-        var redirect_buffer: [8 * 1024]u8 = undefined;
+        return self.fetchTree(try key.treeUrl(&url_buffer));
+    }
 
-        const url = try key.treeUrl(&url_buffer);
-        const uri = try std.Uri.parse(url);
-        log.info("Fetching from HF: {s}", .{url});
-
-        var req = try self.client.request(.GET, uri, .{
-            .headers = .{
-                .accept_encoding = .{ .override = "identity" },
-                .authorization = self.authorization,
-            },
-        });
-        defer req.deinit();
-
-        try req.sendBodiless();
-
-        var res = try req.receiveHead(&redirect_buffer);
-
-        if (res.head.status != .ok) {
-            log.err("Failed to fetch tree: status={}", .{res.head.status});
-            return error.RequestFailed;
-        }
-
-        const body = try res.reader(&.{}).readAlloc(self.allocator, res.head.content_length.?);
-        defer self.allocator.free(body);
-
-        const parsed = try std.json.parseFromSlice(
-            []API.Tree,
-            self.allocator,
-            body,
-            .{ .ignore_unknown_fields = true },
-        );
-        defer parsed.deinit();
-
+    fn fetchTree(self: *HF, first_url: []const u8) !std.ArrayList(TreeNode) {
+        const origin = try std.Uri.parse(first_url);
+        var origin_host_buffer: [256]u8 = undefined;
+        const origin_host = try (origin.host orelse return error.InvalidURI).toRaw(&origin_host_buffer);
+        var next_url: ?[]u8 = try self.allocator.dupe(u8, first_url);
+        defer if (next_url) |url| self.allocator.free(url);
         var tree_root: std.ArrayList(TreeNode) = .empty;
-        for (parsed.value) |item| {
-            try insertTreeNode(self.allocator, &tree_root, item);
+        errdefer {
+            for (tree_root.items) |*node| node.deinit(self.allocator);
+            tree_root.deinit(self.allocator);
         }
 
+        while (next_url) |url| {
+            next_url = null;
+            defer self.allocator.free(url);
+            const uri = try std.Uri.parse(url);
+            var host_buffer: [256]u8 = undefined;
+            const host = try (uri.host orelse return error.InvalidURI).toRaw(&host_buffer);
+            // Pagination must not forward the HF authorization header to a different origin.
+            if (!std.ascii.eqlIgnoreCase(origin.scheme, uri.scheme) or
+                !std.ascii.eqlIgnoreCase(origin_host, host) or origin.port != uri.port)
+                return error.InvalidPaginationUrl;
+            log.info("Fetching from HF: {s}", .{url});
+
+            var req = try self.client.request(.GET, uri, .{
+                .headers = .{
+                    .accept_encoding = .{ .override = "identity" },
+                    .authorization = self.authorization,
+                },
+            });
+            defer req.deinit();
+            try req.sendBodiless();
+
+            var redirect_buffer: [8 * 1024]u8 = undefined;
+            var res = try req.receiveHead(&redirect_buffer);
+            if (res.head.status != .ok) {
+                log.err("Failed to fetch tree: status={}", .{res.head.status});
+                return error.RequestFailed;
+            }
+
+            // The response header storage may be reused when reading the body.
+            var headers = res.head.iterateHeaders();
+            while (headers.next()) |header| {
+                if (!std.ascii.eqlIgnoreCase(header.name, "link")) continue;
+                if (nextPageUrl(header.value)) |next| {
+                    next_url = try self.allocator.dupe(u8, next);
+                    break;
+                }
+            }
+
+            var transfer_buffer: [4096]u8 = undefined;
+            const body = try res.reader(&transfer_buffer).allocRemaining(self.allocator, .unlimited);
+            defer self.allocator.free(body);
+            const parsed = try std.json.parseFromSlice(
+                []API.Tree,
+                self.allocator,
+                body,
+                .{ .ignore_unknown_fields = true },
+            );
+            defer parsed.deinit();
+            for (parsed.value) |item| {
+                try insertTreeNode(self.allocator, &tree_root, item);
+            }
+        }
         return tree_root;
+    }
+
+    fn nextPageUrl(link: []const u8) ?[]const u8 {
+        var rest = link;
+        while (std.mem.findScalar(u8, rest, '<')) |start| {
+            rest = rest[start + 1 ..];
+            const end = std.mem.findScalar(u8, rest, '>') orelse return null;
+            const target = rest[0..end];
+            rest = rest[end + 1 ..];
+            const separator = std.mem.findScalar(u8, rest, ',') orelse rest.len;
+            var params = std.mem.splitScalar(u8, rest[0..separator], ';');
+            while (params.next()) |param| {
+                const relation = std.mem.trim(u8, param, " \t");
+                if (std.mem.eql(u8, relation, "rel=\"next\"") or std.mem.eql(u8, relation, "rel=next")) return target;
+            }
+            rest = rest[separator..];
+        }
+        return null;
+    }
+
+    test "HF pagination selects only the next link" {
+        const next = "https://huggingface.co/api/models/org/model/tree/main?cursor=page2";
+        try std.testing.expectEqualStrings(next, nextPageUrl("<previous>; rel=\"prev\", <" ++ next ++ ">; rel=\"next\"").?);
+        try std.testing.expectEqualStrings(next, nextPageUrl("<" ++ next ++ ">; rel=next").?);
+        try std.testing.expect(nextPageUrl("<previous>; rel=\"prev\"") == null);
+        try std.testing.expect(nextPageUrl("") == null);
+    }
+
+    fn serveTestTreePages(inner: std.Io, server: *std.Io.net.Server, next_link: []const u8) !void {
+        const pages = [_][]const u8{
+            "[{\"oid\":\"a\",\"path\":\"config.json\",\"type\":\"file\",\"size\":10},{\"oid\":\"b\",\"path\":\"subdir\",\"type\":\"directory\",\"size\":0}]",
+            "[{\"oid\":\"c\",\"path\":\"subdir/model.safetensors\",\"type\":\"file\",\"size\":42}]",
+        };
+        for (pages, 0..) |page, i| {
+            const stream = try server.accept(inner);
+            defer stream.close(inner);
+            var read_buffer: [4096]u8 = undefined;
+            var write_buffer: [4096]u8 = undefined;
+            var reader = stream.reader(inner, &read_buffer);
+            var writer = stream.writer(inner, &write_buffer);
+            var http_server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = try http_server.receiveHead();
+            try std.testing.expectEqualStrings(if (i == 0) "/tree" else "/tree?cursor=page2", request.head.target);
+            try request.respond(page, .{
+                .keep_alive = false,
+                .extra_headers = if (i == 0) &.{.{ .name = "Link", .value = next_link }} else &.{},
+            });
+        }
+    }
+
+    test "HF fetches all metadata pages into the same tree" {
+        const allocator = std.testing.allocator;
+        const inner = std.testing.io;
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try address.listen(inner, .{});
+        defer server.deinit(inner);
+        const port = server.socket.address.getPort();
+        var url_buffer: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/tree", .{port});
+        var link_buffer: [256]u8 = undefined;
+        const link = try std.fmt.bufPrint(&link_buffer, "<{s}?cursor=page2>; rel=\"next\"", .{url});
+        var task = try inner.concurrent(serveTestTreePages, .{ inner, &server, link });
+        defer _ = task.cancel(inner) catch {};
+
+        var client: std.http.Client = .{ .allocator = allocator, .io = inner };
+        defer client.deinit();
+        var backend = try HF.init(allocator, inner, &client, null, .{});
+        defer backend.deinit();
+        var tree = try backend.fetchTree(url);
+        defer {
+            for (tree.items) |*node| node.deinit(allocator);
+            tree.deinit(allocator);
+        }
+        try task.await(inner);
+        try std.testing.expectEqual(@as(u64, 10), getSizeFromTree(&tree, "config.json").?);
+        try std.testing.expectEqual(@as(u64, 42), getSizeFromTree(&tree, "subdir/model.safetensors").?);
+        try std.testing.expectEqual(@as(usize, 1), findDirChildren(tree.items, "subdir").?.len);
     }
 
     test "HF metadata is fetched from and cached by repository root" {
