@@ -29,10 +29,23 @@ zig_test(
     deps = [":moe"],
 )
 
+zig_library(
+    name = "fixtures",
+    import_name = "zml/kernels/moe/fixtures",
+    main = "fixtures.zig",
+    visibility = ["//zml/kernels/moe:__subpackages__"],
+    deps = [
+        "//zml",
+        "//zml/kernels/moe/api",
+    ],
+)
+
 zig_test(
     name = "integration_test",
     main = "tests.zig",
+    visibility = ["//visibility:public"],
     deps = [
+        ":fixtures",
         "//zml",
         "//zml/kernels/moe/api",
         "//zml/kernels/moe/stablehlo",

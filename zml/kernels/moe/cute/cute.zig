@@ -22,11 +22,11 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
     return cc.major == 10;
 }
 
-/// The NVFP4 kernels are only validated on SM103.
+/// The NVFP4 kernels, validated on SM100 (B200) and SM103 (B300).
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     if (platform.target != .cuda) return false;
     const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10 and cc.minor == 3;
+    return cc.major == 10 and (cc.minor == 0 or cc.minor == 3);
 }
 
 pub fn validateOptions(opts: Options) void {
