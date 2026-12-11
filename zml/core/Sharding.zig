@@ -736,7 +736,9 @@ pub const PhysicalMesh = struct {
     target: Target,
     root: PhysicalNode,
     axis_traversal: AxisTraversal,
-    devices_in_canonical_order: []Device,
+    /// The leaves in canonical order. Internal to the sharding logic: outside of it,
+    /// `Platform.global_devices` holds the devices in this order.
+    _devices: []Device,
 
     /// Build a PhysicalMesh from a tree:
     /// - clone the tree into `allocator`
@@ -761,10 +763,10 @@ pub const PhysicalMesh = struct {
             .target = target,
             .root = owned_root,
             .axis_traversal = .init(owned_root),
-            .devices_in_canonical_order = undefined,
+            ._devices = undefined,
         };
-        try mesh.populateDevicesInCanonicalOrder(allocator);
-        for (mesh.devices_in_canonical_order) |device| {
+        try mesh.populateDevices(allocator);
+        for (mesh._devices) |device| {
             std.debug.assert(device.hasValidCoords());
         }
         return mesh;
@@ -853,11 +855,11 @@ pub const PhysicalMesh = struct {
         return .fromTree(allocator, target, topology);
     }
 
-    fn populateDevicesInCanonicalOrder(self: *PhysicalMesh, allocator: std.mem.Allocator) !void {
+    fn populateDevices(self: *PhysicalMesh, allocator: std.mem.Allocator) !void {
         var devices_: std.ArrayList(Device) = .empty;
         errdefer devices_.deinit(allocator);
         try devicesNodeInto(allocator, self.root, &devices_);
-        self.devices_in_canonical_order = try devices_.toOwnedSlice(allocator);
+        self._devices = try devices_.toOwnedSlice(allocator);
 
         const Order = struct {
             mesh: *const PhysicalMesh,
@@ -868,7 +870,7 @@ pub const PhysicalMesh = struct {
             }
         };
 
-        std.mem.sort(Device, self.devices_in_canonical_order, Order{ .mesh = self }, Order.lessThan);
+        std.mem.sort(Device, self._devices, Order{ .mesh = self }, Order.lessThan);
     }
 
     fn cloneNode(allocator: std.mem.Allocator, node: PhysicalNode) !PhysicalNode {
@@ -902,7 +904,7 @@ pub const PhysicalMesh = struct {
     }
 
     pub fn deinit(self: *PhysicalMesh, allocator: std.mem.Allocator) void {
-        allocator.free(self.devices_in_canonical_order);
+        allocator.free(self._devices);
         freeNode(allocator, self.root);
         self.* = undefined;
     }
@@ -1048,6 +1050,14 @@ pub const PhysicalMesh = struct {
 
     pub fn countDevices(self: PhysicalMesh) usize {
         return self.root.countDevices();
+    }
+
+    /// The canonical position of the device with id `device_id`, null when it isn't in this mesh.
+    pub fn canonicalPosition(self: *const PhysicalMesh, device_id: u32) ?usize {
+        for (self._devices, 0..) |device, i| {
+            if (device.id == device_id) return i;
+        }
+        return null;
     }
 
     fn devicesNodeInto(allocator: std.mem.Allocator, node: PhysicalNode, out: *std.ArrayList(Device)) !void {
@@ -1760,7 +1770,7 @@ pub const Mesh = struct {
         strategy: Strategy,
     ) !Mesh {
         const num_devices = physical.countDevices();
-        std.debug.assert(num_devices == physical.devices_in_canonical_order.len);
+        std.debug.assert(num_devices == physical._devices.len);
         const axis_order = physical.axisOrder().slice();
         if (axis_order.len == 0) return error.InvalidPhysicalMesh;
         if (strategy.bindings.len == 0) return error.InvalidStrategy;
@@ -1790,7 +1800,7 @@ pub const Mesh = struct {
             .bindings = bindings,
         };
         mesh.grid = try DeviceGrid.init(&mesh, &strategy);
-        std.debug.assert(num_devices == physical.devices_in_canonical_order.len);
+        std.debug.assert(num_devices == physical._devices.len);
         std.debug.assert(@mod(mesh.numDevices(), mesh.numPartitions()) == 0);
         return mesh;
     }
@@ -1811,8 +1821,8 @@ pub const Mesh = struct {
         };
     }
 
-    pub fn devicesInCanonicalOrder(mesh: *const Mesh) []const Device {
-        return mesh.physical.devices_in_canonical_order;
+    fn devicesInCanonicalOrder(mesh: *const Mesh) []const Device {
+        return mesh.physical._devices;
     }
 
     pub fn logicalIndexFromCoords(self: *const Mesh, coords: []const u8) usize {
@@ -1833,7 +1843,7 @@ pub const Mesh = struct {
     }
 
     pub fn numDevices(self: *const Mesh) u32 {
-        return @intCast(self.physical.devices_in_canonical_order.len);
+        return @intCast(self.physical._devices.len);
     }
 
     pub fn numReplicas(self: *const Mesh) u32 {
@@ -2064,13 +2074,6 @@ pub const Mesh = struct {
             for (physical_axes.constSlice()) |physical_axis| strategy.addBinding(logical_axis, physical_axis);
         }
         return .init(self.name, physical, logical, strategy);
-    }
-
-    pub fn deviceAssignment(self: *const Mesh, allocator: std.mem.Allocator) ![]u32 {
-        const devices = self.devicesInCanonicalOrder();
-        const ids = try allocator.alloc(u32, devices.len);
-        for (devices, ids) |device, *id| id.* = device.id;
-        return ids;
     }
 
     pub fn format(self: Mesh, writer: *std.Io.Writer) !void {
@@ -3125,7 +3128,7 @@ test "GSPMD tiles use tensor axis order and logical partition indices" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(7 - i);
     const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
     const shape = Shape.init(.{ .batch = 8, .model = 8 }, .f32).withPartitioning(&mesh_, .{ .batch = .batch, .model = .model });
     const ids = try mesh_.gspmdTileAssignment(arena.allocator(), shape);
@@ -3137,7 +3140,7 @@ test "DeviceGrid stores aligned logical coordinates in canonical order" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(3 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(3 - i);
     const mesh_ = try Mesh.init("grid", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), .parseBindings(.{ .model = .link_y, .data = .link_x }));
     const expected = [_][MAX_MESH_RANK]u8{ .{ 0, 0, 0, 0, 0 }, .{ 1, 0, 0, 0, 0 }, .{ 0, 1, 0, 0, 0 }, .{ 1, 1, 0, 0, 0 } };
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&mesh_.grid.logical_coords) % 16);
@@ -3178,7 +3181,7 @@ test "partial bindings share physical axes and combine portions in order" {
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.data));
     try std.testing.expectEqual(1, mesh_.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[i];
         try std.testing.expectEqual((device.coords[1] / 2) * 2 + device.coords[0] % 2, coords[0]);
         try std.testing.expectEqual((device.coords[0] / 2) * 2 + device.coords[1] % 2, coords[1]);
@@ -3201,7 +3204,7 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.data));
     try std.testing.expectEqual(1, mesh_.numPartitionsForLogicalAxis(.unused));
     try std.testing.expectEqual(2, mesh_.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         try std.testing.expectEqual(device.coords[0] % 2, mesh_.grid.logical_coords[i][0]);
     }
 
@@ -3217,7 +3220,7 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
     const folded = try Mesh.init("folded", &physical, try LogicalMesh.init(.{.model}, &.{.balanced}, &.{8}), strategy);
     try std.testing.expectEqual(8, folded.numPartitions());
     try std.testing.expectEqual(3, folded.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         try std.testing.expectEqual((device.coords[1] * 4 + device.coords[0]) % 8, folded.grid.logical_coords[i][0]);
     }
     for ([_]i32{ 5, 32 }) |dimension| {
@@ -3251,7 +3254,7 @@ test "DeviceGrid resolves folds once in strategy order" {
     const allocator = arena.allocator();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 3, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(11 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(11 - i);
     var strategy: Strategy = .parseBindings(.{ .model = .{ .link_x, .link_z } });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
     const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced }), strategy);
@@ -3360,7 +3363,7 @@ test "GSPMD attributes use logical tile sizes and replica groups" {
     defer ctx.deinit();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(7 - i);
     const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced, .unused = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
 
     const Case = struct { shape: Shape, expected: []const u8 };
