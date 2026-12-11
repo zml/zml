@@ -481,7 +481,3 @@ test "copy a local file through the VFS" {
     defer allocator.free(copied);
     try std.testing.expectEqualSlices(u8, &source_data, copied);
 }
-
-test {
-    _ = HF;
-}
