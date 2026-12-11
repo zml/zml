@@ -5,10 +5,9 @@ const std = @import("std");
 
 const c = @import("c");
 const pjrt = @import("pjrt");
+pub const Error = pjrt.KeyValueStoreError;
 
 const log = std.log.scoped(.@"zml/distributed");
-
-pub const Error = pjrt.KeyValueStoreError || error{InconsistentValue};
 
 /// Configuration of one process in a job with a fixed number of processes.
 ///
@@ -146,32 +145,12 @@ pub const Coordinator = struct {
 
     /// Blocks until every process reaches `name`. The underlying barrier ids are
     /// one-shot; a generation counter makes names reusable, provided every
-    /// process runs `barrier` and `consensus` in the same order.
+    /// process runs `barrier` in the same order.
     pub fn barrier(self: *Coordinator, name: []const u8, timeout: std.Io.Duration) Error!void {
         const id = try self.rendezvousName("barrier", name);
         defer self.allocator.free(id);
         var err: c.zig_slice = undefined;
         return check(c.zml_coordination_client_wait_at_barrier(self.client, slice(id), timeout.toMilliseconds(), &err), err);
-    }
-
-    /// Requires every process to publish the same value.
-    pub fn consensus(self: *Coordinator, name: []const u8, value: []const u8, timeout: std.Io.Duration) Error!void {
-        const prefix = try self.rendezvousName("consensus", name);
-        defer self.allocator.free(prefix);
-
-        const own_key = try processKey(self.allocator, prefix, self.config.process_index);
-        defer self.allocator.free(own_key);
-        try self.put(own_key, value);
-
-        var inconsistent = false;
-        for (0..self.config.process_count) |process_index| {
-            const key = try processKey(self.allocator, prefix, process_index);
-            defer self.allocator.free(key);
-            const other = try self.get(self.allocator, key, timeout);
-            defer self.allocator.free(other);
-            inconsistent = inconsistent or !std.mem.eql(u8, value, other);
-        }
-        if (inconsistent) return error.InconsistentValue;
     }
 
     fn rendezvousName(self: *Coordinator, kind: []const u8, name: []const u8) Error![]u8 {
@@ -255,10 +234,6 @@ fn formatAddress(buf: []u8, address: std.Io.net.IpAddress) error{NoSpaceLeft}!c.
     return slice(try std.fmt.bufPrint(buf, "{f}", .{address}));
 }
 
-fn processKey(allocator: std.mem.Allocator, prefix: []const u8, process_index: usize) Error![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{d}", .{ prefix, process_index }) catch error.OutOfMemory;
-}
-
 const TestProcess = struct {
     config: Config,
     result: anyerror!void = {},
@@ -295,9 +270,6 @@ const TestProcess = struct {
         const shared = (try coordinator.tryGet(allocator, "shared")).?;
         defer allocator.free(shared);
         try std.testing.expectEqualStrings("second", shared);
-
-        try coordinator.consensus("same", "value", timeout);
-        try std.testing.expectError(error.InconsistentValue, coordinator.consensus("different", if (index == 0) "a" else "b", timeout));
     }
 };
 
