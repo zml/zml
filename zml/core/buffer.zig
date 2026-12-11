@@ -334,13 +334,10 @@ pub const Buffer = struct {
     }
 
     /// Copies the content of the Buffer to the provided slice.
-    /// In multi-process jobs, fails with `error.GlobalReadRequiresGather` unless
-    /// this process holds every distinct region of the buffer (e.g. it is replicated).
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
         const placement = placementOrPanic(self._platform, self._shape);
-        try self.checkLocallyReadable(placement);
         const api = self._platform.pjrt_api;
 
         // Start every copy before awaiting any, so they overlap. The copies in
@@ -380,7 +377,6 @@ pub const Buffer = struct {
         errdefer slice.free(allocator);
 
         const placement = placementOrPanic(self._platform, self._shape);
-        try self.checkLocallyReadable(placement);
 
         var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
         defer shard_slice.free(allocator);
@@ -412,18 +408,6 @@ pub const Buffer = struct {
     /// `shard_index` is a local shard index (see `numShards`), not a device id.
     pub fn opaqueDevicePtr(self: Buffer, shard_index: usize) *anyopaque {
         return self._shards.get(shard_index).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch unreachable;
-    }
-
-    /// Checks that local shards cover every distinct region of the buffer.
-    fn checkLocallyReadable(self: Buffer, placement: Sharding.Placement) error{GlobalReadRequiresGather}!void {
-        const platform = self._platform;
-        if (!platform.isDistributed()) return;
-        for (0..platform.global_devices.len) |device_index| {
-            const region = placement.slices(device_index, self._shape);
-            for (platform.local_devices) |*device| {
-                if (sameShardRegion(region, placement.slices(platform.globalIndex(device), self._shape))) break;
-            } else return error.GlobalReadRequiresGather;
-        }
     }
 
     /// Creates a view of the given buffer
