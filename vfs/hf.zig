@@ -476,9 +476,6 @@ pub const HF = struct {
             next_url = null;
             defer self.allocator.free(url);
 
-            // Pagination must not forward the HF authorization header to a different origin.
-            if (!std.mem.startsWith(u8, url, "https://huggingface.co/")) return error.InvalidPaginationUrl;
-
             const uri = try std.Uri.parse(url);
             log.info("Fetching from HF: {s}", .{url});
 
