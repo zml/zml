@@ -200,7 +200,7 @@ pub fn advancingBlockFrames(
     const median = sinh_median.convert(dtype);
     // Patch size is always 32 in practice, otherwise increase or allocate dynamically.
     const max_patch_size = 32;
-    stdx.debug.assert(n_pred <= max_patch_size, "Violted developer assumption", .{});
+    stdx.debug.assert(n_pred <= max_patch_size, "Violated developer assumption", .{});
     var locs: stdx.BoundedArray(Tensor, max_patch_size) = .empty;
     var scales: stdx.BoundedArray(Tensor, max_patch_size) = .empty;
 

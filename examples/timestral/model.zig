@@ -2,6 +2,7 @@ const std = @import("std");
 
 const zml = @import("zml");
 const stdx = zml.stdx;
+const log = std.log.scoped(.timestral);
 
 const scaling = @import("./scaling.zig");
 const layer = @import("./layer.zig");
@@ -70,14 +71,14 @@ pub const Config = struct {
     }
 };
 
-/// Whether the platform supports float64 computations.
-pub fn hasF64(platform: *const zml.Platform) bool {
-    return platform.target != .metal;
+/// Whether float64 computations must be disabled because the platform does not support them.
+pub fn disableF64(platform: *const zml.Platform) bool {
+    return platform.target == .metal;
 }
 
-/// Dtype of the scaling statistics: float64 as in the reference, when the platform supports it.
-fn statsDtype(has_f64: bool) zml.DataType {
-    return if (has_f64) .f64 else .f32;
+/// Dtype of the scaling statistics: float64 as in the reference, unless disabled.
+fn statsDtype(disable_f64: bool) zml.DataType {
+    return if (disable_f64) .f32 else .f64;
 }
 
 /// User inputs with variates and batch reshaped in a single dimension.
@@ -179,7 +180,7 @@ pub const PatchBuilder = struct {
         patch_size: u32,
         use_asinh: bool,
         stats: scaling.CausalStatsOptions,
-        has_f64: bool,
+        disable_f64: bool,
     };
 
     options: Options,
@@ -204,7 +205,7 @@ pub const PatchBuilder = struct {
         );
 
         // Scaling locations and scale for all timesteps
-        const dtype = statsDtype(self.options.has_f64);
+        const dtype = statsDtype(self.options.disable_f64);
         var stats = scaling.computeCausalStatistics(rows.values, rows.mask, self.options.stats, .time, dtype);
 
         // Reshape in patches
@@ -509,7 +510,7 @@ pub const HorizonReframer = struct {
         patch_size: u32,
         median_index: u32,
         minimum_scale: f32,
-        has_f64: bool,
+        disable_f64: bool,
     };
 
     options: Options,
@@ -559,7 +560,7 @@ pub const HorizonReframer = struct {
             in.series.mask,
             sinh_median,
             self.options.minimum_scale,
-            statsDtype(self.options.has_f64),
+            statsDtype(self.options.disable_f64),
         )
             .convert(quantiles.dtype());
         assertTags(stats_j.locations, .{ .row, .token });
@@ -647,7 +648,13 @@ pub const Model = struct {
     head: QuantileHead,
     reframer: HorizonReframer,
 
-    pub fn init(allocator: std.mem.Allocator, store: zml.io.TensorStore.View, config: Config, has_f64: bool) Model {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        store: zml.io.TensorStore.View,
+        config: Config,
+        horizon_patches: u32,
+        disable_f64: bool,
+    ) Model {
         const stats_options = config.pick(scaling.CausalStatsOptions);
         return .{
             .representation = .init(store.withPrefix("representation"), config.patch_size),
@@ -655,11 +662,11 @@ pub const Model = struct {
                 .stats = stats_options,
                 .patch_size = config.patch_size,
                 .use_asinh = config.use_asinh,
-                .has_f64 = has_f64,
+                .disable_f64 = disable_f64,
             } },
             .attn_planner = .{
                 .options = config.pick(AttentionPlanner.Options),
-                .horizon_patches = config.block_size,
+                .horizon_patches = horizon_patches,
             },
             .transformer = .init(
                 allocator,
@@ -671,7 +678,7 @@ pub const Model = struct {
                 .patch_size = config.patch_size,
                 .median_index = config.medianIndex(),
                 .minimum_scale = config.minimum_scale,
-                .has_f64 = has_f64,
+                .disable_f64 = disable_f64,
             }),
         };
     }
@@ -730,7 +737,7 @@ pub const AutoRegressor = struct {
 
     pub const Options = struct {
         patch_size: u32,
-        block_size: u32,
+        horizon_patches: u32,
         forecast_steps: u32,
     };
 
@@ -755,9 +762,6 @@ pub const AutoRegressor = struct {
         Model.unloadBuffers(&buf.model, allocator);
     }
 
-    // TODO
-    // pub const init() AutoRegressor {}
-
     pub fn cond(self: While, state: State) zml.Tensor {
         return .cmp(state.iter, .LT, .scalar(self.iterCount(), state.iter.dtype()));
     }
@@ -773,14 +777,8 @@ pub const AutoRegressor = struct {
 
         const feedback = self.feedback_builder.forward(quantiles, state.inputs.ragged.roles);
 
-        const values: Tensor = t: {
-            const old = state.inputs.series.values.slice(.time, .{ .start = self.iterSize() });
-            break :t .concatenate(&.{ old, feedback.values }, .time);
-        };
-        const mask: Tensor = t: {
-            const old = state.inputs.series.mask.slice(.time, .{ .start = self.iterSize() });
-            break :t .concatenate(&.{ old, feedback.mask }, .time);
-        };
+        const values = slideWindow(state.inputs.series.values, feedback.values);
+        const mask = slideWindow(state.inputs.series.mask, feedback.mask);
 
         const outputs: Tensor = t: {
             const offset = state.iter.scale(self.iterSize());
@@ -800,9 +798,18 @@ pub const AutoRegressor = struct {
         };
     }
 
+    /// Append `new` to `window` along `.time` and keep the last `window.dim(.time)` steps.
+    ///
+    /// Works whether the window is longer or shorter than the appended steps.
+    fn slideWindow(window: Tensor, new: Tensor) Tensor {
+        const len = window.dim(.time);
+        const joined: Tensor = .concatenate(&.{ window, new }, .time);
+        return joined.slice(.time, .{ .start = -len });
+    }
+
     /// Number of time steps in one iteration.
     pub fn iterSize(self: While) u32 {
-        return self.options.block_size * self.options.patch_size;
+        return self.options.horizon_patches * self.options.patch_size;
     }
 
     /// Number of iterations this autoregressor will perform.
@@ -831,7 +838,7 @@ pub const PostProcessor = struct {
     pub const Options = struct {
         median_index: u32,
         stats: scaling.CausalStatsOptions,
-        has_f64: bool,
+        disable_f64: bool,
         // TODO should these be set separately for every element in the batch?
         quantile_real_cap_k: f32 = 1e4,
         clip_nonnegative: bool = true,
@@ -909,7 +916,7 @@ pub const PostProcessor = struct {
         };
 
         // Causal scale at the last time step, `{.row, .time = 1}`.
-        const stats_dtype = statsDtype(self.options.has_f64);
+        const stats_dtype = statsDtype(self.options.disable_f64);
         const stats = scaling.computeCausalStatistics(
             inputs.values,
             inputs.mask,
@@ -928,36 +935,43 @@ pub const PostProcessor = struct {
 };
 
 pub const Forecaster = struct {
+    pub const Options = struct {
+        /// Number of time steps to forecast in the future.
+        forecast_steps: u32,
+        /// Number of token predicted in one forward pass; maximum size is the model block size.
+        per_shot_horizon_patches: u32,
+        /// Wether to lower original f64 computation to a lower precision.
+        disable_f64: bool,
+    };
+
     autoregressor: AutoRegressor,
     post_processor: PostProcessor,
-    /// Number of time steps to forecast.
-    forecast_steps: u32,
+    options: Options,
 
     pub fn init(
         allocator: std.mem.Allocator,
         store: zml.io.TensorStore.View,
         config: Config,
-        forecast_steps: u32,
-        has_f64: bool,
+        options: Options,
     ) Forecaster {
         return .{
             .post_processor = .{
                 .options = .{
                     .stats = config.pick(scaling.CausalStatsOptions),
                     .median_index = config.medianIndex(),
-                    .has_f64 = has_f64,
+                    .disable_f64 = options.disable_f64,
                 },
             },
             .autoregressor = .{
-                .model = .init(allocator, store, config, has_f64),
+                .model = .init(allocator, store, config, options.per_shot_horizon_patches, options.disable_f64),
                 .feedback_builder = .{ .options = config.pick(FeedbackBuilder.Options) },
                 .options = .{
-                    .block_size = config.block_size,
+                    .horizon_patches = options.per_shot_horizon_patches,
                     .patch_size = config.patch_size,
-                    .forecast_steps = forecast_steps,
+                    .forecast_steps = options.forecast_steps,
                 },
             },
-            .forecast_steps = forecast_steps,
+            .options = options,
         };
     }
 
@@ -989,28 +1003,80 @@ pub const Forecaster = struct {
 pub const Buffers = zml.Bufferized(Forecaster);
 
 pub const LoadedForecaster = struct {
+    const ParsedConfig = std.json.Parsed(Config);
     inner: Forecaster,
-    parsed_config: std.json.Parsed(Config),
+    parsed_config: ParsedConfig,
 
-    /// `forecast_steps` defaults to four blocks: `4 * block_size * patch_size`.
+    /// Read the model config and create a symbolic model.
+    ///
+    /// `per_shot_horizon_patches` defaults to `block_size`.
+    /// `forecast_steps` defaults to one shot: `per_shot_horizon_patches * patch_size`.
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
         repo: std.Io.Dir,
         store: zml.io.TensorStore.View,
         forecast_steps: ?u32,
-        has_f64: bool,
+        per_shot_horizon_patches: ?u32,
+        disable_f64: bool,
     ) !LoadedForecaster {
         const parsed_config = try parseConfig(Config, allocator, io, repo);
         errdefer parsed_config.deinit();
 
         const config = parsed_config.value;
-        const steps = forecast_steps orelse 4 * config.block_size * config.patch_size;
+        const per_shot = per_shot_horizon_patches orelse config.block_size;
+        const steps = forecast_steps orelse per_shot * config.patch_size;
 
         return .{
-            .inner = .init(allocator, store, config, steps, has_f64),
+            .inner = .init(allocator, store, config, .{
+                .forecast_steps = steps,
+                .per_shot_horizon_patches = per_shot,
+                .disable_f64 = disable_f64,
+            }),
             .parsed_config = parsed_config,
         };
+    }
+
+    pub const SizingError = error{InvalidSizing};
+
+    /// Check the static sizes chosen for tracing against the model configuration.
+    pub fn checkSizing(config: Config, options: Forecaster.Options, in: RaggedInputs) SizingError!void {
+        const max_context = in.values.dim(.time);
+        if (max_context == 0) {
+            log.err("Context must not be empty", .{});
+            return error.InvalidSizing;
+        }
+        if (@rem(max_context, config.patch_size) != 0) {
+            log.err("Context ({d}) must be a multiple of patch_size ({d})", .{ max_context, config.patch_size });
+            return error.InvalidSizing;
+        }
+        if (max_context > config.context_length) {
+            log.warn(
+                "Context ({d}) exceeds the trained context_length ({d})",
+                .{ max_context, config.context_length },
+            );
+        }
+
+        if (in.values.dim(.row) == 0) {
+            log.err("Ragged batch must not be empty", .{});
+            return error.InvalidSizing;
+        }
+
+        if (options.per_shot_horizon_patches == 0 or options.per_shot_horizon_patches > config.block_size) {
+            log.err(
+                "per_shot_horizon_patches ({d}) must be in [1, block_size ({d})]",
+                .{ options.per_shot_horizon_patches, config.block_size },
+            );
+            return error.InvalidSizing;
+        }
+        const time_steps_per_shot = options.per_shot_horizon_patches * config.patch_size;
+        if (options.forecast_steps == 0 or options.forecast_steps % time_steps_per_shot != 0) {
+            log.err(
+                "forecast_steps ({d}) must be a positive multiple of per_shot_horizon_patches * patch_size ({d})",
+                .{ options.forecast_steps, time_steps_per_shot },
+            );
+            return error.InvalidSizing;
+        }
     }
 
     pub fn deinit(self: *LoadedForecaster, allocator: std.mem.Allocator) void {
