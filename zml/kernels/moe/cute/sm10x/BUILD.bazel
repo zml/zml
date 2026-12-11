@@ -6,9 +6,7 @@ filegroup(
         "common.zig",
         "moe.zig",
         "mxfp4.zig",
-        "nvfp4.zig",
         "persistent_mxfp4.zig",
         "persistent_nvfp4.zig",
-        "reduce.zig",
     ],
 )
