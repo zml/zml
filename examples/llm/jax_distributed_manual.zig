@@ -317,10 +317,10 @@ const Dot = struct {
         const values = try allocator.alloc(f32, @intCast(shape.count()));
         defer allocator.free(values);
         @memset(values, 1);
-        var lhs: zml.Buffer = try .fromProcessLocal(io, allocator, platform, .init(shape, std.mem.sliceAsBytes(values)), .{});
+        var lhs: zml.Buffer = try .from(io, platform, shape, std.mem.sliceAsBytes(values), .{});
         errdefer lhs.deinit();
         @memset(values, 1 / @as(f32, @floatFromInt(shape.dim(.k))));
-        return .{ .lhs = lhs, .rhs = try .fromProcessLocal(io, allocator, platform, .init(exe.input_shapes[2], std.mem.sliceAsBytes(values)), .{}) };
+        return .{ .lhs = lhs, .rhs = try .from(io, platform, exe.input_shapes[2], std.mem.sliceAsBytes(values), .{}) };
     }
 
     fn deinit(self: *Dot) void {
@@ -344,15 +344,12 @@ const Dot = struct {
 /// process finds process 0's values there after it. With `dot`, `exe` comes from
 /// `compileBroadcastWithDot` instead.
 fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, exe: *const zml.Exe, rows: *const Rows, dot: ?*const Dot) !void {
-    stdx.debug.assert(rows.local_shape.dim(.n) == exe.input_shapes[0].dim(.n), "broadcastOneToAll of {d} values got rows of {d}", .{ exe.input_shapes[0].dim(.n), rows.local_shape.dim(.n) });
+    stdx.debug.assert(rows.shape.dim(.n) == exe.input_shapes[0].dim(.n), "broadcastOneToAll of {d} values got rows of {d}", .{ exe.input_shapes[0].dim(.n), rows.shape.dim(.n) });
 
     // NVTX ranges in Nsight Systems: one per phase, under `metadata_broadcasts`.
     var span = zml.tracer.span("broadcast.upload", {});
     const t1: std.Io.Timestamp = .now(io, .awake);
-    var uploaded: ?zml.Buffer = if (rows.source) |source|
-        try .fromProcessLocal(io, allocator, platform, .init(rows.local_shape, std.mem.sliceAsBytes(source)), .{})
-    else
-        null;
+    var uploaded: ?zml.Buffer = if (rows.source) |source| try uploadRows(io, platform, rows.shape, source) else null;
     defer if (uploaded) |*buffer| buffer.deinit();
     const input = uploaded orelse rows.zeros.?;
     const t2: std.Io.Timestamp = .now(io, .awake);
@@ -382,8 +379,18 @@ fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const 
     log.info("PHASES upload={f} run={f} readback={f}", .{ t1.durationTo(t2), t2.durationTo(t3), t3.durationTo(t4) });
 }
 
+/// Uploads `rows`, this process's rows of a `{devices, n}` array of `shape`: row
+/// `i` is the shard of local device `i`, like JAX's
+/// `make_array_from_single_device_arrays`.
+fn uploadRows(io: std.Io, platform: *const zml.Platform, shape: zml.Shape, rows: []const u32) !zml.Buffer {
+    const len: usize = @intCast(shape.dim(.n));
+    var shards: stdx.BoundedArray([]const u8, zml.Platform.MAX_NUM_DEVICES) = .empty;
+    for (0..platform.local_devices.len) |i| shards.appendAssumeCapacity(std.mem.sliceAsBytes(rows[i * len ..][0..len]));
+    return .fromShards(io, platform, shape, shards.constSlice(), .{});
+}
+
 /// This process's rows for `broadcastOneToAll` of `exe`, one per local device,
-/// like the array JAX passes to `host_local_array_to_global_array`. A sum needs
+/// like the arrays JAX passes to `make_array_from_single_device_arrays`. A sum needs
 /// zeros outside the source row; a collective_broadcast reads only the source
 /// row, but zeros keep every row defined.
 ///
@@ -395,7 +402,8 @@ fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const 
 /// place instead of copying them into the rows. Reading back the broadcast
 /// rewrites that row with the same values.
 const Rows = struct {
-    local_shape: zml.Shape,
+    /// The `{devices, n}` input of `exe`.
+    shape: zml.Shape,
     /// The source's host rows, uploaded every call.
     source: ?[]u32,
     /// The other processes' zero rows, kept on device.
@@ -405,17 +413,17 @@ const Rows = struct {
     values: []u32,
 
     fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, exe: *const zml.Exe, is_source: bool) !Rows {
-        const local_shape = exe.input_shapes[0].setDim(.devices, @intCast(platform.local_devices.len));
-        const len: usize = @intCast(local_shape.dim(.n));
-        const rows = try allocator.alloc(u32, @intCast(local_shape.count()));
+        const shape = exe.input_shapes[0];
+        const len: usize = @intCast(shape.dim(.n));
+        const rows = try allocator.alloc(u32, platform.local_devices.len * len);
         @memset(rows, 0);
-        if (is_source) return .{ .local_shape = local_shape, .source = rows, .zeros = null, .values = rows[0..len] };
+        if (is_source) return .{ .shape = shape, .source = rows, .zeros = null, .values = rows[0..len] };
         defer allocator.free(rows);
-        var zeros: zml.Buffer = try .fromProcessLocal(io, allocator, platform, .init(local_shape, std.mem.sliceAsBytes(rows)), .{});
+        var zeros = try uploadRows(io, platform, shape, rows);
         errdefer zeros.deinit();
         const values = try allocator.alloc(u32, len);
         @memset(values, 0);
-        return .{ .local_shape = local_shape, .source = null, .zeros = zeros, .values = values };
+        return .{ .shape = shape, .source = null, .zeros = zeros, .values = values };
     }
 
     fn deinit(self: *Rows, allocator: std.mem.Allocator) void {

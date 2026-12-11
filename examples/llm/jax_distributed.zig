@@ -227,15 +227,15 @@ fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const 
     stdx.debug.assert(values.len == len, "broadcastOneToAll of {d} values got {d}", .{ len, values.len });
 
     // This process's rows, one per local device, like JAX's
-    // `host_local_array_to_global_array`.
-    const local_rows = platform.local_devices.len;
-    const rows = try allocator.alloc(u32, local_rows * len);
-    defer allocator.free(rows);
-    @memset(rows, 0);
-    if (is_source) @memcpy(rows[0..len], values);
-    const local_shape = input_shape.setDim(.devices, @intCast(local_rows));
+    // `make_array_from_single_device_arrays`.
+    const zeros = try allocator.alloc(u32, len);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    const shards = try allocator.alloc([]const u8, platform.local_devices.len);
+    defer allocator.free(shards);
+    for (shards, 0..) |*shard, i| shard.* = std.mem.sliceAsBytes(if (is_source and i == 0) values else zeros);
 
-    var input: zml.Buffer = try .fromProcessLocal(io, allocator, platform, .init(local_shape, std.mem.sliceAsBytes(rows)), .{});
+    var input: zml.Buffer = try .fromShards(io, platform, input_shape, shards, .{});
     defer input.deinit();
     var output = try exe.eval(allocator, io, .{input});
     defer output.deinit();
