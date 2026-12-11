@@ -15,9 +15,11 @@ const builtin = @import("builtin");
 
 const pjrt = @import("pjrt");
 const stdx = @import("stdx");
+const constants = @import("zml/constants");
 
 const Buffer = @import("../buffer.zig").Buffer;
 const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
+const rowMajorHostLayout = @import("../buffer.zig").rowMajorHostLayout;
 const Platform = @import("../platform.zig").Platform;
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
@@ -851,7 +853,9 @@ const LayoutMetadata = struct {
             .tiled => |tiled| {
                 stdx.debug.assert(tiled.minor_to_major.len == shard_shape.rank(), "layout rank {} doesn't match shape rank {}", .{ tiled.minor_to_major.len, shard_shape.rank() });
 
-                if (tiled.tile_dims.len == 0 and isMinorToMajorRowMajor(tiled.minor_to_major, shard_shape.rank())) break :addr .{ .row_major, shard_shape.count() };
+                if (tiled.tile_dims.len == 0 and std.mem.eql(i64, tiled.minor_to_major, constants.minorToMajor(shard_shape.rank()))) {
+                    break :addr .{ .row_major, shard_shape.count() };
+                }
 
                 // The expanded dimensions are laid out row-major.
                 const expanded: TiledDims = .init(shard_shape, tiled);
@@ -938,15 +942,6 @@ const LayoutMetadata = struct {
         }
     }
 };
-
-/// Whether a PJRT minor-to-major order lays the axes out row-major, like ZML shapes.
-fn isMinorToMajorRowMajor(minor_to_major: []const i64, rank: usize) bool {
-    if (minor_to_major.len != rank) return false;
-    for (minor_to_major, 0..) |axis, i| {
-        if (axis != @as(i64, @intCast(rank - i - 1))) return false;
-    }
-    return true;
-}
 
 /// The physical dimensions of a tiled layout, major to minor. XLA lays a tiled array
 /// out row-major over these dimensions; see https://openxla.org/xla/tiled_layout.
@@ -1863,12 +1858,14 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 
     pinned.view(i32).fillIota(0, 1);
+    const local_shape = placement.localShape(shape_);
     const row_size: usize = @intCast(shape_.dim(.d));
-    const values = try allocator.alloc(i32, placement.localShape(shape_).count());
+    const values = try allocator.alloc(i32, local_shape.count());
     defer allocator.free(values);
     for (pinned.buffer._shards.constSlice(), 0..) |shard, device_index| {
         @memset(values, -1);
-        if (try shard.toHostBuffer(api, std.mem.sliceAsBytes(values))) |event| {
+        const host_layout = try rowMajorHostLayout(api, shard, local_shape);
+        if (try shard.toHostBuffer(api, std.mem.sliceAsBytes(values), host_layout)) |event| {
             defer event.deinit(api);
             try event.await(api, io);
         }
@@ -1904,7 +1901,8 @@ test "HostAccessible executions read shared inputs on every device" {
         try output.await(io);
         for (output._shards.constSlice()) |shard| {
             var values: [15]i32 = @splat(-1);
-            if (try shard.toHostBuffer(api, std.mem.asBytes(&values))) |event| {
+            const host_layout = try rowMajorHostLayout(api, shard, shape_);
+            if (try shard.toHostBuffer(api, std.mem.asBytes(&values), host_layout)) |event| {
                 defer event.deinit(api);
                 try event.await(api, io);
             }
