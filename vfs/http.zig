@@ -402,6 +402,15 @@ pub const HTTP = struct {
             if (cr.start < offset) {
                 try reader.discardAll(offset - cr.start);
             }
+        } else if (res.head.status == .ok and data[0].len > 0) {
+            var remaining = offset;
+            while (remaining > 0) {
+                const discarded = reader.discard(.limited64(remaining)) catch |err| switch (err) {
+                    error.EndOfStream => return 0,
+                    else => return err,
+                };
+                remaining -= discarded;
+            }
         }
 
         return try reader.readSliceShort(data[0]);
