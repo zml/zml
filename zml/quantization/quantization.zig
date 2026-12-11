@@ -125,15 +125,15 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
     return switch (quantization.scheme) {
         .nvfp4 => if (supportsNvfp4InputQuantization(platform)) quantizeNvfp4(input.convert(.bf16), global_scale, axis, .largest_maps_to_six) else null,
         .fp8_block32, .fp8_block128 => blk: {
-            const dtype: DataType = switch (platform.target) {
+            const dtype: DataType = switch (platform.capabilities) {
                 .cuda => .f8e4m3fn,
                 // RNGD contracts matching FP8 pairs in 128-wide K blocks.
                 .furiosa => if (quantization.scheme == .fp8_block128) .f8e4m3fn else return null,
-                .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
+                .rocm => |rocm| switch (rocm.compute.architecture()) {
                     .cdna4, .rdna4 => .f8e4m3fn,
                     .cdna3 => .f8e4m3fnuz,
                     .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => return null,
-                } else return null,
+                },
                 else => return null,
             };
 
@@ -167,13 +167,13 @@ pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
 pub fn quantizeMxfp8(x: Tensor, axis: anytype) QuantizedInput {
     const platform = zml.Compiler.current().platform;
 
-    const dtype: ?DataType = switch (platform.target) {
+    const dtype: ?DataType = switch (platform.capabilities) {
         .cuda, .cpu, .tpu => .f8e4m3fn,
-        .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
+        .rocm => |rocm| switch (rocm.compute.architecture()) {
             .cdna4, .rdna4 => .f8e4m3fn,
             .cdna3 => .f8e4m3fnuz,
             .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => null,
-        } else null,
+        },
         else => null,
     };
 

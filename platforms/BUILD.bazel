@@ -205,5 +205,8 @@ zig_test(
     name = "capabilities_test",
     srcs = ["platforms.zig"],
     main = "capabilities.zig",
-    deps = ["//platforms/cuda"],
+    deps = [
+        "//platforms/cuda",
+        "//platforms/rocm",
+    ],
 )
