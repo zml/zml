@@ -1033,15 +1033,14 @@ const DispatchSpans = struct {
     spans: []DispatchSpan,
     writers: []usize,
 
-    /// `local_writer_by_canonical_position[m]` is the shard writer of the device at
-    /// canonical position `m` in the shape's mesh, or null when it's a remote device.
-    fn init(allocator: std.mem.Allocator, shape: Shape, local_writer_by_canonical_position: []const ?usize) !DispatchSpans {
+    /// `global_to_local[m]` is the shard writer of the device at canonical position
+    /// `m`, or null when it's a remote device: shard writer `i` feeds local device `i`.
+    fn init(allocator: std.mem.Allocator, shape: Shape, global_to_local: []const ?u16) !DispatchSpans {
         const placement = try Sharding.Placement.init(&shape);
-        const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
-        std.debug.assert(local_writer_by_canonical_position.len == ordered_devices.len);
+        std.debug.assert(global_to_local.len == placement.mesh().?.numDevices());
 
         var placement_span_count: usize = 0;
-        for (0..ordered_devices.len) |canonical_position| {
+        for (0..global_to_local.len) |canonical_position| {
             placement_span_count += placementSpanCount(shape, placement.slices(canonical_position, shape).constSlice());
         }
 
@@ -1050,8 +1049,8 @@ const DispatchSpans = struct {
 
         const byte_strides = shape.computeByteStrides();
 
-        for (local_writer_by_canonical_position, 0..) |writer_index, canonical_position| {
-            appendShardPlacementSpans(&placement_spans, shape, placement.slices(canonical_position, shape).constSlice(), byte_strides.constSlice(), writer_index);
+        for (global_to_local, 0..) |writer_index, canonical_position| {
+            appendShardPlacementSpans(&placement_spans, shape, placement.slices(canonical_position, shape).constSlice(), byte_strides.constSlice(), if (writer_index) |w| w else null);
         }
 
         std.debug.assert(placement_spans.items.len == placement_span_count);
@@ -1273,7 +1272,6 @@ const DirectMemoryWriter = struct {
         var placed_shape = shape;
         if (placed_shape._sharding.mesh == null) placed_shape._sharding.mesh = platform.replicated_mesh;
         const placement = try Sharding.Placement.init(&placed_shape);
-        const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
 
         // Shard writer `i` feeds local shard `i`, i.e. `platform.local_devices[i]`.
         var shard_writers = try allocator.alloc(DirectShardWriter, platform.local_devices.len);
@@ -1282,10 +1280,6 @@ const DirectMemoryWriter = struct {
         const pjrt_api = platform.pjrt_api;
         var pjrt_buffers: Buffer.Shards = .empty;
         errdefer for (pjrt_buffers.constSlice()) |pjrt_buffer| pjrt_buffer.deinit(pjrt_api);
-
-        const local_writer_by_canonical_position = try allocator.alloc(?usize, ordered_devices.len);
-        defer allocator.free(local_writer_by_canonical_position);
-        @memset(local_writer_by_canonical_position, null);
 
         // Tear down transfer managers before destroying their destination handles.
         var initialized: usize = 0;
@@ -1311,12 +1305,9 @@ const DirectMemoryWriter = struct {
                 .total = shard_shape.byteSize(),
             });
             initialized += 1;
-
-            // Matched by id: the placement indexes devices in its own mesh.
-            local_writer_by_canonical_position[placement.deviceIndex(device.id())] = i;
         }
 
-        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape, local_writer_by_canonical_position);
+        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape, platform.global_to_local);
         errdefer dispatch_spans.deinit(allocator);
 
         // TODO(erwan/brabier): Allocated even when every span has a local

@@ -259,7 +259,7 @@ pub fn init(
 
     for (platform.local_devices, 0..) |*device, shard_index| {
         const memory = device.memory(.host_pinned).?.pjrt_memory;
-        const origin: Coordinates = .ofShard(&metadata.placement, metadata.placement.deviceIndex(device.id()), metadata.shape);
+        const origin: Coordinates = .ofShard(&metadata.placement, platform.globalIndex(device), metadata.shape);
         const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.shape)) else null;
 
         if (shared_region) |region_index| {

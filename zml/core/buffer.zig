@@ -377,8 +377,8 @@ pub const Buffer = struct {
         };
 
         var copied: stdx.BoundedArray(Sharding.Placement.Slices, Platform.MAX_NUM_DEVICES) = .empty;
-        for (self._platform.local_devices, 0..) |device, shard_index| {
-            const device_index = placement.deviceIndex(device.id());
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
+            const device_index = self._platform.globalIndex(device);
             // Replicated shards hold the same region: copy it once.
             const region = placement.slices(device_index, self._shape);
             const already_copied = for (copied.constSlice()) |other| {
@@ -410,8 +410,8 @@ pub const Buffer = struct {
         var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
         defer shard_slice.free(allocator);
 
-        for (self._platform.local_devices, 0..) |device, shard_index| {
-            const sub_slice = placement.shardSlice(placement.deviceIndex(device.id()), slice);
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
+            const sub_slice = placement.shardSlice(self._platform.globalIndex(device), slice);
             const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
@@ -443,10 +443,10 @@ pub const Buffer = struct {
     fn checkLocallyReadable(self: Buffer, placement: Sharding.Placement) error{GlobalReadRequiresGather}!void {
         const platform = self._platform;
         if (!platform.isDistributed()) return;
-        for (0..placement.mesh().?.devicesInCanonicalOrder().len) |device_index| {
+        for (0..platform.global_devices.len) |device_index| {
             const region = placement.slices(device_index, self._shape);
-            for (platform.local_devices) |device| {
-                if (sameShardRegion(region, placement.slices(placement.deviceIndex(device.id()), self._shape))) break;
+            for (platform.local_devices) |*device| {
+                if (sameShardRegion(region, placement.slices(platform.globalIndex(device), self._shape))) break;
             } else return error.GlobalReadRequiresGather;
         }
     }
