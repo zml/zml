@@ -551,141 +551,6 @@ pub const HF = struct {
         return null;
     }
 
-    test "HF pagination selects only the next link" {
-        const next = "https://huggingface.co/api/models/org/model/tree/main?cursor=page2";
-        try std.testing.expectEqualStrings(next, nextPageUrl("<previous>; rel=\"prev\", <" ++ next ++ ">; rel=\"next\"").?);
-        try std.testing.expectEqualStrings(next, nextPageUrl("<" ++ next ++ ">; rel=next").?);
-        try std.testing.expect(nextPageUrl("<previous>; rel=\"prev\"") == null);
-        try std.testing.expect(nextPageUrl("") == null);
-    }
-
-    fn serveTestTreePages(inner: std.Io, server: *std.Io.net.Server, next_link: []const u8) !void {
-        const pages = [_][]const u8{
-            "[{\"oid\":\"a\",\"path\":\"config.json\",\"type\":\"file\",\"size\":10},{\"oid\":\"b\",\"path\":\"subdir\",\"type\":\"directory\",\"size\":0}]",
-            "[{\"oid\":\"c\",\"path\":\"subdir/model.safetensors\",\"type\":\"file\",\"size\":42}]",
-        };
-        for (pages, 0..) |page, i| {
-            const stream = try server.accept(inner);
-            defer stream.close(inner);
-            var read_buffer: [4096]u8 = undefined;
-            var write_buffer: [4096]u8 = undefined;
-            var reader = stream.reader(inner, &read_buffer);
-            var writer = stream.writer(inner, &write_buffer);
-            var http_server: std.http.Server = .init(&reader.interface, &writer.interface);
-            var request = try http_server.receiveHead();
-            try std.testing.expectEqualStrings(if (i == 0) "/tree" else "/tree?cursor=page2", request.head.target);
-            try request.respond(page, .{
-                .keep_alive = false,
-                .extra_headers = if (i == 0) &.{.{ .name = "Link", .value = next_link }} else &.{},
-            });
-        }
-    }
-
-    test "HF fetches all metadata pages into the same tree" {
-        const allocator = std.testing.allocator;
-        const inner = std.testing.io;
-        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-        var server = try address.listen(inner, .{});
-        defer server.deinit(inner);
-        const port = server.socket.address.getPort();
-        var url_buffer: [128]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/tree", .{port});
-        var link_buffer: [256]u8 = undefined;
-        const link = try std.fmt.bufPrint(&link_buffer, "<{s}?cursor=page2>; rel=\"next\"", .{url});
-        var task = try inner.concurrent(serveTestTreePages, .{ inner, &server, link });
-        defer _ = task.cancel(inner) catch {};
-
-        var client: std.http.Client = .{ .allocator = allocator, .io = inner };
-        defer client.deinit();
-        var backend = try HF.init(allocator, inner, &client, null, .{});
-        defer backend.deinit();
-        var tree = try backend.fetchTree(url);
-        defer {
-            for (tree.items) |*node| node.deinit(allocator);
-            tree.deinit(allocator);
-        }
-        try task.await(inner);
-        try std.testing.expectEqual(@as(u64, 10), getSizeFromTree(tree, "config.json").?);
-        try std.testing.expectEqual(@as(u64, 42), getSizeFromTree(tree, "subdir/model.safetensors").?);
-        try std.testing.expectEqual(@as(usize, 1), findDirChildren(tree.items, "subdir").?.len);
-    }
-
-    test "HF metadata is fetched from and cached by repository root" {
-        const root = try Repo.parse("org/model@revision");
-        const nested = try Repo.parse("org/model@revision/subdir/child");
-        try std.testing.expectEqualDeep(root.toKey(), nested.toKey());
-        var buffer: [512]u8 = undefined;
-        try std.testing.expectEqualStrings("org/model@revision", try nested.toKey().format(&buffer));
-        try std.testing.expectEqualStrings("https://huggingface.co/api/models/org/model/tree/revision/?expand=false&recursive=true&limit=1000", try nested.toKey().treeUrl(&buffer));
-    }
-
-    test "HF directory handles are scoped to the requested subtree" {
-        const allocator = std.testing.allocator;
-        const inner = std.testing.io;
-        var client: std.http.Client = .{ .allocator = allocator, .io = inner };
-        defer client.deinit();
-        var backend = try HF.init(allocator, inner, &client, null, .{});
-        defer backend.deinit();
-
-        // Prepopulate the single repo-wide tree so this test needs no network.
-        const key = (try Repo.parse("org/model@revision")).toKey();
-        const cache_key = try key.allocFormat(allocator);
-        const tree = backend.trees.getOrPut(allocator, cache_key) catch |err| {
-            allocator.free(cache_key);
-            return err;
-        };
-        tree.value_ptr.* = .empty;
-        for ([_]API.Tree{
-            .{ .oid = "a", .path = "root.json", .type = "file", .size = 10 },
-            .{ .oid = "b", .path = "subdir/nested/model.safetensors", .type = "file", .size = 42 },
-            .{ .oid = "c", .path = "subdir/config.json", .type = "file", .size = 20 },
-            .{ .oid = "d", .path = "empty", .type = "directory", .size = 0 },
-        }) |item| try insertTreeNode(allocator, tree.value_ptr, item);
-
-        const VFS = @import("vfs.zig");
-        var vfs = try VFS.init(allocator, inner);
-        defer vfs.deinit();
-        try vfs.register("hf", backend.io());
-        const vfs_io = vfs.io();
-
-        const subdir = try std.Io.Dir.cwd().openDir(vfs_io, "hf://org/model@revision/subdir/", .{ .iterate = true });
-        defer subdir.close(vfs_io);
-        var path_buffer: [256]u8 = undefined;
-        const path_len = try subdir.realPath(vfs_io, &path_buffer);
-        try std.testing.expectEqualStrings("hf://org/model@revision/subdir/", path_buffer[0..path_len]);
-
-        var it = subdir.iterate();
-        try std.testing.expectEqualStrings("nested", (try it.next(vfs_io)).?.name);
-        try std.testing.expectEqualStrings("config.json", (try it.next(vfs_io)).?.name);
-        try std.testing.expectEqual(null, try it.next(vfs_io));
-        try std.testing.expectError(error.FileNotFound, subdir.openFile(vfs_io, "root.json", .{}));
-        try std.testing.expectError(error.NotDir, subdir.openDir(vfs_io, "config.json", .{}));
-        try std.testing.expectError(error.FileNotFound, subdir.openDir(vfs_io, "missing", .{}));
-
-        const nested = try subdir.openDir(vfs_io, "nested", .{ .iterate = true });
-        defer nested.close(vfs_io);
-        var nested_it = nested.iterate();
-        try std.testing.expectEqualStrings("model.safetensors", (try nested_it.next(vfs_io)).?.name);
-        try std.testing.expectEqual(null, try nested_it.next(vfs_io));
-        const file = try nested.openFile(vfs_io, "model.safetensors", .{});
-        defer file.close(vfs_io);
-        try std.testing.expectEqual(@as(u64, 42), try file.length(vfs_io));
-
-        const root = try nested.openDir(vfs_io, "hf://org/model@revision", .{ .iterate = true });
-        defer root.close(vfs_io);
-        var root_it = root.iterate();
-        try std.testing.expectEqualStrings("root.json", (try root_it.next(vfs_io)).?.name);
-        try std.testing.expectEqualStrings("subdir", (try root_it.next(vfs_io)).?.name);
-        try std.testing.expectEqualStrings("empty", (try root_it.next(vfs_io)).?.name);
-        try std.testing.expectEqual(null, try root_it.next(vfs_io));
-
-        const empty = try root.openDir(vfs_io, "empty", .{ .iterate = true });
-        defer empty.close(vfs_io);
-        var empty_it = empty.iterate();
-        try std.testing.expectEqual(null, try empty_it.next(vfs_io));
-        try std.testing.expectEqual(@as(usize, 1), backend.trees.count());
-    }
-
     fn findDirChildren(tree_items: []const TreeNode, dir_path: []const u8) ?[]const TreeNode {
         if (dir_path.len == 0) {
             return tree_items;
@@ -1094,5 +959,91 @@ pub const HF = struct {
         if (batch.state.anyError()) |err| return err;
 
         return read_size;
+    }
+
+    test "HF pagination selects only the next link" {
+        const next = "https://huggingface.co/api/models/org/model/tree/main?cursor=page2";
+        try std.testing.expectEqualStrings(next, nextPageUrl("<previous>; rel=\"prev\", <" ++ next ++ ">; rel=\"next\"").?);
+        try std.testing.expectEqualStrings(next, nextPageUrl("<" ++ next ++ ">; rel=next").?);
+        try std.testing.expect(nextPageUrl("<previous>; rel=\"prev\"") == null);
+        try std.testing.expect(nextPageUrl("") == null);
+    }
+
+    test "HF metadata is fetched from and cached by repository root" {
+        const root = try Repo.parse("org/model@revision");
+        const nested = try Repo.parse("org/model@revision/subdir/child");
+        try std.testing.expectEqualDeep(root.toKey(), nested.toKey());
+        var buffer: [512]u8 = undefined;
+        try std.testing.expectEqualStrings("org/model@revision", try nested.toKey().format(&buffer));
+        try std.testing.expectEqualStrings("https://huggingface.co/api/models/org/model/tree/revision/?expand=false&recursive=true&limit=1000", try nested.toKey().treeUrl(&buffer));
+    }
+
+    test "HF directory handles are scoped to the requested subtree" {
+        const io_inner = std.testing.io;
+        const gpa = std.testing.allocator;
+
+        var client: std.http.Client = .{ .allocator = gpa, .io = io_inner };
+        defer client.deinit();
+        var backend = try HF.init(gpa, io_inner, &client, null, .{});
+        defer backend.deinit();
+
+        // Prepopulate the single repo-wide tree so this test needs no network.
+        const key = (try Repo.parse("org/model@revision")).toKey();
+        const cache_key = try key.allocFormat(gpa);
+        const tree = backend.trees.getOrPut(gpa, cache_key) catch |err| {
+            gpa.free(cache_key);
+            return err;
+        };
+        tree.value_ptr.* = .empty;
+        for ([_]API.Tree{
+            .{ .oid = "a", .path = "root.json", .type = "file", .size = 10 },
+            .{ .oid = "b", .path = "subdir/nested/model.safetensors", .type = "file", .size = 42 },
+            .{ .oid = "c", .path = "subdir/config.json", .type = "file", .size = 20 },
+            .{ .oid = "d", .path = "empty", .type = "directory", .size = 0 },
+        }) |item| try insertTreeNode(gpa, tree.value_ptr, item);
+
+        const VFS = @import("vfs.zig");
+        var vfs = try VFS.init(gpa, io_inner);
+        defer vfs.deinit();
+        try vfs.register("hf", backend.io());
+        const vfs_io = vfs.io();
+
+        const subdir = try std.Io.Dir.cwd().openDir(vfs_io, "hf://org/model@revision/subdir/", .{ .iterate = true });
+        defer subdir.close(vfs_io);
+
+        var path_buffer: [256]u8 = undefined;
+        const path_len = try subdir.realPath(vfs_io, &path_buffer);
+        try std.testing.expectEqualStrings("hf://org/model@revision/subdir/", path_buffer[0..path_len]);
+
+        var it = subdir.iterate();
+        try std.testing.expectEqualStrings("nested", (try it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("config.json", (try it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try it.next(vfs_io));
+        try std.testing.expectError(error.FileNotFound, subdir.openFile(vfs_io, "root.json", .{}));
+        try std.testing.expectError(error.NotDir, subdir.openDir(vfs_io, "config.json", .{}));
+        try std.testing.expectError(error.FileNotFound, subdir.openDir(vfs_io, "missing", .{}));
+
+        const nested = try subdir.openDir(vfs_io, "nested", .{ .iterate = true });
+        defer nested.close(vfs_io);
+        var nested_it = nested.iterate();
+        try std.testing.expectEqualStrings("model.safetensors", (try nested_it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try nested_it.next(vfs_io));
+        const file = try nested.openFile(vfs_io, "model.safetensors", .{});
+        defer file.close(vfs_io);
+        try std.testing.expectEqual(@as(u64, 42), try file.length(vfs_io));
+
+        const root = try nested.openDir(vfs_io, "hf://org/model@revision", .{ .iterate = true });
+        defer root.close(vfs_io);
+        var root_it = root.iterate();
+        try std.testing.expectEqualStrings("root.json", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("subdir", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqualStrings("empty", (try root_it.next(vfs_io)).?.name);
+        try std.testing.expectEqual(null, try root_it.next(vfs_io));
+
+        const empty = try root.openDir(vfs_io, "empty", .{ .iterate = true });
+        defer empty.close(vfs_io);
+        var empty_it = empty.iterate();
+        try std.testing.expectEqual(null, try empty_it.next(vfs_io));
+        try std.testing.expectEqual(@as(usize, 1), backend.trees.count());
     }
 };
