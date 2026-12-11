@@ -122,7 +122,7 @@ fn parseArgs(init: std.process.Init) !CliArgs {
 fn buildMockMesh(
     allocator: std.mem.Allocator,
     target: zml.Target,
-    devices: []const zml.platform.Device,
+    devices: []const zml.platform.GlobalDevice,
 ) !zml.Sharding.PhysicalMesh {
     if (devices.len < 8) return error.NotEnoughDevicesForMockMesh;
     const topology: zml.Sharding.PhysicalMesh.Tree = .axis(.link_x, .{ .mesh = .torus }, &.{

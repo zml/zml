@@ -80,11 +80,11 @@ pub const Memory = struct {
 
     pjrt_memory: *const pjrt.Memory,
     platform: *const Platform,
-    addressable_by_devices: []*const Device,
+    addressable_by_devices: []*const LocalDevice,
 
     fn init(allocator: std.mem.Allocator, pjrt_memory: *const pjrt.Memory, platform: *Platform) !Memory {
         const pjrt_addressable_by_devices = pjrt_memory.addressableByDevices(platform.pjrt_api);
-        const addressable_by_devices = try allocator.alloc(*const Device, pjrt_addressable_by_devices.len);
+        const addressable_by_devices = try allocator.alloc(*const LocalDevice, pjrt_addressable_by_devices.len);
 
         return .{
             .pjrt_memory = pjrt_memory,
@@ -119,27 +119,74 @@ pub const Memory = struct {
     fn populateAddressableByDevices(self: *Memory) void {
         const pjrt_addressable_by_devices = self.pjrt_memory.addressableByDevices(self.platform.pjrt_api);
         for (pjrt_addressable_by_devices, self.addressable_by_devices) |pjrt_device, *addressable_by_device| {
-            addressable_by_device.* = self.platform.deviceFromPjrt(pjrt_device);
+            const local_index = self.platform.localIndexFromPjrtDevice(pjrt_device).?;
+            addressable_by_device.* = &self.platform.local_devices[local_index];
         }
     }
 };
 
-pub const Device = struct {
+/// A device of the job, local or remote. `Platform.global_devices` holds them in
+/// canonical `physical_mesh` order.
+pub const GlobalDevice = struct {
     platform: *const Platform,
     pjrt_device: *const pjrt.Device,
     pjrt_desc: *const pjrt.DeviceDescription,
+
+    fn init(pjrt_device_: *const pjrt.Device, platform: *const Platform) GlobalDevice {
+        return .{
+            .platform = platform,
+            .pjrt_device = pjrt_device_,
+            .pjrt_desc = pjrt_device_.getDescription(platform.pjrt_api),
+        };
+    }
+
+    pub fn id(self: GlobalDevice) u32 {
+        return @intCast(self.pjrt_desc.id(self.platform.pjrt_api));
+    }
+
+    pub fn processIndex(self: GlobalDevice) u32 {
+        return @intCast(self.pjrt_desc.processIndex(self.platform.pjrt_api));
+    }
+
+    pub fn kind(self: GlobalDevice) []const u8 {
+        return self.pjrt_desc.kind(self.platform.pjrt_api);
+    }
+
+    pub fn attribute(self: GlobalDevice, name: []const u8) ?pjrt.NamedValue.Value {
+        return self.pjrt_desc.attribute(self.platform.pjrt_api, name);
+    }
+
+    pub fn debugString(self: GlobalDevice) []const u8 {
+        return self.pjrt_desc.debugString(self.platform.pjrt_api);
+    }
+
+    pub fn toString(self: GlobalDevice) []const u8 {
+        return self.pjrt_desc.toString(self.platform.pjrt_api);
+    }
+
+    pub fn format(self: GlobalDevice, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{s} ({s})", .{ self.kind(), self.debugString() });
+    }
+};
+
+/// A device owned by this process (PJRT: addressable). `Platform.local_devices`
+/// holds them in canonical order: shard `i` of a `Buffer` lives on `local_devices[i]`.
+pub const LocalDevice = struct {
+    /// Points into `Platform.global_devices`.
+    global: *const GlobalDevice,
     addressable_memories: []*const Memory,
     memory_by_kind: std.EnumArray(Memory.Kind, ?*const Memory),
 
-    fn init(allocator: std.mem.Allocator, pjrt_device_: *const pjrt.Device, platform: *const Platform) !Device {
-        const pjrt_addressable_memories = pjrt_device_.addressableMemories(platform.pjrt_api);
+    fn init(allocator: std.mem.Allocator, global: *const GlobalDevice) !LocalDevice {
+        const platform = global.platform;
+        const pjrt_addressable_memories = global.pjrt_device.addressableMemories(platform.pjrt_api);
         const addressable_memories = try allocator.alloc(*const Memory, pjrt_addressable_memories.len);
         for (pjrt_addressable_memories, addressable_memories) |pjrt_memory, *addressable_memory| {
             addressable_memory.* = platform.memoryFromPjrt(pjrt_memory);
         }
 
         // Cache memory lookups since they are expensive
-        const default_memory: *const Memory = resolveDefaultMemory(pjrt_device_, platform, addressable_memories);
+        const default_memory: *const Memory = resolveDefaultMemory(global.pjrt_device, platform, addressable_memories);
         const memory_by_kind: std.EnumArray(Memory.Kind, ?*const Memory) = .init(.{
             .default = default_memory,
             .device = resolveMemory(addressable_memories, .device),
@@ -148,16 +195,10 @@ pub const Device = struct {
         });
 
         return .{
-            .platform = platform,
-            .pjrt_device = pjrt_device_,
-            .pjrt_desc = pjrt_device_.getDescription(platform.pjrt_api),
+            .global = global,
             .addressable_memories = addressable_memories,
             .memory_by_kind = memory_by_kind,
         };
-    }
-
-    fn deinit(self: *Device, allocator: std.mem.Allocator) void {
-        allocator.free(self.addressable_memories);
     }
 
     fn resolveDefaultMemory(pjrt_device_: *const pjrt.Device, platform: *const Platform, addressable_memories: []*const Memory) *const Memory {
@@ -179,77 +220,45 @@ pub const Device = struct {
         return null;
     }
 
-    pub fn id(self: Device) u32 {
-        return @intCast(self.pjrt_desc.id(self.platform.pjrt_api));
+    pub fn id(self: LocalDevice) u32 {
+        return self.global.id();
     }
 
-    pub fn processIndex(self: Device) usize {
-        return self.pjrt_desc.processIndex(self.platform.pjrt_api);
+    pub fn localHardwareId(self: LocalDevice) i32 {
+        return @intCast(self.global.pjrt_device.localHardwareId(self.global.platform.pjrt_api));
     }
 
-    pub fn localHardwareId(self: Device) i32 {
-        return @intCast(self.pjrt_device.localHardwareId(self.platform.pjrt_api));
+    pub fn memoryStats(self: LocalDevice) pjrt.Device.MemoryStats {
+        return self.global.pjrt_device.memoryStats(self.global.platform.pjrt_api) catch .zeroes;
     }
 
-    pub fn kind(self: Device) []const u8 {
-        return self.pjrt_desc.kind(self.platform.pjrt_api);
+    pub fn format(self: LocalDevice, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try self.global.format(writer);
     }
 
-    pub fn debugString(self: Device) []const u8 {
-        return self.pjrt_desc.debugString(self.platform.pjrt_api);
-    }
-
-    pub fn toString(self: Device) []const u8 {
-        return self.pjrt_desc.toString(self.platform.pjrt_api);
-    }
-
-    pub fn memoryStats(self: Device) pjrt.Device.MemoryStats {
-        return self.pjrt_device.memoryStats(self.platform.pjrt_api) catch .zeroes;
-    }
-
-    /// NUMA node closest to the device, when the plugin reports one.
-    pub fn numaNode(self: Device) ?u32 {
-        const attributes = self.pjrt_device.attributes(self.platform.pjrt_api) catch return null;
-        defer attributes.deinit();
-
-        const value = attributes.get("numa_node") orelse return null;
-
-        return switch (value) {
-            .int64 => |node| std.math.cast(u32, node),
-            else => null,
-        };
-    }
-
-    pub fn format(self: Device, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{s} ({s})", .{
-            self.pjrt_desc.kind(self.platform.pjrt_api),
-            self.pjrt_desc.debugString(self.platform.pjrt_api),
-        });
-    }
-
-    pub fn memory(self: *const Device, memory_kind: Memory.Kind) ?*const Memory {
+    pub fn memory(self: *const LocalDevice, memory_kind: Memory.Kind) ?*const Memory {
         return self.memory_by_kind.values[@backingInt(memory_kind)];
     }
 };
 
-fn platformDeviceSortId(target: Target, device: Device) usize {
+fn platformDeviceSortId(target: Target, device: GlobalDevice) usize {
     return switch (target) {
-        .neuron => @intCast(device.localHardwareId()),
+        .neuron => @intCast(device.pjrt_device.localHardwareId(device.platform.pjrt_api)),
         .cuda, .rocm, .tpu, .cpu, .oneapi, .metal, .furiosa => device.id(),
     };
 }
 
 /// Asserts in debug that ids are contiguous: each process owns a contiguous id range.
-fn sortDevicesById(target: Target, devices: []Device) void {
+fn sortDevicesById(target: Target, devices: []GlobalDevice) void {
     const Context = struct {
         target: Target,
 
-        fn lessThan(ctx: @This(), lhs: Device, rhs: Device) bool {
+        fn lessThan(ctx: @This(), lhs: GlobalDevice, rhs: GlobalDevice) bool {
             return platformDeviceSortId(ctx.target, lhs) < platformDeviceSortId(ctx.target, rhs);
         }
     };
 
-    std.mem.sort(Device, devices, Context{ .target = target }, Context.lessThan);
+    std.mem.sort(GlobalDevice, devices, Context{ .target = target }, Context.lessThan);
 
     if (builtin.mode == .debug and devices.len > 0) {
         const first = platformDeviceSortId(target, devices[0]);
@@ -259,9 +268,9 @@ fn sortDevicesById(target: Target, devices: []Device) void {
     }
 }
 
-/// Returns the devices of `devices_by_id` owned by `physical_mesh`, in canonical mesh order.
-fn orderDevicesCanonically(arena: std.mem.Allocator, sorted_devices: []const Device, physical_mesh: Sharding.PhysicalMesh) ![]Device {
-    const devices = try arena.alloc(Device, sorted_devices.len);
+/// Returns `sorted_devices` in canonical `physical_mesh` order.
+fn orderDevicesCanonically(arena: std.mem.Allocator, sorted_devices: []const GlobalDevice, physical_mesh: Sharding.PhysicalMesh) ![]GlobalDevice {
+    const devices = try arena.alloc(GlobalDevice, sorted_devices.len);
     var count: usize = 0;
     for (physical_mesh.devices_in_canonical_order) |mesh_device| {
         for (sorted_devices) |device| {
@@ -361,17 +370,21 @@ pub const Platform = struct {
     process_index: u32 = 0,
     process_count: u32 = 1,
     state: State,
-    /// Local devices, in `physical_mesh` canonical order. Buffers hold one shard per
-    /// device: shard `i` lives on `devices[i]`.
+    /// Every device of the job, local or remote, in canonical `physical_mesh` order:
+    /// the canonical position of a device is its index here.
     ///
     /// Terms used across zml for multi-process jobs:
     /// - local device: owned by this process (PJRT: addressable).
     /// - remote device: owned by another process.
-    /// - canonical position: position in a mesh's `devices_in_canonical_order`, as returned
-    ///   by `Placement.deviceIndex(id)`.
     /// - ordinal: a local GPU number (PJRT `local_hardware_id`), only meaningful on its host.
     /// - partition: devices sharing a fast interconnect; `.network` joins partitions.
-    devices: []const Device,
+    global_devices: []const GlobalDevice,
+    /// This process's devices, in canonical order. Buffers hold one shard per local
+    /// device: shard `i` lives on `local_devices[i]`.
+    local_devices: []const LocalDevice,
+    /// The index in `local_devices` of each of `global_devices`, null for remote devices.
+    global_to_local: []const ?u16,
+    local_index_by_pjrt_device: std.AutoHashMapUnmanaged(*const pjrt.Device, u16),
     memories: []const Memory,
     physical_mesh: zml.Sharding.PhysicalMesh,
     meshes: std.StringArrayHashMapUnmanaged(*const zml.Mesh),
@@ -451,7 +464,10 @@ pub const Platform = struct {
                 .meshes = .empty,
                 .replicated_mesh = undefined,
                 // set below
-                .devices = undefined,
+                .global_devices = undefined,
+                .local_devices = undefined,
+                .global_to_local = undefined,
+                .local_index_by_pjrt_device = .empty,
                 .memories = undefined,
                 .physical_mesh = undefined,
                 .io_impl = options.io_impl,
@@ -493,18 +509,20 @@ pub const Platform = struct {
                 platform_memory.* = try .init(arena, pjrt_memory, platform);
             }
 
-            // The physical mesh builders take devices sorted by id; the devices are then
-            // stored in canonical order.
-            const sorted_devices = try allocator.alloc(Device, pjrt_devices.len);
-            defer allocator.free(sorted_devices);
-            for (pjrt_devices, sorted_devices) |pjrt_device, *platform_device| {
-                platform_device.* = try .init(arena, pjrt_device, platform);
+            // Custom physical mesh builders take devices sorted by id. They only run on
+            // single-process platforms, where every device is local.
+            const unordered_devices = try allocator.alloc(GlobalDevice, global_devices.len);
+            defer allocator.free(unordered_devices);
+            for (global_devices, unordered_devices) |pjrt_device, *global_device| {
+                global_device.* = .init(pjrt_device, platform);
             }
-            sortDevicesById(target, sorted_devices);
 
             platform.physical_mesh = try switch (options.physical_mesh) {
                 .auto => Sharding.PhysicalMesh.auto(arena, target, api, global_devices),
-                .custom => |builder| builder(arena, target, sorted_devices),
+                .custom => |builder| custom: {
+                    sortDevicesById(target, unordered_devices);
+                    break :custom builder(arena, target, unordered_devices);
+                },
             };
             if (distributed) |d| {
                 // Custom builders may build leaves without a process index.
@@ -521,8 +539,9 @@ pub const Platform = struct {
                 try d.consensus("platform-topology-v1", &digest);
             }
 
-            platform.devices = try orderDevicesCanonically(arena, sorted_devices, platform.physical_mesh);
-            // `Memory.addressable_by_devices` points into `platform.devices`.
+            platform.global_devices = try orderDevicesCanonically(arena, unordered_devices, platform.physical_mesh);
+            try platform.initLocalDevices(arena, pjrt_devices);
+            // `Memory.addressable_by_devices` points into `platform.local_devices`.
             for (memories) |*platform_memory| {
                 platform_memory.populateAddressableByDevices();
             }
@@ -628,32 +647,26 @@ pub const Platform = struct {
 
         if (self.isDistributed()) {
             try writer.print("global devices:\n", .{});
-            const mesh_devices = self.physical_mesh.devices_in_canonical_order;
-            const pjrt_global_devices = self.pjrt_client.devices(self.pjrt_api);
-            for (mesh_devices, 0..) |mesh_device, i| {
-                const desc = for (pjrt_global_devices) |pjrt_device| {
-                    const desc = pjrt_device.getDescription(self.pjrt_api);
-                    if (desc.id(self.pjrt_api) == mesh_device.id) break desc;
-                } else unreachable;
+            for (self.global_devices, 0..) |device, i| {
                 try writer.print("{s}canonical_position={d} id={d} process={d} {s}\n", .{
-                    if (i == mesh_devices.len - 1) langle else tee,
+                    if (i == self.global_devices.len - 1) langle else tee,
                     i,
-                    mesh_device.id,
-                    desc.processIndex(self.pjrt_api),
-                    desc.kind(self.pjrt_api),
+                    device.id(),
+                    device.processIndex(),
+                    device.kind(),
                 });
             }
         }
 
         try writer.print("devices:\n", .{});
-        for (self.devices, 0..) |device, i| {
-            const is_last_device = i == self.devices.len - 1;
+        for (self.local_devices, 0..) |device, i| {
+            const is_last_device = i == self.local_devices.len - 1;
             const child_indent = if (is_last_device) "   " else line;
 
             try writer.print("{s}{f}\n", .{ if (is_last_device) langle else tee, device });
 
             {
-                const device_attrs = device.pjrt_desc.attributes(self.pjrt_api);
+                const device_attrs = device.global.pjrt_desc.attributes(self.pjrt_api);
                 if (device_attrs.len > 0) {
                     var last_name: ?[]const u8 = null;
                     var remaining: usize = device_attrs.len;
@@ -773,9 +786,9 @@ pub const Platform = struct {
 
     pub fn format(self: *const Platform, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{s} {{ ", .{@tagName(self.target)});
-        for (self.devices(), 0..) |device, i| {
-            try writer.print("{s}(\"{s}\")", .{ device.toString(), device.kind() });
-            if (i < self.devices.len - 1) try writer.writeAll(", ");
+        for (self.local_devices, 0..) |device, i| {
+            try writer.print("{s}(\"{s}\")", .{ device.global.toString(), device.global.kind() });
+            if (i < self.local_devices.len - 1) try writer.writeAll(", ");
         }
         try writer.writeAll(" }");
     }
@@ -855,11 +868,27 @@ pub const Platform = struct {
         unreachable;
     }
 
-    fn deviceFromPjrt(self: *const Platform, pjrt_device: *const pjrt.Device) *const Device {
-        for (self.devices) |*device| {
-            if (device.pjrt_device == pjrt_device) return device;
+    fn initLocalDevices(self: *Platform, arena: std.mem.Allocator, pjrt_devices: []const *const pjrt.Device) !void {
+        const local_devices = try arena.alloc(LocalDevice, pjrt_devices.len);
+        const global_to_local = try arena.alloc(?u16, self.global_devices.len);
+        try self.local_index_by_pjrt_device.ensureTotalCapacity(arena, @intCast(pjrt_devices.len));
+        var count: u16 = 0;
+        for (self.global_devices, global_to_local) |*global, *local_index| {
+            local_index.* = null;
+            if (std.mem.indexOfScalar(*const pjrt.Device, pjrt_devices, global.pjrt_device) == null) continue;
+            local_devices[count] = try .init(arena, global);
+            local_index.* = count;
+            self.local_index_by_pjrt_device.putAssumeCapacityNoClobber(global.pjrt_device, count);
+            count += 1;
         }
-        unreachable;
+        if (count != pjrt_devices.len) return error.InvalidDeviceTopology;
+        self.local_devices = local_devices;
+        self.global_to_local = global_to_local;
+    }
+
+    /// The index in `local_devices` of `pjrt_device`, null when it is remote.
+    pub fn localIndexFromPjrtDevice(self: *const Platform, pjrt_device: *const pjrt.Device) ?u16 {
+        return self.local_index_by_pjrt_device.get(pjrt_device);
     }
 
     pub inline fn defaultMemoryLayout(platform: *const Platform, dims: []const i64, dtype: zml.DataType) pjrt.MemoryLayout {
@@ -885,7 +914,7 @@ pub const Platform = struct {
 
     /// Number of execution cores (such as GPU streaming multiprocessors or TPU tensor cores) available on a specific hardware device
     pub fn coreCountPerDevice(platform: *const zml.Platform) ?u32 {
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return null;
+        const attribute = platform.local_devices[0].global.attribute("core_count") orelse return null;
         return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
     }
 };
@@ -894,7 +923,7 @@ pub const CreateOptions = struct {
     pub const CreatePhysicalMeshFn = *const fn (
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const Device,
+        devices: []const GlobalDevice,
     ) anyerror!zml.Sharding.PhysicalMesh;
 
     pub const PhysicalMesh = union(enum) {
@@ -1192,16 +1221,16 @@ pub const rocm = struct {
 
 pub const metal = struct {
     pub fn computeCapability(platform: *const zml.Platform) ?[]const u8 {
-        if (platform.target != .metal or platform.devices.len == 0) return null;
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "compute_capability") orelse return null;
+        if (platform.target != .metal or platform.local_devices.len == 0) return null;
+        const attribute = platform.local_devices[0].global.attribute("compute_capability") orelse return null;
         return attribute.string;
     }
 
     /// True when the Metal device supports NAX matrix ops on this host OS and
     /// `XLA_METAL_DISABLE_NAX` is not set (reported by the Metal PJRT plugin).
     pub fn hasNax(platform: *const zml.Platform) bool {
-        if (platform.target != .metal or platform.devices.len == 0) return false;
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "has_nax") orelse return false;
+        if (platform.target != .metal or platform.local_devices.len == 0) return false;
+        const attribute = platform.local_devices[0].global.attribute("has_nax") orelse return false;
         return attribute.int64 != 0;
     }
 };

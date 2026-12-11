@@ -1,5 +1,7 @@
 const std = @import("std");
+
 const zml = @import("zml");
+
 const cases = @import("cases.zig");
 const fixtures = @import("fixtures.zig");
 const Inputs = fixtures.Inputs;
@@ -27,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("PAGED_ATTENTION dtype={s} page_size=16 seed=42 cc={d}.{d}\n{f}\n", .{
         @tagName(args.dtype), cc.major, cc.minor, platform.fmtVerbose(),
     });
-    std.debug.print("timing=synchronized_invocation_us devices={d} hkv=per_device (KV heads sharded across all visible GPUs; includes runtime, output allocation, attention, merge and wait; excludes compile, upload and output destruction)\n", .{platform.devices.len});
+    std.debug.print("timing=synchronized_invocation_us devices={d} hkv=per_device (KV heads sharded across all visible GPUs; includes runtime, output allocation, attention, merge and wait; excludes compile, upload and output destruction)\n", .{platform.local_devices.len}); // lint-ignore: debug-print
 
     if ((args.sparse or args.stress) and args.backend == .cute_generic) return error.UnsupportedBackend;
     const suite: []const cases.Case = if (args.stress) &cases.sparseStressBenchmarks else if (args.sparse) &cases.sparseBenchmarks else &cases.benchmarks;
@@ -97,7 +99,7 @@ fn parseArgs(init: std.process.Init) !Args {
 fn runBenchmark(a: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, mesh: *const zml.Mesh, c: cases.Case, index: usize, backend: fixtures.Backend, args: Args) !void {
     // Keep the number of KV heads per GPU constant.
     var global_case = c;
-    global_case.kv_heads *= platform.devices.len;
+    global_case.kv_heads *= platform.local_devices.len;
     var inputs = Inputs.initDType(global_case, args.dtype);
     inputs.q = inputs.q.withPartitioning(mesh, .{ .hkv = .model });
     inputs.k = inputs.k.withPartitioning(mesh, .{ .hkv = .model });

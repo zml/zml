@@ -9,8 +9,8 @@ const platforms = @import("platforms");
 const shardy = @import("mlir/dialects/shardy");
 const stdx = @import("stdx");
 
+const GlobalDevice = @import("platform.zig").GlobalDevice;
 const Platform = @import("platform.zig").Platform;
-const PlatformDevice = @import("platform.zig").Device;
 const Shape = @import("shape.zig").Shape;
 const Slice = @import("slice.zig").Slice;
 const Target = @import("platform.zig").Target;
@@ -631,9 +631,9 @@ pub const PhysicalNode = union(enum) {
         };
     }
 
-    pub fn device(device_: PlatformDevice) PhysicalNode {
+    pub fn device(device_: GlobalDevice) PhysicalNode {
         var node = deviceId(device_.id());
-        node.leaf.process_index = @intCast(device_.processIndex());
+        node.leaf.process_index = device_.processIndex();
         return node;
     }
 
@@ -773,7 +773,7 @@ pub const PhysicalMesh = struct {
     pub fn torus1d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         const nodes = try allocator.alloc(PhysicalNode, devices.len);
         for (nodes, devices) |*node, device| {
@@ -786,7 +786,7 @@ pub const PhysicalMesh = struct {
     pub fn torus2d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         // Find the best split: 4 -> 2x2, 6 -> 2x3, 8 -> 2x4
         var link_x: usize = 1;
@@ -823,7 +823,7 @@ pub const PhysicalMesh = struct {
     pub fn torus3d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         if (devices.len < 8) return error.NotEnoughDevices;
         if (devices.len > 8) @panic("TODO: adapt logic from torus2D");

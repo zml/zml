@@ -966,7 +966,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
             // artificial limit get a zero-byte temporary-memory budget and
             // can trigger excessive rematerialization.
             var device_memory_size: ?u64 = null;
-            for (platform.devices) |device| {
+            for (platform.local_devices) |device| {
                 const bytes_limit = device.memoryStats().bytes_limit orelse {
                     device_memory_size = null;
                     break;
