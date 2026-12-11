@@ -207,6 +207,7 @@ zig_test(
     main = "capabilities.zig",
     deps = [
         "//platforms/cuda",
+        "//platforms/oneapi",
         "//platforms/rocm",
     ],
 )
