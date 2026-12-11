@@ -176,7 +176,7 @@ pub const Buffer = struct {
         var global_shape = local.shape;
         if (global_shape._sharding.mesh == null) global_shape._sharding.mesh = platform.replicated_mesh;
         const mesh = global_shape._sharding.mesh.?;
-        if (platform.devices.len == mesh.numDevices()) {
+        if (platform.local_devices.len == mesh.numDevices()) {
             return from(io, platform, local.shape, local.constData(), opts);
         }
 

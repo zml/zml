@@ -228,7 +228,7 @@ fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const 
 
     // This process's rows, one per local device, like JAX's
     // `host_local_array_to_global_array`.
-    const local_rows = platform.devices.len;
+    const local_rows = platform.local_devices.len;
     const rows = try allocator.alloc(u32, local_rows * len);
     defer allocator.free(rows);
     @memset(rows, 0);

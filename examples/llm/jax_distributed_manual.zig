@@ -405,7 +405,7 @@ const Rows = struct {
     values: []u32,
 
     fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, exe: *const zml.Exe, is_source: bool) !Rows {
-        const local_shape = exe.input_shapes[0].setDim(.devices, @intCast(platform.devices.len));
+        const local_shape = exe.input_shapes[0].setDim(.devices, @intCast(platform.local_devices.len));
         const len: usize = @intCast(local_shape.dim(.n));
         const rows = try allocator.alloc(u32, @intCast(local_shape.count()));
         @memset(rows, 0);
