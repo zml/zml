@@ -13,24 +13,33 @@ const Args = struct {
     max_context: ?u32 = null,
     ragged_batch_size: ?u32 = null,
     forecast_steps: ?u32 = null,
+    per_shot_horizon_patches: ?u32 = null,
     warmup: u32 = 0,
     repeat: u32 = 1,
 
     pub const help =
-        \\Use timestral --model=<path> --input=<path> [--output=<path>] [--max-context=<n>] [--ragged-batch-size=<n>] [--forecast-steps=<n>] [--warmup=<n>] [--repeat=<n>]
+        \\Use timestral --model=<path> --input=<path> [options]
         \\
         \\ Run Timestral forecasting.
         \\
         \\ Options:
-        \\   --model=<path>    Path to the model repository
-        \\   --input=<path>    Safetensors file with `targets` (batch, variate, time), optional `past_covariates` (batch, covariate, time)
-        \\                     and optional `outputs` (batch, variate, time, quantile).
-        \\   --output=<path>   Safetensors file to write the `inputs` and `outputs` tensors to.
-        \\   --max-context=<n>        Maximum time steps per series (default: input time steps, rounded up to patch_size).
-        \\   --ragged-batch-size=<n>  Maximum number of series (rows) per call (default: input rows).
-        \\   --forecast-steps=<n>     Time steps to forecast, rounded up to block_size * patch_size (default: `outputs` time steps).
-        \\   --warmup=<n>             Untimed inference runs before the timed ones (default: 0).
-        \\   --repeat=<n>             Timed inference runs, reported as mean ± stddev (default: 1).
+        \\   --model=<path>                  Path to the model repository.
+        \\   --input=<path>                  Safetensors file with `targets` (batch, variate, time),
+        \\                                   optional `past_covariates` (batch, covariate, time) and
+        \\                                   optional `outputs` (batch, variate, time, quantile).
+        \\   --output=<path>                 Safetensors file to write the `inputs` and `outputs`
+        \\                                   tensors to.
+        \\   --max-context=<n>               Maximum time steps per series (default: input time steps,
+        \\                                   rounded up to patch_size).
+        \\   --ragged-batch-size=<n>         Maximum number of series (rows) per call
+        \\                                   (default: input rows).
+        \\   --forecast-steps=<n>            Time steps to forecast, a multiple of
+        \\                                   per_shot_horizon_patches * patch_size (default: `outputs` time steps).
+        \\   --per-shot-horizon-patches=<n>  Patches predicted per forward pass, at most block_size
+        \\                                   (default: block_size).
+        \\   --warmup=<n>                    Untimed inference runs before the timed ones (default: 0).
+        \\   --repeat=<n>                    Timed inference runs, reported as mean ± stddev
+        \\                                   (default: 1).
         \\
     ;
 };
@@ -56,15 +65,22 @@ pub fn main(init: std.process.Init) !void {
     defer input.deinit(allocator);
 
     const forecast_steps = args.forecast_steps orelse input.forecast_steps orelse return error.MissingForecastSteps;
-    var forecaster: model.LoadedForecaster = try .init(allocator, io, model_dir, store.view(), forecast_steps, model.hasF64(platform));
+    var forecaster: model.LoadedForecaster = try .init(
+        allocator,
+        io,
+        model_dir,
+        store.view(),
+        forecast_steps,
+        args.per_shot_horizon_patches,
+        model.disableF64(platform),
+    );
     defer forecaster.deinit(allocator);
 
     var buffers = try forecaster.loadBuffers(allocator, io, platform, &store);
     defer forecaster.unloadBuffers(&buffers, allocator);
 
     const config = forecaster.parsed_config.value;
-    const max_context = args.max_context orelse defaultMaxContext(config, input.timeSteps(), forecaster.inner.forecast_steps);
-    if (max_context % config.patch_size != 0) return error.InvalidMaxContext;
+    const max_context = args.max_context orelse defaultMaxContext(config, forecaster.inner.options, input.timeSteps());
     const ragged_batch_size = args.ragged_batch_size orelse input.rows();
 
     const ragged: model.RaggedInputs = .{
@@ -74,6 +90,7 @@ pub fn main(init: std.process.Init) !void {
             .groups = .fromShape(.init(.{ .row = ragged_batch_size }, .u32)),
         },
     };
+    try model.LoadedForecaster.checkSizing(config, forecaster.inner.options, ragged);
 
     var series: session.HostTimeSeries = try .init(allocator, ragged);
     defer series.deinit(allocator);
@@ -131,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
             args.warmup,
             ragged_batch_size,
             max_context,
-            forecaster.inner.forecast_steps,
+            forecaster.inner.options.forecast_steps,
         },
     );
 
@@ -142,11 +159,12 @@ pub fn main(init: std.process.Init) !void {
 
 /// Context window sized so the sliding decoding never drops input steps.
 ///
-/// Each decoding block drops the oldest `block_size * patch_size` steps and appends as many
-/// forecast steps, so the window holds the input plus every block's feedback but the last one.
-/// It must be longer than one block, and is capped at the trained `context_length`.
-fn defaultMaxContext(config: model.Config, time_steps: u32, forecast_steps: u32) u32 {
-    const block_steps = config.block_size * config.patch_size;
+/// Each shot drops the oldest `per_shot_horizon_patches * patch_size` steps and appends as many
+/// forecast steps, so the window holds the input plus every shot's feedback but the last one.
+/// It must be longer than one shot, and is capped at the trained `context_length`.
+fn defaultMaxContext(config: model.Config, options: model.Forecaster.Options, time_steps: u32) u32 {
+    const forecast_steps = options.forecast_steps;
+    const block_steps = options.per_shot_horizon_patches * config.patch_size;
     const input = std.mem.alignForward(u32, time_steps, config.patch_size);
     const needed = @max(input + forecast_steps -| block_steps, block_steps + config.patch_size);
     return @min(needed, config.context_length);
