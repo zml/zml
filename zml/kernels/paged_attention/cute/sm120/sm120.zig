@@ -12,9 +12,13 @@ test {
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 12;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm120, .sm121 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm89, .sm90, .sm100, .sm101, .sm103, .sm110 => false,
+        },
+        else => false,
+    };
 }
 
 pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, opts: cute.AttentionOptions) zml.Tensor {

@@ -1161,24 +1161,24 @@ test "MoE launch config selects the nearest token bucket" {
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm100, .sm103 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm89, .sm90, .sm101, .sm110, .sm120, .sm121 => false,
+        },
+        .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => false,
+    };
 }
 
 /// NVFP4 uses a BF16 dot on oneAPI, native block-scaled MMA on SM120,
 /// and Triton's decomposition of that MMA on SM89, SM10x and ROCm.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     if (requiresBf16Dot(platform, .nvfp4)) return true;
-    return switch (platform.target) {
+    return switch (platform.capabilities) {
         .rocm => true,
-        .cuda => {
-            const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-            return switch (cc.major) {
-                8 => cc.minor >= 9,
-                10, 12 => true,
-                else => false,
-            };
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm89, .sm100, .sm101, .sm103, .sm120, .sm121 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87, .sm90, .sm110 => false,
         },
         else => false,
     };

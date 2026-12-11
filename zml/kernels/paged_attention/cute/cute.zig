@@ -56,9 +56,13 @@ pub const Parameters = struct {
 };
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major > 8 or (cc.major == 8 and cc.minor >= 9);
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.compute) {
+            .sm89, .sm90, .sm100, .sm101, .sm103, .sm110, .sm120, .sm121 => true,
+            .sm70, .sm72, .sm75, .sm80, .sm86, .sm87 => false,
+        },
+        else => false,
+    };
 }
 
 pub fn multiprocessorCount(platform: *const zml.Platform) usize {
@@ -170,7 +174,7 @@ fn pagedSparseAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v:
     };
 
     const platform = zml.Compiler.current().platform;
-    const cc = zml.platform.cuda.computeCapability(platform).?;
+    const compute = platform.capabilities.cuda.compute;
 
     const narrowDecode = cfg.decode and cfg.tokens == 1 and cfg.batch == 1 and
         ((cfg.head_dim == 64 and cfg.group <= 8 and cfg.topk > 128) or
@@ -179,7 +183,7 @@ fn pagedSparseAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v:
     // Underfilled GB300 grids benefit from eight real query rows per CTA.
     // Vector merges amortize each partition's softmax state across features.
     const narrowWork = cfg.kv_heads * @divTrunc(cfg.group + 7, 8) * @divTrunc(cfg.topk + 31, 32);
-    if (cc.major == 10 and cc.minor == 3 and narrowDecode and narrowWork <= @as(i64, @intCast(multiprocessorCount(platform)))) {
+    if (compute == .sm103 and narrowDecode and narrowWork <= @as(i64, @intCast(multiprocessorCount(platform)))) {
         cfg.head_rows = 8;
         cfg.warps = 8;
         cfg.kv_tile = 32;
