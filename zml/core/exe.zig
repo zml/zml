@@ -252,7 +252,12 @@ pub const Exe = struct {
             var context: LocalContext = .{ .self = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(context_: *LocalContext, buffer: *Buffer) void {
-                    buffer.* = context_.self.take(context_.current_index);
+                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
+                    var shards: Buffer.Shards = .{ .buffer = undefined, .len = context_.self.shard_indices.len };
+                    for (context_.self.shard_indices, 0..) |shard_index, device_index| {
+                        shards.slice()[shard_index] = context_.self.flat_buffers.buffers[device_index][context_.current_index];
+                    }
+                    buffer.* = Buffer.fromPjrtBuffers(context_.self.platform, context_.self.expected_shapes[context_.current_index], shards.constSlice());
                     context_.current_index += 1;
                 }
             }.cb, &context, &result);
@@ -267,19 +272,15 @@ pub const Exe = struct {
             var context: LocalContext = .{ .results = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(ctx: *LocalContext, buffer: *Buffer) void {
-                    buffer.* = ctx.results.take(ctx.current_index);
+                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
+                    var shards: Buffer.Shards = .{ .buffer = undefined, .len = ctx.results.shard_indices.len };
+                    for (ctx.results.shard_indices, 0..) |shard_index, device_index| {
+                        shards.slice()[shard_index] = ctx.results.flat_buffers.buffers[device_index][ctx.current_index];
+                    }
+                    buffer.* = Buffer.fromPjrtBuffers(ctx.results.platform, ctx.results.expected_shapes[ctx.current_index], shards.constSlice());
                     ctx.current_index += 1;
                 }
             }.cb, &context, &v);
-        }
-
-        /// Wraps the per-device outputs of one result into a Buffer, in local shard order.
-        fn take(self: *const Results, result_index: usize) Buffer {
-            var shards: Buffer.Shards = .{ .buffer = undefined, .len = self.shard_indices.len };
-            for (self.shard_indices, 0..) |shard_index, device_index| {
-                shards.slice()[shard_index] = self.flat_buffers.buffers[device_index][result_index];
-            }
-            return Buffer.fromPjrtBuffers(self.platform, self.expected_shapes[result_index], shards.constSlice());
         }
     };
 
