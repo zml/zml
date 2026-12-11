@@ -942,9 +942,6 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
     const num_partitions: i32 = @intCast(main_mesh.numDevices());
     const num_replicas = 1;
 
-    const device_assignment = try main_mesh.deviceAssignment(compiler.allocator);
-    defer compiler.allocator.free(device_assignment);
-
     var arena = std.heap.ArenaAllocator.init(compiler.allocator);
     defer arena.deinit();
     var upb_alloc: upb.Allocator = .init(arena.allocator());
@@ -994,7 +991,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                     computation_device.* = try upb.new(c.xla_DeviceAssignmentProto_ComputationDevice, upb_arena);
                     _ = c.xla_DeviceAssignmentProto_ComputationDevice_add_replica_device_ids(
                         computation_device.*,
-                        @intCast(device_assignment[@intCast(i)]),
+                        @intCast(platform.global_devices[i].id()),
                         upb_arena,
                     );
                 }

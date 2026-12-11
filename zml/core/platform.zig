@@ -268,21 +268,20 @@ fn sortDevicesById(target: Target, devices: []GlobalDevice) void {
     }
 }
 
-/// Returns `sorted_devices` in canonical `physical_mesh` order.
-fn orderDevicesCanonically(arena: std.mem.Allocator, sorted_devices: []const GlobalDevice, physical_mesh: Sharding.PhysicalMesh) ![]GlobalDevice {
-    const devices = try arena.alloc(GlobalDevice, sorted_devices.len);
-    var count: usize = 0;
-    for (physical_mesh.devices_in_canonical_order) |mesh_device| {
-        for (sorted_devices) |device| {
-            if (device.id() != mesh_device.id) continue;
-            if (count == devices.len) return error.InvalidDeviceTopology;
-            devices[count] = device;
-            count += 1;
-            break;
-        }
+/// Returns `devices` in canonical `physical_mesh` order. The mesh must hold exactly `devices`.
+fn orderDevicesCanonically(arena: std.mem.Allocator, devices: []const GlobalDevice, physical_mesh: *const Sharding.PhysicalMesh) ![]GlobalDevice {
+    if (physical_mesh.countDevices() != devices.len) return error.InvalidDeviceTopology;
+    const ordered = try arena.alloc(GlobalDevice, devices.len);
+    const placed = try arena.alloc(bool, devices.len);
+    defer arena.free(placed);
+    @memset(placed, false);
+    for (devices) |device| {
+        const position = physical_mesh.canonicalPosition(device.id()) orelse return error.InvalidDeviceTopology;
+        if (placed[position]) return error.InvalidDeviceTopology;
+        placed[position] = true;
+        ordered[position] = device;
     }
-    if (count != devices.len) return error.InvalidDeviceTopology;
-    return devices;
+    return ordered;
 }
 
 fn hashInt(hasher: *std.hash.Wyhash, value: anytype) void {
@@ -291,28 +290,23 @@ fn hashInt(hasher: *std.hash.Wyhash, value: anytype) void {
     hasher.update(&bytes);
 }
 
-/// Digest of everything every process must agree on before compiling SPMD programs.
-fn topologyHash(platform: *const Platform, global_devices: []const *const pjrt.Device) u64 {
+/// Digest of everything every process must agree on before compiling SPMD programs:
+/// the devices, in canonical order, and the mesh axes.
+fn topologyHash(platform: *const Platform) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update("zml-platform-topology-v1");
     hashInt(&hasher, @as(u8, @intCast(@backingInt(platform.target))));
     hashInt(&hasher, @as(u64, platform.processCount()));
-    const api = platform.pjrt_api;
-    for (global_devices) |device| {
-        const desc = device.getDescription(api);
-        const kind = desc.kind(api);
-        hashInt(&hasher, @as(u32, @intCast(desc.id(api))));
-        hashInt(&hasher, @as(u64, desc.processIndex(api)));
+    for (platform.global_devices) |device| {
+        const kind = device.kind();
+        hashInt(&hasher, device.id());
+        hashInt(&hasher, device.processIndex());
         hashInt(&hasher, @as(u32, @intCast(kind.len)));
         hasher.update(kind);
     }
     for (platform.physical_mesh.axisOrder().slice()) |tag| {
         hashInt(&hasher, @as(u8, @intCast(@backingInt(tag))));
         hashInt(&hasher, @as(u64, @intCast(platform.physical_mesh.axis(tag))));
-    }
-    for (platform.physical_mesh.devices_in_canonical_order) |device| {
-        hashInt(&hasher, device.id);
-        hashInt(&hasher, device.process_index);
     }
     return hasher.final();
 }
@@ -524,22 +518,13 @@ pub const Platform = struct {
                     break :custom builder(arena, target, unordered_devices);
                 },
             };
+            platform.global_devices = try orderDevicesCanonically(arena, unordered_devices, &platform.physical_mesh);
             if (distributed) |d| {
-                // Custom builders may build leaves without a process index.
-                for (platform.physical_mesh.devices_in_canonical_order) |mesh_device| {
-                    const desc = for (global_devices) |global_device| {
-                        const desc = global_device.getDescription(api);
-                        if (desc.id(api) == mesh_device.id) break desc;
-                    } else return error.InvalidDeviceTopology;
-                    if (desc.processIndex(api) != mesh_device.process_index) return error.InvalidDeviceTopology;
-                }
                 // All processes must agree on devices and mesh before compiling the same SPMD programs.
                 var digest: [8]u8 = undefined;
-                std.mem.writeInt(u64, &digest, topologyHash(platform, global_devices), .big);
+                std.mem.writeInt(u64, &digest, topologyHash(platform), .big);
                 try d.consensus("platform-topology-v1", &digest);
             }
-
-            platform.global_devices = try orderDevicesCanonically(arena, unordered_devices, platform.physical_mesh);
             try platform.initLocalDevices(arena, pjrt_devices);
             // `Memory.addressable_by_devices` points into `platform.local_devices`.
             for (memories) |*platform_memory| {
@@ -884,6 +869,11 @@ pub const Platform = struct {
         if (count != pjrt_devices.len) return error.InvalidDeviceTopology;
         self.local_devices = local_devices;
         self.global_to_local = global_to_local;
+    }
+
+    /// The canonical position of `device`: its index in `global_devices`.
+    pub fn globalIndex(self: *const Platform, device: *const LocalDevice) u16 {
+        return @intCast(device.global - self.global_devices.ptr);
     }
 
     /// The index in `local_devices` of `pjrt_device`, null when it is remote.
