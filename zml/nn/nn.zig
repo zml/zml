@@ -49,14 +49,17 @@ pub const Linear = struct {
             if (quantization.quantizeInput(q, x, self.tag, zml.Compiler.current().platform)) |input| {
                 return self.forwardQuantized(input, out_dtype);
             }
-            return self.forwardScaled(x.convert(.bf16), null, null, out_dtype);
+
+            const use_scaled_dot = q.scheme != .fp8_per_tensor or zml.Compiler.current().platform.target == .metal;
+            const lhs = if (use_scaled_dot) x.convert(.bf16) else x;
+
+            return self.forwardScaled(lhs, null, null, out_dtype);
         }
         const y = x.dot(self.weight.convert(x.dtype()), self.tag).convert(out_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
 
     /// Apply this layer to reusable quantized activation values and scales.
-    /// Convert to output_dtype before adding bias.
     pub fn forwardQuantized(self: Linear, input: quantization.QuantizedInput, output_dtype: DataType) Tensor {
         stdx.debug.assert(self.quantization != null, "forwardQuantized requires quantized weights", .{});
         return self.forwardScaled(input.values, input.scales, input.global_scale, output_dtype);
@@ -65,11 +68,61 @@ pub const Linear = struct {
     fn forwardScaled(self: Linear, lhs: Tensor, lhs_scale: ?Tensor, input_global_scale: ?Tensor, output_dtype: DataType) Tensor {
         const q = self.quantization.?;
         const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
+
+        if (q.scheme == .fp8_per_tensor and (lhs_scale != null or zml.Compiler.current().platform.target != .metal)) {
+            return self.forwardFp8PerTensor(lhs, lhs_scale, input_global_scale, weight_global_scale, output_dtype);
+        }
+
         const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
         const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
         const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{ .rhs_scale_swizzled = q.swizzled_scales });
         const y = applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
+    }
+
+    /// Lower per-tensor FP8 via standard StableHLO ops instead of `xla.scaled_dot`.
+    /// Metal keeps weight-only BF16 x FP8 on `xla.scaled_dot` so its fused FP8 GEMV/GEMM
+    /// kernels still match; all other backends (and explicit pre-quantized inputs) use this
+    /// path, which works on CPU/Metal and matches XLA GPU's `GemmRewriter` FP8 pattern
+    /// (`dot(convert(fp8) * scalar, ...)`) for native cuBLASLt / hipBLASLt FP8 GEMMs.
+    fn forwardFp8PerTensor(
+        self: Linear,
+        lhs: Tensor,
+        lhs_scale: ?Tensor,
+        input_global_scale: ?Tensor,
+        weight_global_scale: ?Tensor,
+        output_dtype: DataType,
+    ) Tensor {
+        stdx.debug.assert(
+            output_dtype.isFloat() and output_dtype.bitSizeOf() >= 16,
+            "fp8_per_tensor output dtype must be a 16-bit-or-wider float, got {s}",
+            .{@tagName(output_dtype)},
+        );
+
+        const q = self.quantization.?;
+        stdx.debug.assert(!q.swizzled_scales, "fp8_per_tensor does not support swizzled scales", .{});
+        stdx.debug.assert(q.scales.count() == 1, "fp8_per_tensor weight scale must have 1 element, got {f}", .{q.scales.shape()});
+
+        const rhs_scale = q.scales.asScalar().convert(.f32);
+        var acc = if (lhs_scale) |scale| blk: {
+            stdx.debug.assert(scale.count() == 1, "fp8_per_tensor input scale must have 1 element, got {f}", .{scale.shape()});
+            const lhs_f32 = lhs.convert(.f32).mul(scale.asScalar().convert(.f32));
+            const rhs_f32 = self.weight.convert(.f32).mul(rhs_scale);
+
+            break :blk lhs_f32.dot(rhs_f32, self.tag);
+        } else if (lhs.dtype() == .bf16 and output_dtype == .bf16)
+            // E4M3 converts losslessly to BF16; keep weight-only BF16 matmuls on BF16 tensor cores.
+            lhs.dot(self.weight.convert(.bf16), self.tag).convert(.f32).mul(rhs_scale)
+        else
+            lhs.convert(.f32).dot(self.weight.convert(.f32).mul(rhs_scale), self.tag);
+
+        acc = applyGlobalScale(acc, input_global_scale, weight_global_scale);
+
+        if (self.bias) |bias| {
+            acc = acc.add(bias.convert(.f32).broad(acc.shape()));
+        }
+
+        return acc.convert(output_dtype);
     }
 };
 
@@ -109,7 +162,7 @@ test "unpackFp4 expands the requested axis" {
 /// - **MXFP4**: values `.f4e2m1`, scales `.f8e8m0fnu`, block 32
 /// - **MXFP8**: values `.f8e4m3fn` / `.f8e5m2`, scales `.f8e8m0fnu`, block 32
 /// - **Block FP8**: E4M3FN / E4M3FNUZ / E8M0 values, BF16 or F32 128x128 scales
-/// - TODO: INT4/8 and FP8 per tensor
+/// - TODO: INT4/8
 ///
 /// Backends:
 /// XLA selects specialized GPU kernels (TileIR, Triton, or block-128 W8A8),
@@ -183,14 +236,12 @@ pub fn scaledDot(
         res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
     }
 
-    const lhs_scale_operand = lhs_scale orelse blk: {
-        break :blk Tensor.constantTensor(onesGrid(lhs.shape(), .bf16), DataType.bf16.one().asBytes());
-    };
-
-    const rhs_scale_operand = if (rhs_scale.rank() != rhs.rank() and rhs_scale.shape().count() == 1)
-        rhs_scale.reshape(onesGrid(rhs.shape(), rhs_scale.dtype()))
+    const lhs_scale_operand = if (lhs_scale) |scale|
+        normalizeScale(scale, lhs)
     else
-        rhs_scale;
+        Tensor.constantTensor(onesGrid(lhs.shape(), .bf16), DataType.bf16.one().asBytes());
+
+    const rhs_scale_operand = normalizeScale(rhs_scale, rhs);
 
     const mlir_ctx = zml.Compiler.current().mlir_ctx;
     const dnums = mlir.Attribute.array(mlir_ctx, &.{
@@ -318,6 +369,13 @@ fn onesGrid(shape: Shape, dt: DataType) Shape {
     }
 
     return res;
+}
+
+fn normalizeScale(scale: Tensor, operand: Tensor) Tensor {
+    return if (scale.rank() != operand.rank() and scale.shape().count() == 1)
+        scale.reshape(onesGrid(operand.shape(), scale.dtype()))
+    else
+        scale;
 }
 
 fn scaledDotReference(in: []const Tensor, out_shape: Shape) Tensor {

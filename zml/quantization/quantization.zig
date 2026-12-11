@@ -56,8 +56,7 @@ pub const Quantization = struct {
         fp8_block128,
         /// E4M3FN or E4M3FNUZ weights with E8M0, BF16 or F32 scales per 32x32 tile.
         fp8_block32,
-        /// f8e4m3fn values, one scale for the whole tensor. Spelled `[1, 1]` rather than as a
-        /// scalar: XLA's composite rewriter requires the scale to have the operand's rank.
+        /// f8e4m3fn values, one scale for the whole tensor (scalar, `[1]`, or `[1, 1]`).
         fp8_per_tensor,
 
         pub fn accepts(self: Scheme, weight: Shape, scale: Shape) bool {
@@ -143,7 +142,16 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
                 else => unreachable,
             };
         },
-        .mxfp8, .mxfp4, .fp8_per_channel, .fp8_per_tensor => null,
+        .fp8_per_tensor => blk: {
+            const scale = global_scale orelse return null;
+
+            // Metal lowers weight-only BF16 x FP8 `xla.scaled_dot` directly to its fused FP8 GEMV/GEMM kernels.
+            if (platform.target == .metal)
+                return null;
+
+            break :blk quantizePerTensorFp8(input, scale, .f8e4m3fn);
+        },
+        .mxfp8, .mxfp4, .fp8_per_channel => null,
     };
 }
 
@@ -246,6 +254,62 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
     return .{
         .values = values,
         .scales = scales.reshape(x.shape().setDim(axis, @divExact(x.dim(axis), block_size)).withDtype(.f32)).convert(scale_dtype),
+        .global_scale = null,
+    };
+}
+
+/// Quantize an activation tensor to FP8 with a single per-tensor scale,
+/// preserving the input's rank and axis tags.
+/// Uses `input_scale` directly when provided (static quantization), or
+/// computes `amax / fp8_max` over the tensor otherwise (dynamic quantization).
+pub fn quantizePerTensorFp8(x: Tensor, input_scale: ?Tensor, dtype: DataType) QuantizedInput {
+    const fp8_max: f32 = switch (dtype) {
+        .f8e4m3fn => 448.0,
+        .f8e4m3fnuz => 224.0,
+        else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
+    };
+
+    const x_f32 = x.convert(.f32);
+
+    const scale = if (input_scale) |s| blk: {
+        stdx.debug.assert(s.count() == 1, "per-tensor FP8 input scale must have 1 element, got {f}", .{s.shape()});
+        break :blk s.convert(.f32).asScalar();
+    } else blk: {
+        const scaled = x_f32.abs()
+            .maximum(.scalar(1e-10, .f32))
+            .scale(1.0 / fp8_max);
+
+        if (scaled.rank() == 0)
+            break :blk scaled;
+
+        // Reduce across all axes without flattening so sharded inputs only all-reduce a scalar.
+        const axes = Shape.range(scaled.rank(), .i64);
+
+        break :blk zml.ops.reduce(
+            .{scaled},
+            .{Tensor.constant(DataType.f32.minValue())},
+            axes.dims(),
+            struct {
+                pub fn cmp(args: zml.ops.ReduceArgs) struct { Tensor } {
+                    return .{args.left.maximum(args.right)};
+                }
+            }.cmp,
+            .{},
+        )[0].asScalar();
+    };
+
+    const values = x_f32.div(scale)
+        .clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32))
+        .convert(dtype);
+
+    var scale_shape = x.shape().withDtype(.f32);
+    for (0..scale_shape.rank()) |i| {
+        scale_shape = scale_shape.setDim(i, 1);
+    }
+
+    return .{
+        .values = values,
+        .scales = scale.reshape(scale_shape),
         .global_scale = null,
     };
 }
