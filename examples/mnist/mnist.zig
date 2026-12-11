@@ -26,7 +26,7 @@ const Mnist = struct {
         }
 
         pub fn forward(self: Layer, input: zml.Tensor) zml.Tensor {
-            return self.weight.dot(input, .d).add(self.bias).relu().withTags(.{.d});
+            return self.weight.dot(input, .d, .{}).add(self.bias).relu().withTags(.{.d});
         }
     };
 

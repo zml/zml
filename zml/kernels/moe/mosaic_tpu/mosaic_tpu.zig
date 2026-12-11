@@ -127,7 +127,7 @@ fn permuteSmallBatch(hidden: Tensor, sorted_route: Tensor, topk: i64) Tensor {
         .broad(onehot_shape);
     const onehot = token_indices_2d.cmp(.EQ, source_tokens_2d).convert(hidden.dtype());
 
-    return onehot.dot(hidden.rename(.{ .token = .token_src }), .token_src).rename(.{ .route = .token });
+    return onehot.dot(hidden.rename(.{ .token = .token_src }), .token_src, .{}).rename(.{ .route = .token });
 }
 
 fn gmmDType(dtype: zml.DataType) mtt.DType {

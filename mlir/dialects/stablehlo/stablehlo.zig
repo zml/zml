@@ -139,101 +139,36 @@ pub fn composite(
     });
 }
 
-pub const DotPrecision = union(enum) {
-    fast,
-    high,
-    highest,
-    algorithm: DotAlgorithm,
-
-    pub fn precision(self: DotPrecision) PrecisionAttr.Precision {
-        return switch (self) {
-            .fast => .DEFAULT,
-            .high => .HIGH,
-            .highest => .HIGHEST,
-            // When we specify the dot algorithm, we should not specify the precision.
-            .algorithm => .DEFAULT,
-        };
-    }
-
-    pub fn algorithmAttr(self: DotPrecision, ctx: *mlir.Context, element_type: *const mlir.Type) ?*const mlir.Attribute {
-        return switch (self) {
-            .algorithm => |algo| dotAlgorithmAttr(ctx, algo, element_type),
-            else => null,
-        };
-    }
+pub const DotGeneralOpts = struct {
+    precision_config: ?[2]PrecisionAttr.Precision = null,
+    algorithm: ?DotAlgorithmAttr.InitArgs = null,
 };
 
-pub const DotAlgorithm = struct {
-    accumulation: mlir.FloatTypes,
-    // Note stablehlo distinguish between left/right component_count
-    // but all the supported algorithm have the same component_count on both side.
-    component_count: u8 = 1,
-    num_primitive_operations: u8 = 1,
-    allow_imprecise_accumulation: bool = false,
-
-    // bf16_6x: each input is decomposed to 3 bf16 components, then 6 dot operations are done on those components, and the result is accumulated in f32.
-    // not sure where this is available.
-    pub const bf16_6x: DotAlgorithm = .{
-        .accumulation = .f32,
-        .component_count = 1,
-        .num_primitive_operations = 6,
-        .allow_imprecise_accumulation = false,
-    };
-};
-
-pub fn dotAlgorithmAttr(ctx: *mlir.Context, dot_algorithm: DotAlgorithm, element_type: *const mlir.Type) *const mlir.Attribute {
-    return @ptrCast(c.stablehloDotAlgorithmGet(
-        ctx.ptr(),
-        element_type.ptr(),
-        element_type.ptr(),
-        mlir.Type.float(ctx, dot_algorithm.accumulation).ptr(),
-        dot_algorithm.component_count,
-        dot_algorithm.component_count,
-        dot_algorithm.num_primitive_operations,
-        dot_algorithm.allow_imprecise_accumulation,
-    ).ptr);
-}
-
-/// General matrix multiplication "a la Einstein sum"
-/// Note: stablehlo doesn't do type inference for dot_general
+/// `stablehlo.dot_general`. General matrix multiplication.
 pub fn dot_general(
     ctx: *mlir.Context,
     lhs: *const mlir.Value,
     rhs: *const mlir.Value,
     result_type: *const mlir.Type,
-    opts: struct {
-        lhs_batching_dimensions: []const i64,
-        rhs_batching_dimensions: []const i64,
-        lhs_contracting_dimensions: []const i64,
-        rhs_contracting_dimensions: []const i64,
-        dot_precision: DotPrecision,
-    },
+    dot_dimension_numbers: DotDimensionNumbersAttr.InitArgs,
+    opts: DotGeneralOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
-    const precisions: [2]*const mlir.Attribute = @splat(precisionAttr(ctx, opts.dot_precision.precision()));
-    const attributes = [3]mlir.NamedAttribute{
-        .named(
-            ctx,
-            "dot_dimension_numbers",
-            dotDimensionNumbersAttr(ctx, .{
-                .lhs_batching_dimensions = opts.lhs_batching_dimensions,
-                .rhs_batching_dimensions = opts.rhs_batching_dimensions,
-                .lhs_contracting_dimensions = opts.lhs_contracting_dimensions,
-                .rhs_contracting_dimensions = opts.rhs_contracting_dimensions,
-            }),
-        ),
-        .named(ctx, "precision_config", .array(ctx, &precisions)),
-        // keep algorithm as the last attribute so we can omit it when it's not set.
-        .named(ctx, "algorithm", switch (opts.dot_precision) {
-            .algorithm => |v| dotAlgorithmAttr(ctx, v, lhs.type_()),
-            else => undefined,
-        }),
-    };
-    const n_attributes = if (opts.dot_precision == .algorithm) attributes.len else attributes.len - 1;
+    var attributes: stdx.BoundedArray(mlir.NamedAttribute, 3) = .empty;
+    attributes.appendAssumeCapacity(.named(ctx, "dot_dimension_numbers", dotDimensionNumbersAttr(ctx, dot_dimension_numbers)));
+    if (opts.precision_config) |precision_config| {
+        attributes.appendAssumeCapacity(.named(ctx, "precision_config", .array(ctx, &.{
+            precisionAttr(ctx, precision_config[0]),
+            precisionAttr(ctx, precision_config[1]),
+        })));
+    }
+    if (opts.algorithm) |algorithm| {
+        attributes.appendAssumeCapacity(.named(ctx, "algorithm", dotAlgorithmAttr(ctx, algorithm)));
+    }
     return mlir.Operation.make(ctx, "stablehlo.dot_general", .{
         .operands = .{ .flat = &.{ lhs, rhs } },
         .results = .{ .flat = &.{result_type} },
-        .attributes = attributes[0..n_attributes],
+        .attributes = attributes.constSlice(),
         .location = location,
     });
 }
@@ -1048,6 +983,76 @@ pub fn partition_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Op
         .results = .{ .flat = &.{.rankedTensor(&.{}, .int(ctx, .u32))} },
         .location = location,
     });
+}
+
+/// `#stablehlo.dot_algorithm`: Algorithm constraints for computing `dot_general`.
+pub const DotAlgorithmAttr = opaque {
+    const M = mlir.Methods(DotAlgorithmAttr, c.MlirAttribute);
+
+    pub const isAFn = c.stablehloAttributeIsADotAlgorithm;
+    pub const ptr = M.ptr;
+    pub const eql = M.eql(c.mlirAttributeEqual);
+    pub const format = M.format(c.mlirAttributePrint);
+    pub const isA = M.isA;
+
+    pub const InitArgs = struct {
+        lhs_precision_type: *const mlir.Type,
+        rhs_precision_type: *const mlir.Type,
+        accumulation_type: *const mlir.Type,
+        lhs_component_count: i64,
+        rhs_component_count: i64,
+        num_primitive_operations: i64,
+        allow_imprecise_accumulation: bool,
+    };
+
+    pub fn get(ctx: *mlir.Context, args: InitArgs) *const DotAlgorithmAttr {
+        return @ptrCast(c.stablehloDotAlgorithmGet(
+            ctx.ptr(),
+            args.lhs_precision_type.ptr(),
+            args.rhs_precision_type.ptr(),
+            args.accumulation_type.ptr(),
+            args.lhs_component_count,
+            args.rhs_component_count,
+            args.num_primitive_operations,
+            args.allow_imprecise_accumulation,
+        ).ptr);
+    }
+
+    pub fn lhsPrecisionType(self: *const DotAlgorithmAttr) *const mlir.Type {
+        return @ptrCast(c.stablehloDotAlgorithmGetLhsPrecisionType(self.ptr()).ptr);
+    }
+
+    pub fn rhsPrecisionType(self: *const DotAlgorithmAttr) *const mlir.Type {
+        return @ptrCast(c.stablehloDotAlgorithmGetRhsPrecisionType(self.ptr()).ptr);
+    }
+
+    pub fn accumulationType(self: *const DotAlgorithmAttr) *const mlir.Type {
+        return @ptrCast(c.stablehloDotAlgorithmGetAccumulationType(self.ptr()).ptr);
+    }
+
+    pub fn lhsComponentCount(self: *const DotAlgorithmAttr) i64 {
+        return c.stablehloDotAlgorithmGetLhsComponentCount(self.ptr());
+    }
+
+    pub fn rhsComponentCount(self: *const DotAlgorithmAttr) i64 {
+        return c.stablehloDotAlgorithmGetRhsComponentCount(self.ptr());
+    }
+
+    pub fn numPrimitiveOperations(self: *const DotAlgorithmAttr) i64 {
+        return c.stablehloDotAlgorithmGetNumPrimitiveOperations(self.ptr());
+    }
+
+    pub fn allowImpreciseAccumulation(self: *const DotAlgorithmAttr) bool {
+        return c.stablehloDotAlgorithmGetAllowImpreciseAccumulation(self.ptr());
+    }
+
+    pub fn attribute(self: *const DotAlgorithmAttr) *const mlir.Attribute {
+        return @ptrCast(self);
+    }
+};
+
+pub fn dotAlgorithmAttr(ctx: *mlir.Context, args: DotAlgorithmAttr.InitArgs) *const mlir.Attribute {
+    return DotAlgorithmAttr.get(ctx, args).attribute();
 }
 
 pub const DotDimensionNumbersAttr = opaque {

@@ -867,11 +867,11 @@ test "if" {
         }
 
         pub fn onTrue(ctx: @This()) Tensor {
-            return ctx.a.dotGeneral(ctx.b, &.{.{ 1, 0 }}, &.{});
+            return ctx.a.dotGeneral(ctx.b, &.{.{ 1, 0 }}, &.{}, .{});
         }
 
         pub fn onFalse(ctx: @This()) Tensor {
-            return ctx.b.dotGeneral(ctx.a, &.{.{ 1, 0 }}, &.{});
+            return ctx.b.dotGeneral(ctx.a, &.{.{ 1, 0 }}, &.{}, .{});
         }
     };
 
@@ -943,8 +943,8 @@ test if2 {
         pub fn _fwd(pred: Tensor, a: Tensor, b: Tensor) Tensor {
             return if2(
                 pred.convert(.bool),
-                a.dotGeneral(b, &.{.{ 1, 0 }}, &.{}),
-                b.dotGeneral(a, &.{.{ 1, 0 }}, &.{}),
+                a.dotGeneral(b, &.{.{ 1, 0 }}, &.{}, .{}),
+                b.dotGeneral(a, &.{.{ 1, 0 }}, &.{}, .{}),
             );
         }
     };
@@ -3108,5 +3108,5 @@ pub fn scaled_dot(lhs: Tensor, rhs: Tensor, lhs_scale: Tensor, rhs_scale: Tensor
     const real_lhs = lhs.convert(.bf16).mul(lhs_scale.convert(.bf16));
     const real_rhs = rhs.convert(.bf16).mul(rhs_scale.convert(.bf16));
 
-    return real_lhs.dot(real_rhs, args).convert(.bf16);
+    return real_lhs.dot(real_rhs, args, .{});
 }

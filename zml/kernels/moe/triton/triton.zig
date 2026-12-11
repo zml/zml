@@ -11,8 +11,8 @@ const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
-const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -744,7 +744,7 @@ test "FP8 routed GEMM with bias matches dequantized weights" {
             }).squeeze(.topk);
             const expanded_weight = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
             const selected_weight = expanded_weight.gather(.{ .expert = ids.squeeze(.topk) }, .{});
-            const dot = reference_input.dot(selected_weight, .in);
+            const dot = reference_input.dot(selected_weight, .in, .{});
             const selected_bias = if (bias.rank() == 2)
                 bias.gather(.{ .expert = ids.squeeze(.topk) }, .{})
             else
@@ -926,7 +926,7 @@ test "NVFP4 routed GEMM matches dequantized operands" {
             const input_scale = operand.input_scale.?;
             const input_scales = if (input_scale.dtype() == .u8) input_scale.bitCast(.f8e4m3fn) else input_scale;
             const rows = quantization.dequantizeNvfp4(.{ .values = values, .scales = input_scales, .global_scale = null }, .in);
-            const dot = rows.dot(weight.gather(.{ .expert = ids.squeeze(.topk) }, .{}), .in);
+            const dot = rows.dot(weight.gather(.{ .expert = ids.squeeze(.topk) }, .{}), .in, .{});
             return .{ .actual = actual, .expected = dot.mul(operand.output_scale.?.squeeze(.topk).broad(dot.shape())).convert(.bf16) };
         }
     };

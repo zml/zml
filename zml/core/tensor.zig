@@ -1531,13 +1531,31 @@ pub const Tensor = struct {
         return self.clamp(.constant(self.dtype().minValue()), max_);
     }
 
+    pub const DotOpts = struct {
+        /// Storage dtype of the returned tensor, independent of `accumulation_dtype`.
+        /// For example, `bf16` inputs can accumulate in `f32` and still return a `bf16`
+        /// tensor without materializing an intermediate `f32` output.
+        /// Defaults to the operand dtype when `lhs.dtype() == rhs.dtype()`; required
+        /// when operand dtypes differ.
+        result: ?DataType = null,
+        /// Internal floating-point precision used to accumulate products along the
+        /// contracting axes before converting to `result_dtype`.
+        /// When null, the backend selects its default accumulation precision (typically
+        /// `f32` for `bf16`/`f16`/`f8` inputs).
+        /// When set, operands are multiplied at their own dtypes (e.g. `.f32` inputs
+        /// with `.f32` accumulation avoid lower-precision TF32 rounding) and accumulated
+        /// in `accumulation_dtype`. Compilation fails if the target hardware does not
+        /// support the requested combination (e.g. `bf16` or `f16` accumulation on GPU).
+        accumulation: ?DataType = null,
+    };
+
     /// Matrix multiplication, where contracting axes are specified using their tags.
-    /// eg dot(.{ .a, .b, .c }, .{ .a, .c, .d }, .c) -> .{ .a, .b, .d }
+    /// eg dot(.{ .a, .b, .c }, .{ .a, .c, .d }, .c, .{}) -> .{ .a, .b, .d }
     /// Axes with the same tag on both sides, and which aren't contracting,
     /// are considered "batching axes".
-    pub fn dot(lhs: Tensor, rhs: Tensor, args: anytype) Tensor {
+    pub fn dot(lhs: Tensor, rhs: Tensor, args: anytype, opts: DotOpts) Tensor {
         const dot_axes = lhs.dotAxes(rhs, args);
-        return lhs.dotGeneral(rhs, dot_axes.contracting.constSlice(), dot_axes.batching.constSlice());
+        return lhs.dotGeneral(rhs, dot_axes.contracting.constSlice(), dot_axes.batching.constSlice(), opts);
     }
 
     pub const DotAxes = struct {
@@ -1616,7 +1634,7 @@ pub const Tensor = struct {
             const z_shape: Shape = .init(testcase[3], .f32);
             const forward = struct {
                 fn forward(x_: Tensor, y_: Tensor, tag: Shape.Tag) Tensor {
-                    return x_.dot(y_, tag);
+                    return x_.dot(y_, tag, .{});
                 }
             }.forward;
 
@@ -1636,19 +1654,26 @@ pub const Tensor = struct {
 
     /// Generalized matrix multiplication of two tensors along the specified axes.
     /// In this version batching dimensions need to be explicitly specified.
-    /// The result shape is made of (batching_axes ++ lhs_result_axes ++ rhs_result_axes.
-    /// Where "result axes" are non-contracting, non-batching axes of each input tensor.
+    /// The result axes are the batching axes followed by the remaining lhs and rhs axes.
     pub fn dotGeneral(
         lhs: Tensor,
         rhs: Tensor,
         contracting_axes: []const [2]i8,
         batching_axes: []const [2]i8,
+        opts: DotOpts,
     ) Tensor {
-        stdx.debug.assert(lhs.dtype() == rhs.dtype(), "dotGeneral expects tensors to be of the same type, got {} and {}", .{ lhs.dtype(), rhs.dtype() });
+        const result_dtype = opts.result orelse blk: {
+            stdx.debug.assert(
+                lhs.dtype() == rhs.dtype(),
+                "dotGeneral requires an explicit result_dtype when operand dtypes differ, got {} and {}",
+                .{ lhs.dtype(), rhs.dtype() },
+            );
+            break :blk lhs.dtype();
+        };
 
         const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
 
-        var res_shape: Shape = .scalar(lhs.dtype());
+        var res_shape: Shape = .scalar(result_dtype);
         // Validate batching axes
         var lhs_batching_axes: Axes = .empty;
         var rhs_batching_axes: Axes = .empty;
@@ -1694,18 +1719,31 @@ pub const Tensor = struct {
             res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
         }
 
+        const ctx = mlirCtx();
+        const algorithm: ?stablehlo.DotAlgorithmAttr.InitArgs = if (opts.accumulation) |acc_dtype| blk: {
+            break :blk .{
+                .lhs_precision_type = mlirx.Type.fromDType(ctx, lhs.dtype()),
+                .rhs_precision_type = mlirx.Type.fromDType(ctx, rhs.dtype()),
+                .accumulation_type = mlirx.Type.fromDType(ctx, acc_dtype),
+                .lhs_component_count = 1,
+                .rhs_component_count = 1,
+                .num_primitive_operations = 1,
+                .allow_imprecise_accumulation = false,
+            };
+        } else null;
+
         const op = stablehlo.dot_general(
-            mlirCtx(),
+            ctx,
             lhs.value(),
             rhs.value(),
-            mlirx.Type.rankedTensor(mlirCtx(), res_shape),
+            mlirx.Type.rankedTensor(ctx, res_shape),
             .{
                 .lhs_batching_dimensions = lhs_batching_axes.constSlice(),
                 .rhs_batching_dimensions = rhs_batching_axes.constSlice(),
                 .lhs_contracting_dimensions = lhs_contracting_axes.constSlice(),
                 .rhs_contracting_dimensions = rhs_contracting_axes.constSlice(),
-                .dot_precision = .fast,
             },
+            .{ .algorithm = algorithm },
             currentLoc(),
         ).appendTo(currentBlock());
         return _result(res_shape, op.result(0));
@@ -1760,12 +1798,12 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing the SwiGLU activation function applied to the input Tensor.
     pub fn swiglu(self: Tensor, beta: f32, w: Tensor, v: Tensor, b: Tensor, c: Tensor, tag: Shape.Tag) Tensor {
-        var value_path = self.dot(w, tag);
+        var value_path = self.dot(w, tag, .{});
         value_path = value_path.add(b.broad(value_path.shape()));
 
         const sigmoid_tensor = value_path.scale(beta).sigmoid();
 
-        var gate_path = self.dot(v, tag);
+        var gate_path = self.dot(v, tag, .{});
         gate_path = gate_path.add(c.broad(gate_path.shape()));
 
         return value_path.mul(sigmoid_tensor).outer(gate_path);

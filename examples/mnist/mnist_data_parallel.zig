@@ -76,8 +76,8 @@ const Mnist = struct {
         bias: zml.Tensor,
 
         pub fn forward(self: Layer, input: zml.Tensor) zml.Tensor {
-            log.info("Layer(input={f}, w={f}, b={f}) -> {f}", .{ input, self.weight, self.bias, input.dot(self.weight, .d) });
-            const x = input.dot(self.weight, .d);
+            const x = input.dot(self.weight, .d, .{});
+            log.info("Layer(input={f}, w={f}, b={f}) -> {f}", .{ input, self.weight, self.bias, x });
             return x.add(self.bias.broad(x.shape())).relu().rename(.{ .d_out = .d });
         }
     };
