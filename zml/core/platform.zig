@@ -926,9 +926,6 @@ pub const CreateOptions = struct {
         gpu_async_dispatch: bool = false,
         /// On Metal, keep device allocations wired while idle using a periodic GCD timer.
         keep_resident: bool = true,
-        /// CUDA and ROCm only: ordinals (device numbers) of the local GPUs this
-        /// process uses. Empty means every local GPU.
-        visible_devices: []const i64 = &.{},
         // TODO support all of https://github.com/openxla/xla/blob/3d31c48c719d331d432132b3e0c2c5ce52650675/xla/pjrt/c/pjrt_c_api_gpu_internal.cc#L76-L86
         // enable_mock_nccl
         // mock_gpu_topology
@@ -1004,12 +1001,6 @@ pub const CreateOptions = struct {
             switch (target) {
                 .cuda => values.appendAssumeCapacity(.init(.bool, "use_tfrt_gpu_client", self.gpu_async_dispatch)),
                 .metal => values.appendAssumeCapacity(.init(.bool, "metal_keep_resident", self.keep_resident)),
-                else => {},
-            }
-            switch (target) {
-                .cuda, .rocm => if (self.visible_devices.len != 0) {
-                    values.appendAssumeCapacity(.init(.int64list, "visible_devices", self.visible_devices));
-                },
                 else => {},
             }
         }
@@ -1555,7 +1546,7 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
     // NOTE(Corentin): This is a hack. We take the first non device memory, hoping that it's host visible,
     // and copy the buffer there to read it on the CPU and print it.
     // The FFI device ordinal is the local hardware id (e.g. CUDA device number),
-    // not a position in the device list: they differ with `visible_devices`.
+    // not a position in the device list.
     const device = for (pjrt_client.addressableDevices(pjrt_api)) |candidate| {
         if (candidate.localHardwareId(pjrt_api) == device_ordinal) break candidate;
     } else return error.DeviceNotFound;
