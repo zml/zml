@@ -6,6 +6,8 @@ const stdx = zml.stdx;
 const model = @import("./model.zig");
 const assertTags = @import("./debug.zig").assertTags;
 
+pub const Role = @import("./domain.zig").Role;
+
 fn assertDtype(x: zml.Tensor, dtype: zml.DataType) void {
     stdx.debug.assert(x.dtype() == dtype, "Expected dtype {t}, got {f}", .{ dtype, x });
 }
@@ -16,16 +18,9 @@ fn assertDimsFitU32(x: zml.Tensor) void {
     }
 }
 
-pub const RunParams = struct {
-    row_count: u32,
-    context_size: u32,
-};
-
-pub const Role = @import("./domain.zig").Role;
-
-/// Ragged times series
+/// Ragged times series.
 ///
-/// TODO add start indices of times series in the buffer that are computed later on
+/// Folding batch and times
 pub const HostTimeSeries = struct {
     pub const RaggedInputs = model.RaggedInputs;
 
@@ -92,11 +87,12 @@ pub const HostTimeSeries = struct {
     }
 
     pub fn clear(self: *HostTimeSeries) void {
-        // Role and group buffers have no invariant in their capacity.
         @memset(self._values.items(f32), std.math.nan(f32));
-        self._last_role = 0;
-        self._last_group = 0;
         self._rows_count = 0;
+        @memset(self._groups.items(u32), std.math.maxInt(u32));
+        self._last_group = 0;
+        @memset(self._roles.items(u8), std.math.maxInt(u8));
+        self._last_role = 0;
     }
 
     /// Append a row with given group and values
@@ -124,17 +120,22 @@ pub const HostTimeSeries = struct {
         row_size: u32,
     };
 
-    /// Append a batch of rows with a new group.
+    /// Append a batch of rows with a new group. The batch must have at least one target.
     pub fn appendRowBatch(self: *HostTimeSeries, b: Batch) !void {
         if (b.row_size == 0) return error.InvalidRow;
+        if (b.target_rows.len == 0) return error.InvalidRow;
+        // Validated upfront so that no row is appended on error.
+        for ([_][]const f32{ b.target_rows, b.past_cov_rows, b.known_fut_cov_rows }) |rows| {
+            if (rows.len % b.row_size != 0) return error.InvalidRow;
+        }
         const n_values = b.target_rows.len + b.past_cov_rows.len + b.known_fut_cov_rows.len;
         const n_rows = n_values / b.row_size;
         try self.checkCapacity(n_rows, b.row_size);
 
         const group = if (self._rows_count == 0) 0 else self._last_group + 1;
-        try self.appendRowRoleBatch(b.target_rows, b.row_size, Role.target, group);
-        try self.appendRowRoleBatch(b.past_cov_rows, b.row_size, Role.past_cov, group);
-        try self.appendRowRoleBatch(b.known_fut_cov_rows, b.row_size, Role.know_fut_cov, group);
+        self.appendRowRoleBatch(b.target_rows, b.row_size, Role.target, group);
+        self.appendRowRoleBatch(b.past_cov_rows, b.row_size, Role.past_cov, group);
+        self.appendRowRoleBatch(b.known_fut_cov_rows, b.row_size, Role.know_fut_cov, group);
     }
 
     fn appendRowRoleBatch(
@@ -143,9 +144,8 @@ pub const HostTimeSeries = struct {
         row_size: u32,
         role: Role,
         group: u32,
-    ) !void {
+    ) void {
         const n_rows = values.len / row_size;
-        if (values.len % row_size != 0) return error.InvalidRow;
 
         for (0..n_rows) |k| {
             const row = values[k * row_size .. (k + 1) * row_size];
