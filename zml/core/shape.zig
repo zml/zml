@@ -591,7 +591,7 @@ pub const Shape = struct {
     }
 
     pub fn insertTag(self: Shape, axis_: anytype, d: i64, tag_: anytype) Shape {
-        stdx.debug.assert(self.rank() < constants.MAX_RANK - 1, "Can't insert new axis in {f}, it's already at max rank.", .{self});
+        stdx.debug.assert(self.rank() < constants.MAX_RANK, "Can't insert new axis in {f}, it's already at max rank.", .{self});
 
         const ax = if (@TypeOf(axis_) == @EnumLiteral() and axis_ == .last)
             self.rank()
