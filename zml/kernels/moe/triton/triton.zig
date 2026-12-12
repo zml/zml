@@ -11,8 +11,8 @@ const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
-const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -62,7 +62,7 @@ pub fn fusedExperts(
 
     if (gate_up.quantization) |q| switch (q.scheme) {
         // The specialized kernels fuse every activation into their gate/up epilogue.
-        .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
+        .mxfp4 => if (supportsFp4Native(zml.Compiler.current().platform)) {
             return fusedExpertsMxfp4(input, routing, gate_up, down, .{
                 .activation = options.activation,
                 .routing_weight_placement = options.routing_weight_placement,
@@ -1160,7 +1160,7 @@ test "MoE launch config selects the nearest token bucket" {
     try std.testing.expectEqual(@as(i32, 5), launchConfigForTokens(16).num_stages);
 }
 
-pub fn isAvailable(platform: *const zml.Platform) bool {
+pub fn supportsFp4Native(platform: *const zml.Platform) bool {
     if (platform.target != .cuda) return false;
     const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
     return cc.major == 10;
