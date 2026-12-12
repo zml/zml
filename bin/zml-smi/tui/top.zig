@@ -11,6 +11,7 @@ const ProcessTable = @import("widgets/process_table.zig");
 const Overview = @import("pages/overview.zig");
 const Detail = @import("pages/detail.zig");
 const StatusLine = @import("widgets/status_line.zig");
+const theme = @import("theme.zig");
 
 const min_width: u16 = 45;
 const min_height: u16 = 24;
@@ -57,8 +58,12 @@ const Model = struct {
     pub fn handleEvent(self: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         switch (event) {
             .init => {
+                try ctx.queryColor(.bg);
                 image_cache.global.loadAll(self.vx, self.allocator, self.tty.writer());
                 try ctx.tick(1000, ui.widget(self));
+            },
+            .color_report => |r| if (r.kind == .bg and theme.applyBackground(r.value)) {
+                ctx.redraw = true;
             },
             .tick => {
                 self.state.recordHistory();

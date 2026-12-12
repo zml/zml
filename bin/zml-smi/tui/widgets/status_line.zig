@@ -17,10 +17,10 @@ const Binding = struct {
 pub fn draw(self: *const StatusLine, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const w = ctx.max.width orelse 80;
 
-    const key_style: vaxis.Style = .{ .bold = true, .fg = .{ .rgb = .{ 30, 30, 40 } }, .bg = theme.accent };
+    const key_style = theme.key_style;
     const desc_style: vaxis.Style = .{ .fg = theme.text_secondary };
     const sep_style: vaxis.Style = .{ .fg = theme.dim };
-    const bg_style: vaxis.Style = .{ .bg = .{ .rgb = .{ 30, 30, 45 } } };
+    const bg_style: vaxis.Style = .{ .bg = theme.status_bg };
 
     const chart_label = if (self.use_braille) "gauges" else "charts";
 

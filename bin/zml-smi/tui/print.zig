@@ -2,9 +2,10 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const data = @import("data.zig");
-const ui = @import("lib/ui.zig");
 const image_cache = @import("image_cache.zig");
+const ui = @import("lib/ui.zig");
 const Overview = @import("pages/overview.zig");
+const theme = @import("theme.zig");
 
 fn silentResize(vx: *vaxis.Vaxis, allocator: std.mem.Allocator, winsize: vaxis.Winsize) !void {
     var screen = try vaxis.Screen.init(allocator, winsize);
@@ -86,9 +87,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         const writer = tty.writer();
         try writer.writeAll("\x1b7"); // DECSC: save cursor
         try writer.flush();
+        try vx.queryColor(writer, .bg);
         try vx.queryTerminal(writer, .fromSeconds(1));
         try writer.writeAll("\x1b8"); // DECRC: restore cursor
         try writer.flush();
+        // Pick the theme from the background color reported during queryTerminal.
+        while (try loop.tryEvent()) |event| switch (event) {
+            .color_report => |r| if (r.kind == .bg) {
+                _ = theme.applyBackground(r.value);
+            },
+            else => {},
+        };
     }
 
     image_cache.global.loadAll(&vx, allocator, tty.writer());

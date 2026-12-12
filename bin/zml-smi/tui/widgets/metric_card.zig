@@ -26,7 +26,7 @@ highlighted: bool = false,
 pub const LineEntry = struct {
     label: []const u8,
     value: []const u8,
-    style: vaxis.Cell.Style = theme.value_style,
+    style: ?vaxis.Cell.Style = null, // null: theme.value_style
 };
 
 pub const GaugeEntry = struct {
@@ -154,7 +154,7 @@ fn drawContent(self: *const MetricCard, ctx: vxfw.DrawContext) std.mem.Allocator
     for (self.lines) |line| {
         const text_surf = try ui.drawRichLine(ctx, &.{
             .{ .text = line.label, .style = theme.label_style },
-            .{ .text = line.value, .style = line.style },
+            .{ .text = line.value, .style = line.style orelse theme.value_style },
         }, inner_w);
         try sb.add(row, 0, text_surf);
         row += 1;

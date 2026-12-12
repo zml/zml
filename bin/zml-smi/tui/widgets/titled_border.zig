@@ -12,12 +12,12 @@ const TitledBorder = @This();
 
 child: vxfw.Widget,
 title: []const u8 = "",
-title_style: vaxis.Cell.Style = theme.title_style,
+title_style: ?vaxis.Cell.Style = null, // null: theme.title_style
 title_image: ?vaxis.Image = null,
 cell_size: vxfw.Size = .{},
 value_label: ?[]const u8 = null,
-value_label_style: vaxis.Cell.Style = theme.value_style,
-border_style: vaxis.Cell.Style = theme.border_style,
+value_label_style: ?vaxis.Cell.Style = null, // null: theme.value_style
+border_style: ?vaxis.Cell.Style = null, // null: theme.border_style
 padding: compose.PadValues = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
 
 pub fn draw(self: *const TitledBorder, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -27,7 +27,7 @@ pub fn draw(self: *const TitledBorder, ctx: vxfw.DrawContext) std.mem.Allocator.
     };
     const border: vxfw.Border = .{
         .child = pad.widget(),
-        .style = self.border_style,
+        .style = self.border_style orelse theme.border_style,
     };
     var surf = try border.draw(ctx);
 
@@ -75,7 +75,7 @@ pub fn draw(self: *const TitledBorder, ctx: vxfw.DrawContext) std.mem.Allocator.
         const title_text = try std.fmt.allocPrint(ctx.arena, " {s} ", .{self.title});
         const title_widget: Text = .{
             .text = title_text,
-            .style = self.title_style,
+            .style = self.title_style orelse theme.title_style,
             .softwrap = false,
             .overflow = .clip,
         };
@@ -94,7 +94,7 @@ pub fn draw(self: *const TitledBorder, ctx: vxfw.DrawContext) std.mem.Allocator.
         const label_text = try std.fmt.allocPrint(ctx.arena, " {s} ", .{vlabel});
         const label_widget: Text = .{
             .text = label_text,
-            .style = self.value_label_style,
+            .style = self.value_label_style orelse theme.value_style,
             .softwrap = false,
             .overflow = .clip,
         };
