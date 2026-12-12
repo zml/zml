@@ -73,6 +73,8 @@ zig_library(
         "//mlir/dialects/stablehlo",
         "//pjrt",
         "//platforms",
+        "//platforms/cuda",
+        "//platforms/rocm",
         "//stdx",
         "//upb",
         "//vfs",
