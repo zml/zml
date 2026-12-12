@@ -5,7 +5,7 @@ def _metal_impl(mctx):
         name = "libzml_metal",
         build_file = "libzml_metal.BUILD.bazel",
         sha256 = "fcf8ec9139a1df91aa7695c3f7f9a7e11525d5f93f0f369e0e7acb5fa36aa50f",
-        url = "https://mirror.zml.ai/plugins/202612100055.439.1.40c95c53933d/zml-metal-darwin-arm64.tar.zst",
+        url = "https://mirror.zml.ai/plugins/202612101613.441.1.0430e1b380fa/zml-metal-darwin-arm64.tar.zst",
     )
 
     return mctx.extension_metadata(
