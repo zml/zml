@@ -896,6 +896,11 @@ pub const cuda = struct {
         pub fn sm(self: ComputeCapability) u16 {
             return @as(u16, self.major) * 10 + self.minor;
         }
+
+        /// XLA's Triton GPU emitters require NVIDIA Ampere (SM 8.0) or newer.
+        pub fn supportsTriton(self: ComputeCapability) bool {
+            return self.atLeast(.{ .major = 8, .minor = 0 });
+        }
     };
 
     pub fn computeCapability(platform: *const zml.Platform) ?ComputeCapability {
@@ -909,6 +914,11 @@ pub const cuda = struct {
                 break ComputeCapability.parse(attr.value().string);
             }
         } else null;
+    }
+
+    pub fn isTritonSupported(platform: *const zml.Platform) bool {
+        const cc = computeCapability(platform) orelse return false;
+        return cc.supportsTriton();
     }
 
     fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
@@ -1444,4 +1454,14 @@ test "platform defaultMemoryLayout is boring" {
             },
         });
     }
+}
+
+test "cuda.ComputeCapability.supportsTriton requires Ampere (8.0+)" {
+    try std.testing.expect(!cuda.ComputeCapability.parse("7.0").?.supportsTriton());
+    try std.testing.expect(!cuda.ComputeCapability.parse("7.5").?.supportsTriton());
+    try std.testing.expect(cuda.ComputeCapability.parse("8.0").?.supportsTriton());
+    try std.testing.expect(cuda.ComputeCapability.parse("8.6").?.supportsTriton());
+    try std.testing.expect(cuda.ComputeCapability.parse("8.9").?.supportsTriton());
+    try std.testing.expect(cuda.ComputeCapability.parse("9.0").?.supportsTriton());
+    try std.testing.expect(cuda.ComputeCapability.parse("10.0").?.supportsTriton());
 }
