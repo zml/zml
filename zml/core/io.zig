@@ -521,21 +521,33 @@ pub const Loader = struct {
         defer writer.deinit(self.allocator);
 
         const scale = 1024;
+        var node: ?std.Progress.Node = if (opts.progress) |progress| progress.start(reader.tensor.name, reader.tensor.shape.byteSize() / scale) else null;
+        defer if (node) |n| n.end();
+        if (node) |*n| writer.setProgress(n);
+        defer writer.setProgress(null);
 
-        if (opts.progress) |progress| {
-            var node = progress.start(reader.tensor.name, reader.tensor.shape.byteSize() / scale);
-            defer node.end();
-            writer.setProgress(&node);
-            defer writer.setProgress(null);
-            var progress_writer: ProgressWriter = .init(writer.interface(), &node, .{ .scale = scale });
-            const total = try reader.interface.streamRemaining(&progress_writer.interface);
-            try progress_writer.interface.flush();
-            _ = self.bytes_loaded.fetchAdd(total, .monotonic);
-        } else {
-            const total = try reader.interface.streamRemaining(writer.interface());
-            try writer.interface().flush();
-            _ = self.bytes_loaded.fetchAdd(total, .monotonic);
-        }
+        // The loader drives the reads: in multi-process jobs, ranges owned only
+        // by remote devices are discarded from the reader (a seek for files)
+        // instead of streamed into the writer.
+        var total: usize = 0;
+        while (try writer.nextRun()) |run| switch (run) {
+            .remote => |len| {
+                try reader.interface.discardAll(len);
+                try writer.skipRemote(len);
+            },
+            .local => |len| {
+                var left = len;
+                while (left > 0) {
+                    const step = @min(left, self.dma_chunk_size);
+                    try reader.interface.streamExact(writer.interface(), step);
+                    left -= step;
+                    total += step;
+                    if (node) |n| n.setCompletedItems(total / scale);
+                }
+            },
+        };
+        try writer.interface().flush();
+        _ = self.bytes_loaded.fetchAdd(total, .monotonic);
     }
 
     pub fn loadExecute(
@@ -732,9 +744,26 @@ pub const MemoryWriter = union(enum) {
         };
     }
 
-    /// The writer to stream the whole tensor into, in global row-major order.
-    /// In multi-process jobs, bytes owned only by remote devices are skipped:
-    /// file readers seek past them.
+    /// The next bytes of the tensor, in global row-major order: `local` bytes
+    /// are streamed into `interface()`, `remote` ones, owned only by devices of
+    /// other processes, are passed to `skipRemote`. Null once the tensor is done.
+    pub const Run = union(enum) { local: usize, remote: usize };
+
+    pub fn nextRun(self: *MemoryWriter) std.Io.Writer.Error!?Run {
+        return switch (self.*) {
+            .direct => self.direct.nextRun(),
+            .buffered => |*buffered| buffered.nextRun(),
+        };
+    }
+
+    pub fn skipRemote(self: *MemoryWriter, len: usize) std.Io.Writer.Error!void {
+        return switch (self.*) {
+            .direct => self.direct.skipRemote(len),
+            // Holds the whole tensor: every run is local.
+            .buffered => unreachable,
+        };
+    }
+
     pub fn interface(self: *MemoryWriter) *std.Io.Writer {
         return switch (self.*) {
             .direct => &self.direct.interface,
@@ -779,6 +808,11 @@ const BufferedMemoryWriter = struct {
                 },
             },
         };
+    }
+
+    fn nextRun(self: *BufferedMemoryWriter) ?MemoryWriter.Run {
+        const left = self.interface.buffer.len - self.interface.end;
+        return if (left == 0) null else .{ .local = left };
     }
 
     pub fn deinit(self: *BufferedMemoryWriter, allocator: std.mem.Allocator) void {
@@ -1002,7 +1036,7 @@ const ShardProgress = struct {
 //
 // In multi-process jobs only local devices have a shard writer. Ranges owned
 // solely by remote devices still get a span, with no writer, so the spans stay
-// contiguous; consecutive ones are merged, and DirectMemoryWriter skips them.
+// contiguous; consecutive ones are merged, and the loader skips them.
 const DispatchSpans = struct {
     const DispatchSpan = struct {
         start: usize,
@@ -1320,7 +1354,6 @@ const DirectMemoryWriter = struct {
                 .buffer = &.{},
                 .vtable = &.{
                     .drain = drain,
-                    .sendFile = sendFile,
                     .flush = flush,
                     .rebase = rebase,
                 },
@@ -1367,14 +1400,6 @@ const DirectMemoryWriter = struct {
         const self: *DirectMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
 
         try self.commitWindow();
-        const remote = self.remoteBytes();
-        if (remote > 0) {
-            var available = data[data.len - 1].len * splat;
-            for (data[0 .. data.len - 1]) |bytes| available += bytes.len;
-            const n = @min(remote, available);
-            try self.skipRemoteBytes(n);
-            return n;
-        }
         if (self.interface.end == self.interface.buffer.len) return std.Io.Writer.Error.WriteFailed;
 
         const consumed = consumed: {
@@ -1412,38 +1437,21 @@ const DirectMemoryWriter = struct {
         return consumed;
     }
 
-    // Seeks past bytes that no local device owns, like `std.Io.Writer.Discarding`,
-    // and reads the others into the window.
-    fn sendFile(w: *std.Io.Writer, file_reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
-        const self: *DirectMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
-        if (limit == .nothing) return 0;
-
-        if (self.interface.end == self.interface.buffer.len) try self.commitWindow();
-        const remote = self.remoteBytes();
-        if (remote > 0) {
-            const n = limit.minInt(remote);
-            file_reader.seekBy(@intCast(n)) catch return error.ReadFailed;
-            try self.skipRemoteBytes(n);
-            return n;
-        }
-        return w.sendFileReading(file_reader, limit);
-    }
-
-    // Bytes from `byte_cursor` that no local device owns, 0 in a local span.
-    fn remoteBytes(self: *const DirectMemoryWriter) usize {
-        if (self.span_index >= self.dispatch_spans.spans.len) return 0;
+    fn nextRun(self: *DirectMemoryWriter) std.Io.Writer.Error!?MemoryWriter.Run {
+        // Bytes the caller streamed since the last call are still in the window.
+        try self.commitWindow();
+        if (self.span_index >= self.dispatch_spans.spans.len) return null;
         const span = self.dispatch_spans.spans[self.span_index];
-        if (span.writer_len != 0) return 0;
-        return span.end - self.byte_cursor;
+        if (span.writer_len == 0) return .{ .remote = span.end - self.byte_cursor };
+        return .{ .local = span.local_end - self.byte_cursor };
     }
 
-    fn skipRemoteBytes(self: *DirectMemoryWriter, n: usize) std.Io.Writer.Error!void {
-        std.debug.assert(n <= self.remoteBytes());
+    fn skipRemote(self: *DirectMemoryWriter, len: usize) std.Io.Writer.Error!void {
+        const span = self.dispatch_spans.spans[self.span_index];
+        std.debug.assert(span.writer_len == 0 and len == span.end - self.byte_cursor);
         const chunk = @divFloor(self.byte_cursor, self.dma_chunk_size);
-        self.byte_cursor += n;
-        while (self.span_index < self.dispatch_spans.spans.len and self.dispatch_spans.spans[self.span_index].end <= self.byte_cursor) {
-            self.span_index += 1;
-        }
+        self.byte_cursor += len;
+        self.span_index += 1;
         // Keep the chunk fence of `commitWindow` when the skip crosses a chunk boundary.
         if (@divFloor(self.byte_cursor, self.dma_chunk_size) != chunk) {
             for (self.shard_writers) |*writer| try writer.interface.flush();
