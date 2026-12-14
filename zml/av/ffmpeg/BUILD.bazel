@@ -1,0 +1,25 @@
+load("@rules_zig//zig:defs.bzl", "zig_library")
+load(":ffmpeg.bzl", "ffmpeg_library")
+
+ffmpeg_library(
+    name = "libffmpeg",
+    hdrs = ["ffmpeg.h"],
+    tags = ["manual"],
+    visibility = ["//zml/av:__subpackages__"],
+    deps = [
+        "@ffmpeg//:avcodec",
+        "@ffmpeg//:avformat",
+        "@ffmpeg//:avutil",
+        "@ffmpeg//:swresample",
+        "@ffmpeg//:swscale",
+    ],
+)
+
+zig_library(
+    name = "ffmpeg",
+    import_name = "zml/av/ffmpeg",
+    main = "ffmpeg.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [":libffmpeg"],
+)

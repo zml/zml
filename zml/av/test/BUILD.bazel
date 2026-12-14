@@ -1,0 +1,19 @@
+load("@rules_zig//zig:defs.bzl", "zig_test")
+
+zig_test(
+    name = "layout_test",
+    main = "layout_test.zig",
+    deps = [
+        "//zml/av/ffmpeg",
+        "//zml/av/ffmpeg:libffmpeg",
+    ],
+)
+
+zig_test(
+    name = "components_test",
+    main = "components_test.zig",
+    deps = [
+        "//zml/av/ffmpeg",
+        "//zml/av/ffmpeg:libffmpeg",
+    ],
+)

@@ -1,0 +1,42 @@
+diff -ru a/component_config.bzl b/component_config.bzl
+--- a/component_config.bzl	2026-12-03 16:21:21
++++ b/component_config.bzl	2026-12-03 16:21:21
+@@ -208,6 +208,8 @@
+     )])
+     for comp in ("cuda", "ffnvcodec", "nvenc"):
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(nvenc)))
++    nvdec = any([state.get(comp, False) for comp in state if comp.endswith("_nvdec_hwaccel")])
++    lines.append("#define CONFIG_NVDEC {}".format(int(nvdec)))
+     for comp in ("libxcb", "libxcb_shape", "libxcb_shm", "libxcb_xfixes"):
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(state.get("libxcb", False))))
+     for comp in _LIBRARY_KEYS:
+diff -ru a/component_srcs.bzl b/component_srcs.bzl
+--- a/component_srcs.bzl	2026-12-03 16:21:21
++++ b/component_srcs.bzl	2026-12-03 16:21:53
+@@ -1062,6 +1062,7 @@
+     (("av1_decoder", "av1_parser", "extract_extradata_bsf", "libdav1d_decoder", "remove_extradata_bsf"), ["libavcodec/av1_parse.c"]),
+     (("av1_mediacodec_encoder", "h264_mediacodec_encoder", "hevc_mediacodec_encoder", "mpeg4_mediacodec_encoder", "vp8_mediacodec_encoder", "vp9_mediacodec_encoder"), ["libavcodec/mediacodecenc.c"]),
+     (("av1_nvenc_encoder", "h264_nvenc_encoder", "hevc_nvenc_encoder"), ["libavcodec/nvenc.c"]),
++    (("av1_nvdec_hwaccel", "h264_nvdec_hwaccel", "hevc_nvdec_hwaccel", "mjpeg_nvdec_hwaccel", "mpeg1_nvdec_hwaccel", "mpeg2_nvdec_hwaccel", "mpeg4_nvdec_hwaccel", "vc1_nvdec_hwaccel", "vp8_nvdec_hwaccel", "vp9_nvdec_hwaccel"), ["libavcodec/nvdec.c"]),
+     (("avrp_decoder", "r10k_decoder", "r210_decoder"), ["libavcodec/r210dec.c"]),
+     (("avrp_encoder", "r10k_encoder", "r210_encoder"), ["libavcodec/r210enc.c"]),
+     (("binkaudio_dct_decoder", "binkaudio_rdft_decoder"), ["libavcodec/binkaudio.c"]),
+@@ -3420,6 +3421,7 @@
+     ("shared_group_51", ["av1_decoder", "av1_parser", "extract_extradata_bsf", "libdav1d_decoder", "remove_extradata_bsf"]),
+     ("shared_group_52", ["av1_mediacodec_encoder", "h264_mediacodec_encoder", "hevc_mediacodec_encoder", "mpeg4_mediacodec_encoder", "vp8_mediacodec_encoder", "vp9_mediacodec_encoder"]),
+     ("shared_group_53", ["av1_nvenc_encoder", "h264_nvenc_encoder", "hevc_nvenc_encoder"]),
++    ("shared_group_54", ["av1_nvdec_hwaccel", "h264_nvdec_hwaccel", "hevc_nvdec_hwaccel", "mjpeg_nvdec_hwaccel", "mpeg1_nvdec_hwaccel", "mpeg2_nvdec_hwaccel", "mpeg4_nvdec_hwaccel", "vc1_nvdec_hwaccel", "vp8_nvdec_hwaccel", "vp9_nvdec_hwaccel"]),
+     ("shared_group_55", ["avrp_decoder", "r10k_decoder", "r210_decoder"]),
+     ("shared_group_56", ["avrp_encoder", "r10k_encoder", "r210_encoder"]),
+     ("shared_group_57", ["binkaudio_dct_decoder", "binkaudio_rdft_decoder"]),
+diff -ru a/config.h.in b/config.h.in
+--- a/config.h.in	2026-12-03 16:21:21
++++ b/config.h.in	2026-12-03 16:21:21
+@@ -664,7 +664,6 @@
+ #define CONFIG_MUX_EXAMPLE 1
+ #define CONFIG_NEON_CLOBBER_TEST 0
+ #define CONFIG_NONFREE 0
+-#define CONFIG_NVDEC 0
+ #define CONFIG_OHCODEC 0
+ #define CONFIG_OPENAL 0
+ #define CONFIG_OPENCL 0

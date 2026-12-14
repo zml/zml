@@ -1,0 +1,13 @@
+--- a/libavformat/mp3dec.c
++++ b/libavformat/mp3dec.c
+@@ -173,8 +173,9 @@ static void mp3_parse_info_tag(AVFormatContext *s, AVStream *st,
+ 
+     MP3DecContext *mp3 = s->priv_data;
+     static const int64_t xing_offtbl[2][2] = {{32, 17}, {17,9}};
+-    uint64_t fsize = avio_size(s->pb);
++    int64_t fsize = avio_size(s->pb);
+     int64_t pos = avio_tell(s->pb);
++    /* avio_size() fails on streams that cannot seek; treat their size as unknown. */
+     fsize = fsize >= pos ? fsize - pos : 0;
+ 
+     /* Check for Xing / Info tag */

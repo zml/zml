@@ -1,0 +1,19 @@
+--- a/component_config.bzl
++++ b/component_config.bzl
+@@ -261,10 +261,15 @@
+     "vsink_buffer",
+ ]
+ 
++# As in allcodecs.c, the native AV1 decoder, which only decodes through a hwaccel, comes
++# after the external ones, so that avcodec_find_decoder() picks libdav1d.
++def _list_order(comp):
++    return (comp == "av1_decoder", comp)
++
+ def _gen_list(state, comp_types, struct_type, list_name, symbol_fn):
+     """Generate a *_list.c file's content."""
+     lines = ["static const {} * const {} [] = {{".format(struct_type, list_name)]
+-    for comp in sorted(COMPONENT_REGISTRY.keys()):
++    for comp in sorted(COMPONENT_REGISTRY.keys(), key = _list_order):
+         entry = COMPONENT_REGISTRY[comp]
+         if entry.get("type") not in comp_types:
+             continue
