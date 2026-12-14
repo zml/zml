@@ -496,11 +496,9 @@ pub const Float4E2M1 = packed struct(u4) {
     }
 
     test fromF32 {
-        var from_f32_res: [16]Float4E2M1 = undefined;
-        for (&from_f32_res, 0..) |*r, i| {
-            r.* = .fromF32(Float4E2M1.values[i]);
+        for (Float4E2M1.values, 0..) |value, index| {
+            try std.testing.expectEqual(@as(u4, @intCast(index)), @as(u4, @bitCast(Float4E2M1.fromF32(value))));
         }
-        try std.testing.expectEqualSlices(u4, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, @ptrCast(&from_f32_res));
     }
 
     pub const Packed = packed struct(@Int(.unsigned, @bitSizeOf(Float4E2M1) * 2)) {

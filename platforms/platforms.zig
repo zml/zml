@@ -46,5 +46,31 @@ pub const Platform = enum {
     }
 };
 
+/// The common compute capability and conservative hardware properties of a device set.
+pub const Capabilities = union(Platform) {
+    cpu: void,
+    cuda: cuda.Capabilities,
+    rocm: rocm.Capabilities,
+    tpu: void,
+    neuron: void,
+    oneapi: oneapi.Capabilities,
+    metal: void,
+    furiosa: void,
+
+    pub const Cuda = cuda.Capabilities;
+    pub const Rocm = rocm.Capabilities;
+    pub const OneApi = oneapi.Capabilities;
+
+    pub fn merge(self: Capabilities, other: Capabilities) error{HeterogeneousDevices}!Capabilities {
+        if (std.meta.activeTag(self) != std.meta.activeTag(other)) return error.HeterogeneousDevices;
+        return switch (self) {
+            .cuda => |caps| .{ .cuda = caps.merge(other.cuda) orelse return error.HeterogeneousDevices },
+            .rocm => |caps| .{ .rocm = caps.merge(other.rocm) orelse return error.HeterogeneousDevices },
+            .oneapi => |caps| .{ .oneapi = caps.merge(other.oneapi) orelse return error.HeterogeneousDevices },
+            .cpu, .tpu, .neuron, .metal, .furiosa => self,
+        };
+    }
+};
+
 pub const load = Platform.load;
 pub const isEnabled = Platform.isEnabled;

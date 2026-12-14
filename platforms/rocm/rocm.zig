@@ -9,6 +9,13 @@ const platforms_options = @import("platforms/options");
 const runfiles = @import("runfiles");
 const stdx = @import("stdx");
 
+pub const queryCapabilities = @import("hardware_query.zig").queryCapabilities;
+pub const Capabilities = @import("Capabilities.zig");
+
+test {
+    std.testing.refAllDecls(@This());
+}
+
 const log = std.log.scoped(.@"zml/platforms/rocm");
 
 pub fn isEnabled() bool {
@@ -76,4 +83,82 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io) !*const pjrt.Api {
         const lib_path = try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{ sandbox_path, "lib", "libzml_rocm.so" });
         break :blk .loadFrom(lib_path);
     };
+}
+
+test "ROCm architectures match the bundled kernel packs and compiler" {
+    if (comptime !isEnabled() or builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const r = try bazel.runfiles(bazel_builtin.current_repository);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sandbox_path = try r.rlocation("libzml_rocm/sandbox", &path_buf) orelse return error.FileNotFound;
+    var lib_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const lib_path = try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{ sandbox_path, "lib", "libamd_comgr.so.3" });
+    var comgr = std.DynLib.open(lib_path) catch |err| {
+        std.testing.failPrint("Could not load bundled COMGR from {s}: {s}\n", .{ lib_path, std.c.dlerror() orelse "unknown loader error" });
+        return err;
+    };
+    defer comgr.close();
+
+    // AMD COMGR's C ABI exposes its code generation targets without initializing HIP.
+    const getIsaCount = comgr.lookup(*const fn (*usize) callconv(.c) c_uint, "amd_comgr_get_isa_count") orelse return error.MissingComgrSymbol;
+    const getIsaName = comgr.lookup(*const fn (usize, *?[*:0]const u8) callconv(.c) c_uint, "amd_comgr_get_isa_name") orelse return error.MissingComgrSymbol;
+    var count: usize = 0;
+    try std.testing.expectEqual(0, getIsaCount(&count));
+    var compiler_targets = std.StringHashMap(void).init(allocator);
+    defer compiler_targets.deinit();
+    for (0..count) |index| {
+        var name: ?[*:0]const u8 = null;
+        try std.testing.expectEqual(0, getIsaName(index, &name));
+        const isa = std.mem.span(name orelse return error.MissingComgrIsaName);
+        const target = std.mem.cutPrefix(u8, isa, "amdgcn-amd-amdhsa--") orelse continue;
+        try compiler_targets.put(std.mem.sliceTo(target, ':'), {});
+    }
+
+    var sandbox = try std.Io.Dir.openDirAbsolute(io, sandbox_path, .{});
+    defer sandbox.close(io);
+    var kpacks = try sandbox.openDir(io, ".kpack", .{ .iterate = true });
+    defer kpacks.close(io);
+
+    // COMGR targets include legacy and generic ISAs. Kernel packs describe the
+    // architectures for which the bundle actually ships vendor GPU kernels.
+    const Architecture = Capabilities.Architecture;
+    // These targets ship kernel packs but lack capability tables.
+    const unmodeled_package_targets = std.StaticStringMap(void).initComptime(.{
+        .{"gfx1010"},
+        .{"gfx1011"},
+        .{"gfx1012"},
+        .{"gfx1250"},
+    });
+    var missing: std.EnumSet(Architecture) = .full;
+    var matches = true;
+    var it = kpacks.iterate();
+    while (try it.next(io)) |entry| {
+        const stem = std.mem.cutSuffix(u8, entry.name, ".kpack") orelse continue;
+        const index = std.mem.lastIndexOf(u8, stem, "_gfx") orelse continue;
+        const target = stem[index + 1 ..];
+        if (!compiler_targets.contains(target)) {
+            std.testing.failPrint("Bundled COMGR does not list kernel-pack target {s}\n", .{target});
+            matches = false;
+        }
+        var bitcode_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const bitcode_path = try std.fmt.bufPrint(&bitcode_path_buf, "amdgcn/bitcode/oclc_isa_version_{s}.bc", .{target[3..]});
+        sandbox.access(io, bitcode_path, .{ .read = true }) catch |err| {
+            std.testing.failPrint("Bundled device bitcode for {s} is unavailable: {s}\n", .{ target, @errorName(err) });
+            matches = false;
+        };
+        if (Architecture.parse(target)) |arch| {
+            missing.remove(arch);
+        } else if (!unmodeled_package_targets.has(target)) {
+            std.testing.failPrint("Bundled kernel-pack target {s} has no capability table\n", .{target});
+            matches = false;
+        }
+    }
+    var missing_it = missing.iterator();
+    while (missing_it.next()) |arch| {
+        std.testing.failPrint("Capability table for {t} has no bundled kernel pack\n", .{arch});
+        matches = false;
+    }
+    try std.testing.expect(matches);
 }

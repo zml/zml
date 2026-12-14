@@ -8,7 +8,13 @@ const pjrt = @import("pjrt");
 const platforms_options = @import("platforms/options");
 const stdx = @import("stdx");
 
+pub const Capabilities = @import("Capabilities.zig");
 const compat_probe = @import("compat_probe.zig");
+pub const queryCapabilities = @import("hardware_query.zig").queryCapabilities;
+
+test {
+    std.testing.refAllDecls(@This());
+}
 
 const nvidiaLibsPath = "/cuda/";
 
@@ -113,12 +119,12 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io) !*const pjrt.Api {
     try setupXlaGpuCudaDirFlag(arena.allocator(), sandbox_path);
 
     {
-        const cudaCompat = needsCudaCompat(io, sandbox_path) catch |err| blk: {
+        const needs_cuda_compat = needsCudaCompat(io, sandbox_path) catch |err| blk: {
             log.err("Unable to determine wether or not to use CUDA Compat, disabling: {any}", .{err});
             break :blk false;
         };
 
-        if (cudaCompat) {
+        if (needs_cuda_compat) {
             log.info("Detected NVIDIA GPU that requires CUDA compatibility libraries.", .{});
             var lib_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{ sandbox_path, "lib", "compat", "libcuda.so.1" });
@@ -134,4 +140,42 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io) !*const pjrt.Api {
         const path = try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{ sandbox_path, "lib", "libzml_cuda.so" });
         break :blk .loadFrom(path);
     };
+}
+
+test "CUDA architectures match the bundled ptxas" {
+    if (comptime !isEnabled()) return error.SkipZigTest;
+
+    const r = try bazel.runfiles(bazel_builtin.current_repository);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sandbox = try findCudaSandbox(r, &path_buf) orelse return error.FileNotFound;
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .cwd = .{ .path = sandbox },
+        .argv = &.{ "./bin/ptxas", "--list-arch" },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    if (!result.term.success()) {
+        std.testing.failPrint("ptxas --list-arch {f}\n{s}", .{ result.term, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    const Architecture = Capabilities.Architecture;
+    var zml_only: std.EnumSet(Architecture) = .full;
+    var matches = true;
+    var targets = std.mem.tokenizeAny(u8, result.stdout, " \t\r\n");
+    while (targets.next()) |target| {
+        const sm = try std.fmt.parseInt(u16, target, 10);
+        if (std.enums.fromInt(Architecture, sm)) |arch| {
+            zml_only.remove(arch);
+        } else {
+            std.testing.failPrint("Only ptxas lists sm{d}\n", .{sm});
+            matches = false;
+        }
+    }
+    var it = zml_only.iterator();
+    while (it.next()) |arch| {
+        std.testing.failPrint("Only Capabilities.Architecture lists {t}\n", .{arch});
+        matches = false;
+    }
+    try std.testing.expect(matches);
 }

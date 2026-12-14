@@ -1101,9 +1101,17 @@ const launch_configs = [_]struct { tokens: i64, config: LaunchConfig }{
     .{ .tokens = 4096, .config = .{ .block_size_m = 128, .block_size_n = 256, .block_size_k = 64, .group_size_m = 16, .num_warps = 8, .num_stages = 4 } },
 };
 
-/// Use ordinary BF16 dots for block-scaled MoE on oneAPI.
 fn requiresBf16Dot(platform: *const zml.Platform, scheme: ?Quantization.Scheme) bool {
-    return platform.target == .oneapi and (scheme == .nvfp4 or scheme == .mxfp4 or scheme == .mxfp8);
+    return switch (platform.capabilities) {
+        .oneapi => scheme == .nvfp4 or scheme == .mxfp4 or scheme == .mxfp8,
+        // Triton's AMD software lowering of amdg.scaled_upcast_fp4
+        // (ScaledUpcastToLLVM.cpp) reuses the first scale for eight consecutive
+        // output registers. On gfx942, MFMA16 can put values from two
+        // 16-element NVFP4 scale blocks in that group, such as K=0..3 and
+        // K=16..19. Dequantize with each block's scale before the BF16 dot.
+        .rocm => |rocm| scheme == .nvfp4 and rocm.architecture == .gfx942,
+        else => false,
+    };
 }
 
 /// The launch configuration of a projection's GEMM.
@@ -1161,24 +1169,24 @@ test "MoE launch config selects the nearest token bucket" {
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10;
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.architecture) {
+            .sm100, .sm103 => true,
+            .sm75, .sm80, .sm86, .sm87, .sm88, .sm89, .sm90, .sm107, .sm110, .sm120, .sm121 => false,
+        },
+        .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => false,
+    };
 }
 
-/// NVFP4 uses a BF16 dot on oneAPI, native block-scaled MMA on SM120,
-/// and Triton's decomposition of that MMA on SM89, SM10x and ROCm.
+/// NVFP4 uses an explicit BF16 dot on oneAPI and gfx942, native block-scaled
+/// MMA on SM120, and Triton's decomposition on the other supported GPUs.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     if (requiresBf16Dot(platform, .nvfp4)) return true;
-    return switch (platform.target) {
+    return switch (platform.capabilities) {
         .rocm => true,
-        .cuda => {
-            const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-            return switch (cc.major) {
-                8 => cc.minor >= 9,
-                10, 12 => true,
-                else => false,
-            };
+        .cuda => |cuda| switch (cuda.architecture) {
+            .sm89, .sm100, .sm103, .sm120, .sm121 => true,
+            .sm75, .sm80, .sm86, .sm87, .sm88, .sm90, .sm107, .sm110 => false,
         },
         else => false,
     };

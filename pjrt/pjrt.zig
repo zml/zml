@@ -741,11 +741,12 @@ pub const Device = opaque {
         return ret.is_addressable;
     }
 
-    pub fn localHardwareId(self: *const Device, api: *const Api) usize {
+    /// PJRT returns -1 when the hardware ID is undefined.
+    pub fn localHardwareId(self: *const Device, api: *const Api) i32 {
         const ret = api.call(.PJRT_Device_LocalHardwareId, .{
             .device = self.inner(),
         }) catch unreachable;
-        return @intCast(ret.local_hardware_id);
+        return ret.local_hardware_id;
     }
 
     pub fn addressableMemories(self: *const Device, api: *const Api) []const *Memory {
