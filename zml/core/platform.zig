@@ -390,6 +390,9 @@ pub const Platform = struct {
     target: Target,
     pjrt_api: *const pjrt.Api,
     pjrt_client: *pjrt.Client,
+    /// A platform with `process_count > 1` was created with `CreateOptions.distributed`.
+    process_index: u32 = 0,
+    process_count: u32 = 1,
     state: State,
     /// Every device of the job, local or remote, in canonical `physical_mesh` order:
     /// the canonical position of a device is its index here.
@@ -423,17 +426,35 @@ pub const Platform = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, target: Target, options: CreateOptions) !*Platform {
+        const distributed = options.distributed;
+        if (distributed != null) {
+            switch (target) {
+                .cuda, .rocm, .tpu => {},
+                // CPU: XLA's CPU runtime only runs across processes through its C++
+                // client with Gloo collectives, on Linux (JAX's path); the PJRT plugin
+                // ignores the key-value store and exposes no cross-process collectives.
+                // Metal: the plugin is single-process.
+                .cpu, .metal => return error.UnsupportedDistributedTarget,
+                // Never run across processes: lift once validated on the hardware.
+                .neuron, .oneapi, .furiosa => return error.UntestedDistributedTarget,
+            }
+        }
+
         const api = try loadOrGetApi(allocator, io, target);
 
         var named_values_buf: [16]pjrt.NamedValue = undefined;
         const named_values = options.toNamedValues(target, &named_values_buf);
-        const pjrt_client = try pjrt.Client.init(api, named_values, null);
+        const pjrt_client = try pjrt.Client.init(api, named_values, if (distributed) |d| d.key_value_store else null);
         errdefer pjrt_client.deinit(api);
 
         const pjrt_global_devices = pjrt_client.devices(api);
         const pjrt_devices = pjrt_client.addressableDevices(api);
         try validateDeviceCount(target, pjrt_global_devices.len);
         if (pjrt_devices.len == 0) return error.MissingDevices;
+        if (distributed != null and pjrt_global_devices.len > MAX_NUM_GLOBAL_DEVICES) {
+            log.err("Distributed platform {} got {} devices, but ZML supports at most {}", .{ target, pjrt_global_devices.len, MAX_NUM_GLOBAL_DEVICES });
+            return error.TooManyDevices;
+        }
         if (pjrt_devices.len > MAX_NUM_LOCAL_DEVICES) {
             log.warn("platform {} got {} devices, but ZML only support up to {} devices. Some devices won't be used.", .{ target, pjrt_devices.len, MAX_NUM_LOCAL_DEVICES });
         }
@@ -456,6 +477,8 @@ pub const Platform = struct {
                 .target = target,
                 .pjrt_api = api,
                 .pjrt_client = pjrt_client,
+                .process_index = if (distributed) |d| d.process_index else 0,
+                .process_count = if (distributed) |d| d.process_count else 1,
                 .state = State.init(target),
                 .meshes = .empty,
                 .replicated_mesh = undefined,
@@ -486,6 +509,14 @@ pub const Platform = struct {
             }.lessThan);
             for (global_devices[1..], global_devices[0 .. global_devices.len - 1]) |current, previous| {
                 if (current.getDescription(api).id(api) == previous.getDescription(api).id(api)) return error.InvalidDeviceTopology;
+            }
+
+            if (distributed) |d| {
+                for (pjrt_devices) |pjrt_device| {
+                    if (pjrt_device.getDescription(api).processIndex(api) != d.process_index) {
+                        return error.InvalidDeviceTopology;
+                    }
+                }
             }
 
             const memories = try arena.alloc(Memory, pjrt_memories.len);
@@ -589,6 +620,18 @@ pub const Platform = struct {
         } else error.Unavailable;
     }
 
+    pub fn isDistributed(self: *const Platform) bool {
+        return self.process_count > 1;
+    }
+
+    pub fn processIndex(self: *const Platform) usize {
+        return self.process_index;
+    }
+
+    fn processCount(self: *const Platform) usize {
+        return self.process_count;
+    }
+
     pub fn formatWithAttributes(self: *const Platform, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const tee = "├─ ";
         const line = "│  ";
@@ -596,6 +639,7 @@ pub const Platform = struct {
 
         try writer.print("platform: {s}\n", .{@tagName(self.target)});
         try writer.print("version: {f}\n", .{self.pjrt_api.version()});
+        try writer.print("process: {d}/{d}\n", .{ self.processIndex(), self.processCount() });
 
         try writer.print("extensions:\n", .{});
         {
@@ -631,6 +675,19 @@ pub const Platform = struct {
                     }
                     try writer.writeAll("\n");
                 }
+            }
+        }
+
+        if (self.isDistributed()) {
+            try writer.print("global devices:\n", .{});
+            for (self.global_devices, 0..) |device, i| {
+                try writer.print("{s}canonical_position={d} id={d} process={d} {s}\n", .{
+                    if (i == self.global_devices.len - 1) langle else tee,
+                    i,
+                    device.id(),
+                    device.processIndex(),
+                    device.kind(),
+                });
             }
         }
 
@@ -705,6 +762,8 @@ pub const Platform = struct {
         return .{ .data = self };
     }
 
+    /// A distributed platform must be destroyed before its job's key-value store,
+    /// e.g. before `zml.Distributed.deinit`.
     pub fn deinit(self: *Platform, allocator: std.mem.Allocator, io: std.Io) void {
         _ = io;
         _ = allocator;
@@ -877,6 +936,15 @@ pub const Platform = struct {
 };
 
 pub const CreateOptions = struct {
+    /// A multi-process job, e.g. `zml.Distributed.platformOptions()` over XLA's
+    /// coordination service. PJRT exchanges topology through the key-value store.
+    pub const Distributed = struct {
+        process_index: u32,
+        process_count: u32,
+        /// Shared by every process of the job; must outlive the platform.
+        key_value_store: *const pjrt.KeyValueStore,
+    };
+
     pub const CreatePhysicalMeshFn = *const fn (
         allocator: std.mem.Allocator,
         target: Target,
@@ -889,6 +957,11 @@ pub const CreateOptions = struct {
     };
 
     physical_mesh: PhysicalMesh = .auto,
+    /// Joins this multi-process job: the platform spans every process's devices.
+    /// CUDA, ROCm and TPU only: XLA's GPU PJRT client runs collectives across
+    /// processes through NCCL/RCCL; libtpu joins slices over DCN when the
+    /// `MEGASCALE_*` environment variables are set.
+    distributed: ?Distributed = null,
     cpu: Cpu = .{ .device_count = 4 },
 
     // bump memory fraction from XLA defaults of 75% to 90%.
@@ -1006,7 +1079,10 @@ pub const CreateOptions = struct {
         }
     };
 
-    pub fn toNamedValues(self: CreateOptions, target: Target, out: []pjrt.NamedValue) []pjrt.NamedValue {
+    /// `distributed` sets `node_id` and `num_nodes`, read by XLA's GPU PJRT
+    /// client (CUDA and ROCm), which runs collectives across processes
+    /// through NCCL/RCCL.
+    fn toNamedValues(self: CreateOptions, target: Target, out: []pjrt.NamedValue) []pjrt.NamedValue {
         var values = std.ArrayList(pjrt.NamedValue).fromOwnedSlice(out);
         values.shrinkRetainingCapacity(0);
         switch (target) {
@@ -1022,6 +1098,13 @@ pub const CreateOptions = struct {
                 stdx.debug.assertComptime(@sizeOf(@TypeOf(options)) == 0, "zml.platform.CreateOptions.{s} is discarded", .{@tagName(t)});
             },
         }
+        if (self.distributed) |d| switch (target) {
+            .cuda, .rocm => values.appendSliceAssumeCapacity(&.{
+                .init(.int64, "node_id", d.process_index),
+                .init(.int64, "num_nodes", d.process_count),
+            }),
+            .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => {},
+        };
         return values.items;
     }
 };
@@ -1535,7 +1618,11 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
 
     // NOTE(Corentin): This is a hack. We take the first non device memory, hoping that it's host visible,
     // and copy the buffer there to read it on the CPU and print it.
-    const device = pjrt_client.devices(pjrt_api)[device_ordinal];
+    // The FFI device ordinal is the local hardware id (e.g. CUDA device number),
+    // not a position in the device list.
+    const device = for (pjrt_client.addressableDevices(pjrt_api)) |candidate| {
+        if (candidate.localHardwareId(pjrt_api) == device_ordinal) break candidate;
+    } else return error.DeviceNotFound;
     const addressable_memories = device.addressableMemories(pjrt_api);
     const first_non_device_memory = for (addressable_memories) |memory| {
         if (!std.mem.eql(u8, memory.kind_(pjrt_api), "device")) break memory;

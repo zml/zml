@@ -70,7 +70,7 @@ pub const Exe = struct {
         const pjrt_device_to_shard_index = try arena.allocator().alloc(u16, addressable_devices.len);
         for (addressable_devices, pjrt_device_to_shard_index) |pjrt_dev, *shard_idx| {
             shard_idx.* = platform.localIndexFromPjrtDevice(pjrt_dev) orelse
-                std.debug.panic("Executable device {d} is not addressable", .{pjrt_dev.getDescription(platform.pjrt_api).id(platform.pjrt_api)});
+                std.debug.panic("Executable device {d} is not addressable on process {d}", .{ pjrt_dev.getDescription(platform.pjrt_api).id(platform.pjrt_api), platform.processIndex() });
         }
 
         return .{
