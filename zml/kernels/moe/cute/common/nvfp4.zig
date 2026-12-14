@@ -168,9 +168,6 @@ pub const RowQuantConfig = struct {
     rows: i64,
     /// Values per quantized row.
     width: i64,
-    /// Values each input row holds, when fewer: the rest of the quantized row is zero,
-    /// which pads the reduction dimension of the GEMM that reads it to whole K tiles.
-    input_width: ?i64 = null,
     /// Physical rows each input row is written to.
     topk: i64,
     /// Rows stored per expert group.
@@ -274,12 +271,11 @@ fn rowQuantThreads(cfg: RowQuantConfig) i32 {
 /// the row scale.
 fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
     const words = @divExact(cfg.width, 8);
-    const input_words = @divExact(cfg.input_width orelse cfg.width, 8);
     const warps: usize = @intCast(@divExact(rowQuantThreads(cfg), 32));
     const routes = cfg.rows * cfg.topk;
     const a = try b.declareArgs(.{
         // Two BF16 values per word: a gate and its up value when rows are activated.
-        .x = .{ .tensor = .{ .dtype = .i32, .shape = &.{ cfg.rows, if (cfg.activation != null) 8 * input_words else 4 * input_words } } },
+        .x = .{ .tensor = .{ .dtype = .i32, .shape = &.{ cfg.rows, if (cfg.activation != null) 8 * words else 4 * words } } },
         .route_map = .{ .tensor = .{ .dtype = .i32, .shape = &.{routes} } },
         .ids = .{ .tensor = .{ .dtype = .i32, .shape = &.{routes} } },
         .pre_scale = .{ .tensor = .{ .dtype = .f32, .shape = &.{if (cfg.pre_scale_rows) |per| @divExact(cfg.rows, per) else 1} } },
@@ -302,12 +298,12 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
     const weight: ?V = if (cfg.weights) a.weights.get(.{row}) else null;
 
     const in_range = word.lt(@as(i32, @intCast(words)));
-    const has_input = word.lt(@as(i32, @intCast(input_words)));
-    const input_word = b.select(has_input, word, b.constant(.i32, 0));
+    // Threads past the row's last word read its first and quantize zeros.
+    const safe_word = b.select(in_range, word, b.constant(.i32, 0));
     var values: [8]V = undefined;
     if (cfg.activation) |caps| {
         for (&values, 0..) |*value, i| {
-            const pair = a.x.get(.{ row, input_word.mul(8).add(@as(i32, @intCast(i))) });
+            const pair = a.x.get(.{ row, safe_word.mul(8).add(@as(i32, @intCast(i))) });
             var gate = pair.shl(16).bitCast(.f32);
             var up = pair.bitAnd(high_half).bitCast(.f32);
             if (pre_scale) |factor| {
@@ -317,7 +313,7 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
             value.* = softcap(b, gate, caps.gate_cap).mul(sigmoid(b, gate)).mul(softcap(b, up, caps.up_cap));
         }
     } else for (0..4) |i| {
-        const pair = a.x.get(.{ row, input_word.mul(4).add(@as(i32, @intCast(i))) });
+        const pair = a.x.get(.{ row, safe_word.mul(4).add(@as(i32, @intCast(i))) });
         values[2 * i] = pair.shl(16).bitCast(.f32);
         values[2 * i + 1] = pair.bitAnd(high_half).bitCast(.f32);
         if (pre_scale) |factor| {
@@ -330,7 +326,7 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
         if (weight) |w| value.* = value.*.mul(w);
         // Rows are rounded to BF16 like the inputs of BF16 GEMMs.
         if (cfg.activation != null or weight != null) value.* = value.*.to(.bf16).to(.f32);
-        value.* = b.select(has_input, value.*, zero);
+        value.* = b.select(in_range, value.*, zero);
         maximum = maximum.maximum(value.*.abs());
     }
 
@@ -370,7 +366,6 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
         },
     };
 
-    const safe_word = b.select(in_range, word, b.constant(.i32, 0));
     const block = safe_word.div(2);
     var in_range_scope = b.openIf(in_range);
     for (0..@intCast(cfg.topk)) |slot| {

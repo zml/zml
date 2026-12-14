@@ -173,6 +173,12 @@ pub const Nvfp4RowScaled = struct {
 /// - `tileN`, the GEMM tile N of a batch, and `validate`, which checks the M
 ///   and K of a GEMM.
 pub fn forwardNvfp4(comptime Gemm: type, tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options) zml.Tensor {
+    // The up GEMM's M, 2 * intermediate, takes whole 128-row tiles, so
+    // intermediate is a whole number of MMAs along the down GEMM's K: weights
+    // are never padded along K.
+    stdx.debug.assert(@rem(intermediate, @divExact(Gemm.m_alignment, 2)) == 0, "cute NVFP4 backend expects intermediate to be a multiple of {}, got {}", .{ @divExact(Gemm.m_alignment, 2), intermediate });
+    comptime std.debug.assert(@rem(@divExact(Gemm.m_alignment, 2), Gemm.k_alignment) == 0);
+    stdx.debug.assert(a.w2.dim(2) * 2 == intermediate, "cute NVFP4 backend expects the down projection to reduce over the {} intermediate values, got {}", .{ intermediate, a.w2.dim(2) * 2 });
     if (opts.row_scaled) |row_scaled| return forwardNvfp4RowScaled(Gemm, tokens, hidden, intermediate, experts, topk, a, opts, row_scaled);
     const n = opts.tile_n orelse Gemm.tileN(tokens, experts, topk);
     const direct = isDirect(tokens);
@@ -238,12 +244,9 @@ pub fn forwardNvfp4(comptime Gemm: type, tokens: i64, hidden: i64, intermediate:
 /// `forwardNvfp4` with activations quantized row by row. The gate/up GEMM stores BF16
 /// rows in route order; one kernel activates, weights and quantizes them for the down
 /// GEMM, whose output takes the row scales through its routing-weight operand.
-/// `a.w2` and `a.s2` hold the down projection padded along K to `k_alignment`.
 fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options, row_scaled: Nvfp4RowScaled) zml.Tensor {
     stdx.debug.assert(opts.activation == .capped_swiglu, "row-scaled NVFP4 activations take a capped SwiGLU, got {}", .{opts.activation});
     const caps = opts.activation.capped_swiglu;
-    const padded_intermediate = a.w2.dim(2) * 2;
-    stdx.debug.assert(padded_intermediate >= intermediate, "cute NVFP4 backend expects the down projection padded from {} values, got {}", .{ intermediate, padded_intermediate });
     const n = opts.tile_n orelse Gemm.tileN(tokens, experts, topk);
     const direct = isDirect(tokens);
     const routes = tokens * topk;
@@ -268,11 +271,11 @@ fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermed
     };
     var down_cfg = up_cfg;
     down_cfg.m = hidden;
-    down_cfg.k = padded_intermediate;
+    down_cfg.k = intermediate;
     // The row scales, times the routing weights when they come after the down GEMM.
     down_cfg.scale_rows = true;
     Gemm.validate(up_cfg, .{ .projection = "up", .m = "2 * intermediate", .k = "hidden" });
-    Gemm.validate(down_cfg, .{ .projection = "down", .m = "hidden", .k = "the padded intermediate" });
+    Gemm.validate(down_cfg, .{ .projection = "down", .m = "hidden", .k = "intermediate" });
 
     const q1 = nvfp4.quantizeRows(a.x, route_map, flat_ids, null, null, .{
         .rows = tokens,
@@ -294,8 +297,7 @@ fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermed
     // Each route's row takes the scale of its token's input row before the activation.
     const q2 = nvfp4.quantizeRows(up, route_map, flat_ids, q1.row_scale, if (before_down) weights else null, .{
         .rows = routes,
-        .width = padded_intermediate,
-        .input_width = intermediate,
+        .width = intermediate,
         .topk = 1,
         .group_size = down_cfg.groupRows(),
         .capacity = routing.groups,

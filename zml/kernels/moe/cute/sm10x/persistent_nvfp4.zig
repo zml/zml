@@ -29,9 +29,10 @@ const accumulator_stages = 2;
 pub const k_tile = 256;
 /// The GEMM M must be a multiple of this many rows: whole M tiles.
 pub const m_alignment = 128;
-/// The GEMM K must be a multiple of this many values: whole K tiles, as no
-/// stage is partial.
-pub const k_alignment = k_tile;
+/// The GEMM K must be a multiple of this many values: whole MMAs, each with
+/// one 128x4 scale atom. The last K tile may run past K: TMA fills what lies
+/// beyond with zero values and zero scales, whose products add nothing.
+pub const k_alignment = 64;
 /// Largest dynamic shared-memory allocation of an SM100 CTA.
 const smem_capacity = 232448;
 const mma_kind: cute.BlockScaledMmaConfig.Kind = .nvfp4_nvfp4;
@@ -208,7 +209,7 @@ pub const Config = struct {
     m: i64,
     /// Tile N: rows in one routed expert group.
     n: i64,
-    /// Reduction dimension, a multiple of `k_tile`.
+    /// Reduction dimension, a multiple of `k_alignment`.
     k: i64,
     groups: i64,
     /// Resident CTAs of the static persistent tile scheduler: one per SM.
@@ -1467,7 +1468,8 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     // coordinate tensor -> local_tile -> tiled_mma.partition -> group modes
     // -> tma_partition, with the result types of the CuTe DSL.
     const m_tiles = @divExact(cfg.m, 128);
-    const k_tiles = @divExact(cfg.k, k_tile);
+    // The last K tile may be partial; see `k_alignment`.
+    const k_tiles = std.math.divCeil(i64, cfg.k, k_tile) catch unreachable;
     const m_step = b.basis(128, 1, .{1});
     const k_step = b.basis(k_tile, 1, .{0});
     const a_local_spec = b.layoutSpec(
@@ -1702,7 +1704,13 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
 
 test "NVFP4 GEMM programs emit their host launch for every tile width" {
     inline for (tile_widths) |n| {
-        inline for (.{ .{ UpQuantized, Epilogue.quantized, 4608, 5120 }, .{ DownRows, Epilogue.rows, 5120, 2304 } }) |program| {
+        // The last two have a K that is not a multiple of `k_tile`.
+        inline for (.{
+            .{ UpQuantized, Epilogue.quantized, 4608, 5120 },
+            .{ DownRows, Epilogue.rows, 5120, 2304 },
+            .{ UpQuantized, Epilogue.quantized, 1152, 1152 },
+            .{ DownRows, Epilogue.rows, 1152, 576 },
+        }) |program| {
             const cfg: Config = .{
                 .experts = 192,
                 .m = program[2],
