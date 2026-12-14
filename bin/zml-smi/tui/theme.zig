@@ -1,22 +1,38 @@
+const std = @import("std");
 const vaxis = @import("vaxis");
 
 const Color = vaxis.Color;
 const Style = vaxis.Style;
 
-/// Returns a color on a green → yellow → red gradient based on percentage (0-100).
+pub const GradientStops = struct {
+    low: [3]u8, // 0%
+    mid: [3]u8, // 50%
+    high: [3]u8, // 80%
+    max: [3]u8, // 100%
+};
+
+fn lerpRgb(a: [3]u8, b: [3]u8, num: u8, comptime den: u8) Color {
+    comptime std.debug.assert(den > 0);
+    std.debug.assert(num <= den);
+    var out: [3]u8 = undefined;
+    for (&out, a, b) |*ch, ac, bc| {
+        const av: i32 = ac;
+        const bv: i32 = bc;
+        ch.* = @intCast(av + @divTrunc((bv - av) * @as(i32, num), @as(i32, den)));
+    }
+    return .{ .rgb = out };
+}
+
+/// Returns a color on a green → yellow/amber → red gradient based on percentage (0-100).
 pub fn colorForPercent(pct: u8) Color {
-    if (pct <= 50) {
-        // Green (#00cc66) → Yellow (#ffcc00)
-        const t: u16 = @as(u16, pct) * 255 / 50;
-        return .{ .rgb = .{ @intCast(t), 204, @intCast(102 -| (t * 102 / 255)) } };
-    } else if (pct <= 80) {
-        // Yellow (#ffcc00) → Orange (#ff6600)
-        const t: u16 = (@as(u16, pct) - 50) * 255 / 30;
-        return .{ .rgb = .{ 255, @intCast(204 -| (t * 102 / 255)), 0 } };
+    const stops = current.gradient;
+    const clamped = @min(pct, 100);
+    if (clamped <= 50) {
+        return lerpRgb(stops.low, stops.mid, clamped, 50);
+    } else if (clamped <= 80) {
+        return lerpRgb(stops.mid, stops.high, clamped - 50, 30);
     } else {
-        // Orange (#ff6600) → Red (#ff2200)
-        const t: u16 = (@as(u16, pct) - 80) * 255 / 20;
-        return .{ .rgb = .{ 255, @intCast(102 -| (t * 68 / 255)), 0 } };
+        return lerpRgb(stops.high, stops.max, clamped - 80, 20);
     }
 }
 
@@ -24,6 +40,7 @@ pub fn colorForPercent(pct: u8) Color {
 
 pub const Palette = struct {
     scheme: Color.Scheme,
+    gradient: GradientStops,
     header_style: Style,
     title_style: Style,
     label_style: Style,
@@ -50,6 +67,12 @@ pub const dark: Palette = blk: {
 
     break :blk .{
         .scheme = .dark,
+        .gradient = .{
+            .low = .{ 0, 204, 102 }, // #00cc66
+            .mid = .{ 255, 204, 0 }, // #ffcc00
+            .high = .{ 255, 102, 0 }, // #ff6600
+            .max = .{ 255, 34, 0 }, // #ff2200
+        },
         .header_style = .{ .bold = true, .fg = accent },
         .title_style = .{ .bold = true, .fg = accent_secondary },
         .label_style = .{ .fg = text_secondary },
@@ -68,6 +91,12 @@ pub const dark: Palette = blk: {
 // Light mode: fall back to the terminal's own palette.
 pub const light: Palette = .{
     .scheme = .light,
+    .gradient = .{
+        .low = .{ 0, 138, 62 }, // #008a3e
+        .mid = .{ 166, 106, 0 }, // #a66a00
+        .high = .{ 204, 68, 0 }, // #cc4400
+        .max = .{ 204, 20, 0 }, // #cc1400
+    },
     .header_style = .{ .bold = true },
     .title_style = .{ .bold = true },
     .label_style = .{},
