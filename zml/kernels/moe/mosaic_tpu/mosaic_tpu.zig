@@ -156,6 +156,9 @@ fn alignHiddenByGroup(
     expert_ids_sorted: Tensor,
     valid_sorted: Tensor,
     group_sizes: Tensor,
+    router_weights_sorted: ?Tensor,
+    topk: i64,
+    emit_route_pos: bool,
     tile_m: i64,
     row_align: i64,
 ) struct {
@@ -163,6 +166,8 @@ fn alignHiddenByGroup(
     group_sizes: Tensor,
     positions: Tensor,
     padded_token_ids: ?Tensor,
+    aligned_weights: ?Tensor,
+    route_pos: ?Tensor,
 } {
     const tokens = hidden.dim(.token);
     const routes = sorted_route.dim(.perm);
@@ -180,17 +185,10 @@ fn alignHiddenByGroup(
             .group_sizes = layout.group_sizes,
             .positions = layout.positions,
             .padded_token_ids = null,
+            .aligned_weights = null,
+            .route_pos = null,
         };
     }
-    // `flat_ids` is `[topk, token]` flattened, so flat route `r` belongs to token `r % tokens`.
-    const token_indices_sorted = sorted_route.remainderConst(tokens).rename(.{ .perm = .token });
-    const sentinel = Tensor.scalar(@as(i32, @intCast(tokens)), .i32);
-    const padded_token_ids = sentinel.broad(.init(.{ .token = layout.max_padded_rows }, .i32))
-        .scatterSlices(
-        .{ .token = layout.positions },
-        token_indices_sorted,
-        .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
-    );
     const hidden_dim = hidden.dim(.in);
     const use_sc_gather = gmm_ep.supportsSparseCoreActiveRows(cap) and
         hidden.dtype() == .bf16 and
@@ -206,6 +204,78 @@ fn alignHiddenByGroup(
             layout.group_sizes.withTags(.{.expert}).pad(0, .{ .expert = Tensor.Pad{ .high = group_pad - size_group } })
         else
             layout.group_sizes.withTags(.{.expert});
+        const padded_token_ids, const aligned_weights, const route_pos = if (router_weights_sorted) |rw_sorted| blk: {
+            const raw_gs_pad = if (group_pad > size_group)
+                group_sizes.withTags(.{.expert}).pad(0, .{ .expert = Tensor.Pad{ .high = group_pad - size_group } })
+            else
+                group_sizes.withTags(.{.expert});
+            const routes_pad = std.mem.alignForward(i64, routes, 64);
+            const pos_pad = if (routes_pad > routes)
+                layout.positions.withTags(.{.token}).pad(-1, .{ .token = Tensor.Pad{ .high = routes_pad - routes } })
+            else
+                layout.positions.withTags(.{.token});
+            const rt_pad = if (routes_pad > routes)
+                sorted_route.withTags(.{.perm}).pad(0, .{ .perm = Tensor.Pad{ .high = routes_pad - routes } })
+            else
+                sorted_route.withTags(.{.perm});
+            const rw_f32 = rw_sorted.convert(.f32).withTags(.{.token});
+            const rw_pad = if (routes_pad > routes)
+                rw_f32.pad(0, .{ .token = Tensor.Pad{ .high = routes_pad - routes } })
+            else
+                rw_f32;
+            const topk_stride = std.mem.alignForward(i64, topk, 8);
+            const tokens_pad = std.mem.alignForward(i64, tokens, 8);
+            const route_pos_len: i64 = if (emit_route_pos) tokens_pad * topk_stride else 16;
+            const res = gmm_ep.ScatterRouteMetaScKernel.call(.{
+                .raw_group_sizes = raw_gs_pad,
+                .positions = pos_pad,
+                .sorted_route = rt_pad,
+                .router_weights = rw_pad,
+                .padded_token_ids_in = Tensor.scalar(@as(i32, @intCast(tokens)), .i32).broad(.init(.{ .token = layout.max_padded_rows }, .i32)),
+                .aligned_weights_in = Tensor.zeroes(.init(.{ .token = layout.max_padded_rows }, .f32)),
+                .route_pos_in = Tensor.scalar(@as(i32, -1), .i32).broad(.init(.{ .pos = route_pos_len }, .i32)),
+            }, .{
+                .padded_token_ids = zml.Shape.init(.{ .token = layout.max_padded_rows }, .i32),
+                .aligned_weights = zml.Shape.init(.{ .token = layout.max_padded_rows }, .f32),
+                .route_pos = zml.Shape.init(.{ .pos = route_pos_len }, .i32),
+            }, .{
+                .cfg = .{
+                    .tokens = tokens,
+                    .routes_pad = routes_pad,
+                    .size_m = layout.max_padded_rows,
+                    .size_group = size_group,
+                    .group_pad = group_pad,
+                    .route_pos_len = route_pos_len,
+                    .topk_stride = topk_stride,
+                    .emit_route_pos = emit_route_pos,
+                },
+                .extras = .{
+                    .device_type = .sparsecore,
+                    .tiling = .compact,
+                    .output_operand_aliases = .{
+                        .padded_token_ids = .padded_token_ids_in,
+                        .aligned_weights = .aligned_weights_in,
+                        .route_pos = .route_pos_in,
+                    },
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                    .disable_bounds_checks = true,
+                    .disable_semaphore_checks = true,
+                },
+            });
+            const aw = if (rw_sorted.dtype() == .f32) res.aligned_weights else res.aligned_weights.convert(rw_sorted.dtype());
+            break :blk .{ res.padded_token_ids, @as(?Tensor, aw), if (emit_route_pos) @as(?Tensor, res.route_pos) else null };
+        } else blk: {
+            const token_indices_sorted = sorted_route.remainderConst(tokens).rename(.{ .perm = .token });
+            const sentinel = Tensor.scalar(@as(i32, @intCast(tokens)), .i32);
+            const ptids = sentinel.broad(.init(.{ .token = layout.max_padded_rows }, .i32))
+                .scatterSlices(
+                .{ .token = layout.positions },
+                token_indices_sorted,
+                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+            );
+            break :blk .{ ptids, null, null };
+        };
         const padded_rows = gmm_ep.GatherActiveRowsScKernel.call(.{
             .group_sizes = gs_pad,
             .padded_token_ids = padded_token_ids,
@@ -234,8 +304,19 @@ fn alignHiddenByGroup(
             .group_sizes = layout.group_sizes,
             .positions = layout.positions,
             .padded_token_ids = padded_token_ids,
+            .aligned_weights = aligned_weights,
+            .route_pos = route_pos,
         };
     }
+    // `flat_ids` is `[topk, token]` flattened, so flat route `r` belongs to token `r % tokens`.
+    const token_indices_sorted = sorted_route.remainderConst(tokens).rename(.{ .perm = .token });
+    const sentinel = Tensor.scalar(@as(i32, @intCast(tokens)), .i32);
+    const padded_token_ids = sentinel.broad(.init(.{ .token = layout.max_padded_rows }, .i32))
+        .scatterSlices(
+        .{ .token = layout.positions },
+        token_indices_sorted,
+        .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+    );
     const zero_row = Tensor.zeroes(hidden.shape().setDim(.token, 1));
     const hidden_with_zero = Tensor.concatenate(&.{ hidden, zero_row }, .token);
     const padded_rows = hidden_with_zero.gather(.{ .token = padded_token_ids.rename(.{ .token = .padded }) }, .{}).rename(.{ .padded = .token });
@@ -244,6 +325,8 @@ fn alignHiddenByGroup(
         .group_sizes = layout.group_sizes,
         .positions = layout.positions,
         .padded_token_ids = padded_token_ids,
+        .aligned_weights = null,
+        .route_pos = null,
     };
 }
 
@@ -582,13 +665,25 @@ pub fn fusedExperts(
     const use_combine_kernel = !use_sc_combine_kernel and gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
         tokens > 1 and tokens <= 1024 and @mod(down_out_dim, 2 * @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
 
-    const aligned_hidden = alignHiddenByGroup(cap, hidden, sorted_route, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m, if (use_combine_kernel) lanes else tile_m);
+    const aligned_hidden = alignHiddenByGroup(
+        cap,
+        hidden,
+        sorted_route,
+        expert_ids_sorted,
+        local_route_mask_sorted,
+        group_sizes,
+        if (fuse_aligned_intermediate and opts.routing_weight_placement == .before_down) router_weights_sorted else null,
+        ids.dim(.topk),
+        use_sc_combine_kernel,
+        tile_m,
+        if (use_combine_kernel) lanes else tile_m,
+    );
     const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
 
     var down_out = if (fuse_aligned_intermediate) blk: {
         const fuse_route_weights = fuse_swiglu and opts.routing_weight_placement == .before_down and tile_m <= 128 and @mod(128, tile_m) == 0;
         const aligned_weights: ?Tensor = if (opts.routing_weight_placement == .before_down)
-            Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
+            aligned_hidden.aligned_weights orelse Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
                 .scatterSlices(
                 .{ .token = aligned_hidden.positions },
                 router_weights_sorted.mask(local_route_mask_sorted, 0),
@@ -631,7 +726,7 @@ pub fn fusedExperts(
         const down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, null, tile_m, quantize_input);
         // Rows already weighted and without a down bias are combined straight from the aligned layout.
         if (down_.bias == null and opts.routing_weight_placement == .before_down and tokens > 1) {
-            if (use_sc_combine_kernel) return combineActiveRowsSc(down_aligned, sorted_route, aligned_hidden.positions, tokens, ids.dim(.topk));
+            if (use_sc_combine_kernel) return combineActiveRowsSc(down_aligned, sorted_route, aligned_hidden.positions, aligned_hidden.route_pos, tokens, ids.dim(.topk));
             if (use_combine_kernel) return combineAlignedRows(cap, down_aligned, aligned_hidden.group_sizes, aligned_hidden.padded_token_ids.?, tokens);
             // Compose aligned-row lookup and unsorted restore into a single BF16 gather.
             const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
@@ -691,28 +786,30 @@ fn sumRoutes(routes: Tensor, axis: anytype, f32_sum: bool) Tensor {
 }
 
 /// Gathers and sums each token's active local expert rows via SparseCore, skipping remote (-1) routes.
-fn combineActiveRowsSc(rows: Tensor, sorted_route: Tensor, positions: Tensor, tokens: i64, topk: i64) Tensor {
+fn combineActiveRowsSc(rows: Tensor, sorted_route: Tensor, positions: Tensor, prebuilt_route_pos: ?Tensor, tokens: i64, topk: i64) Tensor {
     const size_m = rows.dim(.token);
     const size_n = rows.dim(.out);
     const routes = sorted_route.dim(.perm);
     const topk_stride = std.mem.alignForward(i64, topk, 8);
-    const tokens_pad = std.mem.alignForward(i64, tokens, 16);
+    const tokens_pad = std.mem.alignForward(i64, tokens, 8);
 
-    // Map each original route `k * tokens + t` directly to its aligned row (or -1 if remote), avoiding a second argsort.
-    const route_pos_flat = Tensor.scalar(@as(i32, -1), .i32).broad(.init(.{ .route = routes }, .i32))
-        .scatterSlices(
-        .{ .route = sorted_route.rename(.{ .perm = .route }) },
-        positions.rename(.{ .token = .route }),
-        .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
-    );
-    var route_pos_2d = route_pos_flat.reshape(.{ .topk = topk, .t = tokens }).transpose(.{ .t, .topk });
-    if (tokens_pad > tokens or topk_stride > topk) {
-        route_pos_2d = route_pos_2d.pad(-1, .{
-            .t = Tensor.Pad{ .high = tokens_pad - tokens },
-            .topk = Tensor.Pad{ .high = topk_stride - topk },
-        });
-    }
-    const route_pos_1d = route_pos_2d.flatten().withTags(.{.pos});
+    const route_pos_1d = prebuilt_route_pos orelse blk: {
+        // Map each original route `k * tokens + t` directly to its aligned row (or -1 if remote), avoiding a second argsort.
+        const route_pos_flat = Tensor.scalar(@as(i32, -1), .i32).broad(.init(.{ .route = routes }, .i32))
+            .scatterSlices(
+            .{ .route = sorted_route.rename(.{ .perm = .route }) },
+            positions.rename(.{ .token = .route }),
+            .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+        );
+        var route_pos_2d = route_pos_flat.reshape(.{ .topk = topk, .t = tokens }).transpose(.{ .t, .topk });
+        if (tokens_pad > tokens or topk_stride > topk) {
+            route_pos_2d = route_pos_2d.pad(-1, .{
+                .t = Tensor.Pad{ .high = tokens_pad - tokens },
+                .topk = Tensor.Pad{ .high = topk_stride - topk },
+            });
+        }
+        break :blk route_pos_2d.flatten().withTags(.{.pos});
+    };
     const out = gmm_ep.CombineActiveRowsScKernel.call(.{
         .route_pos = route_pos_1d,
         .src = rows,

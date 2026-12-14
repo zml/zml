@@ -169,6 +169,21 @@ pub const Partitioning = struct {
             .out_specs = .replicated,
         };
     }
+
+    /// Shards `.expert` over `mesh_axis` and reduce-scatters output tokens `.t` over `mesh_axis`.
+    pub fn expertScatterTokens(comptime mesh_axis: @EnumLiteral()) Partitioning {
+        const experts: Logical = .parse(.{ .expert = mesh_axis });
+        return .{
+            .in_specs = .{
+                .input = .replicated,
+                .ids = .replicated,
+                .weights = .replicated,
+                .gate_up = experts,
+                .down = experts,
+            },
+            .out_specs = .parse(.{ .t = mesh_axis }),
+        };
+    }
 };
 
 /// Input has shape {.t, .d}; routing IDs and weights have shape {.t, .topk}.
@@ -213,9 +228,10 @@ pub fn forwardMoe(
     const experts = shapes.gate_up.partition(.expert);
     // Local kernels require complete feature vectors and top-k routing lists.
     stdx.debug.assert(shapes.input.partition(.d) == .replicated and shapes.ids.partition(.topk) == .replicated and shapes.weights.partition(.topk) == .replicated, "MoE feature and top-k dimensions must be replicated", .{});
+    const scatter_output = experts.isSharded() and output_shape.partition(.t) == experts;
     // The expert-axis reduction must add contributions for the same token rows.
     // Sharding tokens along that axis would mix contributions for different tokens.
-    stdx.debug.assert(shapes.ids.partition(.t) == tokens and shapes.weights.partition(.t) == tokens and output_shape.partition(.t) == tokens and output_shape.partition(.d) == .replicated, "MoE input, routing and output must have matching token partitioning", .{});
+    stdx.debug.assert(shapes.ids.partition(.t) == tokens and shapes.weights.partition(.t) == tokens and (output_shape.partition(.t) == tokens or scatter_output) and output_shape.partition(.d) == .replicated, "MoE input, routing and output must have matching token partitioning", .{});
     stdx.debug.assert(shapes.down.partition(.expert) == experts and (!experts.isSharded() or experts != tokens), "MoE projections must agree on expert partitioning; tokens must be replicated along the expert axis", .{});
     for ([_]zml.Shape{ shapes.gate_up, shapes.down }) |shape| {
         stdx.debug.assert(!shape.containsPartitionSpec(.open), "MoE kernel weight partitioning must be closed", .{});
@@ -237,6 +253,7 @@ pub fn forwardMoe(
         opts: Options,
         mesh: *const zml.Mesh,
         expert_axis: ?u3,
+        scatter_output: bool,
         global_experts: u32,
 
         fn forward(args: @This(), _: zml.Shape) zml.Tensor {
@@ -256,7 +273,14 @@ pub fn forwardMoe(
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
-            return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
+            if (args.expert_axis) |axis| {
+                const axis_tag = args.mesh.logical.axes.get(axis);
+                return if (args.scatter_output)
+                    zml.ops.reduceScatterOnAxis(output, .t, zml.Tensor.add, args.mesh, axis_tag)
+                else
+                    zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, axis_tag);
+            }
+            return output;
         }
     };
     const args: Call = .{
@@ -269,6 +293,7 @@ pub fn forwardMoe(
         .opts = opts,
         .mesh = mesh,
         .expert_axis = if (parallel) expert_axis else null,
+        .scatter_output = scatter_output,
         .global_experts = @intCast(gate_up.weight.dim(.expert)),
     };
     const Logical = zml.Sharding.Partitioning.Logical;

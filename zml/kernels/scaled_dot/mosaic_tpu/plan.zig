@@ -301,8 +301,8 @@ pub fn selectPlan(
             for (bn_order.items[0..bn_order.len]) |bn| {
                 const n_pad = std.mem.alignForwardAnyAlign(i64, n, bn);
                 // Avoid single-buffered full-matrix DMA stalls on whole-N tiles (e.g. `wq_a` N=1792, K=5120):
-                // split along K so weight DMAs overlap with MXU compute across tiles.
-                if (rhs_k_major and n_pad == bn and in_blk == k_aligned and n_pad * k_aligned >= 4 * MiB and k_aligned >= 2048) continue;
+                // split along K so weight DMAs overlap with MXU compute across tiles (batched ops already pipeline across batch).
+                if (rhs_k_major and batch_size == 1 and n_pad == bn and in_blk == k_aligned and n_pad * k_aligned >= 4 * MiB and k_aligned >= 2048) continue;
                 // Don't settle for single-MXU `bn = 256` or padded `bn` on an exact odd-256 multiple (`N = 768, 1280, 1792`)
                 // when K can be split so the unpadded whole-N dual-MXU+tail tile runs on both MXUs with zero HBM weight pad.
                 if (rhs_k_major and (bn == 256 or n_pad != n) and @mod(n, 256) == 0 and @mod(n, 512) == 256 and n >= 768 and n <= 2048 and in_blk > 1024) continue;

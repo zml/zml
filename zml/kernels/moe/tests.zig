@@ -1114,4 +1114,60 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         defer transposed_exe.deinit();
         try transposed.check(std.testing.allocator, std.testing.io, platform, &transposed_exe);
     }
+
+    // Verify `expertScatterTokens` (`reduce_scatter` along `.t`) matches `expert` (`all_reduce`) bit-for-bit.
+    const ScatterCheck = struct {
+        fn run(input: Tensor, c: Case) Outputs {
+            const canonical = makeExpertFixture(c);
+            var prepared = prepareForBackend(canonical, .mosaic_tpu, false);
+            for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
+                const w = &projection.weight;
+                w.* = w.bitCast(.i8).withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
+                const scales = &projection.quantization.?.scales;
+                scales.* = scales.bitCast(.i8).withTags(.{ Shape.toTag(.expert), Shape.toTag(.scale_output), projection.tag }).transpose(.{ 0, 2, 1 });
+            }
+            const route_shape = Shape.init(.{ .t = c.tokens, .topk = c.topk }, .i32);
+            const route = Tensor.arange(.{ .end = @intCast(route_shape.count()) }, .i32).reshape(route_shape);
+            const ids = route.mul(Tensor.scalar(5, .i32)).addConstant(2).remainder(Tensor.scalar(c.experts, .i32));
+            const weights = route.remainder(Tensor.scalar(3, .i32)).convert(.f32).addConstant(1).scale(0.25);
+            const opts: GlobalOptions = .{ .activation = c.activation, .quantize_input = false, .routing_weight_placement = .before_down };
+            const scattered = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, .mosaic_tpu, c.expert_mesh, .expertScatterTokens(.experts), opts);
+            const replicated = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, .mosaic_tpu, c.expert_mesh, .expert(.experts), opts);
+            return .{ .actual = scattered.replicate(), .expected = replicated };
+        }
+    };
+    for ([_]i64{ 2, 32, 256 }) |toks| {
+        const sc_case: Case = .{
+            .backend = .mosaic_tpu,
+            .scheme = .mxfp4,
+            .placement = .before_down,
+            .tokens = toks,
+            .topk = 6,
+            .experts = 8,
+            .width = 512,
+            .intermediate = 256,
+            .activation = .{ .swiglu = .{ .limit = 10.0 } },
+            .expert_mesh = mesh,
+        };
+        const in_shape = Shape.init(.{ .t = toks, .d = sc_case.width }, .bf16);
+        const in_slice = try zml.Slice.alloc(std.testing.allocator, in_shape);
+        defer in_slice.free(std.testing.allocator);
+        for (in_slice.items(zml.floats.BFloat16), 0..) |*v, idx| {
+            v.* = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast(idx % 17)) - 8)) * 0.125);
+        }
+        var in_buf = try zml.Buffer.fromSlice(std.testing.io, platform, in_slice);
+        defer in_buf.deinit();
+        const sc_exe = try platform.compileFn(std.testing.allocator, std.testing.io, ScatterCheck.run, .{ Tensor.fromShape(in_shape), sc_case }, .{ .meshes = &.{mesh} });
+        defer sc_exe.deinit();
+        var runner = try sc_exe.runner(std.testing.allocator);
+        defer runner.deinit(std.testing.allocator);
+        var out: zml.Bufferized(Outputs) = undefined;
+        runner.run(std.testing.io, .{in_buf}, .{&out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Outputs, &out);
+        const actual = try out.actual.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer actual.free(std.testing.allocator);
+        const expected = try out.expected.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer expected.free(std.testing.allocator);
+        try std.testing.expectEqualSlices(u8, expected.bytes, actual.bytes);
+    }
 }

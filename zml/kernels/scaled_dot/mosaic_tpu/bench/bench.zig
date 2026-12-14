@@ -22,6 +22,7 @@ const Args = struct {
         \\
     ;
 
+    batch: i64 = 1,
     m: i64 = 16,
     k: i64 = 5120,
     n: i64 = 2048,
@@ -45,22 +46,24 @@ const VerifyOutputs = struct {
 };
 
 const Model = struct {
+    batch: i64 = 1,
     m: i64,
     n: i64,
     k_major: bool = false,
 
     pub fn forward(self: Model, in: Inputs) zml.Tensor {
+        const batched = self.batch > 1;
         return scaled_dot.call(
             in.lhs,
             in.rhs,
             null,
             in.rhs_scale,
-            .init(.{ .m = self.m, .n = self.n }, .bf16),
+            if (batched) .init(.{ .g = self.batch, .m = self.m, .n = self.n }, .bf16) else .init(.{ .m = self.m, .n = self.n }, .bf16),
             .{
-                .lhs_batching = &.{},
-                .rhs_batching = &.{},
-                .lhs_contracting = &.{1},
-                .rhs_contracting = if (self.k_major) &.{0} else &.{1},
+                .lhs_batching = if (batched) &.{0} else &.{},
+                .rhs_batching = if (batched) &.{0} else &.{},
+                .lhs_contracting = if (batched) &.{2} else &.{1},
+                .rhs_contracting = if (batched) (if (self.k_major) &.{1} else &.{2}) else (if (self.k_major) &.{0} else &.{1}),
             },
         );
     }
@@ -70,7 +73,8 @@ const Model = struct {
         const raw_scales = if (in.rhs_scale.dtype() == .u8) in.rhs_scale.bitCast(.f8e8m0) else in.rhs_scale;
         const scales_f32 = raw_scales.convert(.f32);
         var expanded = scales_f32;
-        for (0..2) |axis| {
+        const start_ax: usize = if (self.batch > 1) 1 else 0;
+        for (start_ax..in.rhs.rank()) |axis| {
             const factor = @divExact(in.rhs.dim(axis), scales_f32.dim(axis));
             const sh = expanded.shape().insert(axis + 1, .{factor});
             const axes = zml.Shape.range(sh.rank(), .i64).remove(axis + 1);
@@ -83,17 +87,18 @@ const Model = struct {
 };
 
 fn scaleShape(args: Args) zml.Shape {
-    return switch (args.scheme) {
+    const s2 = switch (args.scheme) {
         .fp8_block128 => if (args.k_major)
-            .init(.{ .k = @divCeil(args.k, 128), .n = @divCeil(args.n, 128) }, .f32)
+            zml.Shape.init(.{ .k = @divCeil(args.k, 128), .n = @divCeil(args.n, 128) }, .f32)
         else
-            .init(.{ .n = @divCeil(args.n, 128), .k = @divCeil(args.k, 128) }, .f32),
+            zml.Shape.init(.{ .n = @divCeil(args.n, 128), .k = @divCeil(args.k, 128) }, .f32),
         .fp8_block32 => if (args.k_major)
-            .init(.{ .k = @divCeil(args.k, 32), .n = @divCeil(args.n, 32) }, .u8)
+            zml.Shape.init(.{ .k = @divCeil(args.k, 32), .n = @divCeil(args.n, 32) }, .u8)
         else
-            .init(.{ .n = @divCeil(args.n, 32), .k = @divCeil(args.k, 32) }, .f8e8m0),
-        .mxfp8 => .init(.{ .n = args.n, .k = @divCeil(args.k, 32) }, .f8e8m0),
+            zml.Shape.init(.{ .n = @divCeil(args.n, 32), .k = @divCeil(args.k, 32) }, .f8e8m0),
+        .mxfp8 => zml.Shape.init(.{ .n = args.n, .k = @divCeil(args.k, 32) }, .f8e8m0),
     };
+    return if (args.batch > 1) s2.insert(0, .{ .g = args.batch }) else s2;
 }
 
 fn fillBuffer(
@@ -188,12 +193,15 @@ pub fn main(init: std.process.Init) !void {
     });
 
     const tensors: Inputs = .{
-        .lhs = .init(.{ .m = args.m, .k = args.k }, .bf16),
-        .rhs = if (args.k_major) .init(.{ .k = args.k, .n = args.n }, .f8e4m3fn) else .init(.{ .n = args.n, .k = args.k }, .f8e4m3fn),
+        .lhs = if (args.batch > 1) .init(.{ .g = args.batch, .m = args.m, .k = args.k }, .bf16) else .init(.{ .m = args.m, .k = args.k }, .bf16),
+        .rhs = if (args.batch > 1)
+            (if (args.k_major) .init(.{ .g = args.batch, .k = args.k, .n = args.n }, .f8e4m3fn) else .init(.{ .g = args.batch, .n = args.n, .k = args.k }, .f8e4m3fn))
+        else
+            (if (args.k_major) .init(.{ .k = args.k, .n = args.n }, .f8e4m3fn) else .init(.{ .n = args.n, .k = args.k }, .f8e4m3fn)),
         .rhs_scale = .fromShape(scaleShape(args)),
     };
 
-    const model: Model = .{ .m = args.m, .n = args.n, .k_major = args.k_major };
+    const model: Model = .{ .batch = args.batch, .m = args.m, .n = args.n, .k_major = args.k_major };
 
     var prng: std.Random.DefaultPrng = .init(0);
     const rng = prng.random();

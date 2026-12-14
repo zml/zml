@@ -1653,3 +1653,28 @@ pub fn allReduce(
         .location = location,
     });
 }
+
+pub fn reduceScatter(
+    ctx: *mlir.Context,
+    input: *const mlir.Value,
+    result_type: *const mlir.Type,
+    scatter_dimension: i64,
+    reducer_block: *mlir.Block,
+    replica_groups: *const mlir.Attribute,
+    channel_handle: *const mlir.Attribute,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "stablehlo.reduce_scatter", .{
+        .operands = .{ .flat = &.{input} },
+        .results = .{ .flat = &.{result_type} },
+        .blocks = &.{reducer_block},
+        .attributes = &.{
+            .named(ctx, "scatter_dimension", .int(ctx, .i64, scatter_dimension)),
+            .named(ctx, "replica_groups", replica_groups),
+            .named(ctx, "channel_handle", channel_handle),
+            .named(ctx, "use_global_device_ids", .unit(ctx)),
+        },
+        .verify = true,
+        .location = location,
+    });
+}

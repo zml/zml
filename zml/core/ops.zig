@@ -92,10 +92,9 @@ pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@
 /// this result through `manualComputation`, an output spec such as
 /// `.parse(.{ .t = .data })` keeps tokens split across `.data` and declares the
 /// result replicated along `.experts`.
-pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
+fn axisProcessGroups(mesh: *const Sharding.Mesh, axis: anytype, groups_buf: *[Platform.MAX_NUM_DEVICES]i64) struct { []const i64, usize } {
     const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical reduction axis");
     const size = mesh.grid.axis_sizes[logical_axis];
-    var groups: [Platform.MAX_NUM_DEVICES]i64 = undefined;
     var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
     const replicas = mesh.numReplicas();
     for (0..mesh.numDevices()) |device| {
@@ -108,9 +107,71 @@ pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sh
         }
         group = group * replicas + replica_indices[tile];
         replica_indices[tile] += 1;
-        groups[group * size + coords[logical_axis]] = @intCast(device);
+        groups_buf[group * size + coords[logical_axis]] = @intCast(device);
     }
-    return allReduceGroups(inputs, func_, groups[0..mesh.numDevices()], size);
+    return .{ groups_buf[0..mesh.numDevices()], size };
+}
+
+pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
+    var groups_buf: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+    const groups, const size = axisProcessGroups(mesh, axis, &groups_buf);
+    return allReduceGroups(inputs, func_, groups, size);
+}
+
+/// Reduces `input` across process groups along `mesh_axis` and scatters the result along `scatter_axis`.
+/// Halves communication volume vs `allReduceOnAxis` + slice when each rank only needs its own shard.
+pub fn reduceScatterOnAxis(input: Tensor, scatter_axis: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, mesh_axis: anytype) Tensor {
+    var groups_buf: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+    const groups, const group_size = axisProcessGroups(mesh, mesh_axis, &groups_buf);
+    if (group_size <= 1) return input;
+
+    const ctx = Compiler.current();
+    const mlir_ctx = ctx.mlir_ctx;
+    const scatter_dim = input.shape().axis(scatter_axis);
+    const dim_len = input.shape().dim(scatter_dim);
+    const group_i64: i64 = @intCast(group_size);
+    stdx.debug.assert(@mod(dim_len, group_i64) == 0, "reduceScatterOnAxis requires scatter dimension {} ({d}) divisible by group size {d}", .{ scatter_axis, dim_len, group_size });
+    const out_shape = input.shape().setDim(scatter_dim, @divExact(dim_len, group_i64));
+
+    const reducer_block = b: {
+        const scalar_shape = Shape.init(.{}, input.dtype());
+        const left: Tensor = .fromShape(scalar_shape);
+        const right: Tensor = .fromShape(scalar_shape);
+        const scalar_type = mlirx.Type.rankedTensor(mlir_ctx, scalar_shape);
+        const block_types = [2]*const mlir.Type{ scalar_type, scalar_type };
+        const block_locs = [2]*const mlir.Location{ ctx.unknown_location, ctx.unknown_location };
+        const block = mlir.Block.init(&block_types, &block_locs);
+        errdefer block.deinit();
+
+        const reducer_scope = ctx.pushBlock(block);
+        defer reducer_scope.pop();
+
+        ctx.pushLocation(@src(), stdx.meta.fnName(func_));
+        defer ctx.popLocation();
+
+        reducer_scope.registerTensorAsBlockArgument(left.id, 0);
+        reducer_scope.registerTensorAsBlockArgument(right.id, 1);
+        const reduced = @call(.auto, func_, .{ left, right });
+        _ = stablehlo.returns(mlir_ctx, &.{reduced.value()}, ctx.location).appendTo(block);
+        break :b block;
+    };
+
+    const replica_groups_attr = mlir.Attribute.denseElements(
+        .rankedTensor(&.{ @intCast(groups.len / group_size), @intCast(group_size) }, .int(mlir_ctx, .i64)),
+        groups,
+    );
+    const channel_handle_attr = stablehlo.channelHandleAttr(mlir_ctx, ctx.nextChannelId(), .collective);
+    const op = stablehlo.reduceScatter(
+        mlir_ctx,
+        input.value(),
+        mlirx.Type.rankedTensor(mlir_ctx, out_shape),
+        @intCast(scatter_dim),
+        reducer_block,
+        replica_groups_attr,
+        channel_handle_attr,
+        ctx.location,
+    ).appendTo(ctx.currentScope().block);
+    return Tensor._result(out_shape, op.result(0));
 }
 
 /// Reduces corresponding tensor elements independently within each process group.
