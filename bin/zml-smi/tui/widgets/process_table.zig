@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const ProcessInfo = @import("zml-smi").ProcessInfo;
+const smi = @import("zml-smi");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const RichText = vxfw.RichText;
@@ -24,7 +24,7 @@ scroll_bars: vxfw.ScrollBars = .{
     },
     .draw_horizontal_scrollbar = false,
 },
-processes: std.ArrayList(ProcessInfo) = .empty,
+processes: std.ArrayList(smi.ProcessInfo) = .empty,
 
 pub fn deinit(self: *ProcessTable, allocator: std.mem.Allocator) void {
     self.processes.deinit(allocator);
@@ -49,8 +49,8 @@ pub fn prepare(self: *ProcessTable, state: *data.SystemState, device_id: ?u16, f
     }
 
     // Sort by GPU memory, GPU utilization, host memory descending, then PID ascending.
-    std.sort.insertion(ProcessInfo, self.processes.items, {}, struct {
-        fn cmp(_: void, a: ProcessInfo, b: ProcessInfo) bool {
+    std.sort.insertion(smi.ProcessInfo, self.processes.items, {}, struct {
+        fn cmp(_: void, a: smi.ProcessInfo, b: smi.ProcessInfo) bool {
             const a_mem = a.dev_mem_kib orelse 0;
             const b_mem = b.dev_mem_kib orelse 0;
             if (a_mem != b_mem) return a_mem > b_mem;
@@ -91,23 +91,26 @@ pub fn draw(self: *ProcessTable, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
     const w = ctx.max.width orelse 80;
     const row_count = self.processes.items.len;
 
-    // The theme is chosen at runtime, so apply header style here.
-    const header = try ctx.arena.dupe(Segment, &header_segs);
-    for (header) |*seg| seg.style = theme.current.label_style;
-    var header_rt: RichText = .{ .text = header, .softwrap = false, .overflow = .clip };
-    const empty_rt: RichText = .{
-        .text = &.{.{ .text = "  No process data available", .style = theme.current.dim_style }},
+    const header: vxfw.Text = .{
+        .text = header_text,
+        .style = theme.current.label_style,
+        .softwrap = false,
+        .overflow = .clip,
+    };
+    const empty_text: vxfw.Text = .{
+        .text = "  No process data available",
+        .style = theme.current.dim_style,
         .softwrap = false,
         .overflow = .clip,
     };
 
     var children: std.ArrayList(vxfw.Widget) = .empty;
-    try children.append(ctx.arena, header_rt.widget());
+    try children.append(ctx.arena, header.widget());
 
     if (row_count == 0) {
         try children.append(ctx.arena, try compose.sized(
             ctx.arena,
-            try compose.pad(ctx.arena, empty_rt.widget(), .{ .top = 1 }),
+            try compose.pad(ctx.arena, empty_text.widget(), .{ .top = 1 }),
             .{ .width = w, .height = 2 },
         ));
     } else {
@@ -143,19 +146,15 @@ const col_fmt = struct {
     const host_mem = "{s: >8}  ";
 };
 
-const header_segs = blk: {
-    const s: vaxis.Style = .{};
-    break :blk [_]Segment{
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.pid, .{"PID"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.user, .{"USER"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.dev, .{"DEV"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.util, .{"UTIL"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.mem, .{"DEV MEM"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.cpu, .{"CPU"}) },
-        .{ .style = s, .text = std.fmt.comptimePrint(col_fmt.host_mem, .{"HOST MEM"}) },
-        .{ .style = s, .text = "Command" },
-    };
-};
+const header_text =
+    std.fmt.comptimePrint(col_fmt.pid, .{"PID"}) ++
+    std.fmt.comptimePrint(col_fmt.user, .{"USER"}) ++
+    std.fmt.comptimePrint(col_fmt.dev, .{"DEV"}) ++
+    std.fmt.comptimePrint(col_fmt.util, .{"UTIL"}) ++
+    std.fmt.comptimePrint(col_fmt.mem, .{"DEV MEM"}) ++
+    std.fmt.comptimePrint(col_fmt.cpu, .{"CPU"}) ++
+    std.fmt.comptimePrint(col_fmt.host_mem, .{"HOST MEM"}) ++
+    "Command";
 
 /// Format a value into a column: col(arena, col_fmt.pid, "{d}", .{pid})
 fn col(arena: std.mem.Allocator, comptime column: []const u8, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error![]const u8 {
@@ -163,7 +162,7 @@ fn col(arena: std.mem.Allocator, comptime column: []const u8, comptime fmt: []co
 }
 
 fn drawProcessRow(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    const info: *const ProcessInfo = @ptrCast(@alignCast(ptr));
+    const info: *const smi.ProcessInfo = @ptrCast(@alignCast(ptr));
     const val = theme.current.text_style;
     const dim = theme.current.dim_style;
 
@@ -205,7 +204,6 @@ fn fmtMem(arena: std.mem.Allocator, kib: u64) std.mem.Allocator.Error![]const u8
 }
 
 test "ProcessTable.prepare clamps scroll offset when list shrinks" {
-    const smi = @import("zml-smi");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
