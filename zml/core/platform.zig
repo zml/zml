@@ -844,7 +844,7 @@ pub const Platform = struct {
     }
 
     /// The index in `local_devices` of `pjrt_device`, null when it is remote.
-    fn localIndexFromPjrtDevice(self: *const Platform, pjrt_device: *const pjrt.Device) ?u16 {
+    pub fn localIndexFromPjrtDevice(self: *const Platform, pjrt_device: *const pjrt.Device) ?u16 {
         return self.local_index_by_pjrt_device.get(pjrt_device);
     }
 

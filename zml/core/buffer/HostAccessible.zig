@@ -40,7 +40,7 @@ mapping: *Mapping,
 /// llmd's decode thread.
 const Mapping = struct {
     /// The PJRT shape, which packs sub-byte elements in bytes, unlike
-    /// `buffer._shape`. Views address its elements.
+    /// `buffer._global_shape`. Views address its elements.
     packed_shape: Shape,
     shard_shape: Shape,
     layout_metadata: LayoutMetadata,
@@ -221,7 +221,7 @@ pub fn initForTests(
     }
 
     return .{
-        .buffer = .{ ._platform = undefined, ._shape = shape_, ._shards = .empty },
+        .buffer = .{ ._platform = undefined, ._global_shape = shape_, ._shards = .empty },
         .mapping = try .create(allocator, shape_, shard_shape, layout, allocations),
     };
 }
@@ -247,7 +247,7 @@ pub fn init(
 
     var buffer: Buffer = .{
         ._platform = platform,
-        ._shape = shape_,
+        ._global_shape = shape_,
         ._shards = .empty,
     };
     const metadata: PjrtBufferMetadata = .init(platform, shape_);
@@ -1852,7 +1852,7 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     const placement: Sharding.Placement = try Sharding.Placement.init(&shape_);
     const expected_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => shape_.count() / placement.localShape(shape_).count(),
-        else => platform.local_devices.len,
+        .tpu, .neuron, .oneapi, .metal, .furiosa => platform.local_devices.len,
     };
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 
