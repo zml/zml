@@ -6,6 +6,7 @@ const c = @import("c");
 pub const ffi = @import("ffi.zig");
 const kv_store = @import("kv_store/api.zig");
 pub const KeyValueStore = kv_store.KeyValueStore;
+pub const KeyValueStoreError = kv_store.Error;
 
 const log_scope = .pjrt;
 const log = std.log.scoped(log_scope);
