@@ -2349,6 +2349,25 @@ pub const Strategy = struct {
         }
         if (strategy.bindings.len == 0) strategy.addPartialBinding(logical.axes.constSlice()[0], avail[0], 1, 1);
 
+        // Order each logical axis's bound physical axes in canonical physical mesh order
+        // (outermost link_x..link_z down to innermost intra-chip link) so 1D logical axes
+        // spanning the mesh preserve identity device_ids (e.g. [0..7] instead of [0,2,4,6,1,3,5,7])
+        // and allow XLA to match hardware ICI torus/mesh collectives.
+        const PartOrder = struct {
+            physical: *const PhysicalMesh,
+            fn lessThan(ctx: @This(), a: PhysicalBinding, b: PhysicalBinding) bool {
+                const da = ctx.physical.axis_traversal.depth(a.axis) orelse std.math.maxInt(u8);
+                const db = ctx.physical.axis_traversal.depth(b.axis) orelse std.math.maxInt(u8);
+                if (da != db) return da < db;
+                return a.stride > b.stride;
+            }
+        };
+        for (strategy.bindings.slice()) |*binding_| {
+            if (binding_.physical.len > 1) {
+                std.mem.sort(PhysicalBinding, binding_.physical.slice(), PartOrder{ .physical = physical }, PartOrder.lessThan);
+            }
+        }
+
         return strategy;
     }
 };
@@ -3465,4 +3484,36 @@ test "Placement.packedByteSpans iterates packed spans and rejects unaligned spli
     var empty_spans = try empty_pl.packedByteSpans(0, empty_shape);
     try std.testing.expectEqual(0, empty_spans.len());
     try std.testing.expect(empty_spans.next() == null);
+}
+
+test "suggest preserves canonical physical axis order for multi-axis TPU bindings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const runner: ShardingTest = .init(allocator);
+
+    // Simulate a 2x2x1x2 TPU7x topology: link_x=2, link_y=2, link_z=1, link=2.
+    const tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+    const sizes = [_]usize{ 2, 2, 1, 2 };
+    var next_id: u32 = 0;
+    const root = try runner.buildNode(&tags, &sizes, 0, &next_id, .{ .mesh = .grid });
+    const physical = try PhysicalMesh.fromTree(allocator, .tpu, root);
+
+    const logical = try LogicalMesh.init(.{.model}, &.{.high_bandwidth}, &.{8});
+    const mesh_ = try Mesh.init("tp8", &physical, logical, .suggest(logical, &physical));
+    try std.testing.expectEqual(8, mesh_.numPartitionsForLogicalAxis(.model));
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), mesh_.grid.logical_coords[i][0]);
+    }
+
+    const registry: *mlir.DialectRegistry = try .init();
+    defer registry.deinit();
+    shardy.registerDialect(registry);
+    const ctx: *mlir.Context = try .init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try text.writer.print("{f}", .{mesh_.sdyMeshAttr(ctx)});
+    try std.testing.expectEqualStrings("#sdy.mesh<[\"model\"=8]>", text.written());
 }

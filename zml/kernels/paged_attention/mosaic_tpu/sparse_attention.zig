@@ -280,7 +280,10 @@ pub fn call(
     const topk_pad = std.mem.alignForward(i64, topk, LANES);
     const platform = zml.Compiler.current().platform;
     const cap = if (platform.target == .tpu) zml.platform.tpu.computeCapability(platform) else .v7x;
-    const use_sc_bitmap = (cap == .v7 or cap == .v7x) and kv_words_pad <= 4096 and topk_pad <= 8192;
+    const seqs_pad_sc = std.mem.alignForward(i64, max_num_seqs, 16);
+    const qsl_pad_sc = std.mem.alignForward(i64, max_num_seqs + 1, 16);
+    const sc_bitmap_vmem_words = 8 * topk_pad + 8 * kv_words_pad + seqs_pad_sc + qsl_pad_sc + 16;
+    const use_sc_bitmap = (cap == .v7 or cap == .v7x) and sc_bitmap_vmem_words <= 112 * 1024;
 
     const key_bits_raw, const no_dups = if (use_sc_bitmap) blk_sc: {
         const seqs_pad = std.mem.alignForward(i64, max_num_seqs, 16);
@@ -2367,7 +2370,8 @@ fn runPrefill(b: *mtt.Builder, cfg: PrefillCfg) mtt.FinishError!void {
 
 /// SparseCore parallel bitmap builder (2 cores x 16 subcores = 32 parallel units):
 /// For each 8-query tile (`[8, topk_pad]` i32 in HBM -> `[8, kv_words_pad]` i32 in HBM),
-/// builds the exact 1-bit-per-key mask in SMEM and detects duplicate valid indices in one pass,
+/// builds the exact 1-bit-per-key mask directly in SC VMEM and detects duplicate valid indices
+/// in one pass (avoiding SC's 2046-word smem_tile cap so 128k–256k contexts stay on SparseCore),
 /// replacing XLA's slow generic `bitwise_or` scatter fusion (~12.5 ms/layer -> ~0.15 ms/layer).
 fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void {
     std.debug.assert(cfg.lanes == 16);
@@ -2392,7 +2396,6 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
         .qsl_buf = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .idx_buf = Spec{ .ref = .{ .shape = &.{ 8, cfg.topk_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .bits_buf = Spec{ .ref = .{ .shape = &.{ 8, cfg.kv_words_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
-        .bits_smem = Spec{ .ref = .{ .shape = &.{cfg.kv_words_pad}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
         .dup_buf = Spec{ .ref = .{ .shape = &.{cfg.lanes}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .dma_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
     }, &.{}, .{
@@ -2403,7 +2406,7 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
         .pallas_window_params = true,
         .window_hbm_refs = true,
         .sc_transform_indices = true,
-        .scratch_operands = 7,
+        .scratch_operands = 6,
     });
 
     const c0 = b.constant(.i32, 0);
@@ -2483,18 +2486,15 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
 
                 var if_r = b.openIfElse(b.cmpi(.sgt, r_sl, c0), .{.i32});
                 {
-                    // Active word count aligned up to 16 (<= kv_words_pad).
-                    const raw_w = b.shrui(b.addi(r_sl, c31), c5);
-                    const act_w = b.minsi(b.andi(b.addi(raw_w, b.constant(.i32, 15)), b.constant(.i32, -16)), words_c);
-
-                    var z_sm = b.openFor(c0, act_w, c1, .{});
+                    var zr = b.openFor(c0, words_c, c16, .{});
                     {
-                        b.scalarStore(a.bits_smem, c0, &.{b.toIndex(z_sm.iv)});
-                        z_sm.close();
+                        b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(zr.iv)});
+                        zr.close();
                     }
 
                     const r_idx = b.toIndex(r);
                     const c3 = b.constant(.i32, 3);
+                    const c4 = b.constant(.i32, 4);
                     const c15 = b.constant(.i32, 15);
                     const c32 = b.constant(.i32, 32);
                     const c_ffff = b.constant(.i32, 0xFFFF);
@@ -2507,6 +2507,30 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                     const lane_mod4 = b.andi(lane_iota, c3_v);
                     const is_end_of_quad = b.cmpi(.eq, lane_mod4, c3_v);
                     const next_lane = b.minsi(b.addi(lane_iota, ones_v), c15_v);
+
+                    const orBitWordVmem = struct {
+                        fn update(
+                            bb: *mtt.Builder,
+                            bits_row_: mtt.Value,
+                            iota_: mtt.Value,
+                            zv_: mtt.Value,
+                            c4_: mtt.Value,
+                            c15_: mtt.Value,
+                            c16_: mtt.Value,
+                            w_: mtt.Value,
+                            mask_: mtt.Value,
+                            dup_in_: mtt.Value,
+                        ) mtt.Value {
+                            const w_base = bb.toIndex(bb.muli(bb.shrui(w_, c4_), c16_));
+                            const w_lane = bb.andi(w_, c15_);
+                            const w_lane_v = bb.splat(w_lane, &.{16}, .i32);
+                            const v_old = bb.vectorLoadShape(bits_row_, &.{w_base}, &.{16});
+                            const m_v = bb.select(bb.cmpi(.eq, iota_, w_lane_v), bb.splat(mask_, &.{16}, .i32), zv_);
+                            bb.vectorStoreAt(bits_row_, bb.ori(v_old, m_v), &.{w_base});
+                            const hit_s = bb.vectorExtract(bb.dynamicGather(bb.andi(v_old, m_v), w_lane_v, &.{0}), &.{0});
+                            return bb.ori(dup_in_, hit_s);
+                        }
+                    }.update;
 
                     const scPopCount16 = struct {
                         fn count(bb: *mtt.Builder, iota_: mtt.Value, mask_i1: mtt.Value, zv: mtt.Value, ov: mtt.Value) mtt.Value {
@@ -2559,21 +2583,16 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
 
                                 var if_contig = b.openIfElse(is_contig, .{.i32});
                                 {
-                                    // Fast path 1: 16 consecutive valid tokens — set 16 bits in 1 or 2 SMEM writes.
+                                    // Fast path 1: 16 consecutive valid tokens — set 16 bits in 1 or 2 VMEM updates.
                                     const w = b.shrui(v0, c5);
                                     const off = b.andi(v0, c31);
                                     const lo_mask = b.shli(c_ffff, off);
-                                    const w_idx = b.toIndex(w);
-                                    const old0 = b.scalarLoad(a.bits_smem, &.{w_idx});
-                                    b.scalarStore(a.bits_smem, b.ori(old0, lo_mask), &.{w_idx});
-                                    const dup0 = b.ori(d_cur, b.andi(old0, lo_mask));
+                                    const dup0 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, lo_mask, d_cur);
                                     var if_hi = b.openIfElse(b.cmpi(.sgt, off, c16), .{.i32});
                                     {
                                         const hi_mask = b.shrui(c_ffff, b.subi(c32, off));
-                                        const w1_idx = b.toIndex(b.addi(w, c1));
-                                        const old1 = b.scalarLoad(a.bits_smem, &.{w1_idx});
-                                        b.scalarStore(a.bits_smem, b.ori(old1, hi_mask), &.{w1_idx});
-                                        if_hi.yieldThen(.{b.ori(dup0, b.andi(old1, hi_mask))});
+                                        const dup1 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, b.addi(w, c1), hi_mask, dup0);
+                                        if_hi.yieldThen(.{dup1});
                                     }
                                     {
                                         if_hi.yieldElse(.{dup0});
@@ -2581,7 +2600,7 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                                     if_contig.yieldThen(.{if_hi.results[0]});
                                 }
                                 {
-                                    // Fast path 2: 4 aligned valid 4-token compressed groups — 4 SMEM writes.
+                                    // Fast path 2: 4 aligned valid 4-token compressed groups — 4 VMEM updates.
                                     const v_next = b.dynamicGather(v, next_lane, &.{0});
                                     const ok_mod4 = b.cmpi(.eq, b.andi(v, c3_v), lane_mod4);
                                     const ok_step = b.ori(is_end_of_quad, b.cmpi(.eq, v_next, b.addi(v, ones_v)));
@@ -2594,10 +2613,7 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                                             const gp = b.vectorExtract(v, &.{qlane});
                                             const w = b.shrui(gp, c5);
                                             const bit4 = b.shli(c_0xf, b.andi(gp, c31));
-                                            const w_idx = b.toIndex(w);
-                                            const old = b.scalarLoad(a.bits_smem, &.{w_idx});
-                                            b.scalarStore(a.bits_smem, b.ori(old, bit4), &.{w_idx});
-                                            q_dup = b.ori(q_dup, b.andi(old, bit4));
+                                            q_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit4, q_dup);
                                         }
                                         if_quad.yieldThen(.{q_dup});
                                     }
@@ -2607,10 +2623,7 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                                             const pos = b.vectorExtract(v, &.{@as(i64, @intCast(lane))});
                                             const w = b.shrui(pos, c5);
                                             const bit = b.shli(c1, b.andi(pos, c31));
-                                            const w_idx = b.toIndex(w);
-                                            const old = b.scalarLoad(a.bits_smem, &.{w_idx});
-                                            b.scalarStore(a.bits_smem, b.ori(old, bit), &.{w_idx});
-                                            g_dup = b.ori(g_dup, b.andi(old, bit));
+                                            g_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, g_dup);
                                         }
                                         if_quad.yieldElse(.{g_dup});
                                     }
@@ -2631,10 +2644,7 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                                     {
                                         const w = b.shrui(pos, c5);
                                         const bit = b.shli(c1, b.andi(pos, c31));
-                                        const w_idx = b.toIndex(w);
-                                        const old = b.scalarLoad(a.bits_smem, &.{w_idx});
-                                        b.scalarStore(a.bits_smem, b.ori(old, bit), &.{w_idx});
-                                        if_ok.yieldThen(.{b.ori(p_dup, b.andi(old, bit))});
+                                        if_ok.yieldThen(.{orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, p_dup)});
                                     }
                                     {
                                         if_ok.yieldElse(.{p_dup});
@@ -2649,25 +2659,6 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                             if_any.yieldElse(.{d_cur});
                         }
                         k_lp.yield(.{if_any.results[0]});
-                    }
-
-                    // Pack active SMEM words into VMEM 16-lane vectors, then zero any trailing words.
-                    var pk = b.openFor(c0, act_w, c16, .{});
-                    {
-                        const base_w = pk.iv;
-                        var w_vec = zero_v;
-                        inline for (0..16) |lane| {
-                            const w_s = b.scalarLoad(a.bits_smem, &.{b.toIndex(b.addi(base_w, b.constant(.i32, @as(i64, @intCast(lane)))))});
-                            const is_lane = b.cmpi(.eq, lane_iota, b.splat(@as(i32, @intCast(lane)), &.{cfg.lanes}, .i32));
-                            w_vec = b.select(is_lane, b.splat(w_s, &.{cfg.lanes}, .i32), w_vec);
-                        }
-                        b.vectorStoreAt(bits_row, w_vec, &.{b.toIndex(base_w)});
-                        pk.close();
-                    }
-                    var zt = b.openFor(act_w, words_c, c16, .{});
-                    {
-                        b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(zt.iv)});
-                        zt.close();
                     }
                     if_r.yieldThen(.{k_lp.results[0]});
                 }

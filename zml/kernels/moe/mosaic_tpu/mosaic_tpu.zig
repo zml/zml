@@ -52,6 +52,16 @@ fn canonicalizeProjection(cap: Capability, projection: nn.Linear, dtype: zml.Dat
 }
 
 fn histogramCounts(ids: Tensor, valid: Tensor, num_bins: i64) Tensor {
+    const routes = ids.dim(0);
+    // Avoid offloading tiny per-layer routing histograms (e.g. 32 experts x <=1024 routes)
+    // to SparseCore over HBM; a direct VPU equality reduction stays in VMEM.
+    if (num_bins * routes <= 65536) {
+        const shape: zml.Shape = .init(.{ .expert = num_bins, .route = routes }, .i32);
+        const bins = Tensor.iota(shape, .expert);
+        const ids_b = ids.withTags(.{.route}).insertAxes(0, .{.expert}).broad(shape);
+        const valid_b = valid.withTags(.{.route}).insertAxes(0, .{.expert}).broad(shape.withDtype(.bool));
+        return ids_b.cmp(.EQ, bins).logical(.AND, valid_b).convert(.i32).sum(.route).squeeze(.route);
+    }
     const zeros = Tensor.zeroes(.init(.{ .expert = num_bins }, .i32));
     const safe_ids = ids.mask(valid, 0);
     const updates = valid.convert(.i32);

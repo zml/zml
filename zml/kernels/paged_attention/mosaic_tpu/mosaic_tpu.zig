@@ -588,4 +588,6 @@ test "mosaic_tpu sparse paged attention matches F32 reference across Qwen4 shape
     // Multi-KV-head (hkv=2, hg=4, hd=256, ps=16) on both duplicate fallback and Grouped-Q prefill.
     try expectTpuSparseAttentionParity(platform, 8, 3, 2, 4, 256, 16, 8, 64, false);
     try expectTpuSparseAttentionParity(platform, 40, 3, 2, 4, 256, 16, 12, 96, true);
+    // 128k-context Grouped-Q bitmap path (kv_words_pad=4096 > 2046 SC smem_tile cap).
+    try expectTpuSparseAttentionParity(platform, 16, 1, 1, 2, 128, 64, 2048, 128, true);
 }

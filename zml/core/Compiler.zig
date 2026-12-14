@@ -1015,6 +1015,11 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 if (std.mem.find(u8, init_args, "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes") == null) {
                     try setXlaOverrideFlag(overrides_map, "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes", 0, upb_arena);
                 }
+                if (std.mem.find(u8, init_args, "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes") == null and
+                    std.mem.find(u8, init_args, "xla_tpu_enable_sparse_core_collective_offload_all_reduce") == null)
+                {
+                    try setXlaOverrideFlag(overrides_map, "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes", 16 * 1024 * 1024, upb_arena);
+                }
             },
             else => {},
         }
