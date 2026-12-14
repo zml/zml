@@ -13,9 +13,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const constants = @import("zml/constants");
 const pjrt = @import("pjrt");
 const stdx = @import("stdx");
-const constants = @import("zml/constants");
 
 const Buffer = @import("../buffer.zig").Buffer;
 const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
@@ -40,7 +40,7 @@ mapping: *Mapping,
 /// llmd's decode thread.
 const Mapping = struct {
     /// The PJRT shape, which packs sub-byte elements in bytes, unlike
-    /// `buffer._shape`. Views address its elements.
+    /// `buffer._global_shape`. Views address its elements.
     packed_shape: Shape,
     shard_shape: Shape,
     layout_metadata: LayoutMetadata,
@@ -221,7 +221,7 @@ pub fn initForTests(
     }
 
     return .{
-        .buffer = .{ ._platform = undefined, ._shape = shape_, ._shards = .empty },
+        .buffer = .{ ._platform = undefined, ._global_shape = shape_, ._shards = .empty },
         .mapping = try .create(allocator, shape_, shard_shape, layout, allocations),
     };
 }
@@ -247,7 +247,7 @@ pub fn init(
 
     var buffer: Buffer = .{
         ._platform = platform,
-        ._shape = shape_,
+        ._global_shape = shape_,
         ._shards = .empty,
     };
     const metadata: PjrtBufferMetadata = .init(platform, shape_);
@@ -680,9 +680,73 @@ pub fn View(comptime T: type) type {
             offset: usize,
         };
 
+        /// The parts of the view this process holds, one per region of the
+        /// array it holds, in device order. In a job of several processes, a
+        /// sharded array's regions are only on the processes of their devices,
+        /// and the others must not be accessed: a process writes its part
+        /// through these, as through JAX's `Array.addressable_shards`. Each
+        /// region must be a range of the array's row-major order, as when the
+        /// array is split on its leading axis.
+        pub fn addressableShards(self: Self) ShardIterator { // lint-ignore: unused-pub
+            return .{ .view = self };
+        }
+
+        /// A part of a view that this process holds.
+        pub const Shard = struct {
+            /// Position of the first element, relative to the view it comes from.
+            offset: usize,
+            view: Self,
+        };
+
+        pub const ShardIterator = struct {
+            view: Self,
+            next_region: usize = 0,
+
+            pub fn next(self: *ShardIterator) ?Shard {
+                const v = self.view;
+                // An empty view, such as `empty`, may have no mapping.
+                if (v.len == 0) return null;
+                const regions = v.mapping.allocations.regions.constSlice();
+                const origins = v.mapping.allocations.entries.items(.origin);
+                while (self.next_region < regions.len) {
+                    const region = regions[self.next_region];
+                    self.next_region += 1;
+                    const bounds = v.regionBounds(origins[region.start]);
+                    const start = @max(bounds.start, v.start);
+                    const end = @min(bounds.end, v.start + v.len);
+                    if (start < end) return .{ .offset = start - v.start, .view = v.slice(start - v.start, end - start) };
+                }
+                return null;
+            }
+        };
+
+        /// The region starting at `origin` as a range of the array's row-major
+        /// order, which it must be: axes of one element, then any axis, then
+        /// whole axes.
+        fn regionBounds(self: *const Self, origin: Coordinates) Bounds {
+            const shape_ = self.mapping.packed_shape;
+            var start: usize = 0;
+            var len: usize = 1;
+            var whole_axes_only = false;
+            for (0..shape_.rank()) |axis| {
+                const dim: usize = @intCast(shape_.dim(axis));
+                // The last region of an uneven split stops at the array's end.
+                const extent = @min(@as(usize, @intCast(self.mapping.shard_shape.dim(axis))), dim - origin.axes[axis]);
+                stdx.debug.assert(!whole_axes_only or extent == dim, "addressableShards needs regions that are ranges of the array's row-major order, as when the array is split on its leading axis, got shards of {f} in {f}", .{ self.mapping.shard_shape, shape_ });
+                if (extent != 1) whole_axes_only = true;
+                start = start * dim + origin.axes[axis];
+                len *= extent;
+            }
+            return .{ .start = start, .end = start + len };
+        }
+
         /// Locate the region holding an element, retaining its shard-local
         /// coordinates for physical addressing.
         fn locate(self: *const Self, global: Coordinates) Location {
+            return self.find(global) orelse @panic("No region of this process holds the element: in a job of several processes, write through `addressableShards`.");
+        }
+
+        fn find(self: *const Self, global: Coordinates) ?Location {
             const origins = self.mapping.allocations.entries.items(.origin);
             for (self.mapping.allocations.regions.constSlice()) |region| {
                 const origin = origins[region.start];
@@ -697,7 +761,7 @@ pub fn View(comptime T: type) type {
                     return .{ .region = region, .local = local, .offset = offset };
                 }
             }
-            @panic("The union of all regions should cover the global shape.");
+            return null;
         }
     };
 }
@@ -1852,7 +1916,7 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     const placement: Sharding.Placement = try Sharding.Placement.init(&shape_);
     const expected_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => shape_.count() / placement.localShape(shape_).count(),
-        else => platform.local_devices.len,
+        .tpu, .neuron, .oneapi, .metal, .furiosa => platform.local_devices.len,
     };
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 
@@ -2033,6 +2097,46 @@ test "HostAccessible.View set and get address single elements in every replica" 
     expected[10] = -5;
     try fixture.expectValues(expected);
     try std.testing.expectEqual(-5, nested.get(3));
+}
+
+test "HostAccessible.View.addressableShards visits the regions of this process" {
+    // A process of a data-parallel job holding the second of three shards.
+    const shape_ = Shape.init(.{ 3, 2 }, .i32);
+    const shard_shape = Shape.init(.{ 1, 2 }, .i32);
+    const row_major: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
+    var storage = [_]i32{ 0, 0 };
+    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, row_major, &.{2}, &.{@ptrCast(&storage)});
+    defer pinned.deinit(std.testing.allocator);
+
+    var shards = pinned.view(i32).addressableShards();
+    const shard = shards.next().?;
+    try std.testing.expectEqual(2, shard.offset);
+    try std.testing.expectEqual(2, shard.view.len);
+    try std.testing.expect(shards.next() == null);
+    shard.view.fill(7);
+    try std.testing.expectEqualSlices(i32, &.{ 7, 7 }, &storage);
+
+    // Offsets are relative to the view, which clips the regions.
+    var nested = pinned.view(i32).slice(3, 3).addressableShards();
+    const part = nested.next().?;
+    try std.testing.expectEqual(0, part.offset);
+    try std.testing.expectEqual(1, part.view.len);
+    try std.testing.expect(nested.next() == null);
+    part.view.fill(9);
+    try std.testing.expectEqualSlices(i32, &.{ 7, 9 }, &storage);
+
+    var outside = pinned.view(i32).slice(0, 2).addressableShards();
+    try std.testing.expect(outside.next() == null);
+
+    // A process holding two shards visits both, in device order.
+    var first = [_]i32{ 0, 0 };
+    var last = [_]i32{ 0, 0 };
+    const both = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, row_major, &.{ 4, 0 }, &.{ @ptrCast(&last), @ptrCast(&first) });
+    defer both.deinit(std.testing.allocator);
+    var regions = both.view(i32).addressableShards();
+    try std.testing.expectEqual(4, regions.next().?.offset);
+    try std.testing.expectEqual(0, regions.next().?.offset);
+    try std.testing.expect(regions.next() == null);
 }
 
 test "HostAccessible.View copies across layouts, shards and replicas" {
