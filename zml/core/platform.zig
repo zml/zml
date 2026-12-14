@@ -375,7 +375,6 @@ pub const Platform = struct {
             platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
         }
 
-
         platform.registerFfi(
             .{
                 .name = "zml$print",
