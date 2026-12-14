@@ -149,11 +149,12 @@ pub const Nvfp4Inputs = struct {
 pub const Nvfp4Options = struct {
     /// The gated activation between the projections; each GEMM's `validateOptions`
     /// lists the ones it runs.
-    activation: Activation = .{ .swiglu = .{} },
-    routing_weight_placement: RoutingWeightPlacement = .after_down,
+    activation: Activation,
+    routing_weight_placement: RoutingWeightPlacement,
     /// GEMM tile N; null selects it from the batch size.
     tile_n: ?i64 = null,
-    /// Quantize activations row by row instead of with the calibrated `act1` and `act2`.
+    /// Quantize activations row by row; null quantizes them with the calibrated
+    /// `act1` and `act2`.
     row_scaled: ?Nvfp4RowScaled = null,
 };
 
@@ -166,9 +167,9 @@ pub const Nvfp4RowScaled = struct {
 
 /// `[tokens, hidden]` BF16 output of the NVFP4 MoE layer, with the persistent
 /// GEMMs of `Gemm`, which provides:
-/// - `Config`, the GEMM configuration, with `groupRows()`, and `Epilogue`, with the
-///   `swiglu_nvfp4` and `route_rows` epilogues;
-/// - `Inputs`, `upQuantized` and `downRows`, the two GEMMs;
+/// - `Config`, the GEMM configuration, with `groupRows()`;
+/// - `Inputs`, and the two GEMMs: `upQuantized`, which fuses the activation and
+///   the NVFP4 quantization of its output, and `downRows`, which stores BF16 rows;
 /// - `tileN`, the GEMM tile N of a batch, and `validate`, which checks the M
 ///   and K of a GEMM.
 pub fn forwardNvfp4(comptime Gemm: type, tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options) zml.Tensor {
@@ -188,17 +189,16 @@ pub fn forwardNvfp4(comptime Gemm: type, tokens: i64, hidden: i64, intermediate:
         .k = hidden,
         .groups = routing.groups,
         .persistent_ctas = @intCast(persistentCtas()),
-        .epilogue = .swiglu_nvfp4,
         .routes = routes,
         .direct = direct,
         .activation = opts.activation,
-        .routing_weights = opts.routing_weight_placement == .before_down,
+        .scale_rows = opts.routing_weight_placement == .before_down,
     };
     var down_cfg = up_cfg;
     down_cfg.m = hidden;
     down_cfg.k = intermediate;
-    down_cfg.epilogue = .route_rows;
-    down_cfg.routing_weights = opts.routing_weight_placement == .after_down;
+    down_cfg.activation = null;
+    down_cfg.scale_rows = opts.routing_weight_placement == .after_down;
     Gemm.validate(up_cfg, .{ .projection = "up", .m = "2 * intermediate", .k = "hidden" });
     Gemm.validate(down_cfg, .{ .projection = "down", .m = "hidden", .k = "intermediate" });
 
@@ -260,14 +260,17 @@ fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermed
         .k = hidden,
         .groups = routing.groups,
         .persistent_ctas = @intCast(persistentCtas()),
-        .epilogue = .route_rows,
         .routes = routes,
         .direct = direct,
+        // Neither GEMM fuses the activation: `quantizeRows` applies it between them.
+        .activation = null,
+        .scale_rows = false,
     };
     var down_cfg = up_cfg;
     down_cfg.m = hidden;
     down_cfg.k = padded_intermediate;
-    down_cfg.routing_weights = true;
+    // The row scales, times the routing weights when they come after the down GEMM.
+    down_cfg.scale_rows = true;
     Gemm.validate(up_cfg, .{ .projection = "up", .m = "2 * intermediate", .k = "hidden" });
     Gemm.validate(down_cfg, .{ .projection = "down", .m = "hidden", .k = "the padded intermediate" });
 

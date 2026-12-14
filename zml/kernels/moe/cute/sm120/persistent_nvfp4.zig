@@ -62,19 +62,20 @@ pub fn tileN(tokens: i64, experts: i64, topk: i64) i64 {
 const mma_ptx = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 " ++
     "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13}, {$14}, {$16, $17}, {$15}, {$16, $17};";
 
-/// What the consumer warps do with each finished 128xN accumulator tile.
-pub const Epilogue = enum {
+/// What the consumer warps do with each finished 128xN accumulator tile;
+/// `buildProgram` picks it from `Config.activation`.
+const Epilogue = enum {
     /// Up projection: per-expert dequantization scale, BF16 rounding, the
     /// gated activation of the interleaved gate/up rows (optionally clamped or
     /// soft-capped), the routing weight when it precedes the down projection,
     /// BF16 rounding, then NVFP4 quantization (E4M3 scale per 16 activations,
     /// scaled by the per-expert activation global scale) into the down GEMM's
     /// packed input and 128x4 scale layouts.
-    swiglu_nvfp4,
+    quantized,
     /// Down projection: per-expert dequantization scale and, when this
     /// projection applies it, the routing weight, then BF16 rows stored in
     /// route order `[routes, m]`, skipping padding rows.
-    route_rows,
+    rows,
 };
 
 pub const Config = struct {
@@ -82,22 +83,22 @@ pub const Config = struct {
     /// GEMM output rows (2 x intermediate for gate/up, hidden for down).
     m: i64,
     /// Tile N: rows in one routed expert group.
-    n: i64 = 16,
+    n: i64,
     /// Reduction dimension, a multiple of `k_chunk`.
     k: i64,
     groups: i64,
     /// Resident CTAs: one per SM.
-    persistent_ctas: i64 = 170,
-    epilogue: Epilogue,
+    persistent_ctas: i64,
     /// Token/top-k routes; sizes the route-ordered output.
     routes: i64,
-    /// The gate/up epilogue's activation: a SwiGLU, clamped by its limit (gate above,
-    /// up on both sides), a capped SwiGLU, or a GeGLU with the tanh GELU.
-    activation: Activation = .{ .swiglu = .{} },
-    /// Multiply rows by their routing weight in this projection's epilogue.
-    routing_weights: bool = false,
+    /// The activation `upQuantized` fuses: a SwiGLU, clamped by its limit (gate
+    /// above, up on both sides), a capped SwiGLU, or a GeGLU with the tanh GELU.
+    /// Null for `downRows`, which stores the rows as they are.
+    activation: ?Activation,
+    /// Multiply each output row by its entry in the `routing_weights` operand.
+    scale_rows: bool,
     /// Ungrouped routing: group `g` is route `g` and holds one live row.
-    direct: bool = false,
+    direct: bool,
 
     /// Rows stored per group in the routed operands: one whole N tile.
     pub fn groupRows(self: Config) i64 {
@@ -135,7 +136,7 @@ const Plan = struct {
     smem_bytes: i64,
     grid: i64,
 
-    fn of(cfg: Config) Plan {
+    fn of(cfg: Config, epilogue: Epilogue) Plan {
         const chunks = @divExact(cfg.k, k_chunk);
         // Measured on an RTX 5090: 128 K per stage for the widest tile, 256
         // below. The A box of a stage is one row segment per weight row
@@ -149,7 +150,7 @@ const Plan = struct {
         // Each stage starts at a whole swizzle pattern.
         const stage_bytes = std.mem.alignForward(i64, sfb + s * 512, 1024);
         // BF16 `[n][64]` activations or BF16 `[n][128]` rows.
-        const epi_bytes = cfg.n * @as(i64, if (cfg.epilogue == .swiglu_nvfp4) 128 else 256);
+        const epi_bytes = cfg.n * @as(i64, if (epilogue == .quantized) 128 else 256);
         const stages = @min(@divTrunc(smem_capacity - stage_base - epi_bytes, stage_bytes), 8);
         std.debug.assert(stages >= 1);
         const epi = stage_base + stages * stage_bytes;
@@ -185,7 +186,7 @@ const Plan = struct {
 /// group count]` (the route experts for direct routing); `alpha` the
 /// per-expert FP32 dequantization scale of the GEMM output; `route_inverse`
 /// maps each physical routed row to its token/top-k route; `routing_weights`
-/// are the `[routes]` FP32 weights of the rows, read when `cfg.routing_weights`.
+/// are the `[routes]` FP32 factors of the rows, read when `cfg.scale_rows`.
 const inputs = [_][:0]const u8{ "weight", "schedule", "input_quant", "weight_scale", "input_scale", "alpha", "route_inverse", "routing_weights" };
 
 /// `act_scale` is the per-expert global scale of the down GEMM's NVFP4 input.
@@ -222,7 +223,7 @@ pub const Inputs = struct {
 /// `[groups, m / 32 * 128]`, ready for the down GEMM. `routing_weights` is
 /// `[routes]` FP32 and `act_scale` `[experts]` FP32.
 pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_weights: zml.Tensor, act_scale: zml.Tensor) struct { q: zml.Tensor, s: zml.Tensor } {
-    std.debug.assert(cfg.epilogue == .swiglu_nvfp4);
+    stdx.debug.assert(cfg.activation != null, "cute SM120 NVFP4 up GEMM fuses an activation, got none", .{});
     validate(cfg, .{ .projection = "up" });
     const activations = @divExact(cfg.m, 2);
     const result = UpQuantized.call(.{
@@ -243,9 +244,9 @@ pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_we
 }
 
 /// Down projection storing BF16 `[routes, m]` in token/top-k order, each row
-/// scaled by its `[routes]` FP32 routing weight when `cfg.routing_weights`.
+/// scaled by its `[routes]` FP32 entry of `routing_weights` when `cfg.scale_rows`.
 pub fn downRows(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_weights: zml.Tensor) zml.Tensor {
-    std.debug.assert(cfg.epilogue == .route_rows);
+    stdx.debug.assert(cfg.activation == null, "cute SM120 NVFP4 down GEMM stores rows without an activation, got {?}", .{cfg.activation});
     validate(cfg, .{ .projection = "down" });
     return DownRows.call(.{
         .weight = a.weight,
@@ -263,23 +264,26 @@ pub const tile_widths = [_]i64{ 8, 16, 32, 64, 128 };
 
 fn deviceName(epilogue: Epilogue) [:0]const u8 {
     return switch (epilogue) {
-        .swiglu_nvfp4 => "nvfp4_sm120_persistent_grouped_gemm_up_act",
-        .route_rows => "nvfp4_sm120_persistent_grouped_gemm_down_rows",
+        .quantized => "nvfp4_sm120_persistent_grouped_gemm_up_act",
+        .rows => "nvfp4_sm120_persistent_grouped_gemm_down_rows",
     };
 }
 
+/// The epilogue follows from the activation: a GEMM that fuses one quantizes its
+/// output for the down GEMM (`upQuantized`), the others store BF16 rows.
 fn buildProgram(b: *B, cfg: Config) cute.FinishError!void {
     return switch (cfg.n) {
-        inline 8, 16, 32, 64, 128 => |n| switch (cfg.epilogue) {
-            inline else => |epilogue| buildTiledProgram(b, cfg, n, epilogue),
-        },
+        inline 8, 16, 32, 64, 128 => |n| if (cfg.activation != null)
+            buildTiledProgram(b, cfg, n, .quantized)
+        else
+            buildTiledProgram(b, cfg, n, .rows),
         else => std.debug.panic("unsupported NVFP4 tile N {d}", .{cfg.n}),
     };
 }
 
 fn buildTiledProgram(b: *B, cfg: Config, comptime n: usize, comptime epilogue: Epilogue) cute.FinishError!void {
     @setEvalBranchQuota(20_000);
-    const plan: Plan = .of(cfg);
+    const plan: Plan = .of(cfg, epilogue);
     const kernel_name = deviceName(epilogue);
     const public_name = b.name;
 
@@ -320,7 +324,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime n: usize, comptime epilogue: E
     b.beginFunction(public_name, .host);
     const byte: cute.DType = .i8;
     const host = switch (epilogue) {
-        .swiglu_nvfp4 => try b.declareArgs(.{
+        .quantized => try b.declareArgs(.{
             .weight = .{ .ptr = byte },
             .schedule = .{ .ptr = cute.DType.i32 },
             .input_quant = .{ .ptr = byte },
@@ -333,7 +337,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime n: usize, comptime epilogue: E
             .out = .{ .ptr = byte },
             .out_scale = .{ .ptr = byte },
         }),
-        .route_rows => try b.declareArgs(.{
+        .rows => try b.declareArgs(.{
             .weight = .{ .ptr = byte },
             .schedule = .{ .ptr = cute.DType.i32 },
             .input_quant = .{ .ptr = byte },
@@ -388,12 +392,12 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime n: usize, comptime epilogue: E
         .use_pdl = true,
     });
     const launch = switch (epilogue) {
-        .swiglu_nvfp4 => b.launchEx(kernel_name, config, .{
+        .quantized => b.launchEx(kernel_name, config, .{
             map_a.map,            map_b.map,      host.weight_scale, host.input_scale, host.schedule, host.alpha, host.route_inverse,
             host.routing_weights, host.act_scale, host.out,          host.out_scale,
         }),
         // The down projection has no activation scales nor output scales.
-        .route_rows => b.launchEx(kernel_name, config, .{
+        .rows => b.launchEx(kernel_name, config, .{
             map_a.map,            map_b.map,            host.weight_scale,                         host.input_scale, host.schedule, host.alpha, host.route_inverse,
             host.routing_weights, host.routing_weights, b.recastPointer(host.out, .i8, .gmem, 16), host.input_scale,
         }),
@@ -597,8 +601,8 @@ fn buildDevice(b: *B, cfg: Config, plan: Plan, comptime n: usize, comptime epilo
             const alpha = loadGlobal(b, a.alpha, tile.expert).bitCast(.f32);
             const epi = base.add(plan.epi);
             switch (epilogue) {
-                .route_rows => storeRows(b, cfg, n, a, tile, epi, groups_of_8, acc, alpha, row, t, tid),
-                .swiglu_nvfp4 => storeActivations(b, cfg, plan, n, a, tile, epi, groups_of_8, acc, alpha, row, g, t, tid),
+                .rows => storeRows(b, cfg, n, a, tile, epi, groups_of_8, acc, alpha, row, t, tid),
+                .quantized => storeActivations(b, cfg, plan, n, a, tile, epi, groups_of_8, acc, alpha, row, g, t, tid),
             }
             active.yieldThen(.{ fills.results[0], fills.results[1] });
         }
@@ -722,7 +726,7 @@ fn columnWeight(b: *B, comptime n: usize, weights: RouteWeights(n), t: V, compti
 /// in 16-byte runs to the rows of its routes.
 fn storeRows(b: *B, cfg: Config, comptime n: usize, a: Operands, tile: Tile, epi: V, groups_of_8: V, acc: [n / 2]V, alpha: V, row: V, t: V, tid: V) void {
     // The reference rounds the weighted rows to BF16.
-    const weights: ?RouteWeights(n) = if (cfg.routing_weights) routeWeights(b, cfg, n, a, tile, tid.rem(32)) else null;
+    const weights: ?RouteWeights(n) = if (cfg.scale_rows) routeWeights(b, cfg, n, a, tile, tid.rem(32)) else null;
     inline for (0..n / 8) |j| {
         var live = b.openIf(groups_of_8.gt(j));
         inline for (0..2) |h| {
@@ -759,7 +763,7 @@ fn storeActivations(b: *B, cfg: Config, plan: Plan, comptime n: usize, a: Operan
     // Gate rows are even: their lanes take the up values from four lanes up.
     const gate_lane = g.rem(2).eq(0);
     const activation = row.div(2);
-    const weights: ?RouteWeights(n) = if (cfg.routing_weights) routeWeights(b, cfg, n, a, tile, tid.rem(32)) else null;
+    const weights: ?RouteWeights(n) = if (cfg.scale_rows) routeWeights(b, cfg, n, a, tile, tid.rem(32)) else null;
     inline for (0..n / 8) |j| {
         var live = b.openIf(groups_of_8.gt(j));
         inline for (0..2) |h| {
@@ -769,20 +773,20 @@ fn storeActivations(b: *B, cfg: Config, plan: Plan, comptime n: usize, a: Operan
                 const projection = acc[4 * j + 2 * half + h].mul(alpha).to(.bf16).to(.f32);
                 var gate = projection;
                 var up = b.shuffleXor(projection, 4);
-                switch (cfg.activation) {
+                switch (cfg.activation.?) {
                     .swiglu => |swiglu| if (swiglu.limit) |limit| {
                         gate = gate.minimum(limit);
                         up = up.maximum(-limit).minimum(limit);
                     },
                     else => {},
                 }
-                const argument = switch (cfg.activation) {
+                const argument = switch (cfg.activation.?) {
                     // gelu_tanh(x) = x * sigmoid(2 * sqrt(2 / pi) * (x + 0.044715 x^3))
                     .geglu_tanh => gate.add(gate.mul(gate).mul(gate).mul(0.044715)).mul(1.5957691216057308),
                     else => gate,
                 };
                 const sigmoid = b.rcpApprox(b.exp2Approx(argument.mul(-std.math.log2e)).add(1.0));
-                var result = switch (cfg.activation) {
+                var result = switch (cfg.activation.?) {
                     .capped_swiglu => |caps| softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap)),
                     else => gate.mul(sigmoid).mul(up),
                 };
@@ -831,18 +835,18 @@ fn storeActivations(b: *B, cfg: Config, plan: Plan, comptime n: usize, a: Operan
 
 test "SM120 NVFP4 GEMM programs emit for every tile width" {
     inline for (tile_widths) |n| {
-        inline for (.{ .{ UpQuantized, Epilogue.swiglu_nvfp4, 1408, 2816 }, .{ DownRows, Epilogue.route_rows, 2816, 704 } }) |program| {
+        inline for (.{ .{ UpQuantized, Epilogue.quantized, 1408, 2816 }, .{ DownRows, Epilogue.rows, 2816, 704 } }) |program| {
             const cfg: Config = .{
                 .experts = 128,
                 .m = program[2],
                 .n = n,
                 .k = program[3],
                 .groups = if (n == 8) 8 else 191,
-                .epilogue = program[1],
+                .persistent_ctas = 170,
                 .routes = if (n == 8) 8 else 512,
                 .direct = n == 8,
-                .activation = .geglu_tanh,
-                .routing_weights = true,
+                .activation = if (program[1] == .quantized) .geglu_tanh else null,
+                .scale_rows = true,
             };
             const ir = try program[0].emit(std.testing.allocator, cfg);
             defer std.testing.allocator.free(ir);
