@@ -194,6 +194,7 @@ pub fn Kernel(
             vmem_limit_bytes: ?i64 = null,
             disable_bounds_checks: ?bool = null,
             disable_semaphore_checks: ?bool = null,
+            needs_layout_passes: bool = true,
             has_communication: ?bool = null,
             device_type: ?DeviceType = null,
             /// SparseCore operand tiling, `.compact` when unset; requires `device_type = .sparsecore`.
@@ -423,6 +424,7 @@ fn buildBackendConfig(
         .custom_call_config = .{
             .body = b64,
             .has_communication = extras.has_communication,
+            .needs_layout_passes = extras.needs_layout_passes,
             .input_memory_space_colors = if (in_colors.items.len > 0) in_colors.items else null,
             .output_memory_space_colors = if (out_colors.items.len > 0) out_colors.items else null,
             .allow_input_fusion = if (extras.allow_input_fusion.len > 0) extras.allow_input_fusion else null,
