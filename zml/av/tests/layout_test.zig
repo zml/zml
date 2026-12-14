@@ -36,6 +36,7 @@ const checked_structs = [_]Pair{
     .{ .zig = av.FrameSideData, .c = c.AVFrameSideData },
     .{ .zig = av.StreamGroup.TileGrid, .c = c.AVStreamGroupTileGrid },
     .{ .zig = av.Codec.HWConfig, .c = c.AVCodecHWConfig },
+    .{ .zig = av.HWDeviceContext, .c = c.AVHWDeviceContext },
     .{ .zig = av.StreamGroup.TileGrid.Offset, .c = @typeInfo(@FieldType(c.AVStreamGroupTileGrid, "offsets")).pointer.child },
     .{ .zig = av.PixFmtDescriptor, .c = c.AVPixFmtDescriptor },
     .{ .zig = av.ComponentDescriptor, .c = c.AVComponentDescriptor },

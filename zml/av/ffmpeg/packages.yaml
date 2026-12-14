@@ -1,0 +1,21 @@
+# Packages for the VAAPI hardware decoders, regenerate the lock file with:
+#
+#     bazel run @apt_vaapi//:lock
+#
+version: 1
+
+sources:
+  - channel: jammy main universe
+    url: https://snapshot.ubuntu.com/ubuntu/20250711T030400Z
+  - channel: jammy-updates main universe
+    url: https://snapshot.ubuntu.com/ubuntu/20250711T030400Z
+
+archs:
+  - "amd64"
+
+packages:
+  - "libva-dev"
+  - "libva-drm2"
+  - "libva2"
+  - "libvpl-dev"
+  - "libvpl2"

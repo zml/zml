@@ -1,0 +1,25 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+zig_library(
+    name = "av",
+    import_name = "zml/av",
+    srcs = [
+        "Capabilities.zig",
+        "cuda.zig",
+        "vaapi.zig",
+        "videotoolbox.zig",
+        "vulkan.zig",
+    ],
+    main = "av.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//zml/av/ffmpeg",
+        "//zml/core",
+    ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":av"],
+)

@@ -33,6 +33,11 @@ single_version_override(
         # The registry lists codecs alphabetically; this puts the native AV1 decoder last,
         # as upstream does, so dav1d stays the default and it only runs on a device.
         "//:third_party/ffmpeg/av1-after-dav1d.patch",
+        # The registry module builds no VAAPI or QSV backend; this compiles them against
+        # the libva and libvpl given through @ffmpeg//:libva and @ffmpeg//:libvpl.
+        "//:third_party/ffmpeg/vaapi-qsv.patch",
+        # Vulkan Video, for Linux GPUs without a vendor decoder; FFmpeg loads libvulkan at runtime.
+        "//:third_party/ffmpeg/vulkan.patch",
     ],
 )
 
@@ -521,6 +526,16 @@ apt.install(
     manifest = "//platforms/neuron:packages.yaml",
 )
 use_repo(apt, "apt_neuron")
+
+apt.install(
+    name = "apt_vaapi",
+    lock = "//zml/av/ffmpeg:packages.lock.json",
+    manifest = "//zml/av/ffmpeg:packages.yaml",
+)
+use_repo(apt, "apt_vaapi")
+
+vaapi = use_extension("//zml/av/ffmpeg:vaapi.bzl", "vaapi_packages")
+use_repo(vaapi, "libva-dev", "libva-drm2", "libva2", "libvpl-dev", "libvpl2")
 
 oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
 oci.pull(

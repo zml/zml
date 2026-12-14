@@ -539,6 +539,8 @@
     "https://bcr.bazel.build/modules/twolame/0.4.0/source.json": "d85f8b969934ae69beef19db9fb3ce5ca4923829bb21c38fcd060cac2f852e63",
     "https://bcr.bazel.build/modules/vorbis/1.3.7/MODULE.bazel": "58056fc645b6eaa9bcbcb42b44c81d3e3c57b6bedf901c512f81bfdccff77e54",
     "https://bcr.bazel.build/modules/vorbis/1.3.7/source.json": "f5520dad2b33b7702eb9f41ae7fca9a181d0342ac000c5f43385e1e241e9bd4a",
+    "https://bcr.bazel.build/modules/vulkan_headers/1.4.349/MODULE.bazel": "2f45236b9d6b9dd19160901243582fff2d32ddae5a4b93844cb6cfab9613ca97",
+    "https://bcr.bazel.build/modules/vulkan_headers/1.4.349/source.json": "7c210ec89fefb118909330d6abcd9d0ec8db6f415c7c8a3ea9e9637f81faccbb",
     "https://bcr.bazel.build/modules/windows_support/0.4.1/MODULE.bazel": "2287f95ac65c48ea05197f626a9b5711ea3c88cea61f2a5782882bdd55fdeb51",
     "https://bcr.bazel.build/modules/windows_support/0.4.1/source.json": "bdb72e6717b00135e0a4a8512b3f6b626df0baea0bde74bf7312c7484f791287",
     "https://bcr.bazel.build/modules/with_cfg.bzl/0.12.0/MODULE.bazel": "b573395fe63aef4299ba095173e2f62ccfee5ad9bbf7acaa95dba73af9fc2b38",

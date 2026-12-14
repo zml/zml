@@ -110,6 +110,9 @@ FFMPEG_COMPONENTS = [
 # when there is one and falls back to the CPU decoders above.
 _CUDA = Label("//platforms:cuda.enabled")
 _METAL = Label("//platforms:metal.enabled")
+_INTEL_AMD = Label("//zml/av/ffmpeg:intel_amd.enabled")
+_ONEAPI = Label("//platforms:oneapi.enabled")
+_LINUX = Label("@platforms//os:linux")
 
 _HARDWARE_COMPONENTS = {
     "av1_nvdec_hwaccel": _CUDA,
@@ -122,10 +125,24 @@ _HARDWARE_COMPONENTS = {
     "hevc_videotoolbox_hwaccel": _METAL,
     "vp9_nvdec_hwaccel": _CUDA,
     "vp9_videotoolbox_hwaccel": _METAL,
+    "av1_vaapi_hwaccel": _INTEL_AMD,
+    "h264_vaapi_hwaccel": _INTEL_AMD,
+    "hevc_vaapi_hwaccel": _INTEL_AMD,
+    "vp9_vaapi_hwaccel": _INTEL_AMD,
+    "av1_qsv_decoder": _ONEAPI,
+    "h264_qsv_decoder": _ONEAPI,
+    "hevc_qsv_decoder": _ONEAPI,
+    "vp9_qsv_decoder": _ONEAPI,
+    "av1_vulkan_hwaccel": _LINUX,
+    "h264_vulkan_hwaccel": _LINUX,
+    "hevc_vulkan_hwaccel": _LINUX,
+    "vp9_vulkan_hwaccel": _LINUX,
 }
 
 def _enable_components(builder):
     builder = builder.set(Label("@ffmpeg//:enable_openssl"), False)
+    builder = builder.set(Label("@ffmpeg//:libva"), Label("//zml/av/ffmpeg:libva"))
+    builder = builder.set(Label("@ffmpeg//:libvpl"), Label("//zml/av/ffmpeg:libvpl"))
     for component in FFMPEG_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), True)
     for component, platform in _HARDWARE_COMPONENTS.items():

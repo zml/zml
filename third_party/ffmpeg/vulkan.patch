@@ -1,0 +1,126 @@
+diff -ru a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel	2026-12-14 13:26:39
++++ b/BUILD.bazel	2026-12-14 13:31:32
+@@ -946,6 +946,16 @@
+ )
+ 
+ selects.config_setting_group(
++    name = "vulkan_hwaccel_is_used",
++    match_any = [
++        "//:enable_av1_vulkan_hwaccel_is_true",
++        "//:enable_h264_vulkan_hwaccel_is_true",
++        "//:enable_hevc_vulkan_hwaccel_is_true",
++        "//:enable_vp9_vulkan_hwaccel_is_true",
++    ],
++)
++
++selects.config_setting_group(
+     name = "nvenc_encoder_is_used",
+     match_any = [
+         "//:enable_av1_nvenc_encoder_is_true",
+@@ -971,6 +981,12 @@
+         ":qsv_decoder_is_used": ["libavutil/hwcontext_qsv.c"],
+         "//conditions:default": [],
+     }) + select({
++        ":vulkan_hwaccel_is_used": [
++            "libavutil/hwcontext_vulkan.c",
++            "libavutil/vulkan.c",
++        ],
++        "//conditions:default": [],
++    }) + select({
+         "@platforms//cpu:aarch64": [":_avutil_aarch64_srcs"],
+         "//conditions:default": _AVUTIL_X86_SRCS + [":avutil_x86_asm"],
+     }),
+@@ -1034,6 +1050,9 @@
+         ":qsv_decoder_is_used": [":libvpl"],
+         "//conditions:default": [],
+     }) + select({
++        ":vulkan_hwaccel_is_used": ["@vulkan_headers//:vulkan_headers_no_prototypes"],
++        "//conditions:default": [],
++    }) + select({
+         "//:enable_boringssl_is_true": ["@boringssl//:crypto"],
+         "//:enable_openssl_is_true": ["@openssl//:crypto"],
+         "//conditions:default": [],
+@@ -1165,6 +1184,14 @@
+     }) + select({
+         ":no_x86_inline_asm": [],
+         "//conditions:default": _SWSCALE_X86_INLINE_ASM_SRCS,
++    }) + select({
++        ":vulkan_hwaccel_is_used": [
++            "libswscale/vulkan/ops.c",
++            "libswscale/vulkan/ops.h",
++            "libswscale/vulkan/spvasm.h",
++            "libswscale/vulkan/vulkan.c",
++        ],
++        "//conditions:default": [],
+     }),
+     hdrs = _SWSCALE_PUBLIC_HDRS,
+     copts = _FFMPEG_COPTS,
+@@ -1180,6 +1207,7 @@
+         "libavfilter/framepool.c",
+         "libavutil/half2float.c",
+         "libavutil/log2_tab.c",
++        "libavutil/vulkan.c",
+         "libswscale/bayer_template.c",
+         "libswscale/rgb2rgb_template.c",
+     ] + select({
+@@ -1187,7 +1215,10 @@
+         "//conditions:default": ["libswscale/x86/swscale_template.c"],
+     }),
+     visibility = ["//visibility:public"],
+-    deps = [":avutil"],
++    deps = [":avutil"] + select({
++        ":vulkan_hwaccel_is_used": ["@vulkan_headers//:vulkan_headers_no_prototypes"],
++        "//conditions:default": [],
++    }),
+ )
+ 
+ # libavcodec - depends on avutil
+@@ -1307,6 +1338,13 @@
+                ":qsv_decoder_is_used": [
+                    "libavcodec/qsv.c",
+                    "libavcodec/qsvdec.c",
++               ],
++               "//conditions:default": [],
++           }) +
++           select({
++               ":vulkan_hwaccel_is_used": [
++                   "libavcodec/vulkan.c",
++                   "libavcodec/vulkan_video.c",
+                ],
+                "//conditions:default": [],
+            }),
+diff -ru a/MODULE.bazel b/MODULE.bazel
+--- a/MODULE.bazel	2026-12-14 13:26:39
++++ b/MODULE.bazel	2026-12-14 13:31:32
+@@ -42,6 +42,7 @@
+ bazel_dep(name = "snappy", version = "1.2.2.bcr.3")
+ bazel_dep(name = "speex", version = "1.2.1")
+ bazel_dep(name = "twolame", version = "0.4.0")
++bazel_dep(name = "vulkan_headers", version = "1.4.349")
+ bazel_dep(name = "vorbis", version = "1.3.7")
+ bazel_dep(name = "x264", version = "2023.10.1.bcr.8")
+ bazel_dep(name = "x265", version = "4.1.bcr.2")
+diff -ru a/component_config.bzl b/component_config.bzl
+--- a/component_config.bzl	2026-12-14 13:26:39
++++ b/component_config.bzl	2026-12-14 13:31:32
+@@ -215,6 +215,8 @@
+     lines.append("#define HAVE_VAAPI_DRM {}".format(int(vaapi)))
+     qsv = any([state.get(comp, False) for comp in state if comp.endswith("_qsv_decoder")])
+     lines.append("#define CONFIG_LIBVPL {}".format(int(qsv)))
++    vulkan = any([state.get(comp, False) for comp in state if comp.endswith("_vulkan_hwaccel")])
++    lines.append("#define CONFIG_VULKAN {}".format(int(vulkan)))
+     for comp in ("libxcb", "libxcb_shape", "libxcb_shm", "libxcb_xfixes"):
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(state.get("libxcb", False))))
+     for comp in _LIBRARY_KEYS:
+diff -ru a/config.h.in b/config.h.in
+--- a/config.h.in	2026-12-14 13:26:39
++++ b/config.h.in	2026-12-14 13:31:32
+@@ -704,7 +704,6 @@
+ #define CONFIG_VALGRIND_BACKTRACE 0
+ #define CONFIG_VAPOURSYNTH 0
+ #define CONFIG_VDPAU 0
+-#define CONFIG_VULKAN 0
+ #define CONFIG_VULKAN_STATIC 0
+ #define CONFIG_WHISPER 0
+ #define CONFIG_XLIB 0

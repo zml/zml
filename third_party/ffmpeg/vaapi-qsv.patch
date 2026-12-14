@@ -1,0 +1,147 @@
+diff -ru a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel	2026-12-14 13:19:21
++++ b/BUILD.bazel	2026-12-14 13:26:39
+@@ -911,7 +911,41 @@
+     "libavutil/x86/tx_float_init.c",
+ ]
+ 
++# The libva and libvpl libraries to build against, given by the consumer: the
++# registry has neither.
++label_flag(
++    name = "libva",
++    build_setting_default = ":empty",
++)
++
++label_flag(
++    name = "libvpl",
++    build_setting_default = ":empty",
++)
++
++cc_library(name = "empty")
++
+ selects.config_setting_group(
++    name = "vaapi_hwaccel_is_used",
++    match_any = [
++        "//:enable_av1_vaapi_hwaccel_is_true",
++        "//:enable_h264_vaapi_hwaccel_is_true",
++        "//:enable_hevc_vaapi_hwaccel_is_true",
++        "//:enable_vp9_vaapi_hwaccel_is_true",
++    ],
++)
++
++selects.config_setting_group(
++    name = "qsv_decoder_is_used",
++    match_any = [
++        "//:enable_av1_qsv_decoder_is_true",
++        "//:enable_h264_qsv_decoder_is_true",
++        "//:enable_hevc_qsv_decoder_is_true",
++        "//:enable_vp9_qsv_decoder_is_true",
++    ],
++)
++
++selects.config_setting_group(
+     name = "nvenc_encoder_is_used",
+     match_any = [
+         "//:enable_av1_nvenc_encoder_is_true",
+@@ -931,6 +965,12 @@
+         ":nvenc_encoder_is_used": ["libavutil/hwcontext_cuda.c"],
+         "//conditions:default": [],
+     }) + select({
++        ":vaapi_hwaccel_is_used": ["libavutil/hwcontext_vaapi.c"],
++        "//conditions:default": [],
++    }) + select({
++        ":qsv_decoder_is_used": ["libavutil/hwcontext_qsv.c"],
++        "//conditions:default": [],
++    }) + select({
+         "@platforms//cpu:aarch64": [":_avutil_aarch64_srcs"],
+         "//conditions:default": _AVUTIL_X86_SRCS + [":avutil_x86_asm"],
+     }),
+@@ -988,6 +1028,12 @@
+         ":nvenc_encoder_is_used": ["@ffnvcodec"],
+         "//conditions:default": [],
+     }) + select({
++        ":vaapi_hwaccel_is_used": [":libva"],
++        "//conditions:default": [],
++    }) + select({
++        ":qsv_decoder_is_used": [":libvpl"],
++        "//conditions:default": [],
++    }) + select({
+         "//:enable_boringssl_is_true": ["@boringssl//:crypto"],
+         "//:enable_openssl_is_true": ["@openssl//:crypto"],
+         "//conditions:default": [],
+@@ -1252,6 +1298,17 @@
+                    ":_avcodec_x86_component_srcs",
+                    ":avcodec_x86_asm",
+                ],
++           }) +
++           select({
++               ":vaapi_hwaccel_is_used": ["libavcodec/vaapi_decode.c"],
++               "//conditions:default": [],
++           }) +
++           select({
++               ":qsv_decoder_is_used": [
++                   "libavcodec/qsv.c",
++                   "libavcodec/qsvdec.c",
++               ],
++               "//conditions:default": [],
+            }),
+     hdrs = _AVCODEC_PUBLIC_HDRS,
+     copts = _FFMPEG_COPTS,
+@@ -1298,6 +1355,12 @@
+         ":avutil",
+         "@zlib",
+     ] + select({
++        ":vaapi_hwaccel_is_used": [":libva"],
++        "//conditions:default": [],
++    }) + select({
++        ":qsv_decoder_is_used": [":libvpl"],
++        "//conditions:default": [],
++    }) + select({
+         ":nvenc_encoder_is_used": ["@ffnvcodec"],
+         "//conditions:default": [],
+     }) + select({
+diff -ru a/component_config.bzl b/component_config.bzl
+--- a/component_config.bzl	2026-12-14 13:19:20
++++ b/component_config.bzl	2026-12-14 13:26:39
+@@ -210,6 +210,11 @@
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(nvenc)))
+     nvdec = any([state.get(comp, False) for comp in state if comp.endswith("_nvdec_hwaccel")])
+     lines.append("#define CONFIG_NVDEC {}".format(int(nvdec)))
++    vaapi = any([state.get(comp, False) for comp in state if comp.endswith("_vaapi_hwaccel")])
++    lines.append("#define CONFIG_VAAPI {}".format(int(vaapi)))
++    lines.append("#define HAVE_VAAPI_DRM {}".format(int(vaapi)))
++    qsv = any([state.get(comp, False) for comp in state if comp.endswith("_qsv_decoder")])
++    lines.append("#define CONFIG_LIBVPL {}".format(int(qsv)))
+     for comp in ("libxcb", "libxcb_shape", "libxcb_shm", "libxcb_xfixes"):
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(state.get("libxcb", False))))
+     for comp in _LIBRARY_KEYS:
+diff -ru a/config.h.in b/config.h.in
+--- a/config.h.in	2026-12-14 13:19:20
++++ b/config.h.in	2026-12-14 13:26:39
+@@ -635,7 +635,6 @@
+ #define CONFIG_LIBVIDSTAB 0
+ #define CONFIG_LIBVMAF 0
+ #define CONFIG_LIBVO_AMRWBENC 0
+-#define CONFIG_LIBVPL 0
+ #define CONFIG_LIBVVENC 0
+ #define CONFIG_LIBWEBP 0
+ #define CONFIG_LIBX264 0
+@@ -700,7 +699,6 @@
+ #define CONFIG_TXTPAGES 0
+ #define CONFIG_UNSTABLE 0
+ #define CONFIG_V4L2_M2M 0
+-#define CONFIG_VAAPI 0
+ #define CONFIG_VAAPI_ENCODE_EXAMPLE 0
+ #define CONFIG_VAAPI_TRANSCODE_EXAMPLE 0
+ #define CONFIG_VALGRIND_BACKTRACE 0
+diff -ru a/ffmpeg_config_checks.bzl b/ffmpeg_config_checks.bzl
+--- a/ffmpeg_config_checks.bzl	2026-12-14 13:19:21
++++ b/ffmpeg_config_checks.bzl	2026-12-14 13:26:39
+@@ -577,7 +577,6 @@
+ 
+     # ========== System libraries (SYSTEM_LIBRARIES) ==========
+     checks.AC_DEFINE("HAVE_BCRYPT", "0"),
+-    checks.AC_DEFINE("HAVE_VAAPI_DRM", "0"),
+     checks.AC_DEFINE("HAVE_VAAPI_X11", "0"),
+     checks.AC_DEFINE("HAVE_VAAPI_WIN32", "0"),
+     checks.AC_DEFINE("HAVE_VDPAU_X11", "0"),

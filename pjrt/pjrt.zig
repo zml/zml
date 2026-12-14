@@ -693,6 +693,24 @@ pub const Client = opaque {
 pub const Device = opaque {
     const inner = InnerMixin(c.PJRT_Device).inner;
 
+    /// The stream to run outside work on before handing its result to PJRT through
+    /// `CreateViewOfDeviceBufferArgs.stream`, or null when the plugin has no stream
+    /// extension (only GPU plugins have one).
+    pub fn streamForExternalReadyEvents(self: *const Device, api: *const Api) ApiError!?*const Stream {
+        const extension = api.extension(.stream) orelse return null;
+
+        var args: c.PJRT_Get_Stream_For_External_Ready_Events_Args = .{
+            .struct_size = c.PJRT_Get_Stream_For_External_Ready_Events_Args_STRUCT_SIZE,
+            .device = self.inner(),
+            .stream = 0,
+        };
+        if (extension.stream.get_stream.?(&args)) |pjrt_c_error| {
+            return interpretPjrtError(api, @ptrCast(pjrt_c_error), "PJRT_Get_Stream_For_External_Ready_Events", .warn);
+        }
+
+        return @ptrFromInt(@as(usize, @bitCast(args.stream)));
+    }
+
     pub const Attributes = struct {
         values: []const NamedValue,
         state: *c.PJRT_Device_Attributes,
@@ -1308,6 +1326,20 @@ pub const HostBufferSemantics = enum(c.PJRT_HostBufferSemantics) {
 
 pub const Buffer = opaque {
     const inner = InnerMixin(c.PJRT_Buffer).inner;
+
+    /// Makes work enqueued on `stream` from now on wait until the buffer is ready.
+    pub fn waitUntilReadyOnStream(self: *const Buffer, api: *const Api, stream: *const Stream) !void {
+        const extension = api.extension(.stream) orelse return error.StreamExtensionUnavailable;
+
+        var args: c.PJRT_Wait_Until_Buffer_Ready_On_Stream_Args = .{
+            .struct_size = c.PJRT_Wait_Until_Buffer_Ready_On_Stream_Args_STRUCT_SIZE,
+            .stream = @bitCast(@intFromPtr(stream)),
+            .buffer = self.inner(),
+        };
+        if (extension.stream.wait_stream.?(&args)) |pjrt_c_error| {
+            return interpretPjrtError(api, @ptrCast(pjrt_c_error), "PJRT_Wait_Until_Buffer_Ready_On_Stream", .warn);
+        }
+    }
 
     pub fn deinit(self: *Buffer, api: *const Api) void {
         _ = api.call(.PJRT_Buffer_Destroy, .{

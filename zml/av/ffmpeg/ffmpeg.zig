@@ -3579,15 +3579,27 @@ pub const HWDeviceType = enum(c_uint) {
     AMF = 13,
     _,
 
-    /// Opens the default device of this type; the reference goes to `Codec.Context.hw_device_ctx`.
-    pub fn create_device(device_type: HWDeviceType) Error!*BufferRef {
+    /// Opens `maybe_name` (the type's own device string, such as a CUDA ordinal), or the
+    /// default device when null; the reference goes to `Codec.Context.hw_device_ctx`.
+    /// `flags` are the type's own, such as `AV_CUDA_USE_PRIMARY_CONTEXT`; most types have none.
+    pub fn create_device(device_type: HWDeviceType, maybe_name: ?[*:0]const u8, flags: c_int) Error!*BufferRef {
         var maybe_device: ?*BufferRef = null;
-        _ = try wrap(av_hwdevice_ctx_create(&maybe_device, device_type, null, null, 0));
+        _ = try wrap(av_hwdevice_ctx_create(&maybe_device, device_type, maybe_name, null, flags));
         return maybe_device orelse unreachable;
     }
 };
 
 pub extern fn avcodec_get_hw_config(codec: *const Codec, index: c_int) ?*const Codec.HWConfig;
+/// What a hardware device reference (`BufferRef.data`) points to.
+pub const HWDeviceContext = extern struct {
+    av_class: ?*const Class,
+    type: HWDeviceType,
+    /// The type's own context, such as AVCUDADeviceContext.
+    hwctx: *anyopaque,
+    free: ?*const fn (*HWDeviceContext) callconv(.c) void,
+    user_opaque: ?*anyopaque,
+};
+
 pub extern fn av_hwdevice_ctx_create(device_ctx: *?*BufferRef, @"type": HWDeviceType, device: ?[*:0]const u8, opts: ?*anyopaque, flags: c_int) c_int;
 pub extern fn av_buffer_ref(buf: *const BufferRef) ?*BufferRef;
 pub extern fn av_buffer_unref(buf: *?*BufferRef) void;

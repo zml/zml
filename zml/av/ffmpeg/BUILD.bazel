@@ -1,5 +1,36 @@
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_library")
 load(":ffmpeg.bzl", "ffmpeg_library")
+
+# VAAPI decodes on Intel and AMD GPUs alike.
+selects.config_setting_group(
+    name = "intel_amd.enabled",
+    match_any = [
+        "//platforms:oneapi.enabled",
+        "//platforms:rocm.enabled",
+    ],
+)
+
+# The Ubuntu libva and libvpl need a newer glibc than zml targets; the host's copies resolve them at runtime.
+cc_library(
+    name = "libva",
+    linkopts = ["-Wl,--allow-shlib-undefined"],
+    deps = [
+        "@libva-dev//:headers",
+        "@libva-drm2//:libva_drm",
+        "@libva2//:libva",
+    ],
+)
+
+cc_library(
+    name = "libvpl",
+    linkopts = ["-Wl,--allow-shlib-undefined"],
+    deps = [
+        "@libvpl-dev//:headers",
+        "@libvpl2//:libvpl",
+    ],
+)
 
 ffmpeg_library(
     name = "libffmpeg",
