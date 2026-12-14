@@ -209,6 +209,7 @@ pub extern fn avcodec_find_encoder(id: Codec.ID) ?*const Codec;
 pub extern fn avcodec_get_supported_config(avctx: ?*const Codec.Context, codec: ?*const Codec, config: Codec.Config, flags: c_uint, out_configs: *?*const anyopaque, out_num_configs: ?*c_int) c_int;
 /// Prefer `Codec.find_encoder_by_name`
 pub extern fn avcodec_find_encoder_by_name(name: [*:0]const u8) ?*const Codec;
+pub extern fn avcodec_get_name(id: Codec.ID) [*:0]const u8;
 /// Prefer `Codec.is_encoder`
 pub extern fn av_codec_is_encoder(codec: *const Codec) c_int;
 /// Prefer `Codec.is_decoder`
