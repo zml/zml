@@ -46,7 +46,7 @@ pub const Buffer = struct {
 
     pub const HostAccessible = @import("buffer/HostAccessible.zig");
 
-    pub const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_DEVICES;
+    pub const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_LOCAL_DEVICES;
     pub const Shards = stdx.BoundedArray(*pjrt.Buffer, MAX_NUM_SHARDS);
 
     pub const Shard = struct {

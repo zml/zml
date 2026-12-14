@@ -1735,8 +1735,8 @@ pub const Mesh = struct {
         if (replicas > 1) {
             axes.appendAssumeCapacity(.get(ctx, .{ .name = self.sdyReplicaAxis(), .size = @intCast(replicas) }));
         }
-        var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
-        var ids: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+        var replica_indices: [Platform.MAX_NUM_GLOBAL_DEVICES]usize = @splat(0);
+        var ids: [Platform.MAX_NUM_GLOBAL_DEVICES]i64 = undefined;
         for (0..self.grid.device_count) |partition_index| {
             const coords: [MAX_MESH_RANK]u8 = self.grid.logical_coords[partition_index];
             var tile_index: usize = 0;
@@ -2087,13 +2087,13 @@ pub const DeviceGrid = struct {
     pub const Coordinates = [MAX_MESH_RANK]u8;
 
     comptime {
-        std.debug.assert(Platform.MAX_NUM_DEVICES <= 256);
+        std.debug.assert(Platform.MAX_NUM_GLOBAL_DEVICES <= 256);
     }
 
     rank: u8,
     device_count: usize,
     axis_sizes: [MAX_MESH_RANK]u32,
-    logical_coords: [Platform.MAX_NUM_DEVICES]Coordinates align(16),
+    logical_coords: [Platform.MAX_NUM_GLOBAL_DEVICES]Coordinates align(16),
 
     fn init(mesh_: *const Mesh, strategy: *const Strategy) !DeviceGrid {
         for (strategy.folding.constSlice()) |entry| {
@@ -2102,7 +2102,7 @@ pub const DeviceGrid = struct {
             }
         }
         const devices = mesh_.devicesInCanonicalOrder();
-        if (devices.len > Platform.MAX_NUM_DEVICES) return error.InvalidPhysicalMesh;
+        if (devices.len > Platform.MAX_NUM_GLOBAL_DEVICES) return error.InvalidPhysicalMesh;
         var grid: DeviceGrid = .{
             .rank = @intCast(mesh_.logical.axes.len),
             .device_count = devices.len,
@@ -2152,7 +2152,7 @@ pub const DeviceGrid = struct {
             partitions *= size;
         }
         if (devices.len % partitions != 0) return error.OverlappingLogicalAxes;
-        var counts: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
+        var counts: [Platform.MAX_NUM_GLOBAL_DEVICES]usize = @splat(0);
         for (grid.logical_coords[0..devices.len]) |row| {
             const coords: [MAX_MESH_RANK]u8 = row;
             var index: usize = 0;
@@ -2166,7 +2166,7 @@ pub const DeviceGrid = struct {
     }
 
     fn appendAxis(self: *DeviceGrid, mesh_: *const Mesh, logical_axis: usize, tag: PhysicalAxisTag, stride: u32, size: u32) !void {
-        if (size > Platform.MAX_NUM_DEVICES / self.axis_sizes[logical_axis]) return error.InvalidPartialBinding;
+        if (size > Platform.MAX_NUM_GLOBAL_DEVICES / self.axis_sizes[logical_axis]) return error.InvalidPartialBinding;
         const depth = mesh_.physical.axis_traversal.depth(tag).?;
         self.axis_sizes[logical_axis] *= size;
         for (mesh_.devicesInCanonicalOrder(), 0..) |device, i| {
@@ -3164,12 +3164,12 @@ test "Placement byte steps and dot product exceed 32 bits" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
-    const physical = try runner.physical(.{Platform.MAX_NUM_DEVICES}, .{ .mesh = .torus });
+    const physical = try runner.physical(.{Platform.MAX_NUM_GLOBAL_DEVICES}, .{ .mesh = .torus });
     const mesh_ = try Mesh.init("wide", &physical, .mesh(.{ .model = .balanced }), .parseBindings(.{ .model = .link_x }));
-    const shape = Shape.init(.{ .m = 2 * Platform.MAX_NUM_DEVICES, .n = 1 << 30 }, .f32).withPartitioning(&mesh_, .{ .m = .model });
+    const shape = Shape.init(.{ .m = 2 * Platform.MAX_NUM_GLOBAL_DEVICES, .n = 1 << 30 }, .f32).withPartitioning(&mesh_, .{ .m = .model });
     const placement = try Sharding.Placement.init(&shape);
     try std.testing.expectEqual(@as(usize, 1) << 33, placement.byteOffset(1));
-    const last_device = Platform.MAX_NUM_DEVICES - 1;
+    const last_device = Platform.MAX_NUM_GLOBAL_DEVICES - 1;
     const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[last_device];
     try std.testing.expectEqual(@as(u8, @intCast(last_device)), coords[0]);
     try std.testing.expectEqual(@as(usize, last_device) << 33, placement.byteOffset(last_device));
