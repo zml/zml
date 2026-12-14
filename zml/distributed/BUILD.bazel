@@ -1,0 +1,39 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+cc_library(
+    name = "coordination",
+    srcs = ["coordination.cc"],
+    hdrs = ["coordination.h"],
+    tags = ["manual"],
+    deps = [
+        "//ffi:cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
+        "@xla//xla/pjrt/distributed",
+        "@xla//xla/pjrt/distributed:client",
+        "@xla//xla/pjrt/distributed:service",
+    ],
+)
+
+zig_library(
+    name = "distributed",
+    srcs = ["coordination.zig"],
+    import_name = "zml/distributed",
+    main = "distributed.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    zigopts = ["-lc"],
+    deps = [
+        ":coordination",
+        "//pjrt",
+        "//zml/core",
+    ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":distributed"],
+)

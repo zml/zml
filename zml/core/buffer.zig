@@ -294,11 +294,22 @@ pub const Buffer = struct {
     }
 
     /// Copies the content of the Buffer to the provided slice.
+    /// In multi-process jobs, fails with `error.GlobalReadRequiresGather` unless
+    /// this process holds every distinct region of the buffer (e.g. it is replicated).
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
         stdx.debug.assert(self._global_shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._global_shape, slice.shape });
 
         const platform = self._platform;
         const placement = placementOrPanic(platform, self._global_shape);
+        if (platform.isDistributed()) {
+            for (0..platform.global_devices.len) |device_index| {
+                const region = placement.slices(device_index, self._global_shape);
+                for (platform.local_devices) |*device| {
+                    if (sameShardRegion(region, placement.slices(device.global.index, self._global_shape))) break;
+                } else return error.GlobalReadRequiresGather;
+            }
+        }
+
         const local_shape = placement.localShape(self._global_shape);
         const api = platform.pjrt_api;
 
