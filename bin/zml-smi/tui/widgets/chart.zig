@@ -62,7 +62,7 @@ fn drawContent(self: *const Chart, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
 
     // ── Y-axis labels + axis line ────────────────────────────
     for (y_strs, y_str_widths, y_labels) |text, sw, lbl| {
-        writeStr(&surface, y_label_w - sw, lbl.row, text, theme.dim_style);
+        writeStr(&surface, y_label_w - sw, lbl.row, text, theme.current.dim_style);
     }
     for (0..self.chart_height + 1) |r| {
         const row: u16 = @intCast(r);
@@ -72,7 +72,7 @@ fn drawContent(self: *const Chart, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
             "\u{2502}";
         surface.writeCell(y_label_w, row, .{
             .char = .{ .grapheme = ch, .width = 1 },
-            .style = theme.dim_style,
+            .style = theme.current.dim_style,
         });
     }
 
@@ -88,7 +88,7 @@ fn drawContent(self: *const Chart, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
         const is_tick = (col == 0 or col == tick_mid or col == tick_right);
         surface.writeCell(chart_start + col, self.chart_height, .{
             .char = .{ .grapheme = if (is_tick) "\u{252C}" else "\u{2500}", .width = 1 },
-            .style = theme.dim_style,
+            .style = theme.current.dim_style,
         });
     }
 
@@ -100,24 +100,24 @@ fn drawContent(self: *const Chart, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const left_str = try fmtTime(ctx.arena, total_s);
     const mid_str = try fmtTime(ctx.arena, mid_s);
 
-    writeStr(&surface, chart_start, label_row, left_str, theme.dim_style);
+    writeStr(&surface, chart_start, label_row, left_str, theme.current.dim_style);
 
     const mid_w: u16 = @intCast(ctx.stringWidth(mid_str));
-    writeStr(&surface, chart_start + tick_mid -| (mid_w / 2), label_row, mid_str, theme.dim_style);
+    writeStr(&surface, chart_start + tick_mid -| (mid_w / 2), label_row, mid_str, theme.current.dim_style);
 
     const right_str: []const u8 = "now";
     const right_w: u16 = @intCast(ctx.stringWidth(right_str));
-    writeStr(&surface, chart_start + tick_right + 1 -| right_w, label_row, right_str, theme.dim_style);
+    writeStr(&surface, chart_start + tick_right + 1 -| right_w, label_row, right_str, theme.current.dim_style);
 
     // ── Info line ────────────────────────────────────────────
     if (self.info_line) |info| {
-        writeStr(&surface, chart_start, self.chart_height + x_axis_h + time_labels_h, info, theme.dim_style);
+        writeStr(&surface, chart_start, self.chart_height + x_axis_h + time_labels_h, info, theme.current.dim_style);
     }
 
     return surface;
 }
 
-fn writeStr(surface: *vxfw.Surface, col: u16, row: u16, text: []const u8, style: vaxis.Cell.Style) void {
+fn writeStr(surface: *vxfw.Surface, col: u16, row: u16, text: []const u8, style: vaxis.Style) void {
     var c = col;
     var i: usize = 0;
     while (i < text.len) {

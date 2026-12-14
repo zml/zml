@@ -45,18 +45,18 @@ pub fn draw(self: *const Gauge, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
     const filled: u16 = @intCast(@as(u32, bar_width) * @as(u32, @min(self.value, 100)) / 100);
     const empty_count = bar_width - filled;
 
-    var spans: std.ArrayList(vaxis.Cell.Segment) = .empty;
+    var spans: std.ArrayList(vaxis.Segment) = .empty;
 
     // Label (padded to effective_label_w for alignment)
     if (self.label) |label| {
-        try spans.append(ctx.arena, .{ .text = label, .style = theme.label_style });
+        try spans.append(ctx.arena, .{ .text = label, .style = theme.current.label_style });
         const pad = effective_label_w -| label_w;
         const pad_str = try utils.repeatStr(ctx.arena, " ", pad + 1); // +1 for trailing space
-        try spans.append(ctx.arena, .{ .text = pad_str, .style = theme.label_style });
+        try spans.append(ctx.arena, .{ .text = pad_str, .style = theme.current.label_style });
     }
 
     // Opening bracket
-    try spans.append(ctx.arena, .{ .text = "[", .style = theme.dim_style });
+    try spans.append(ctx.arena, .{ .text = "[", .style = theme.current.dim_style });
 
     // Filled blocks — per-block gradient color
     for (0..filled) |i| {
@@ -73,11 +73,11 @@ pub fn draw(self: *const Gauge, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
     // Empty blocks
     if (empty_count > 0) {
         const empty_str = try utils.repeatStr(ctx.arena, "\u{2591}", empty_count);
-        try spans.append(ctx.arena, .{ .text = empty_str, .style = .{ .fg = theme.gauge_empty } });
+        try spans.append(ctx.arena, .{ .text = empty_str, .style = theme.current.gauge_empty_style });
     }
 
     // Closing bracket (no space — pct% collides with bar)
-    try spans.append(ctx.arena, .{ .text = "]", .style = theme.dim_style });
+    try spans.append(ctx.arena, .{ .text = "]", .style = theme.current.dim_style });
 
     // Percentage text
     try spans.append(ctx.arena, .{ .text = pct_str, .style = .{ .bold = true, .fg = theme.colorForPercent(self.value) } });
@@ -88,9 +88,9 @@ pub fn draw(self: *const Gauge, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
         const pad = effective_suffix_area -| suffix_text_w;
         if (pad > 0) {
             const pad_str = try utils.repeatStr(ctx.arena, " ", pad);
-            try spans.append(ctx.arena, .{ .text = pad_str, .style = theme.dim_style });
+            try spans.append(ctx.arena, .{ .text = pad_str, .style = theme.current.dim_style });
         }
-        try spans.append(ctx.arena, .{ .text = suffix, .style = theme.dim_style });
+        try spans.append(ctx.arena, .{ .text = suffix, .style = theme.current.dim_style });
     }
 
     const rich: RichText = .{

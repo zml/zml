@@ -4,7 +4,7 @@ const ProcessInfo = @import("zml-smi").ProcessInfo;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const RichText = vxfw.RichText;
-const Segment = vaxis.Cell.Segment;
+const Segment = vaxis.Segment;
 
 const data = @import("../data.zig");
 const compose = @import("../lib/compose.zig");
@@ -93,10 +93,10 @@ pub fn draw(self: *ProcessTable, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
 
     // The theme is chosen at runtime, so apply header style here.
     const header = try ctx.arena.dupe(Segment, &header_segs);
-    for (header) |*seg| seg.style = theme.label_style;
+    for (header) |*seg| seg.style = theme.current.label_style;
     var header_rt: RichText = .{ .text = header, .softwrap = false, .overflow = .clip };
     const empty_rt: RichText = .{
-        .text = &.{.{ .text = "  No process data available", .style = theme.dim_style }},
+        .text = &.{.{ .text = "  No process data available", .style = theme.current.dim_style }},
         .softwrap = false,
         .overflow = .clip,
     };
@@ -164,8 +164,8 @@ fn col(arena: std.mem.Allocator, comptime column: []const u8, comptime fmt: []co
 
 fn drawProcessRow(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const info: *const ProcessInfo = @ptrCast(@alignCast(ptr));
-    const val: vaxis.Style = .{ .fg = theme.text_primary };
-    const dim: vaxis.Style = .{ .fg = theme.dim };
+    const val = theme.current.text_style;
+    const dim = theme.current.dim_style;
 
     const segs = try ctx.arena.alloc(Segment, 8);
     segs[0] = .{ .style = val, .text = try col(ctx.arena, col_fmt.pid, "{d}", .{info.pid}) };
