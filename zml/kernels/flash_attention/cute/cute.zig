@@ -1,8 +1,8 @@
 const std = @import("std");
 
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
+
 const kernel = @import("attention.zig");
 
 test {
@@ -85,10 +85,10 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
 /// If any device does not have the required attributes, returns 0 for both values.
 fn decodeResources(platform: *const zml.Platform) kernel.DecodeResources {
     var result: kernel.DecodeResources = .{ .multiprocessors = std.math.maxInt(i64), .shared_bytes = std.math.maxInt(i64) };
-    if (platform.devices.len == 0) return .{ .multiprocessors = 0, .shared_bytes = 0 };
-    for (platform.devices) |device| {
-        const sms = device.pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return .{ .multiprocessors = 0, .shared_bytes = 0 };
-        const shared = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin") orelse return .{ .multiprocessors = 0, .shared_bytes = 0 };
+    if (platform.local_devices.len == 0) return .{ .multiprocessors = 0, .shared_bytes = 0 };
+    for (platform.local_devices) |device| {
+        const sms = device.global.attribute("core_count") orelse return .{ .multiprocessors = 0, .shared_bytes = 0 };
+        const shared = device.global.attribute("shared_memory_per_block_optin") orelse return .{ .multiprocessors = 0, .shared_bytes = 0 };
         result.multiprocessors = @min(result.multiprocessors, sms.int64);
         result.shared_bytes = @min(result.shared_bytes, shared.int64);
     }

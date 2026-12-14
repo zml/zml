@@ -364,10 +364,10 @@ pub const Loader = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, platform: *const Platform, opts: Opts) error{OutOfMemory}!Loader {
-        const pool_count = platform.devices.len;
+        const pool_count = platform.local_devices.len;
         const dma_allocators = try allocator.alloc(mem.DmaAllocator, pool_count);
         errdefer allocator.free(dma_allocators);
-        for (platform.devices, 0..) |*device, i| {
+        for (platform.local_devices, 0..) |*device, i| {
             dma_allocators[i] = .init(allocator, device);
         }
 
@@ -1014,10 +1014,10 @@ const DispatchSpans = struct {
 
     fn init(allocator: std.mem.Allocator, shape: Shape) !DispatchSpans {
         const placement = try Sharding.Placement.init(&shape);
-        const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
+        const device_count = placement.mesh().?.numDevices();
 
         var placement_span_count: usize = 0;
-        for (0..ordered_devices.len) |device_index| {
+        for (0..device_count) |device_index| {
             placement_span_count += placementSpanCount(shape, placement.slices(device_index, shape).constSlice());
         }
 
@@ -1026,7 +1026,7 @@ const DispatchSpans = struct {
 
         const byte_strides = shape.computeByteStrides();
 
-        for (0..ordered_devices.len) |writer_index| {
+        for (0..device_count) |writer_index| {
             appendShardPlacementSpans(&placement_spans, shape, placement.slices(writer_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
         }
 
@@ -1233,9 +1233,9 @@ pub const DirectMemoryWriter = struct {
         var placed_shape = shape;
         if (placed_shape._sharding.mesh == null) placed_shape._sharding.mesh = platform.replicated_mesh;
         const placement = try Sharding.Placement.init(&placed_shape);
-        const mesh = placement.mesh().?;
-        const ordered_devices = mesh.devicesInCanonicalOrder();
-        var shard_writers = try allocator.alloc(DirectShardWriter, ordered_devices.len);
+
+        // Shard writer `i` feeds `platform.local_devices[i]`, the device at canonical position `i`.
+        var shard_writers = try allocator.alloc(DirectShardWriter, platform.local_devices.len);
         errdefer allocator.free(shard_writers);
 
         const pjrt_api = platform.pjrt_api;
@@ -1248,19 +1248,19 @@ pub const DirectMemoryWriter = struct {
 
         const shard_shape = placement.localShape(placed_shape);
         const shape_spec: pjrt.ShapeSpec = .init(shard_shape.dims(), pjrtx.bufferTypeFromDtype(shard_shape.dtype()));
-        for (ordered_devices, shard_writers) |device, *writer| {
+        for (platform.local_devices, shard_writers, 0..) |*device, *writer, i| {
             const transfer_manager = try platform.pjrt_client.createBuffersForAsyncHostToDevice(pjrt_api, .{
                 .shape_specs = &.{shape_spec},
-                .memory = platform.devices[device.id].memory(memory).?.pjrt_memory,
+                .memory = device.memory(memory).?.pjrt_memory,
             });
             errdefer transfer_manager.deinit(pjrt_api);
 
             pjrt_buffers.appendAssumeCapacity(try transfer_manager.retrieveBuffer(pjrt_api, 0));
 
             writer.* = try .init(io, .{
-                .allocator = dma_allocators[device.id].allocator(),
+                .allocator = dma_allocators[i].allocator(),
                 .pjrt_api = pjrt_api,
-                .pool = &pools[device.id],
+                .pool = &pools[i],
                 .transfer_manager = transfer_manager,
                 .total = shard_shape.byteSize(),
             });
@@ -1580,10 +1580,10 @@ const DirectMemoryWriterDeviceTest = struct {
             e.* = @as(f32, @floatFromInt(i));
         }
 
-        const pool_count = platform.devices.len;
+        const pool_count = platform.local_devices.len;
         const dma_allocators = try self.allocator.alloc(mem.DmaAllocator, pool_count);
         defer self.allocator.free(dma_allocators);
-        for (platform.devices, 0..) |*device, i| {
+        for (platform.local_devices, 0..) |*device, i| {
             dma_allocators[i] = .init(self.allocator, device);
         }
 
