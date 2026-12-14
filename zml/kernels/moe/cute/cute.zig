@@ -15,7 +15,6 @@ pub const common = @import("common/moe.zig");
 pub const sm10x = @import("sm10x/moe.zig");
 pub const sm120 = @import("sm120/moe.zig");
 
-
 // `moe.zig`'s `refAllDecls` reaches this file but not its imports, so the
 // kernel emit tests are only collected if the kernels are referenced here.
 test {
