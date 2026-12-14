@@ -259,7 +259,7 @@ pub fn selectPlan(
     //
     // For FP8, the caller pads before the load and slices the output back to 8 rows.
     // The kernel widens the FP8 activations to FP32, multiplies by the LHS scale if present, then rounds to BF16. The MXU consumes all 32 rows (8 real + 24 zero).
-    const unpadded_m = (batch_size == 1 and m < min_bm and lhs_dt == .bf16 and lhs_block_k == 0);
+    const unpadded_m = (m < min_bm and lhs_dt == .bf16 and lhs_block_k == 0);
     const m_aligned = if (unpadded_m) m else std.mem.alignForwardAnyAlign(i64, m, min_bm);
     const k_aligned = std.mem.alignForwardAnyAlign(i64, k, mxu_cols);
     const bn_order = pickBnOrder(n, k_aligned, m_aligned, rhs_k_major);

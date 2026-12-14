@@ -224,7 +224,7 @@ fn alignHiddenByGroup(
             else
                 rw_f32;
             const topk_stride = std.mem.alignForward(i64, topk, 8);
-            const tokens_pad = std.mem.alignForward(i64, tokens, 8);
+            const tokens_pad = std.mem.alignForward(i64, tokens, 16);
             const route_pos_len: i64 = if (emit_route_pos) tokens_pad * topk_stride else 16;
             const res = gmm_ep.ScatterRouteMetaScKernel.call(.{
                 .raw_group_sizes = raw_gs_pad,
@@ -791,7 +791,7 @@ fn combineActiveRowsSc(rows: Tensor, sorted_route: Tensor, positions: Tensor, pr
     const size_n = rows.dim(.out);
     const routes = sorted_route.dim(.perm);
     const topk_stride = std.mem.alignForward(i64, topk, 8);
-    const tokens_pad = std.mem.alignForward(i64, tokens, 8);
+    const tokens_pad = std.mem.alignForward(i64, tokens, 16);
 
     const route_pos_1d = prebuilt_route_pos orelse blk: {
         // Map each original route `k * tokens + t` directly to its aligned row (or -1 if remote), avoiding a second argsort.

@@ -132,7 +132,7 @@ pub fn validateConfig(cfg: Cfg) void {
     std.debug.assert(cfg.bm >= 1 and rows >= sublanes and @mod(rows, sublanes) == 0 and rows <= max_bm);
     std.debug.assert(@mod(cfg.m, cfg.bm) == 0);
     if (cfg.bm < rows) {
-        std.debug.assert(cfg.batch_size == 1 and cfg.m == cfg.bm and cfg.lhs_dtype == .bf16 and !cfg.hasLhsScale());
+        std.debug.assert(cfg.m == cfg.bm and cfg.lhs_dtype == .bf16 and !cfg.hasLhsScale());
     } else {
         std.debug.assert(@mod(cfg.bm, cfg.sublaneTile(cfg.lhs_dtype)) == 0);
         std.debug.assert(@mod(cfg.bm, cfg.sublaneTile(cfg.out_dtype)) == 0);

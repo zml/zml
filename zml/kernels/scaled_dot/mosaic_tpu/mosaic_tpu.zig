@@ -140,9 +140,13 @@ fn isSupportedScaleDtype(dt: DataType) bool {
     return dt == .f8e8m0 or dt == .u8 or dt == .bf16 or dt == .f32;
 }
 
-fn matchBlockK(k_dim: i64, scale_k: i64) i64 {
+fn matchBlockK(k_dim: i64, scale_k: i64, rhs_k_major: bool, scale_dt: DataType) i64 {
     if (scale_k == @divCeil(k_dim, 32)) return 32;
     if (scale_k == @divCeil(k_dim, 128)) return 128;
+    if (rhs_k_major and (scale_dt == .u8 or scale_dt == .f8e8m0)) {
+        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 32), 32)) return 32;
+        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 128), 32)) return 128;
+    }
     stdx.debug.panic("scaled_dot: TPU W8A16 requires block_k of 32 or 128, got k={} with scale_k={}", .{ k_dim, scale_k });
 }
 
@@ -157,11 +161,14 @@ fn classify(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, lay
         stdx.debug.assert(rhs_scale.dim(rb) == rhs.dim(rb) or rhs_scale.dim(rb) == 1, "scaled_dot: rhs_scale batch dim {} does not match rhs batch dim {}", .{ rhs_scale.dim(rb), rhs.dim(rb) });
     }
 
-    const block_k = matchBlockK(k_dim, rhs_scale.dim(layout.rhs_k));
+    const k_major = layout.rhs_k < layout.rhs_n;
+    const block_k = matchBlockK(k_dim, rhs_scale.dim(layout.rhs_k), k_major, rhs_scale.dtype());
     const rs_n = rhs_scale.dim(layout.rhs_n);
+    const expected_n_s = @divCeil(n_dim, block_k);
+    const padded_n_s = std.mem.alignForward(i64, expected_n_s, 128);
     const block_n: i64 = if (rs_n == n_dim)
         1
-    else if (rs_n == @divCeil(n_dim, block_k))
+    else if (rs_n == expected_n_s or (k_major and (rhs_scale.dtype() == .u8 or rhs_scale.dtype() == .f8e8m0) and rs_n == padded_n_s))
         block_k
     else
         stdx.debug.panic("scaled_dot: unsupported TPU W8A16 rhs_scale N dim {} for N={} (block_k={})", .{ rs_n, n_dim, block_k });
@@ -181,7 +188,7 @@ fn classify(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, lay
         for (layout.lhs_free.constSlice()) |l_ax| {
             stdx.debug.assert(ls.dim(l_ax) == lhs.dim(l_ax), "scaled_dot: TPU W8A16 requires per-row lhs_scale, got {f} for lhs {f}", .{ ls, lhs });
         }
-        lhs_block_k = matchBlockK(k_dim, ls.dim(layout.lhs_k));
+        lhs_block_k = matchBlockK(k_dim, ls.dim(layout.lhs_k), false, ls.dtype());
     }
 
     return .{
