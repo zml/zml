@@ -173,11 +173,24 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
         .fp8_per_tensor => blk: {
             const scale = global_scale orelse return null;
 
-            // Metal lowers weight-only BF16 x FP8 `xla.scaled_dot` directly to its fused FP8 GEMV/GEMM kernels.
-            if (platform.target == .metal)
-                return null;
+            const dtype: DataType = switch (platform.target) {
+                .cuda => if (platform_mod.cuda.computeCapability(platform)) |cc|
+                    if (cc.atLeast(.{ .major = 8, .minor = 9 })) .f8e4m3fn else return null
+                else
+                    return null,
 
-            break :blk quantizePerTensorFp8(input, scale, .f8e4m3fn);
+                .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
+                    .cdna4, .rdna4 => .f8e4m3fn,
+                    // CDNA3 only has native f8e4m3fnuz while fp8_per_tensor weights are f8e4m3fn;
+                    // older GPUs lack FP8 altogether. Stay on weight-only BF16 instead of FP32 dot.
+                    .cdna3, .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => return null,
+                } else return null,
+
+                // Other backends lack native per-tensor W8A8 FP8 matmuls and stay weight-only.
+                .cpu, .metal, .tpu, .furiosa, .neuron, .oneapi => return null,
+            };
+
+            break :blk quantizePerTensorFp8(input, scale, dtype);
         },
         .mxfp8, .mxfp4, .fp8_per_channel => null,
     };
