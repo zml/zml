@@ -114,7 +114,7 @@ single_version_override(
 
 single_version_override(
     module_name = "envoy_api",
-    version = "0.0.0-20250128-4de3c74",
+    version = "0.0.0-20260130-84e8436",
 )
 
 # Added to support bazel 9+ since an old version is pulled by GRPC.
