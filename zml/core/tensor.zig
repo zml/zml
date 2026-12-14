@@ -3985,6 +3985,25 @@ pub const Tensor = struct {
                             const gathered_part = self._shape._sharding.partition.set(a, .replicated);
                             const gathered_vals = partial.values.withPartitioning(mesh, gathered_part);
                             const gathered_idxs = partial.indices.withPartitioning(mesh, gathered_part);
+                            // Collapse leading batch axes when the axis immediately preceding `a` has size < 8
+                            // (e.g. `[64, 1, 400]` -> `[64, 400]`) so TPU tiles the sort with T(8,128) instead of T(1,128).
+                            if (a == self.rank() - 1 and a > 1 and gathered_vals.dim(a - 1) < 8) {
+                                const merged_dim = gathered_vals.dim(a);
+                                const batch_elems = @divExact(@as(i64, @intCast(gathered_vals.count())), merged_dim);
+                                const flat_vals = gathered_vals.reshape(Shape.init(.{ batch_elems, merged_dim }, gathered_vals.dtype()));
+                                const flat_idxs = gathered_idxs.reshape(Shape.init(.{ batch_elems, merged_dim }, gathered_idxs.dtype()));
+                                const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
+                                const sorted = ops.sort(.{ flat_vals, flat_idxs }, 1, struct {
+                                    fn call(values: ops.SortArgs, _: ops.SortArgs, direction_: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
+                                        return values.left.cmp(direction_, values.right);
+                                    }
+                                }.call, .{direction}, true);
+                                const final_vals_shape = self._shape.setDim(a, k);
+                                return .{
+                                    .values = sorted[0].slice(1, .{ .end = k }).reshape(final_vals_shape),
+                                    .indices = sorted[1].slice(1, .{ .end = k }).reshape(final_vals_shape.withDtype(.i32)),
+                                };
+                            }
                             const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
                             const sorted = ops.sort(.{ gathered_vals, gathered_idxs }, a, struct {
                                 fn call(values: ops.SortArgs, _: ops.SortArgs, direction_: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
@@ -4004,6 +4023,65 @@ pub const Tensor = struct {
     }
 
     fn tpuTopKLocal(self: Tensor, a: u4, k: u32, opts: TopKOpts) SortRes {
+        const axis_dim = self.dim(a);
+        const k_i64: i64 = @intCast(k);
+        // Collapse leading batch axes when the axis immediately preceding the last axis has size < 8
+        // (e.g. `[64, 1, 31040]` -> `[64, 31040]`) so TPU sorts use T(8,128) sublane tiling instead of T(1,128).
+        if (a == self.rank() - 1 and a > 1 and self.dim(a - 1) < 8) {
+            const batch_elems = @divExact(@as(i64, @intCast(self.count())), axis_dim);
+            const flat = self.reshape(Shape.init(.{ batch_elems, axis_dim }, self.dtype()));
+            const flat_res = flat.tpuTopKLocal(1, k, opts);
+            const out_shape = self._shape.setDim(a, k_i64);
+            return .{
+                .values = flat_res.values.reshape(out_shape),
+                .indices = flat_res.indices.reshape(out_shape.withDtype(.i32)),
+            };
+        }
+        // For large vocabulary/candidate axes, split into chunks so XLA sorts small contiguous
+        // windows and merges `chunks * k` candidates instead of running a single huge full sort.
+        if (self.dtype().isFloat() and self.rank() < Shape.MAX_RANK and axis_dim >= 4096 and k_i64 <= 128 and axis_dim <= std.math.maxInt(i32)) {
+            const chunks: i64 = if (axis_dim >= 16384) 64 else 16;
+            const chunk_len = @divCeil(axis_dim, chunks);
+            if (chunk_len > k_i64 and chunks * chunk_len <= std.math.maxInt(i32)) {
+                const padded_dim = chunks * chunk_len;
+                const fill_val = if (opts.descending) self.dtype().minValue() else self.dtype().maxValue();
+                const padded = if (padded_dim > axis_dim) blk: {
+                    var pad_shape = self._shape;
+                    pad_shape._dims.set(a, padded_dim - axis_dim);
+                    break :blk Tensor.concatenate(&.{ self, Tensor.constant(fill_val).broad(pad_shape) }, a);
+                } else self;
+
+                var split_shape = padded._shape.insert(a, .{chunks});
+                split_shape._dims.set(a + 1, chunk_len);
+                const reshaped = padded.reshape(split_shape);
+                const chunk_axis: u4 = a;
+                const elem_axis: u4 = a + 1;
+
+                var local_sorted = reshaped.sort(elem_axis, .{ .descending = opts.descending });
+                local_sorted.values = local_sorted.values.slice(elem_axis, .{ .end = k_i64 });
+                local_sorted.indices = local_sorted.indices.slice(elem_axis, .{ .end = k_i64 });
+
+                const chunk_offsets = Tensor.arange(.{ .end = chunks }, .i32)
+                    .scale(@as(i32, @intCast(chunk_len)))
+                    .broadcast(local_sorted.indices._shape, &.{chunk_axis});
+                const global_indices = local_sorted.indices.add(chunk_offsets);
+
+                const merged_shape = self._shape.setDim(a, chunks * k_i64);
+                const cand_vals = local_sorted.values.reshape(merged_shape);
+                const cand_idxs = global_indices.reshape(merged_shape.withDtype(.i32));
+
+                const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
+                const final_sorted = ops.sort(.{ cand_vals, cand_idxs }, a, struct {
+                    fn call(values: ops.SortArgs, _: ops.SortArgs, direction_: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
+                        return values.left.cmp(direction_, values.right);
+                    }
+                }.call, .{direction}, true);
+                return .{
+                    .values = final_sorted[0].slice(a, .{ .end = k_i64 }),
+                    .indices = final_sorted[1].slice(a, .{ .end = k_i64 }),
+                };
+            }
+        }
         var sorted = self.sort(a, .{ .descending = opts.descending });
         sorted.values = sorted.values.slice(a, .{ .end = k });
         sorted.indices = sorted.indices.slice(a, .{ .end = k });

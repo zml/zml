@@ -27,14 +27,28 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
     return platform.target == .tpu and supportsCapability(zml.platform.tpu.computeCapability(platform));
 }
 
-fn canonicalizeProjection(projection: nn.Linear) !Tensor {
+fn canonicalizeProjection(cap: Capability, projection: nn.Linear, dtype: zml.DataType) !struct { weight: Tensor, transposed_weights: bool } {
     const weight = projection.weight;
     if (weight.rank() != 3) return error.InvalidShape;
     const expert_axis = weight.shape().hasTag(.expert) orelse return error.InvalidShape;
     const input_axis = weight.shape().hasTag(projection.tag) orelse return error.InvalidShape;
     if (expert_axis == input_axis) return error.InvalidShape;
     const output_axis = 3 - expert_axis - input_axis;
-    return weight.transpose(.{ expert_axis, input_axis, output_axis }).withTags(.{ .expert, .in, .out });
+    const w_cast = if (weight.dtype() == dtype) weight else weight.convert(dtype);
+    // Keep checkpoint `[expert, out, in]` layout untransposed when MXU-tile aligned so
+    // `gmm_ep` uses hardware `transpose_rhs = true` without copying expert weights at runtime.
+    const in_dim = w_cast.dim(input_axis);
+    const out_dim = w_cast.dim(output_axis);
+    const row_align: i64 = if (dtype == .bf16) cap.sublaneTiling(.bf16) else cap.numSublanes();
+    if (expert_axis == 0 and output_axis == 1 and input_axis == 2 and
+        @mod(out_dim, row_align) == 0 and @mod(in_dim, cap.numLanes()) == 0)
+    {
+        return .{ .weight = w_cast.withTags(.{ .expert, .out, .in }), .transposed_weights = false };
+    }
+    return .{
+        .weight = w_cast.transpose(.{ expert_axis, input_axis, output_axis }).withTags(.{ .expert, .in, .out }),
+        .transposed_weights = true,
+    };
 }
 
 fn histogramCounts(ids: Tensor, valid: Tensor, num_bins: i64) Tensor {
@@ -603,15 +617,15 @@ pub fn fusedExperts(
     const gate_up: Projection = if (gate_up_.quantization != null)
         .quantized(gate_up_, hidden.dim(.in))
     else blk: {
-        const w = canonicalizeProjection(gate_up_) catch |e| stdx.debug.panic("Invalid Mosaic gate/up weights {f}: {}", .{ gate_up_.weight.shape(), e });
-        break :blk .{ .weight = w.convert(hidden.dtype()) };
+        const c = canonicalizeProjection(cap, gate_up_, hidden.dtype()) catch |e| stdx.debug.panic("Invalid Mosaic gate/up weights {f}: {}", .{ gate_up_.weight.shape(), e });
+        break :blk .{ .weight = c.weight, .transposed_weights = c.transposed_weights };
     };
     const mid = @divExact(gate_up.weight.dim(.out), opts.activation.widthDivisor());
     const down: Projection = if (down_.quantization != null)
         .quantized(down_, mid)
     else blk: {
-        const w = canonicalizeProjection(down_) catch |e| stdx.debug.panic("Invalid Mosaic down weights {f}: {}", .{ down_.weight.shape(), e });
-        break :blk .{ .weight = w.rename(.{ .in = .mid }).convert(hidden.dtype()) };
+        const c = canonicalizeProjection(cap, down_, hidden.dtype()) catch |e| stdx.debug.panic("Invalid Mosaic down weights {f}: {}", .{ down_.weight.shape(), e });
+        break :blk .{ .weight = c.weight.rename(.{ .in = .mid }), .transposed_weights = c.transposed_weights };
     };
     if (quantize_input and gate_scheme == .mxfp4) stdx.debug.assert(gate_up.scales.?.dtype() == .i8 and down.scales.?.dtype() == .i8, "Symmetric FP8 from MXFP4 requires E8M0 scales", .{});
     stdx.debug.assert(gate_up.weight.dim(.expert) == down.weight.dim(.expert), "Mosaic MoE gate/up and down projections must have the same local expert count", .{});
@@ -642,9 +656,14 @@ pub fn fusedExperts(
         nativeMx4RowTile(cap, tokens * ids.dim(.topk), routing.global_num_experts, gate_up.weight.dim(.expert), quantize_input, fast_dual_mxu)
     else if (quantize_input)
         @as(i64, cap.sublaneTiling(.f8e4m3fn))
-    else if (gate_up.scales == null)
-        lanes
-    else if (tokens < lanes)
+    else if (gate_up.scales == null) blk: {
+        // Scale unquantized BF16/F32 row tile with expected routes per expert (~2x mean)
+        // so small batches do not pad every active expert to 128 rows.
+        var rows: i64 = if (hidden.dtype() == .bf16) @as(i64, cap.sublaneTiling(.bf16)) else sublanes;
+        const routes = tokens * ids.dim(.topk);
+        while (rows < lanes and rows * routing.global_num_experts < 2 * routes) rows *= 2;
+        break :blk rows;
+    } else if (tokens < lanes)
         sublanes
     else
         @max(sublanes, @as(i64, 32));
@@ -658,12 +677,15 @@ pub fn fusedExperts(
     const fuse_aligned_intermediate = gate_up_.bias == null and
         (opts.routing_weight_placement == .before_down or act_preserves_zero);
     const fuse_swiglu = fuse_aligned_intermediate and canFuseMx4Swiglu(cap, gate_up, opts.activation, hidden.dtype(), hidden.dim(.in), mid, tile_m, quantize_input);
-    const fast_bf16_down_out = fast_dual_mxu and hidden.dtype() == .bf16 and down_.bias == null and opts.routing_weight_placement == .before_down;
+    const fast_bf16_down_out = (fast_dual_mxu or down.scales == null) and hidden.dtype() == .bf16 and down_.bias == null and
+        (opts.routing_weight_placement == .before_down or down.scales == null);
     const down_out_dim = down.weight.dim(.out);
     const use_sc_combine_kernel = gmm_ep.supportsSparseCoreActiveRows(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
         tokens >= 256 and @mod(down_out_dim, 128) == 0 and @mod(tile_m, 16) == 0;
     const use_combine_kernel = !use_sc_combine_kernel and gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
         tokens > 1 and tokens <= 1024 and @mod(down_out_dim, 2 * @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
+    const need_aligned_weights = fuse_aligned_intermediate and
+        (opts.routing_weight_placement == .before_down or (fast_bf16_down_out and tokens > 1));
 
     const aligned_hidden = alignHiddenByGroup(
         cap,
@@ -672,7 +694,7 @@ pub fn fusedExperts(
         expert_ids_sorted,
         local_route_mask_sorted,
         group_sizes,
-        if (fuse_aligned_intermediate and opts.routing_weight_placement == .before_down) router_weights_sorted else null,
+        if (need_aligned_weights) router_weights_sorted else null,
         ids.dim(.topk),
         use_sc_combine_kernel,
         tile_m,
@@ -682,7 +704,7 @@ pub fn fusedExperts(
 
     var down_out = if (fuse_aligned_intermediate) blk: {
         const fuse_route_weights = fuse_swiglu and opts.routing_weight_placement == .before_down and tile_m <= 128 and @mod(128, tile_m) == 0;
-        const aligned_weights: ?Tensor = if (opts.routing_weight_placement == .before_down)
+        const aligned_weights: ?Tensor = if (need_aligned_weights)
             aligned_hidden.aligned_weights orelse Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
                 .scatterSlices(
                 .{ .token = aligned_hidden.positions },
@@ -722,10 +744,13 @@ pub fn fusedExperts(
             if (down.scales != null) activated = activated.convert(hidden.dtype());
             if (quantize_input) activated = activated.optimizationBarrier();
         }
-        const down_out_dtype = if (fast_bf16_down_out or down.scales == null) hidden.dtype() else zml.DataType.f32;
-        const down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, null, tile_m, quantize_input);
-        // Rows already weighted and without a down bias are combined straight from the aligned layout.
-        if (down_.bias == null and opts.routing_weight_placement == .before_down and tokens > 1) {
+        const down_out_dtype = if (fast_bf16_down_out or (down.scales == null and down_.bias == null)) hidden.dtype() else zml.DataType.f32;
+        var down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, null, tile_m, quantize_input);
+        // Rows without a down bias can apply routing weights and combine straight from the aligned layout.
+        if (down_.bias == null and tokens > 1 and (opts.routing_weight_placement == .before_down or fast_bf16_down_out)) {
+            if (opts.routing_weight_placement == .after_down) {
+                down_aligned = down_aligned.mul(aligned_weights.?.convert(down_aligned.dtype()).broad(down_aligned.shape()));
+            }
             if (use_sc_combine_kernel) return combineActiveRowsSc(down_aligned, sorted_route, aligned_hidden.positions, aligned_hidden.route_pos, tokens, ids.dim(.topk));
             if (use_combine_kernel) return combineAlignedRows(cap, down_aligned, aligned_hidden.group_sizes, aligned_hidden.padded_token_ids.?, tokens);
             // Compose aligned-row lookup and unsorted restore into a single BF16 gather.
@@ -739,7 +764,8 @@ pub fn fusedExperts(
         }
         break :blk down_aligned.gather(.{ .token = gather_pos_1 }, .{}).rename(.{ .route = .token });
     } else blk: {
-        var gate_up_out = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
+        const gate_up_f32 = gate_up.scales != null or gate_up_.bias != null;
+        var gate_up_out = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up_f32) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
             .gather(.{ .token = gather_pos_1 }, .{})
             .rename(.{ .route = .token });
         gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
@@ -749,15 +775,16 @@ pub fn fusedExperts(
             gate_up_out = gate_up_out.add(bias_per_token.convert(gate_up_out.dtype()));
         }
 
-        const projected = if (gate_up.scales != null) gate_up_out.convert(hidden.dtype()).optimizationBarrier() else gate_up_out;
+        const projected = if (gate_up_f32) gate_up_out.convert(hidden.dtype()).optimizationBarrier().convert(.f32) else gate_up_out;
         var activated = opts.activation.applyActivation(projected, .concatenated);
         if (opts.routing_weight_placement == .before_down) activated = activated.mul(router_weights_sorted.convert(activated.dtype()).broad(activated.shape()));
-        if (down.scales != null) activated = activated.convert(hidden.dtype());
+        if (gate_up_f32 or down.scales != null) activated = activated.convert(hidden.dtype());
         if (quantize_input) activated = activated.optimizationBarrier();
 
         const aligned_activated = alignSortedRowsByGroup(cap, activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
         const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
-        break :blk groupedProjection(cap, aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
+        const down_f32 = down.scales != null or down_.bias != null;
+        break :blk groupedProjection(cap, aligned_activated.rows, down, aligned_activated.group_sizes, if (down_f32) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
             .gather(.{ .token = gather_pos_2 }, .{})
             .rename(.{ .route = .token });
     };
@@ -770,12 +797,13 @@ pub fn fusedExperts(
     // Mask after the bias and routing weight so an invalid route always contributes zero.
     const weighted = down_out.mask(local_route_mask_sorted.broad(down_out.shape().withDtype(.bool)), 0).convert(hidden.dtype());
 
+    const f32_sum = down.scales != null or down_.bias != null;
     const combined = if (tokens == 1)
-        sumRoutes(weighted, .token, down.scales != null)
+        sumRoutes(weighted, .token, f32_sum)
     else blk: {
         const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
         const unsorted = weighted.gather(.{ .token = restore_indices }, .{}).rename(.{ .restore = .route });
-        break :blk sumRoutes(unsorted.reshape(.{ .topk = ids.dim(.topk), .token = tokens, .out = down_out_dim }), .topk, down.scales != null);
+        break :blk sumRoutes(unsorted.reshape(.{ .topk = ids.dim(.topk), .token = tokens, .out = down_out_dim }), .topk, f32_sum);
     };
     return combined.reshape(.{ .t = tokens, .d = down_out_dim });
 }

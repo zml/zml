@@ -182,7 +182,7 @@ fn expertIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx: *PipeCtx, ch
 
 fn rhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
-    return expertIndexMap(b, indices, ctx, ctx.cfg.scaled() and !ctx.cfg.transposed_weights);
+    return expertIndexMap(b, indices, ctx, !ctx.cfg.transposed_weights);
 }
 
 fn scaleIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
@@ -292,6 +292,11 @@ fn matmulNN(b: *mtt.Builder, lhs: mtt.Value, rhs: mtt.Value, acc: mtt.Value) mtt
     return b.matmulOpts(lhs, rhs, acc, .{ .dimension_numbers = b.dotDimensionNumbers(&.{1}, &.{0}, &.{0}, &.{1}, &.{ 0, 0, 1, 1 }, &.{}, &.{}) });
 }
 
+/// Returns `acc + lhs @ rhs^T` for `[m, k] @ [n, k]^T` operands.
+fn matmulNT(b: *mtt.Builder, lhs: mtt.Value, rhs: mtt.Value, acc: mtt.Value) mtt.Value {
+    return b.matmulOpts(lhs, rhs, acc, .{ .dimension_numbers = b.dotDimensionNumbers(&.{1}, &.{1}, &.{0}, &.{0}, &.{ 0, 0, 1, 0 }, &.{}, &.{}) });
+}
+
 /// Concatenates column parts along the lanes, at most 16 operands per concatenate.
 fn concatColumns(b: *mtt.Builder, parts: []const mtt.Value) mtt.Value {
     if (parts.len == 1) return parts[0];
@@ -307,7 +312,45 @@ fn concatColumns(b: *mtt.Builder, parts: []const mtt.Value) mtt.Value {
 }
 
 fn matmulByMxuColumns(b: *mtt.Builder, cfg: Cfg, lhs: mtt.Value, rhs: mtt.Value, cols: i64) mtt.Value {
-    const chunk_cols = cfg.lanes();
+    const mxu_cols = cfg.capability.mxuColumnSize();
+    const chunk_cols = if (cfg.tile_k <= cfg.size_k and @mod(cols, mxu_cols) == 0) mxu_cols else cfg.lanes();
+    if (!cfg.transposed_weights) {
+        if (cfg.tile_k > cfg.size_k) {
+            std.debug.assert(@divCeil(cfg.size_k, cfg.tile_k) == 1);
+            std.debug.assert(@mod(cols, chunk_cols) == 0);
+
+            const chunks = @divExact(cols, chunk_cols);
+            const parts = b.arena.allocator().alloc(mtt.Value, @intCast(chunks)) catch @panic("gmm_ep matmul parts OOM");
+            const tail_k = cfg.tile_k - cfg.size_k;
+            const lhs_valid = b.vectorExtractStridedSlice(lhs, &.{ 0, 0 }, &.{ cfg.tile_m, cfg.size_k }, &.{ 1, 1 });
+            const lhs_tail = b.vectorExtractStridedSlice(lhs, &.{ 0, cfg.size_k }, &.{ cfg.tile_m, tail_k }, &.{ 1, 1 });
+
+            var rev: i64 = 0;
+            while (rev < chunks) : (rev += 1) {
+                const chunk = chunks - 1 - rev;
+                const start_n = chunk * chunk_cols;
+                const rhs_valid = b.vectorExtractStridedSlice(rhs, &.{ start_n, 0 }, &.{ chunk_cols, cfg.size_k }, &.{ 1, 1 });
+                const rhs_tail = b.vectorExtractStridedSlice(rhs, &.{ start_n, cfg.size_k }, &.{ chunk_cols, tail_k }, &.{ 1, 1 });
+                const zero = b.zeros(&.{ cfg.tile_m, chunk_cols }, cfg.acc_dtype);
+                const tail_acc = matmulNT(b, lhs_tail, rhs_tail, zero);
+                parts[@intCast(chunk)] = matmulNT(b, lhs_valid, rhs_valid, tail_acc);
+            }
+            return concatColumns(b, parts);
+        }
+
+        if (cols <= chunk_cols) return matmulNT(b, lhs, rhs, b.zeros(&.{ cfg.tile_m, cols }, cfg.acc_dtype));
+
+        std.debug.assert(@mod(cols, chunk_cols) == 0);
+        const chunks = @divExact(cols, chunk_cols);
+        const parts = b.arena.allocator().alloc(mtt.Value, @intCast(chunks)) catch @panic("gmm_ep matmul parts OOM");
+        var rev: i64 = 0;
+        while (rev < chunks) : (rev += 1) {
+            const chunk = chunks - 1 - rev;
+            const rhs_chunk = b.vectorExtractStridedSlice(rhs, &.{ chunk * chunk_cols, 0 }, &.{ chunk_cols, cfg.tile_k }, &.{ 1, 1 });
+            parts[@intCast(chunk)] = matmulNT(b, lhs, rhs_chunk, b.zeros(&.{ cfg.tile_m, chunk_cols }, cfg.acc_dtype));
+        }
+        return concatColumns(b, parts);
+    }
     if (cfg.tile_k > cfg.size_k) {
         std.debug.assert(@divCeil(cfg.size_k, cfg.tile_k) == 1);
         std.debug.assert(@mod(cols, chunk_cols) == 0);
@@ -684,12 +727,17 @@ fn innerBody(
         return;
     }
     const lhs = b.refLoad(lhs_ref_2d);
-    var rhs = loadBlock(b, refs[1], 0, 0, cfg.tile_k, rhs_tile_n);
+    var rhs = if (cfg.transposed_weights)
+        loadBlock(b, refs[1], 0, 0, cfg.tile_k, rhs_tile_n)
+    else
+        loadBlock(b, refs[1], 0, 0, rhs_tile_n, cfg.tile_k);
     const valid_k = @mod(cfg.size_k, cfg.tile_k);
     if (valid_k != 0) {
-        const k_iota = b.iota(&.{ cfg.tile_k, rhs_tile_n }, .i32, &.{0});
-        const valid = b.splat(@as(i32, @intCast(valid_k)), &.{ cfg.tile_k, rhs_tile_n }, .i32);
-        rhs = b.select(b.cmpi(.slt, k_iota, valid), rhs, b.zeros(&.{ cfg.tile_k, rhs_tile_n }, cfg.rhs_dtype));
+        const rhs_2d_shape: []const i64 = if (cfg.transposed_weights) &.{ cfg.tile_k, rhs_tile_n } else &.{ rhs_tile_n, cfg.tile_k };
+        const k_dim: i32 = if (cfg.transposed_weights) 0 else 1;
+        const k_iota = b.iota(rhs_2d_shape, .i32, &.{k_dim});
+        const valid = b.splat(@as(i32, @intCast(valid_k)), rhs_2d_shape, .i32);
+        rhs = b.select(b.cmpi(.slt, k_iota, valid), rhs, b.zeros(rhs_2d_shape, cfg.rhs_dtype));
     }
     var acc = matmulByMxuColumns(b, cfg, lhs, rhs, rhs_tile_n);
 
@@ -746,7 +794,8 @@ fn innerBody(
         );
     }
 
-    const last_row = floorDivPosI32(b, m_end_local, sublane);
+    const max_partial_row = b.constant(.i32, @divCeil(cfg.tile_m, cfg.size_lhs_sublane) - 1);
+    const last_row = b.minsi(floorDivPosI32(b, m_end_local, sublane), max_partial_row);
     const m_end_mod = floorModI32(b, m_end_local, sublane);
     const partial_complete = b.cmpi(.eq, m_end_mod, b.constant(.i32, 0));
     const out_ref_for_partial = refs[2].view(b, out_shape);
@@ -781,9 +830,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
     std.debug.assert(cfg.has_route_weights == weighted);
     if (weighted) std.debug.assert(scaled and cfg.weight_rows > 0 and @mod(cfg.weight_rows, 8) == 0);
 
-    const rhs_shape: []const i64 = if (!scaled)
-        &.{ cfg.size_group, cfg.size_k, cfg.size_n }
-    else if (cfg.transposed_weights)
+    const rhs_shape: []const i64 = if (cfg.transposed_weights)
         &.{ cfg.size_group, @divExact(cfg.size_k, storage_factor), cfg.size_n }
     else
         &.{ cfg.size_group, cfg.size_n, @divExact(cfg.size_k, storage_factor) };
@@ -868,7 +915,10 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .full_shape = rhs_shape,
         .dtype = cfg.rhs_dtype,
         .block_shape = if (!scaled)
-            &.{ .squeezed, .{ .blocked = cfg.tile_k }, .{ .blocked = cfg.rhsTileN() } }
+            if (cfg.transposed_weights)
+                &.{ .squeezed, .{ .blocked = cfg.tile_k }, .{ .blocked = cfg.rhsTileN() } }
+            else
+                &.{ .squeezed, .{ .blocked = cfg.rhsTileN() }, .{ .blocked = cfg.tile_k } }
         else if (cfg.transposed_weights)
             &.{ .squeezed, .{ .blocked = @divExact(cfg.size_k, storage_factor) }, .{ .blocked = cfg.rhsTileN() } }
         else

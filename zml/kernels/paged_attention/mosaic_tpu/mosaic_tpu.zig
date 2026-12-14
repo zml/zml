@@ -7,12 +7,14 @@ const stdx = @import("stdx");
 const zml = @import("zml/core");
 const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const ragged_attention = @import("ragged_attention.zig");
+const sparse_attention = @import("sparse_attention.zig");
 
 const log = std.log.scoped(.tpu_attention);
 
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(ragged_attention);
+    std.testing.refAllDecls(sparse_attention);
 }
 
 pub const mosaic_tpu = struct {
@@ -219,8 +221,33 @@ pub const mosaic_tpu = struct {
     }
 
     pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, kv_cache: zml.Tensor, opts: AttentionOptions) zml.Tensor {
-        if (opts.mask == .indices) @panic("Sparse Attention is not supported on TPU");
         stdx.debug.assert(opts.sink == null and opts.rel_bias == null, "Mosaic TPU paged attention does not support sinks or relative bias", .{});
+        if (opts.mask == .indices) {
+            const logical_head_dim: usize = @intCast(q.dim(.hd));
+            const cache_head_dim: usize = @intCast(kv_cache.dim(.hd));
+            stdx.debug.assert(
+                cache_head_dim == alignedKernelHeadDim(logical_head_dim),
+                "mosaic_tpu sparse paged attention expects KV cache head_dim {} to match aligned logical head_dim {}",
+                .{ cache_head_dim, logical_head_dim },
+            );
+            const q_aligned = alignQueryHeadDimForKernel(q, kv_cache.dim(.hd));
+            const sm_scale: f32 = opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(parameters.opts.head_dim))));
+            const out_aligned = sparse_attention.call(
+                q_aligned,
+                kv_cache,
+                opts.mask.indices,
+                parameters.seq_lens,
+                parameters.block_table,
+                parameters.query_start_len,
+                sm_scale,
+            );
+            const restored = if (out_aligned.dim(.hd) == q.dim(.hd))
+                out_aligned
+            else
+                out_aligned.slice(.hd, .{ .end = q.dim(.hd) });
+            stdx.debug.assert(restored.shape().eql(q.shape()), "mosaic_tpu sparse paged attention output shape mismatch, got {f}, expected {f}", .{ restored.shape(), q.shape() });
+            return restored;
+        }
         const prepared = prepareInputs(parameters, q, kv_cache);
         const cfg = buildCfg(prepared, parameters, opts);
         const q_out = raggedPagedKernelCall(prepared.q, prepared.kv_pages, prepared.seq_lens, prepared.block_table, prepared.query_start_len, prepared.num_seqs, cfg);
@@ -273,4 +300,290 @@ test "mosaic_tpu cfg uses kernel head dim and logical scale" {
     const window_cfg = mosaic_tpu.buildCfg(prepared_inputs, parameters, .{ .mask = .{ .standard = .{ .sliding_window = 16 } } });
     try std.testing.expect(window_cfg.is_causal);
     try std.testing.expectEqual(@as(?i64, 16), window_cfg.sliding_window);
+}
+
+fn expectTpuSparseAttentionParity(
+    platform: *const zml.Platform,
+    comptime num_q_tokens: usize,
+    comptime batch_size: usize,
+    comptime num_kv_heads: usize,
+    comptime hg: usize,
+    comptime head_dim: usize,
+    comptime page_size: usize,
+    comptime pages_per_seq: usize,
+    comptime topk: usize,
+    comptime unique_indices: bool,
+) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const mesh = platform.replicated_mesh;
+    const BF16 = zml.floats.BFloat16;
+    const total_pages: usize = batch_size * pages_per_seq + 1;
+    const sm_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim))));
+
+    const Inputs = struct {
+        q: zml.Tensor,
+        kv_pages: zml.Tensor,
+        indices: zml.Tensor,
+        seq_lens: zml.Tensor,
+        block_table: zml.Tensor,
+        query_start_len: zml.Tensor,
+    };
+
+    const Fn = struct {
+        fn forward(in: Inputs) zml.Tensor {
+            const params: mosaic_tpu.Parameters = .{
+                .opts = .{
+                    .is_prefill = num_q_tokens > batch_size,
+                    .batch_size = batch_size,
+                    .max_num_pages = pages_per_seq,
+                    .max_seqlen_k = pages_per_seq * page_size,
+                    .max_token_count = num_q_tokens,
+                    .num_heads = num_kv_heads * hg,
+                    .num_kv_heads = num_kv_heads,
+                    .head_dim = head_dim,
+                },
+                .block_table = in.block_table,
+                .seq_lens = in.seq_lens,
+                .query_start_len = in.query_start_len,
+            };
+            return mosaic_tpu.pagedAttention(params, in.q, in.kv_pages, .{
+                .mask = .{ .indices = in.indices },
+                .scale = sm_scale,
+            });
+        }
+    };
+
+    const shapes: Inputs = .{
+        .q = .fromShape(.init(.{ .b = num_q_tokens, .hkv = num_kv_heads, .hg = hg, .hd = head_dim }, .bf16)),
+        .kv_pages = .fromShape(.init(.{ .page = total_pages, .k_chunk = page_size, .hkv = 2 * num_kv_heads, .hd = mosaic_tpu.alignedKernelHeadDim(head_dim) }, .bf16)),
+        .indices = .fromShape(.init(.{ .b = num_q_tokens, .topk = topk }, .i32)),
+        .seq_lens = .fromShape(.init(.{ .b = batch_size }, .i32)),
+        .block_table = .fromShape(.init(.{ .b = batch_size, .p = pages_per_seq }, .i32)),
+        .query_start_len = .fromShape(.init(.{ .b = batch_size + 1 }, .i32)),
+    };
+
+    var exe = try platform.compileFn(allocator, io, Fn.forward, .{shapes}, .{ .meshes = &.{mesh}, .program_name = "tpu_sparse_attn_parity" });
+    defer exe.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Slices = struct {
+        q: zml.Slice,
+        kv_pages: zml.Slice,
+        indices: zml.Slice,
+        seq_lens: zml.Slice,
+        block_table: zml.Slice,
+        query_start_len: zml.Slice,
+    };
+    var data: Slices = undefined;
+    inline for (comptime std.meta.fieldNames(Inputs)) |field| @field(data, field) = try zml.Slice.alloc(arena, @field(shapes, field).shape());
+
+    var rng = std.Random.DefaultPrng.init(1337 + num_q_tokens * 17 + num_kv_heads * 7 + page_size);
+    const rand = rng.random();
+
+    const q_items = data.q.items(BF16);
+    for (q_items) |*v| v.* = .fromF32((rand.float(f32) - 0.5) * 1.5);
+
+    // Fill KV cache with NaNs in page 0 (unused sentinel page) and random BF16 elsewhere.
+    const cache_hd = mosaic_tpu.alignedKernelHeadDim(head_dim);
+    const kv_items = data.kv_pages.items(BF16);
+    for (0..total_pages) |p| {
+        for (0..page_size) |t| {
+            for (0..2 * num_kv_heads) |ch| {
+                for (0..cache_hd) |d| {
+                    const idx = ((p * page_size + t) * (2 * num_kv_heads) + ch) * cache_hd + d;
+                    kv_items[idx] = if (p == 0 or d >= head_dim)
+                        .fromF32(std.math.nan(f32))
+                    else
+                        .fromF32((rand.float(f32) - 0.5) * 1.5);
+                }
+            }
+        }
+    }
+
+    // Permuted page table skipping page 0.
+    const bt_items = data.block_table.items(i32);
+    var next_p: i32 = @intCast(total_pages - 1);
+    for (0..batch_size) |s| {
+        for (0..pages_per_seq) |p| {
+            bt_items[s * pages_per_seq + p] = next_p;
+            next_p -= 1;
+        }
+    }
+
+    // Mixed prefill + decode + empty sequence + trailing inactive query rows.
+    const sl_items = data.seq_lens.items(i32);
+    const qsl_items = data.query_start_len.items(i32);
+    const max_kv: usize = pages_per_seq * page_size;
+    var active_q: usize = 0;
+    qsl_items[0] = 0;
+    for (0..batch_size) |s| {
+        const rem_q = if (num_q_tokens > 2) num_q_tokens - 2 - active_q else num_q_tokens - active_q;
+        const q_cnt: usize = if (batch_size >= 3 and s == 1)
+            0 // test empty sequence in the middle
+        else if (s + 1 == batch_size)
+            rem_q
+        else
+            @min(rem_q, @max(@as(usize, 1), rem_q / 2));
+        active_q += q_cnt;
+        qsl_items[s + 1] = @intCast(active_q);
+        sl_items[s] = if (q_cnt == 0) 0 else @intCast(@max(@as(usize, 5), max_kv - (s * 7) % @max(@as(usize, 1), max_kv / 2)));
+    }
+
+    // Build diverse sparse indices: Qwen4-like 4-token blocks, unsorted, duplicates, -1, out-of-range, empty row.
+    const idx_items = data.indices.items(i32);
+    @memset(idx_items, -1);
+    var cur_s: usize = 0;
+    for (0..num_q_tokens) |qi| {
+        while (cur_s < batch_size and qi >= @as(usize, @intCast(qsl_items[cur_s + 1]))) cur_s += 1;
+        if (cur_s >= batch_size) continue; // inactive row stays all -1
+        const seq_len: usize = @intCast(sl_items[cur_s]);
+        if (qi == 0 and num_q_tokens >= 4) {
+            // Test completely empty index list on an active query -> output must be 0.0.
+            continue;
+        }
+        const row = idx_items[qi * topk ..][0..topk];
+        if (unique_indices or qi % 2 == 1) {
+            // Qwen4-like unique sorted 4-token compressed groups + tail + -1 + out-of-range padding.
+            var out_i: usize = 0;
+            var g: usize = 0;
+            while (g * 4 + 3 < seq_len and out_i + 4 <= topk) : (g += 1) {
+                if ((g + qi) % 3 == 0 or seq_len <= topk) {
+                    for (0..4) |t| {
+                        row[out_i] = @intCast(g * 4 + t);
+                        out_i += 1;
+                    }
+                }
+            }
+            if (out_i < topk and seq_len > 0) {
+                const tail: i32 = @intCast(seq_len - 1);
+                var already_present = false;
+                for (row[0..out_i]) |prev| {
+                    if (prev == tail) {
+                        already_present = true;
+                        break;
+                    }
+                }
+                if (!already_present) {
+                    row[out_i] = tail;
+                    out_i += 1;
+                }
+            }
+            if (out_i < topk) {
+                row[out_i] = @intCast(seq_len + 5); // out-of-range sentinel (must be ignored)
+            }
+        } else {
+            // Unsorted + duplicate + out-of-range + -1 stress pattern.
+            for (0..topk) |ti| {
+                if (ti % 5 == 0) {
+                    row[ti] = -1;
+                } else if (ti % 11 == 0) {
+                    row[ti] = @intCast(seq_len + 3); // out of range >= seq_len
+                } else if (ti > 1 and ti % 13 == 0) {
+                    row[ti] = row[ti - 1]; // intentional duplicate
+                } else {
+                    row[ti] = @intCast(rand.uintLessThan(usize, seq_len));
+                }
+            }
+        }
+    }
+
+    var bufs: zml.Bufferized(Inputs) = undefined;
+    const fields = comptime std.meta.fieldNames(Inputs);
+    inline for (fields, 0..) |field, i| {
+        errdefer inline for (fields[0..i]) |uploaded| @field(bufs, uploaded).deinit();
+        @field(bufs, field) = try .fromSlice(io, platform, @field(data, field));
+    }
+    defer zml.Buffer.deinitAll(Inputs, &bufs);
+
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    var out_buf: zml.Buffer = undefined;
+    runner.run(io, .{bufs}, .{&out_buf}, .{ .wait = true });
+    defer out_buf.deinit();
+
+    const actual_slice = try out_buf.toSliceAlloc(arena, io);
+    const actual_items = actual_slice.constItems(BF16);
+
+    // Exact F32 host reference matching Triton / Qwen4 sparse attention semantics.
+    cur_s = 0;
+    for (0..num_q_tokens) |qi| {
+        while (cur_s < batch_size and qi >= @as(usize, @intCast(qsl_items[cur_s + 1]))) cur_s += 1;
+        const active = cur_s < batch_size;
+        const seq_len: i32 = if (active) sl_items[cur_s] else 0;
+        const idx_row = idx_items[qi * topk ..][0..topk];
+
+        for (0..num_kv_heads) |hkv| {
+            for (0..hg) |g| {
+                var exp_out: [head_dim]f32 = @splat(0);
+                if (active and seq_len > 0) {
+                    var scores = try arena.alloc(f32, topk);
+                    var max_s: f32 = -std.math.inf(f32);
+                    var any_valid = false;
+                    for (0..topk) |ti| {
+                        const pos = idx_row[ti];
+                        if (pos < 0 or pos >= seq_len) {
+                            scores[ti] = -std.math.inf(f32);
+                            continue;
+                        }
+                        any_valid = true;
+                        const pos_u: usize = @intCast(pos);
+                        const phys_p: usize = @intCast(bt_items[cur_s * pages_per_seq + pos_u / page_size]);
+                        const in_p = pos_u % page_size;
+                        const k_off = ((phys_p * page_size + in_p) * (2 * num_kv_heads) + 2 * hkv) * cache_hd;
+                        const q_off = ((qi * num_kv_heads + hkv) * hg + g) * head_dim;
+                        var dot: f32 = 0;
+                        for (0..head_dim) |d| {
+                            dot += q_items[q_off + d].toF32() * kv_items[k_off + d].toF32();
+                        }
+                        const s_val = dot * sm_scale;
+                        scores[ti] = s_val;
+                        if (s_val > max_s) max_s = s_val;
+                    }
+                    if (any_valid) {
+                        var sum_e: f32 = 0;
+                        for (0..topk) |ti| {
+                            if (std.math.isNegativeInf(scores[ti])) continue;
+                            const w = @exp(scores[ti] - max_s);
+                            sum_e += w;
+                            const pos_u: usize = @intCast(idx_row[ti]);
+                            const phys_p: usize = @intCast(bt_items[cur_s * pages_per_seq + pos_u / page_size]);
+                            const in_p = pos_u % page_size;
+                            const v_off = ((phys_p * page_size + in_p) * (2 * num_kv_heads) + 2 * hkv + 1) * cache_hd;
+                            for (0..head_dim) |d| {
+                                exp_out[d] += w * kv_items[v_off + d].toF32();
+                            }
+                        }
+                        for (0..head_dim) |d| exp_out[d] /= sum_e;
+                    }
+                }
+                const out_off = ((qi * num_kv_heads + hkv) * hg + g) * head_dim;
+                for (0..head_dim) |d| {
+                    const got = actual_items[out_off + d].toF32();
+                    try std.testing.expect(!std.math.isNan(got));
+                    try std.testing.expectApproxEqAbs(exp_out[d], got, 2.5e-2);
+                }
+            }
+        }
+    }
+}
+
+test "mosaic_tpu sparse paged attention matches F32 reference across Qwen4 shapes" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+
+    // Decode-only path (num_q_tokens == batch_size): Qwen4 TP=8 shape (hkv=1, hg=2, hd=256, ps=16).
+    try expectTpuSparseAttentionParity(platform, 4, 4, 1, 2, 256, 16, 24, 320, false);
+    // Prefill shape with duplicates -> exercises popcnt guard fallback to DecodeKernel.
+    try expectTpuSparseAttentionParity(platform, 12, 3, 1, 2, 256, 16, 24, 320, false);
+    // Prefill Grouped-Q bitmap path: Qwen4 TP=8 shape (num_q_tokens=128 > q_blk=64, multi-seq, ps=16).
+    try expectTpuSparseAttentionParity(platform, 128, 3, 1, 2, 256, 16, 24, 256, true);
+    // Prefill Grouped-Q bitmap path: Qwen4 TP=2 shape (hkv=1, hg=8, hd=256, ps=64).
+    try expectTpuSparseAttentionParity(platform, 32, 3, 1, 8, 256, 64, 6, 256, true);
+    // Multi-KV-head (hkv=2, hg=4, hd=256, ps=16) on both duplicate fallback and Grouped-Q prefill.
+    try expectTpuSparseAttentionParity(platform, 8, 3, 2, 4, 256, 16, 8, 64, false);
+    try expectTpuSparseAttentionParity(platform, 40, 3, 2, 4, 256, 16, 12, 96, true);
 }
