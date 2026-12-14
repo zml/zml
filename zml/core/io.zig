@@ -501,6 +501,9 @@ pub const Loader = struct {
         memory: Memory.Kind,
         opts: LoadOpts,
     ) !void {
+        // The source is copied as stored, byte for byte.
+        stdx.debug.assert(source.byteSize() == shape.byteSize(), "Tensor {s} {f} has {d} bytes, but its target {f} needs {d}", .{ source.name, source.shape, source.byteSize(), shape, shape.byteSize() });
+
         var reader = try source.reader(io, &.{}, .{});
         defer reader.deinit();
 
@@ -665,8 +668,8 @@ pub const ProgressWriter = struct {
     pub fn post(self: *ProgressWriter, len_pre: usize, total: usize) void {
         self.interface.buffer = self.inner.buffer;
         self.interface.end = self.inner.end;
-        const drained_pre = len_pre -| self.interface.end;
-        self.total += drained_pre + total;
+        // Bytes left in the buffer, e.g. by `sendFile`, count once drained.
+        self.total += (len_pre + total) -| self.interface.end;
         self.progress.setCompletedItems(self.total / self.scale);
     }
 
@@ -729,6 +732,9 @@ pub const MemoryWriter = union(enum) {
         };
     }
 
+    /// The writer to stream the whole tensor into, in global row-major order.
+    /// In multi-process jobs, bytes owned only by remote devices are skipped:
+    /// file readers seek past them.
     pub fn interface(self: *MemoryWriter) *std.Io.Writer {
         return switch (self.*) {
             .direct => &self.direct.interface,
@@ -751,7 +757,7 @@ pub const MemoryWriter = union(enum) {
     }
 };
 
-pub const BufferedMemoryWriter = struct {
+const BufferedMemoryWriter = struct {
     io: std.Io,
     platform: *const Platform,
     shape: Shape,
@@ -990,35 +996,52 @@ const ShardProgress = struct {
 //    must therefore consume dispatch spans in increasing global byte offset.
 //
 // We first collect placement spans, sort them by global byte range, then fold
-// identical ranges into one primary dispatch span plus mirror writers. Identical
+// identical ranges into one dispatch span with a list of writers. Identical
 // ranges represent replicated shard data: the reader provides those bytes once,
-// the primary writer receives them zero-copy, and mirrors receive a copy.
+// the first writer receives them zero-copy, and the others receive a copy.
+//
+// In multi-process jobs only local devices have a shard writer. Ranges owned
+// solely by remote devices still get a span, with no writer, so the spans stay
+// contiguous; consecutive ones are merged, and DirectMemoryWriter skips them.
 const DispatchSpans = struct {
     const DispatchSpan = struct {
         start: usize,
         end: usize,
-        primary_writer: usize,
-        mirror_writer_start: usize,
-        mirror_writer_len: usize,
+        /// This span's writers in `DispatchSpans.writers`. The first one
+        /// receives the bytes zero-copy, the others a copy. Empty when no local
+        /// device owns this range.
+        writer_start: usize,
+        writer_len: usize,
+        /// End of the locally owned bytes from this span on: windows stop there,
+        /// since the bytes after it are skipped. Undefined when no local device
+        /// owns this range.
+        local_end: usize = undefined,
     };
 
     const PlacementSpan = struct {
-        writer_index: usize,
+        /// Null for a remote device. Remote devices are kept so the merged spans
+        /// still cover the whole tensor; the null entries are skipped when merging.
+        /// Skipping them here instead would need the merge to fill the gaps they
+        /// leave with writer-less spans, and would lose the coverage check outside
+        /// single-process jobs.
+        writer_index: ?usize,
         start: usize,
         len: usize,
         order: usize,
     };
 
     spans: []DispatchSpan,
-    mirror_writers: []usize,
+    writers: []usize,
 
-    fn init(allocator: std.mem.Allocator, shape: Shape) !DispatchSpans {
+    /// `global_to_local[m]` is the shard writer of the device at canonical position
+    /// `m`, or null when it's a remote device: shard writer `i` feeds local device `i`.
+    fn init(allocator: std.mem.Allocator, shape: Shape, global_to_local: []const ?u16) !DispatchSpans {
         const placement = try Sharding.Placement.init(&shape);
-        const device_count = placement.mesh().?.numDevices();
+        std.debug.assert(global_to_local.len == placement.mesh().?.numDevices());
 
         var placement_span_count: usize = 0;
-        for (0..device_count) |device_index| {
-            placement_span_count += placementSpanCount(shape, placement.slices(device_index, shape).constSlice());
+        for (0..global_to_local.len) |canonical_position| {
+            placement_span_count += placementSpanCount(shape, placement.slices(canonical_position, shape).constSlice());
         }
 
         var placement_spans: std.ArrayList(PlacementSpan) = try .initCapacity(allocator, placement_span_count);
@@ -1026,8 +1049,8 @@ const DispatchSpans = struct {
 
         const byte_strides = shape.computeByteStrides();
 
-        for (0..device_count) |writer_index| {
-            appendShardPlacementSpans(&placement_spans, shape, placement.slices(writer_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
+        for (global_to_local, 0..) |writer_index, canonical_position| {
+            appendShardPlacementSpans(&placement_spans, shape, placement.slices(canonical_position, shape).constSlice(), byte_strides.constSlice(), if (writer_index) |w| w else null);
         }
 
         std.debug.assert(placement_spans.items.len == placement_span_count);
@@ -1035,26 +1058,26 @@ const DispatchSpans = struct {
         var spans: std.ArrayList(DispatchSpan) = try .initCapacity(allocator, placement_spans.items.len);
         errdefer spans.deinit(allocator);
 
-        var mirror_writers: std.ArrayList(usize) = try .initCapacity(allocator, placement_spans.items.len);
-        errdefer mirror_writers.deinit(allocator);
+        var writers: std.ArrayList(usize) = try .initCapacity(allocator, placement_spans.items.len);
+        errdefer writers.deinit(allocator);
 
-        try deduplicateByRange(allocator, placement_spans.items, shape.byteSize(), &spans, &mirror_writers);
+        try deduplicateByRange(allocator, placement_spans.items, shape.byteSize(), &spans, &writers);
 
         const spans_ = try spans.toOwnedSlice(allocator);
         errdefer allocator.free(spans_);
 
-        const mirror_writers_ = try mirror_writers.toOwnedSlice(allocator);
-        errdefer allocator.free(mirror_writers_);
+        const writers_ = try writers.toOwnedSlice(allocator);
+        errdefer allocator.free(writers_);
 
         return .{
             .spans = spans_,
-            .mirror_writers = mirror_writers_,
+            .writers = writers_,
         };
     }
 
     fn deinit(self: DispatchSpans, allocator: std.mem.Allocator) void {
         allocator.free(self.spans);
-        allocator.free(self.mirror_writers);
+        allocator.free(self.writers);
     }
 
     fn deduplicateByRange(
@@ -1062,7 +1085,7 @@ const DispatchSpans = struct {
         placement_spans: []PlacementSpan,
         total_bytes: usize,
         spans: *std.ArrayList(DispatchSpan),
-        mirror_writers: *std.ArrayList(usize),
+        writers: *std.ArrayList(usize),
     ) !void {
         const SortContext = struct {
             fn lessThan(_: void, lhs: PlacementSpan, rhs: PlacementSpan) bool {
@@ -1080,29 +1103,42 @@ const DispatchSpans = struct {
             const span = placement_spans[i];
             if (span.start != cursor) return error.NonContiguousShardPlacement;
 
-            const mirror_writer_start = mirror_writers.items.len;
-            var j = i + 1;
+            const writer_start = writers.items.len;
+            var j = i;
             while (j < placement_spans.len) : (j += 1) {
-                const mirror = placement_spans[j];
-                if (mirror.start != span.start or mirror.len != span.len) break;
-                try mirror_writers.append(allocator, mirror.writer_index);
+                const candidate = placement_spans[j];
+                if (candidate.start != span.start or candidate.len != span.len) break;
+                // Remote devices have no writer here.
+                try writers.append(allocator, candidate.writer_index orelse continue);
             }
 
-            try spans.append(allocator, .{
+            // Bytes no local device owns are skipped in one go, so consecutive
+            // remote ranges form a single span.
+            const remote = writers.items.len == writer_start;
+            if (remote and spans.items.len > 0 and spans.items[spans.items.len - 1].writer_len == 0) {
+                spans.items[spans.items.len - 1].end += span.len;
+            } else try spans.append(allocator, .{
                 .start = span.start,
                 .end = span.start + span.len,
-                .primary_writer = span.writer_index,
-                .mirror_writer_start = mirror_writer_start,
-                .mirror_writer_len = j - i - 1,
+                .writer_start = writer_start,
+                .writer_len = writers.items.len - writer_start,
             });
             cursor += span.len;
             i = j;
         }
 
         if (cursor != total_bytes) return error.NonContiguousShardPlacement;
+
+        var local_end = total_bytes;
+        var k = spans.items.len;
+        while (k > 0) {
+            k -= 1;
+            const span = &spans.items[k];
+            if (span.writer_len == 0) local_end = span.start else span.local_end = local_end;
+        }
     }
 
-    fn appendPlacementSpan(placement_spans: *std.ArrayList(PlacementSpan), writer_index: usize, start: usize, len: usize) void {
+    fn appendPlacementSpan(placement_spans: *std.ArrayList(PlacementSpan), writer_index: ?usize, start: usize, len: usize) void {
         placement_spans.appendAssumeCapacity(.{
             .writer_index = writer_index,
             .start = start,
@@ -1116,7 +1152,7 @@ const DispatchSpans = struct {
         shape: Shape,
         slices: []const Placement.Slice1d,
         byte_strides: []const i64,
-        writer_index: usize,
+        writer_index: ?usize,
     ) void {
         if (shape.rank() == 0) {
             appendPlacementSpan(placement_spans, writer_index, 0, shape.byteSize());
@@ -1130,7 +1166,7 @@ const DispatchSpans = struct {
         placement_spans: *std.ArrayList(PlacementSpan),
         slices: []const Placement.Slice1d,
         byte_strides: []const i64,
-        writer_index: usize,
+        writer_index: ?usize,
         axis: usize,
         contiguous_axis: usize,
         base_start: i64,
@@ -1180,11 +1216,11 @@ const DispatchSpans = struct {
 //          |
 //          v
 //     DirectMemoryWriter.interface.buffer
-//          | aliases active primary DirectShardWriter DMA buffer
+//          | aliases the active (first) DirectShardWriter DMA buffer
 //          v
 //     commitWindow()
-//          |-- primary: advance DirectShardWriter.interface.end
-//          |-- mirrors: copy committed bytes with writeAll()
+//          |-- first writer: advance DirectShardWriter.interface.end
+//          |-- other writers: copy committed bytes with writeAll()
 //          |-- boundaries: flush full shard buffers / chunk fence
 //          v
 //     DirectShardWriter.flushBuffered()
@@ -1196,12 +1232,17 @@ const DispatchSpans = struct {
 // prefix of a real shard DMA buffer. The visible prefix may extend beyond the
 // current dispatch span to coalesce reader requests, but `commitWindow` must
 // scatter those bytes before submitting or rotating the active buffer. The
-// first active-primary segment is zero-copy; crossed spans and mirrors treat
-// the active buffer as scratch and copy into their own shard writers.
+// first segment, in the active writer, is zero-copy; crossed spans and the
+// other writers of a span treat the active buffer as scratch and copy into
+// their own shard writers.
 //
 // `byte_cursor` is the global tensor position. Shard writer `interface.end` is
 // local to the current shard DMA buffer.
-pub const DirectMemoryWriter = struct {
+//
+// Only devices owned by this process get a shard writer. Windows stop where
+// bytes owned only by remote devices start, and those bytes are skipped:
+// `sendFile` seeks past them in the file, `drain` drops them from its input.
+const DirectMemoryWriter = struct {
     allocator: std.mem.Allocator,
     shard_writers: []DirectShardWriter,
     // Global stream-order spans produced from placement; this is the routing table for committed bytes.
@@ -1210,10 +1251,11 @@ pub const DirectMemoryWriter = struct {
     span_index: usize = 0,
     // Global tensor byte offset already scattered into shard writers.
     byte_cursor: usize = 0,
-    // Shard writer whose DMA buffer is currently exposed as `interface.buffer`.
-    active_writer_index: usize,
+    // Shard writer whose DMA buffer is currently exposed as `interface.buffer`,
+    // or null when the window is empty.
+    active_writer_index: ?usize = null,
     // Start offset of new reader bytes inside the active shard writer buffer.
-    window_start: usize,
+    window_start: usize = 0,
     // Logical maximum public alias window before forcing a cross-shard flush fence.
     dma_chunk_size: usize,
     shard_progress: ?[]ShardProgress = null,
@@ -1230,11 +1272,15 @@ pub const DirectMemoryWriter = struct {
         buffer: *Buffer,
         memory: Memory.Kind,
     ) !DirectMemoryWriter {
+        // A zero-byte tensor yields no dispatch span, so no shard would ever
+        // submit its final transfer.
+        stdx.debug.assert(shape.byteSize() > 0, "DirectMemoryWriter doesn't support zero-byte tensors, got {f}", .{shape});
+
         var placed_shape = shape;
         if (placed_shape._sharding.mesh == null) placed_shape._sharding.mesh = platform.replicated_mesh;
         const placement = try Sharding.Placement.init(&placed_shape);
 
-        // Shard writer `i` feeds `platform.local_devices[i]`, the device at canonical position `i`.
+        // Shard writer `i` feeds local shard `i`, i.e. `platform.local_devices[i]`.
         var shard_writers = try allocator.alloc(DirectShardWriter, platform.local_devices.len);
         errdefer allocator.free(shard_writers);
 
@@ -1257,6 +1303,7 @@ pub const DirectMemoryWriter = struct {
 
             pjrt_buffers.appendAssumeCapacity(try transfer_manager.retrieveBuffer(pjrt_api, 0));
 
+            // `pools` and `dma_allocators` are indexed like `platform.local_devices`.
             writer.* = try .init(io, .{
                 .allocator = dma_allocators[i].allocator(),
                 .pjrt_api = pjrt_api,
@@ -1267,31 +1314,27 @@ pub const DirectMemoryWriter = struct {
             initialized += 1;
         }
 
-        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape);
+        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape, platform.global_to_local);
         errdefer dispatch_spans.deinit(allocator);
 
-        const first_span = dispatch_spans.spans[0];
-        const first_writer = &shard_writers[first_span.primary_writer];
-        const first_window = @min(dma_chunk_size, first_writer.interface.buffer.len);
-
-        buffer.* = .fromPjrtBuffers(platform, shape, pjrt_buffers.constSlice());
-        return .{
+        var self: DirectMemoryWriter = .{
             .allocator = allocator,
             .shard_writers = shard_writers,
             .dispatch_spans = dispatch_spans,
-            .active_writer_index = first_span.primary_writer,
-            .window_start = first_writer.interface.end,
             .dma_chunk_size = dma_chunk_size,
             .interface = .{
-                .buffer = first_writer.interface.buffer[0..first_window],
-                .end = 0,
+                .buffer = &.{},
                 .vtable = &.{
                     .drain = drain,
+                    .sendFile = sendFile,
                     .flush = flush,
                     .rebase = rebase,
                 },
             },
         };
+        try self.exposeNextWindow();
+        buffer.* = .fromPjrtBuffers(platform, shape, pjrt_buffers.constSlice());
+        return self;
     }
 
     pub fn deinit(self: *DirectMemoryWriter) void {
@@ -1330,6 +1373,14 @@ pub const DirectMemoryWriter = struct {
         const self: *DirectMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
 
         try self.commitWindow();
+        const remote = self.remoteBytes();
+        if (remote > 0) {
+            var available = data[data.len - 1].len * splat;
+            for (data[0 .. data.len - 1]) |bytes| available += bytes.len;
+            const n = @min(remote, available);
+            try self.skipRemoteBytes(n);
+            return n;
+        }
         if (self.interface.end == self.interface.buffer.len) return std.Io.Writer.Error.WriteFailed;
 
         const consumed = consumed: {
@@ -1365,6 +1416,46 @@ pub const DirectMemoryWriter = struct {
 
         try self.commitWindow();
         return consumed;
+    }
+
+    // Seeks past bytes that no local device owns, like `std.Io.Writer.Discarding`,
+    // and reads the others into the window.
+    fn sendFile(w: *std.Io.Writer, file_reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+        const self: *DirectMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (limit == .nothing) return 0;
+
+        if (self.interface.end == self.interface.buffer.len) try self.commitWindow();
+        const remote = self.remoteBytes();
+        if (remote > 0) {
+            const n = limit.minInt(remote);
+            file_reader.seekBy(@intCast(n)) catch return error.ReadFailed;
+            try self.skipRemoteBytes(n);
+            return n;
+        }
+        return w.sendFileReading(file_reader, limit);
+    }
+
+    // Bytes from `byte_cursor` that no local device owns, 0 in a local span.
+    fn remoteBytes(self: *const DirectMemoryWriter) usize {
+        if (self.span_index >= self.dispatch_spans.spans.len) return 0;
+        const span = self.dispatch_spans.spans[self.span_index];
+        if (span.writer_len != 0) return 0;
+        return span.end - self.byte_cursor;
+    }
+
+    // Moves `byte_cursor` past `n` bytes that no local device owns.
+    fn skipRemoteBytes(self: *DirectMemoryWriter, n: usize) std.Io.Writer.Error!void {
+        std.debug.assert(n <= self.remoteBytes());
+        const chunk = @divFloor(self.byte_cursor, self.dma_chunk_size);
+        self.byte_cursor += n;
+        while (self.span_index < self.dispatch_spans.spans.len and self.dispatch_spans.spans[self.span_index].end <= self.byte_cursor) {
+            self.span_index += 1;
+        }
+        // Keep the chunk fence of `commitWindow` when the skip crosses a chunk boundary.
+        if (@divFloor(self.byte_cursor, self.dma_chunk_size) != chunk) {
+            for (self.shard_writers) |*writer| try writer.interface.flush();
+        }
+        try self.exposeNextWindow();
     }
 
     fn writeWindow(self: *DirectMemoryWriter, bytes: []const u8) usize {
@@ -1404,7 +1495,7 @@ pub const DirectMemoryWriter = struct {
         if (self.interface.buffer.len - self.interface.end < capacity) return std.Io.Writer.Error.WriteFailed;
     }
 
-    // `interface.buffer` is a clipped alias of the active primary shard DMA
+    // `interface.buffer` is a clipped alias of the active shard DMA
     // buffer. Reader writes advance only `DirectMemoryWriter.interface.end`;
     // this function scatters that visible range through dispatch spans.
     //
@@ -1428,7 +1519,7 @@ pub const DirectMemoryWriter = struct {
         if (source.len == 0) return;
 
         // The visible alias window may cross many dispatch spans. Walk the
-        // global cursor and route each subrange to its primary and mirrors.
+        // global cursor and route each subrange to the writers of its span.
         var consumed: usize = 0;
         while (consumed < source.len) {
             if (self.span_index >= self.dispatch_spans.spans.len) return std.Io.Writer.Error.WriteFailed;
@@ -1439,35 +1530,24 @@ pub const DirectMemoryWriter = struct {
             const n = @min(source.len - consumed, span.end - self.byte_cursor);
             const chunk = source[consumed..][0..n];
 
-            // The first span in the active alias is already in the primary DMA
-            // buffer. Later ranges use the active buffer as scratch and must be
-            // copied into their real destination writer.
-            if (span.primary_writer == self.active_writer_index and consumed == 0) {
-                self.shard_writers[span.primary_writer].interface.end += n;
-            } else {
-                const primary_writer = &self.shard_writers[span.primary_writer];
-                if (span.primary_writer == self.active_writer_index) {
-                    @memmove(primary_writer.interface.buffer[primary_writer.interface.end..][0..n], chunk);
-                    primary_writer.interface.end += n;
+            // A span without writers holds bytes owned by remote devices only:
+            // they are dropped.
+            for (self.dispatch_spans.writers[span.writer_start..][0..span.writer_len], 0..) |writer_index, k| {
+                const writer = &self.shard_writers[writer_index];
+                if (k == 0 and writer_index == self.active_writer_index and consumed == 0) {
+                    // The first span in the active alias is already in the
+                    // first writer's DMA buffer.
+                    writer.interface.end += n;
+                } else if (writer_index == self.active_writer_index) {
+                    // Later ranges use the active buffer as scratch and must be
+                    // copied into their real destination.
+                    @memmove(writer.interface.buffer[writer.interface.end..][0..n], chunk);
+                    writer.interface.end += n;
                 } else {
-                    try primary_writer.interface.writeAll(chunk);
-                }
-            }
-            if (self.shard_progress) |states| {
-                states[span.primary_writer].set(states[span.primary_writer].completed + n);
-            }
-
-            const mirror_writer_end = span.mirror_writer_start + span.mirror_writer_len;
-            for (self.dispatch_spans.mirror_writers[span.mirror_writer_start..mirror_writer_end]) |mirror_writer_index| {
-                const mirror_writer = &self.shard_writers[mirror_writer_index];
-                if (mirror_writer_index == self.active_writer_index) {
-                    @memmove(mirror_writer.interface.buffer[mirror_writer.interface.end..][0..n], chunk);
-                    mirror_writer.interface.end += n;
-                } else {
-                    try mirror_writer.interface.writeAll(chunk);
+                    try writer.interface.writeAll(chunk);
                 }
                 if (self.shard_progress) |states| {
-                    states[mirror_writer_index].set(states[mirror_writer_index].completed + n);
+                    states[writer_index].set(states[writer_index].completed + n);
                 }
             }
 
@@ -1492,6 +1572,10 @@ pub const DirectMemoryWriter = struct {
             }
         }
 
+        try self.exposeNextWindow();
+    }
+
+    fn exposeNextWindow(self: *DirectMemoryWriter) std.Io.Writer.Error!void {
         // The last committed window may finish the tensor exactly. Leave an
         // empty public window so any further writes fail through std.Io.
         if (self.span_index >= self.dispatch_spans.spans.len) {
@@ -1500,23 +1584,32 @@ pub const DirectMemoryWriter = struct {
             return;
         }
 
-        // Rotate the public alias to the primary writer for the next stream
-        // span. `window_start` preserves that writer's already-buffered prefix
-        // so only newly advanced bytes are scattered on the next commit.
+        // Bytes no local device owns get no window: they are skipped.
         const next_span = self.dispatch_spans.spans[self.span_index];
-        const next_writer = &self.shard_writers[next_span.primary_writer];
-        self.active_writer_index = next_span.primary_writer;
+        if (next_span.writer_len == 0) {
+            self.active_writer_index = null;
+            self.window_start = 0;
+            self.interface.buffer = &.{};
+            self.interface.end = 0;
+            return;
+        }
+
+        // Rotate the public alias to the first writer of the next stream span.
+        // `window_start` preserves that writer's already-buffered prefix so
+        // only newly advanced bytes are scattered on the next commit.
+        const next_writer_index = self.dispatch_spans.writers[next_span.writer_start];
+        const next_writer = &self.shard_writers[next_writer_index];
+        self.active_writer_index = next_writer_index;
         self.window_start = next_writer.interface.end;
 
-        // Publish the next public alias. Its backing memory is the next primary
-        // shard buffer, but the visible length is allowed to coalesce across
-        // upcoming spans until a buffer or tensor boundary.
-        const total = self.dispatch_spans.spans[self.dispatch_spans.spans.len - 1].end;
+        // Publish the next public alias. Its visible length is allowed to
+        // coalesce across upcoming spans until a buffer, chunk or tensor
+        // boundary, or bytes that no local device owns.
         const buffer_remaining = next_writer.interface.buffer.len - self.window_start;
         const chunk_offset = @mod(self.byte_cursor, self.dma_chunk_size);
         const chunk_remaining = if (chunk_offset == 0) self.dma_chunk_size else self.dma_chunk_size - chunk_offset;
-        const tensor_remaining = total - self.byte_cursor;
-        const visible_remaining = @min(buffer_remaining, @min(chunk_remaining, tensor_remaining));
+        const local_remaining = next_span.local_end - self.byte_cursor;
+        const visible_remaining = @min(buffer_remaining, @min(chunk_remaining, local_remaining));
         if (visible_remaining == 0) return std.Io.Writer.Error.WriteFailed;
 
         self.interface.buffer = next_writer.interface.buffer[0 .. self.window_start + visible_remaining];
