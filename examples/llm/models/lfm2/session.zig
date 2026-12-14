@@ -28,8 +28,8 @@ pub const Session = struct {
         tokenizer: zml.tokenizer.Tokenizer,
         compiled_model: *inference.CompiledModel,
         model_buffers: *model.Buffers,
+        seed: u128,
     ) !Session {
-        const seed: u128 = @intCast(std.Io.Clock.now(.real, io).toNanoseconds());
         var cache_buffers = try compiled_model.params.cache.initBuffers(allocator, io, platform);
         errdefer model.Cache.unloadBuffers(&cache_buffers);
         var rng_buf = try zml.Tensor.Rng.init().initBuffer(io, platform, seed);
