@@ -46,7 +46,7 @@ pub const Buffer = struct {
 
     pub const HostAccessible = @import("buffer/HostAccessible.zig");
 
-    pub const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_DEVICES;
+    const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_LOCAL_DEVICES;
     pub const Shards = stdx.BoundedArray(*pjrt.Buffer, MAX_NUM_SHARDS);
 
     pub const Shard = struct {
@@ -156,7 +156,6 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
         const byte_size: usize = if (packed_shape.rank() == 0)
             packed_shape.dtype().sizeOf()
         else
@@ -164,11 +163,11 @@ pub const Buffer = struct {
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
         const base_ptr = data_.ptr;
 
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.local_devices) |*device| {
+            const memory = device.memory(opts.memory) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), opts.memory });
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
-                .data = placement.shardPtr(device_index, base_ptr),
+                .data = placement.shardPtr(device.global.index, base_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
                 .layout = layout,
@@ -248,10 +247,8 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-
-        for (platform.physical_mesh.devices_in_canonical_order) |device| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.local_devices) |*device| {
+            const memory = device.memory(opts.memory) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), opts.memory });
             const args: pjrt.Client.CreateUninitializedBufferArgs = .{
                 // Change for each device
                 .dst = .{ .memory = memory.pjrt_memory },
@@ -296,9 +293,9 @@ pub const Buffer = struct {
 
         const placement = placementOrPanic(self._platform, self._shape);
         const local_shape = placement.localShape(self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
-            const sub_slice = placement.shardSlice(shard_index, slice);
+            const sub_slice = placement.shardSlice(device.global.index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
             const shard = self._shards.get(shard_index);
@@ -326,8 +323,8 @@ pub const Buffer = struct {
         var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            const sub_slice = placement.shardSlice(shard_index, slice);
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
+            const sub_slice = placement.shardSlice(device.global.index, slice);
             const shard = self._shards.get(shard_index);
             const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
             const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout);
@@ -406,7 +403,7 @@ test "device round-trip" {
     ), std.mem.asBytes(&x));
     // no free: x_h is stack allocated
     const x_d: zml.Buffer = try .fromSlice(io, platform, x_h);
-    try std.testing.expectEqual(platform.devices.len, x_d.numShards());
+    try std.testing.expectEqual(platform.local_devices.len, x_d.numShards());
 
     {
         const x_h_reborn: zml.Slice = try x_d.toSliceAlloc(allocator, io);

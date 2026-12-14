@@ -1,10 +1,10 @@
 const std = @import("std");
 
+const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
 const triton = zml.kernel.triton;
-const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+
 const kernels = @import("unified_attention.zig");
 const kernels_oneapi = @import("unified_attention_oneapi.zig");
 const kernels_sparse = @import("sparse_unified_attention.zig");
@@ -137,8 +137,8 @@ fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Co
             num_warps = 32;
         }
         var shared_bytes: usize = std.math.maxInt(usize);
-        for (platform.devices) |device| {
-            const limit = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin") orelse
+        for (platform.local_devices) |device| {
+            const limit = device.global.attribute("shared_memory_per_block_optin") orelse
                 stdx.debug.panic("OneAPI device did not report its shared local memory limit", .{});
             shared_bytes = @min(shared_bytes, @as(usize, @intCast(limit.int64)));
         }

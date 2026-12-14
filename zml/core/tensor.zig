@@ -507,7 +507,7 @@ pub const Tensor = struct {
         var z_d = try zml.Buffer.uninitialized(io, platform, z_t.shape(), .{});
         defer z_d.deinit();
 
-        var y_memory: [Platform.MAX_NUM_DEVICES]*anyopaque = undefined;
+        var y_memory: [Platform.MAX_NUM_LOCAL_DEVICES]*anyopaque = undefined;
         for (0..y_d.numShards()) |dev| {
             y_memory[dev] = y_d.opaqueDevicePtr(dev);
         }
@@ -521,7 +521,7 @@ pub const Tensor = struct {
             defer z2_d.deinit();
             try y_d.await(io);
 
-            var output_memory: [Platform.MAX_NUM_DEVICES]*anyopaque = undefined;
+            var output_memory: [Platform.MAX_NUM_LOCAL_DEVICES]*anyopaque = undefined;
             for (0..y_d.numShards()) |dev| {
                 output_memory[dev] = y_d.opaqueDevicePtr(dev);
             }

@@ -11,8 +11,8 @@ const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
 const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
-const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const stdx = @import("stdx");
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -39,8 +39,8 @@ fn numStages(config: LaunchConfig) i32 {
     // reuses scratch space between operand layout conversions.
     const bytes_per_stage: i64 = @intCast(2 * config.block_size_k * (config.block_size_m + config.block_size_n));
     var stages = config.num_stages;
-    for (platform.devices) |device| {
-        const attribute = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin");
+    for (platform.local_devices) |device| {
+        const attribute = device.global.attribute("shared_memory_per_block_optin");
         const limit = if (attribute) |value| value.int64 else 64 * 1024;
         stages = @intCast(@min(stages, @divTrunc(limit, bytes_per_stage) + 1));
     }

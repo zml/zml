@@ -342,7 +342,7 @@ pub const Exe = struct {
         });
         defer span.end();
 
-        var events: [Platform.MAX_NUM_DEVICES]?*pjrt.Event = @splat(null);
+        var events: [Platform.MAX_NUM_LOCAL_DEVICES]?*pjrt.Event = @splat(null);
 
         const partition_events = events[0..@intCast(self.num_partitions)];
         const events_slice: ?[]?*pjrt.Event = switch (self.platform.target) {

@@ -85,7 +85,7 @@ const Mapping = struct {
 const HostPinnedAllocations = struct {
     entries: std.MultiArrayList(Allocation) = .empty,
     /// The regions the entries hold, in order of first appearance.
-    regions: stdx.BoundedArray(Region, Platform.MAX_NUM_DEVICES) = .empty,
+    regions: stdx.BoundedArray(Region, Platform.MAX_NUM_LOCAL_DEVICES) = .empty,
 
     const empty: HostPinnedAllocations = .{};
 
@@ -149,7 +149,7 @@ const HostPinnedAllocations = struct {
     fn refreshPointers(self: *HostPinnedAllocations, api: *const pjrt.Api, handles: []const *pjrt.Buffer) !void {
         const shard_indices = self.entries.items(.shard_index);
         // Read every pointer before replacing any, so a failure keeps the previous ones.
-        var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
+        var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
         for (shard_indices, ptrs[0..shard_indices.len]) |shard_index, *ptr| {
             ptr.* = @ptrCast(try handles[shard_index].opaqueDeviceMemoryDataPointer(api));
         }
@@ -251,18 +251,17 @@ pub fn init(
         ._shards = .empty,
     };
     const metadata: PjrtBufferMetadata = .init(platform, shape_);
-    const devices = platform.physical_mesh.devices_in_canonical_order;
     const api = platform.pjrt_api;
 
     var allocations: HostPinnedAllocations = .empty;
     errdefer allocations.deinit(allocator);
 
-    try allocations.entries.ensureTotalCapacity(allocator, devices.len);
+    try allocations.entries.ensureTotalCapacity(allocator, platform.local_devices.len);
     errdefer allocations.deinitHandles(api, buffer._shards.constSlice());
 
-    for (devices, 0..) |device, shard_index| {
-        const memory = platform.devices[device.id].memory(.host_pinned).?.pjrt_memory;
-        const origin: Coordinates = .ofShard(&metadata.placement, shard_index, metadata.shape);
+    for (platform.local_devices, 0..) |*device, shard_index| {
+        const memory = device.memory(.host_pinned).?.pjrt_memory;
+        const origin: Coordinates = .ofShard(&metadata.placement, device.global.index, metadata.shape);
         const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.shape)) else null;
 
         if (shared_region) |region_index| {
@@ -1638,9 +1637,9 @@ test "HostAccessible.View blocks merge shuffled shards and group replicas" {
 }
 
 test "HostAccessible.View blocks group the maximum number of replicas" {
-    var storage: [Platform.MAX_NUM_DEVICES][4]i32 = @splat(@splat(-1));
-    var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
-    const origins: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
+    var storage: [Platform.MAX_NUM_LOCAL_DEVICES][4]i32 = @splat(@splat(-1));
+    var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
+    const origins: [Platform.MAX_NUM_LOCAL_DEVICES]usize = @splat(0);
     for (&ptrs, &storage) |*ptr, *items| ptr.* = @ptrCast(items);
     const shape_: Shape = .init(.{4}, .i32);
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
@@ -1650,7 +1649,7 @@ test "HostAccessible.View blocks group the maximum number of replicas" {
     const block = iterator.next().?;
     try std.testing.expectEqual(0, block.offset);
     try std.testing.expectEqual(4, block.len);
-    try std.testing.expectEqual(Platform.MAX_NUM_DEVICES, block.replicas.len);
+    try std.testing.expectEqual(Platform.MAX_NUM_LOCAL_DEVICES, block.replicas.len);
     try std.testing.expectEqual(null, iterator.next());
     // The descriptors remain valid after advancing the iterator.
     for (0..block.replicas.len, &storage) |i, *replica| {
@@ -1663,15 +1662,15 @@ test "HostAccessible.View blocks group the maximum number of replicas" {
 }
 
 test "HostAccessible.View visits the maximum number of distinct shuffled regions" {
-    var storage: [Platform.MAX_NUM_DEVICES]i32 = @splat(-1);
-    var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
-    var origins: [Platform.MAX_NUM_DEVICES]usize = undefined;
+    var storage: [Platform.MAX_NUM_LOCAL_DEVICES]i32 = @splat(-1);
+    var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
+    var origins: [Platform.MAX_NUM_LOCAL_DEVICES]usize = undefined;
     for (&ptrs, &origins, 0..) |*ptr, *origin, shard| {
         const index = storage.len - shard - 1;
         ptr.* = @ptrCast(&storage[index]);
         origin.* = index;
     }
-    const shape_: Shape = .init(.{Platform.MAX_NUM_DEVICES}, .i32);
+    const shape_: Shape = .init(.{Platform.MAX_NUM_LOCAL_DEVICES}, .i32);
     const shard_shape: Shape = .init(.{1}, .i32);
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
     defer pinned.deinit(std.testing.allocator);
@@ -1816,7 +1815,7 @@ test "HostAccessible devices holding a shard read one allocation" {
     const platform = testing.env();
     const tp = testing.tpMesh();
 
-    const shape_ = Shape.init(.{ .b = @as(i64, @intCast(platform.devices.len)), .d = 5 }, .i32);
+    const shape_ = Shape.init(.{ .b = @as(i64, @intCast(platform.local_devices.len)), .d = 5 }, .i32);
     try expectDevicesReadShards(platform, shape_);
     try expectDevicesReadShards(platform, shape_.withPartitioning(tp, .{ .b = .model }));
 }
@@ -1853,7 +1852,7 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     const placement: Sharding.Placement = try Sharding.Placement.init(&shape_);
     const expected_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => shape_.count() / placement.localShape(shape_).count(),
-        else => platform.devices.len,
+        else => platform.local_devices.len,
     };
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 
