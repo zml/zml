@@ -14,7 +14,7 @@ const Compiler = @import("../../Compiler.zig");
 const DataType = @import("../../dtype.zig").DataType;
 const mlirx = @import("../../mlirx.zig");
 const ops = @import("../../ops.zig");
-const platform_ = @import("../../platform.zig");
+const Tpu = @import("../../platform.zig").Capabilities.Tpu;
 const Shape = @import("../../shape.zig").Shape;
 const Tensor = @import("../../tensor.zig").Tensor;
 
@@ -80,20 +80,31 @@ pub fn from(dt: DataType) DType {
     };
 }
 
+fn targetGeometry(limits: Tpu.Limits) mosaic_tpu_builder.Target {
+    return .{
+        .num_lanes = limits.numLanes,
+        .num_sublanes = limits.numSublanes,
+        .mxu_column_size = limits.mxuColumnSize,
+        .num_mxus = limits.numMxus,
+        .num_accumulators = if (limits.numAccumulators) |count| count else null,
+    };
+}
+
 /// Estimate compact VMEM storage for 8-, 16-, and 32-bit scalar buffers,
 /// including padding in the two tiled axes.
-pub fn vmemBufferBytes(capability: platform_.tpu.ComputeCapability, rows: u64, cols: u64, dtype: DataType) u64 {
+pub fn vmemBufferBytes(tpu: Tpu, rows: u64, cols: u64, dtype: DataType) u64 {
     const bits = dtype.bitSizeOf();
     std.debug.assert(bits == 8 or bits == 16 or bits == 32);
 
     var rowTile: u64 = @divExact(32, bits);
 
-    if (capability.generation() < 4) rowTile *= 2;
+    if (@backingInt(tpu.arch.generation()) < 4) rowTile *= 2;
 
-    while (rowTile < @min(rows, capability.sublaneTiling(dtype))) rowTile *= 2;
+    const tileRows = @min(rows, tpu.sublaneTiling(bits));
+    while (rowTile < tileRows) rowTile *= 2;
 
     const rowAlignment = std.mem.Alignment.fromByteUnits(@intCast(rowTile));
-    const laneAlignment = std.mem.Alignment.fromByteUnits(capability.numLanes());
+    const laneAlignment = std.mem.Alignment.fromByteUnits(tpu.limits.numLanes);
 
     const paddedRows: u64 = rowAlignment.forward(@intCast(rows));
     const paddedCols: u64 = laneAlignment.forward(@intCast(cols));
@@ -102,11 +113,12 @@ pub fn vmemBufferBytes(capability: platform_.tpu.ComputeCapability, rows: u64, c
 }
 
 test "compact VMEM padding follows TensorCore vector layout" {
-    try std.testing.expectEqual(24 * 128 * 4, vmemBufferBytes(.v7x, 17, 128, .f32));
-    try std.testing.expectEqual(32 * 128 * 4, vmemBufferBytes(.v8t, 17, 128, .f32));
-    try std.testing.expectEqual(32 * 128 * 2, vmemBufferBytes(.v7x, 17, 128, .bf16));
-    try std.testing.expectEqual(128 * 4, vmemBufferBytes(.v7x, 1, 1, .f32));
-    try std.testing.expectEqual(2 * 128 * 4, vmemBufferBytes(.v3, 1, 1, .f32));
+    const v7x: Tpu = .init(.v7x);
+    try std.testing.expectEqual(24 * 128 * 4, vmemBufferBytes(v7x, 17, 128, .f32));
+    try std.testing.expectEqual(32 * 128 * 4, vmemBufferBytes(.init(.v8t), 17, 128, .f32));
+    try std.testing.expectEqual(32 * 128 * 2, vmemBufferBytes(v7x, 17, 128, .bf16));
+    try std.testing.expectEqual(128 * 4, vmemBufferBytes(v7x, 1, 1, .f32));
+    try std.testing.expectEqual(2 * 128 * 4, vmemBufferBytes(.init(.v3), 1, 1, .f32));
 }
 
 fn Spec(comptime Config: type) type {
@@ -145,10 +157,14 @@ pub fn Kernel(
         };
 
         pub fn emit(allocator: std.mem.Allocator, cfg: ConfigT) ![:0]const u8 {
+            return emitForTarget(allocator, cfg, .{});
+        }
+
+        fn emitForTarget(allocator: std.mem.Allocator, cfg: ConfigT, target: mosaic_tpu_builder.Target) ![:0]const u8 {
             const ctx = try newContext();
             defer ctx.deinit();
 
-            var b = try mosaic_tpu_builder.Builder.open(allocator, ctx, name);
+            var b = try Builder.openForTarget(allocator, ctx, name, target);
             defer b.deinit();
 
             try spec.run(&b, cfg);
@@ -170,7 +186,8 @@ pub fn Kernel(
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
             const cur = Compiler.current();
 
-            const ir = emit(cur.allocator, opts.cfg) catch |err|
+            const target = targetGeometry(cur.platform.capabilities.tpu.limits);
+            const ir = emitForTarget(cur.allocator, opts.cfg, target) catch |err|
                 std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: emit failed: {}", .{ name, err });
             defer cur.allocator.free(ir);
 
