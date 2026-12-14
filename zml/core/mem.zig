@@ -311,7 +311,7 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
     if (ModelBufferized == Buffer) {
         bufferized_.* = .{
             // I'm not sure I like that. I'd rather set all fields but _shards than leaving most of the m undefined.
-            ._shape = model._shape,
+            ._global_shape = model._shape,
             ._shards = .empty,
             ._platform = undefined,
         };
