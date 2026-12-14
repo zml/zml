@@ -5,28 +5,28 @@ const bazel_builtin = @import("bazel_builtin");
 const builtin = @import("builtin");
 pub const c = @import("c");
 
-pub const Status = c.zml_fi_cutlass_moe_status;
-pub const DType = c.zml_fi_cutlass_moe_dtype;
 pub const Activation = c.zml_fi_cutlass_moe_activation;
-pub const RunnerOptions = c.zml_fi_cutlass_moe_runner_options;
 pub const Context = c.zml_fi_cutlass_moe_context;
+pub const DType = c.zml_fi_cutlass_moe_dtype;
 pub const Io = c.zml_fi_cutlass_moe_io;
+pub const Runner = c.zml_fi_cutlass_moe_runner;
+pub const RunnerOptions = c.zml_fi_cutlass_moe_runner_options;
+pub const Status = c.zml_fi_cutlass_moe_status;
 pub const Workspace = c.zml_fi_cutlass_moe_workspace;
 pub const WorkspaceRequirements = c.zml_fi_cutlass_moe_workspace_requirements;
-pub const Runner = c.zml_fi_cutlass_moe_runner;
 
 pub const abiVersionExpected = c.ZML_FI_CUTLASS_MOE_ABI_VERSION;
 
-const AbiVersionFn = @TypeOf(&c.zml_fi_cutlass_moe_abi_version);
-const CompiledSmFn = @TypeOf(&c.zml_fi_cutlass_moe_compiled_sm);
-const LastErrorFn = @TypeOf(&c.zml_fi_cutlass_moe_last_error);
-const DeviceIsSupportedFn = @TypeOf(&c.zml_fi_cutlass_moe_device_is_supported);
-const RunnerCreateFn = @TypeOf(&c.zml_fi_cutlass_moe_runner_create);
-const RunnerDestroyFn = @TypeOf(&c.zml_fi_cutlass_moe_runner_destroy);
-const GetTacticCountsFn = @TypeOf(&c.zml_fi_cutlass_moe_get_tactic_counts);
-const GetTacticOccupancyFn = @TypeOf(&c.zml_fi_cutlass_moe_get_tactic_occupancy);
-const GetWorkspaceRequirementsFn = @TypeOf(&c.zml_fi_cutlass_moe_get_workspace_requirements);
-const RunFn = @TypeOf(&c.zml_fi_cutlass_moe_run);
+const AbiVersionFn = func("zml_fi_cutlass_moe_abi_version", fn () callconv(.c) u32);
+const CompiledSmFn = func("zml_fi_cutlass_moe_compiled_sm", fn () callconv(.c) i32);
+const LastErrorFn = func("zml_fi_cutlass_moe_last_error", fn () callconv(.c) [*c]const u8);
+const DeviceIsSupportedFn = func("zml_fi_cutlass_moe_device_is_supported", fn (i32, [*c]u8) callconv(.c) Status);
+const RunnerCreateFn = func("zml_fi_cutlass_moe_runner_create", fn ([*c]const RunnerOptions, [*c]?*Runner) callconv(.c) Status);
+const RunnerDestroyFn = func("zml_fi_cutlass_moe_runner_destroy", fn (?*Runner) callconv(.c) void);
+const GetTacticCountsFn = func("zml_fi_cutlass_moe_get_tactic_counts", fn (?*const Runner, [*c]i32, [*c]i32) callconv(.c) Status);
+const GetTacticOccupancyFn = func("zml_fi_cutlass_moe_get_tactic_occupancy", fn (?*Runner, i32, [*c]i32) callconv(.c) Status);
+const GetWorkspaceRequirementsFn = func("zml_fi_cutlass_moe_get_workspace_requirements", fn (?*Runner, [*c]const Context, [*c]WorkspaceRequirements) callconv(.c) Status);
+const RunFn = func("zml_fi_cutlass_moe_run", fn (?*Runner, [*c]const Context, [*c]const Io, [*c]const Workspace, ?*anyopaque, i32, i32) callconv(.c) Status);
 
 pub const Api = struct {
     library: std.DynLib,
@@ -40,64 +40,19 @@ pub const Api = struct {
     getTacticOccupancy: GetTacticOccupancyFn,
     getWorkspaceRequirements: GetWorkspaceRequirementsFn,
     run: RunFn,
+
+    var global_instance: ?Api = null;
 };
 
-var loaded_api: ?Api = null;
-
-fn libraryRunfile(sm: u16, buffer: []u8) ![]const u8 {
-    if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
-    const cpu_arch = comptime switch (builtin.cpu.arch) {
-        .aarch64 => "arm64",
-        .x86_64 => "amd64",
-        else => return error.UnsupportedPlatform,
-    };
-    return try std.fmt.bufPrint(
-        buffer,
-        "flashinfer_cutlass_moe_linux_{s}/lib/libflashinfer_cutlass_moe_sm{d}.so",
-        .{ cpu_arch, sm },
-    );
-}
-
-fn loadApi(path: []const u8) !Api {
-    var library = std.DynLib.open(path) catch |err| {
-        std.log.err("Failed to open FlashInfer CUTLASS MoE library {s}: {any}", .{ path, err });
-        return err;
-    };
-    errdefer library.close();
-
-    const api: Api = .{
-        .library = library,
-        .abiVersion = library.lookup(AbiVersionFn, "zml_fi_cutlass_moe_abi_version") orelse
-            return error.SymbolNotFound,
-        .compiledSm = library.lookup(CompiledSmFn, "zml_fi_cutlass_moe_compiled_sm") orelse
-            return error.SymbolNotFound,
-        .lastError = library.lookup(LastErrorFn, "zml_fi_cutlass_moe_last_error") orelse
-            return error.SymbolNotFound,
-        .deviceIsSupported = library.lookup(DeviceIsSupportedFn, "zml_fi_cutlass_moe_device_is_supported") orelse
-            return error.SymbolNotFound,
-        .runnerCreate = library.lookup(RunnerCreateFn, "zml_fi_cutlass_moe_runner_create") orelse
-            return error.SymbolNotFound,
-        .runnerDestroy = library.lookup(RunnerDestroyFn, "zml_fi_cutlass_moe_runner_destroy") orelse
-            return error.SymbolNotFound,
-        .getTacticCounts = library.lookup(GetTacticCountsFn, "zml_fi_cutlass_moe_get_tactic_counts") orelse
-            return error.SymbolNotFound,
-        .getTacticOccupancy = library.lookup(GetTacticOccupancyFn, "zml_fi_cutlass_moe_get_tactic_occupancy") orelse
-            return error.SymbolNotFound,
-        .getWorkspaceRequirements = library.lookup(
-            GetWorkspaceRequirementsFn,
-            "zml_fi_cutlass_moe_get_workspace_requirements",
-        ) orelse return error.SymbolNotFound,
-        .run = library.lookup(RunFn, "zml_fi_cutlass_moe_run") orelse
-            return error.SymbolNotFound,
-    };
-    if (api.abiVersion() != abiVersionExpected) return error.AbiVersionMismatch;
-    return api;
-}
-
-pub fn load(allocator: std.mem.Allocator, io: std.Io, sm: u16) !void {
+/// Load libflashinfer_cutlass_moe_smXXX.so for the given SM version.
+/// May return the following error:
+/// * UnsupportedArch: only x86 and aarch64 are supported
+/// * NotFound: the .so wasn't not found
+/// * InvalidImplementation: the .so was found but the required symbols weren't.
+pub fn load(allocator: std.mem.Allocator, io: std.Io, sm: u16) error{ UnsupportedArch, NotFound, InvalidImplementation }!void {
     _ = allocator;
-    if (loaded_api) |*api| {
-        if (api.compiledSm() != sm) return error.ArchitectureAlreadyLoaded;
+    if (Api.global_instance) |*api| {
+        if (api.compiledSm() != sm) return error.NotFound;
         return;
     }
 
@@ -112,17 +67,72 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, sm: u16) !void {
     // the development repository exposes it through Bazel symlinks.
     var canonical_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const canonical_length = if (std.fs.path.isAbsolute(runfile_path))
-        try std.Io.Dir.realPathFileAbsolute(io, runfile_path, &canonical_buffer)
+        std.Io.Dir.realPathFileAbsolute(io, runfile_path, &canonical_buffer) catch return error.NotFound
     else
-        try std.Io.Dir.cwd().realPathFile(io, runfile_path, &canonical_buffer);
-    var api = try loadApi(canonical_buffer[0..canonical_length]);
-    errdefer api.library.close();
-    if (api.compiledSm() != sm) return error.WrongArchitectureLibrary;
-    loaded_api = api;
+        std.Io.Dir.cwd().realPathFile(io, runfile_path, &canonical_buffer) catch return error.NotFound;
+
+    const library_path = canonical_buffer[0..canonical_length];
+    var library = std.DynLib.open(library_path) catch |err| {
+        std.log.err("Failed to open FlashInfer CUTLASS MoE library {s}: {any}", .{ library_path, err });
+        return error.NotFound;
+    };
+    errdefer library.close();
+
+    const api: Api = .{
+        .library = library,
+        .abiVersion = library.lookup(AbiVersionFn, "zml_fi_cutlass_moe_abi_version") orelse
+            return error.InvalidImplementation,
+        .compiledSm = library.lookup(CompiledSmFn, "zml_fi_cutlass_moe_compiled_sm") orelse
+            return error.InvalidImplementation,
+        .lastError = library.lookup(LastErrorFn, "zml_fi_cutlass_moe_last_error") orelse
+            return error.InvalidImplementation,
+        .deviceIsSupported = library.lookup(DeviceIsSupportedFn, "zml_fi_cutlass_moe_device_is_supported") orelse
+            return error.InvalidImplementation,
+        .runnerCreate = library.lookup(RunnerCreateFn, "zml_fi_cutlass_moe_runner_create") orelse
+            return error.InvalidImplementation,
+        .runnerDestroy = library.lookup(RunnerDestroyFn, "zml_fi_cutlass_moe_runner_destroy") orelse
+            return error.InvalidImplementation,
+        .getTacticCounts = library.lookup(GetTacticCountsFn, "zml_fi_cutlass_moe_get_tactic_counts") orelse
+            return error.InvalidImplementation,
+        .getTacticOccupancy = library.lookup(GetTacticOccupancyFn, "zml_fi_cutlass_moe_get_tactic_occupancy") orelse
+            return error.InvalidImplementation,
+        .getWorkspaceRequirements = library.lookup(
+            GetWorkspaceRequirementsFn,
+            "zml_fi_cutlass_moe_get_workspace_requirements",
+        ) orelse return error.InvalidImplementation,
+        .run = library.lookup(RunFn, "zml_fi_cutlass_moe_run") orelse
+            return error.InvalidImplementation,
+    };
+    if (api.abiVersion() != abiVersionExpected) return error.InvalidImplementation;
+
+    if (api.compiledSm() != sm) return error.NotFound;
+    Api.global_instance = api;
 }
 
-pub fn apiForDevice(device: i32) !*Api {
-    const api = if (loaded_api) |*value| value else return error.BackendNotLoaded;
+fn libraryRunfile(sm: u16, buffer: *[160]u8) error{UnsupportedArch}![]const u8 {
+    if (comptime builtin.os.tag != .linux) return error.UnsupportedArch;
+    const cpu_arch = comptime switch (builtin.cpu.arch) {
+        .aarch64 => "arm64",
+        .x86_64 => "amd64",
+        else => return error.UnsupportedArch,
+    };
+    return std.fmt.bufPrint(
+        buffer,
+        "flashinfer_cutlass_moe_linux_{s}/lib/libflashinfer_cutlass_moe_sm{d}.so",
+        .{ cpu_arch, sm },
+    ) catch |e| switch (e) {
+        error.NoSpaceLeft => unreachable,
+    };
+}
+
+/// Returns MoE API for the given device.
+/// `load` must have been called before.
+/// May return following errors:
+/// * error.UnsupportedArch -> the given device architecture isn't supported by the loaded API
+/// * error.DeviceProbeFailed -> the device wasn't available, the test is unconclusive
+pub fn apiForDevice(device: i32) error{ DeviceProbeFailed, UnsupportedArch }!*Api {
+    if (Api.global_instance == null) @panic("flashinfer_cutlass_moe API wasn't loaded call `load` before `apiForDevice`");
+    const api = &Api.global_instance.?;
     var supported: u8 = 0;
     const status = api.deviceIsSupported(device, &supported);
     if (status != c.ZML_FI_CUTLASS_MOE_STATUS_SUCCESS) {
@@ -132,7 +142,18 @@ pub fn apiForDevice(device: i32) !*Api {
         return error.DeviceProbeFailed;
     }
     if (supported != 0) return api;
-    return error.UnsupportedArchitecture;
+    return error.UnsupportedArch;
+}
+
+// Avoid Zig 0.17's incemental backend emmiting a reference to those functions when we only need the type.
+// But when building with LLVM backend we check that the Zig types still match the C header.
+fn func(comptime name: []const u8, comptime Fn: type) type {
+    if (builtin.zig_backend == .stage2_llvm) {
+        if (*const Fn != @TypeOf(&@field(c, name))) {
+            @compileError("FlashInfer function type does not match the C ABI: " ++ name);
+        }
+    }
+    return *const Fn;
 }
 
 test "select host and GPU architecture-specific FlashInfer CUTLASS MoE library" {
@@ -159,7 +180,7 @@ test "select host and GPU architecture-specific FlashInfer CUTLASS MoE library" 
         try std.testing.expectEqualStrings(t.expected, path);
 
         try load(std.testing.allocator, std.testing.io, 120);
-        const api = if (loaded_api) |*value| value else return error.NotLoaded;
+        const api = if (Api.global_instance) |*value| value else return error.NotLoaded;
         try std.testing.expectEqual(@as(i32, 120), api.compiledSm());
     }
 }
