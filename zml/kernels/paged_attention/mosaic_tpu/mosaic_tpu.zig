@@ -577,6 +577,8 @@ test "mosaic_tpu sparse paged attention matches F32 reference across Qwen4 shape
 
     // Decode-only path (num_q_tokens == batch_size): Qwen4 TP=8 shape (hkv=1, hg=2, hd=256, ps=16).
     try expectTpuSparseAttentionParity(platform, 4, 4, 1, 2, 256, 16, 24, 320, false);
+    // Batched decode SC-gather + 4-stage contiguous TC overlap path (bs=32, non-64-aligned topk=515).
+    try expectTpuSparseAttentionParity(platform, 32, 32, 1, 2, 256, 64, 12, 515, false);
     // Prefill shape with duplicates -> exercises popcnt guard fallback to DecodeKernel.
     try expectTpuSparseAttentionParity(platform, 12, 3, 1, 2, 256, 16, 24, 320, false);
     // Prefill Grouped-Q bitmap path: Qwen4 TP=8 shape (num_q_tokens=128 > q_blk=64, multi-seq, ps=16).

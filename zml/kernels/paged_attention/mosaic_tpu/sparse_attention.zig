@@ -24,7 +24,6 @@ const stdx = @import("stdx");
 const zml = @import("zml/core");
 
 const LANES: i64 = 128;
-const DECODE_BLK: i64 = 64;
 const kDyn: i64 = std.math.minInt(i64);
 
 pub const DecodeCfg = struct {
@@ -36,16 +35,17 @@ pub const DecodeCfg = struct {
     total_num_pages: i64,
     page_size: i64,
     max_num_seqs: i64,
-    pages_per_seq: i64,
-    pages_per_seq_pad: i64,
     topk: i64,
     topk_pad: i64,
-    num_idx_blks_pad: i64,
     kv_tile: i64,
     q_dtype: mtt.DType,
     kv_dtype: mtt.DType,
     sm_scale: f32,
+    compacted_runs: bool = false,
 
+    pub fn totalSlots(self: DecodeCfg) i64 {
+        return self.total_num_pages * self.page_size;
+    }
     pub fn kvPacking(self: DecodeCfg) i64 {
         return kvPackingOf(self.kv_dtype);
     }
@@ -99,9 +99,102 @@ fn kvPackingOf(dt: mtt.DType) i64 {
 
 pub const DecodeKernel = zml.kernel.mosaic_tpu.Kernel(DecodeCfg, .{
     .name = "sparse_paged_attention_decode_kernel",
-    .inputs = &.{ "kv_lens", "query_start_len", "block_table", "q", "kv_pages", "indices", "blk_kind" },
+    .inputs = &.{ "query_start_len", "q", "kv_pages", "phys_slot", "run_len", "run_meta" },
     .outputs = &.{"o"},
     .run = runDecode,
+});
+
+pub const PrepareRunsScCfg = struct {
+    num_q_tokens: i64,
+    topk: i64,
+    topk_pad: i64,
+    total_num_pages: i64,
+    page_size: i64,
+    max_num_seqs: i64,
+    seqs_pad: i64,
+    qsl_pad: i64,
+    pages_per_seq: i64,
+    pages_per_seq_pad: i64,
+    num_cores: i64 = 2,
+    num_subcores: i64 = 16,
+    lanes: i64 = 16,
+};
+
+pub const PrepareRunsScKernel = zml.kernel.mosaic_tpu.Kernel(PrepareRunsScCfg, .{
+    .name = "sparse_paged_attention_prepare_runs_sc",
+    .inputs = &.{ "indices", "block_table", "seq_lens", "query_start_len" },
+    .outputs = &.{ "run_phys", "run_len", "run_meta" },
+    .run = runPrepareRunsSc,
+});
+
+pub const GatherKvScCfg = struct {
+    q_offset: i64,
+    wave_q: i64,
+    total_q_tokens: i64,
+    num_kv_heads: i64,
+    head_dim: i64,
+    total_num_pages: i64,
+    page_size: i64,
+    topk: i64,
+    topk_pad: i64,
+    kv_dtype: mtt.DType,
+    max_num_seqs: i64,
+    seqs_pad: i64,
+    qsl_pad: i64,
+    pages_per_seq: i64,
+    pages_per_seq_pad: i64,
+    num_cores: i64 = 2,
+    num_subcores: i64 = 16,
+    lanes: i64 = 16,
+    slots: i64 = 3,
+    streams: i64 = 4,
+
+    pub fn totalSlots(self: GatherKvScCfg) i64 {
+        return self.total_num_pages * self.page_size;
+    }
+    pub fn chunksPerHead(self: GatherKvScCfg) i64 {
+        return @divExact(self.head_dim, LANES);
+    }
+    pub fn stepTokens(self: GatherKvScCfg) i64 {
+        return self.streams * self.lanes;
+    }
+};
+
+pub const GatherKvScKernel = zml.kernel.mosaic_tpu.Kernel(GatherKvScCfg, .{
+    .name = "sparse_paged_attention_gather_kv_sc",
+    .inputs = &.{ "kv_pages", "indices", "block_table", "seq_lens", "query_start_len" },
+    .outputs = &.{ "gathered_kv", "run_meta" },
+    .run = runGatherKvSc,
+});
+
+pub const DecodeContiguousCfg = struct {
+    q_offset: i64,
+    wave_q: i64,
+    total_q_tokens: i64,
+    num_kv_heads: i64,
+    hg: i64,
+    hg_pad: i64,
+    head_dim: i64,
+    max_num_seqs: i64,
+    topk: i64,
+    topk_pad: i64,
+    kv_tile: i64,
+    max_wave_tiles: i64,
+    q_dtype: mtt.DType,
+    kv_dtype: mtt.DType,
+    sm_scale: f32,
+    num_stages: i64 = 4,
+
+    pub fn chunksPerHead(self: DecodeContiguousCfg) i64 {
+        return @divExact(self.head_dim, LANES);
+    }
+};
+
+pub const DecodeContiguousKernel = zml.kernel.mosaic_tpu.Kernel(DecodeContiguousCfg, .{
+    .name = "sparse_paged_attention_decode_contig_kernel",
+    .inputs = &.{ "query_start_len", "run_meta", "q", "gathered_kv" },
+    .outputs = &.{"o"},
+    .run = runDecodeContiguous,
 });
 
 pub const PrefillKernel = zml.kernel.mosaic_tpu.Kernel(PrefillCfg, .{
@@ -352,74 +445,174 @@ fn callDecode(
     const hg_pad = std.mem.alignForward(i64, hg, tile_rows_q);
 
     const topk_pad = std.mem.alignForward(i64, topk, LANES);
-    const num_idx_blks = @divExact(topk_pad, DECODE_BLK);
-    const num_idx_blks_pad = std.mem.alignForward(i64, num_idx_blks, LANES);
-    const pages_per_seq_pad = std.mem.alignForward(i64, pages_per_seq, LANES);
-    const kv_tile: i64 = if (topk <= 128) 128 else 256;
+    const kv_tile: i64 = blk_kt: {
+        if (topk <= 128) break :blk_kt 128;
+        if (topk <= 256) break :blk_kt 256;
+        const bytes_512 = 2 * 512 * 2 * num_kv_heads * head_dim * @divExact(@as(i64, 4), kvPackingOf(kv_dtype));
+        break :blk_kt if (bytes_512 <= 8 * 1024 * 1024) 512 else 256;
+    };
 
     const q_pad = if (hg_pad > hg)
         q.withTags(.{ .b, .hkv, .hg, .hd }).pad(0, .{ .hg = zml.Tensor.Pad{ .high = hg_pad - hg } })
     else
         q;
     const idx_i32 = if (indices.dtype() == .i32) indices else indices.convert(.i32);
-    const idx_pad = if (topk_pad > topk)
+    const idx_pad = (if (topk_pad > topk)
         idx_i32.withTags(.{ .b, .topk }).pad(-1, .{ .topk = zml.Tensor.Pad{ .high = topk_pad - topk } })
     else
-        idx_i32;
+        idx_i32.withTags(.{ .b, .topk }));
     const bt_i32 = if (block_table.dtype() == .i32) block_table else block_table.convert(.i32);
-    const bt_pad = if (pages_per_seq_pad > pages_per_seq)
-        bt_i32.withTags(.{ .b, .p }).pad(0, .{ .p = zml.Tensor.Pad{ .high = pages_per_seq_pad - pages_per_seq } })
-    else
-        bt_i32;
 
-    // Classify every 64-index block on the VPU so DecodeKernel skips empty blocks in 1 cycle,
-    // emits full-page DMAs directly for contiguous prefix ramps, and steps by 4 on aligned quads.
-    // Code legend: 0 = empty, 2 = 16 aligned valid 4-token groups, 3 = general, 4+n = leading contiguous ramp of n valid tokens (1..64) followed by invalid.
     const sl_i32 = if (seq_lens.dtype() == .i32) seq_lens else seq_lens.convert(.i32);
     const qsl_i32 = if (query_start_len.dtype() == .i32) query_start_len else query_start_len.convert(.i32);
-    const q_iota = zml.Tensor.iota(.init(.{ .b = num_q_tokens }, .i32), .b);
-    const seq_ends = qsl_i32.withTags(.{.e}).slice(.e, .{ .start = 1 });
-    const q_seq_idx = q_iota.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32))
-        .cmp(.GE, seq_ends.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32)))
-        .convert(.i32)
-        .sum(.e)
-        .squeeze(.e);
-    const q_active = q_seq_idx.cmp(.LT, .scalar(max_num_seqs, .i32));
-    const safe_seq = q_seq_idx.minimum(.scalar(max_num_seqs - 1, .i32));
-    const q_seq_len = sl_i32.withTags(.{.s}).gather(.{ .s = safe_seq }, .{}).mask(q_active, 0);
+    const pages_per_seq_pad = std.mem.alignForward(i64, pages_per_seq, LANES);
+    const seqs_pad = std.mem.alignForward(i64, max_num_seqs, LANES);
+    const qsl_pad = std.mem.alignForward(i64, max_num_seqs + 1, LANES);
 
-    const idx_3d = idx_pad.reshape(.{ .b = num_q_tokens, .blk = num_idx_blks, .lane = DECODE_BLK });
-    const valid = idx_3d.cmp(.GE, .scalar(0, .i32))
-        .logical(.AND, idx_3d.cmp(.LT, q_seq_len.broad(idx_3d.shape())));
-    const valid_cnt = valid.convert(.i32).sum(.lane).squeeze(.lane);
-    const lane_iota = zml.Tensor.iota(.init(.{ .lane = DECODE_BLK }, .i32), .lane).broad(idx_3d.shape());
-    const idx0 = idx_3d.slice(.lane, .{ .end = 1 }).broad(idx_3d.shape());
-    const expect_valid = lane_iota.cmp(.LT, valid_cnt.broad(idx_3d.shape()));
-    const ramp_match = valid.select(idx_3d.cmp(.EQ, idx0.add(lane_iota)), zml.Tensor.scalar(true, .bool).broad(idx_3d.shape()));
-    const matches_ramp = valid.cmp(.EQ, expect_valid).logical(.AND, ramp_match);
-    const is_prefix_ramp = matches_ramp.all(.lane).squeeze(.lane);
+    const platform = zml.Compiler.current().platform;
+    const cap = if (platform.target == .tpu) zml.platform.tpu.computeCapability(platform) else .v7x;
+    const sc_vmem_words = 3 * topk_pad + pages_per_seq_pad + seqs_pad + qsl_pad + LANES;
+    const use_sc_runs = (cap == .v7 or cap == .v7x) and (sc_vmem_words <= 112 * 1024);
 
-    const is_empty = valid_cnt.cmp(.EQ, .scalar(0, .i32));
-    const ramp_code = valid_cnt.addConstant(4);
-    var blk_kind_raw = is_prefix_ramp.select(ramp_code, zml.Tensor.scalar(@as(i32, 3), .i32).broad(valid_cnt.shape()));
-    if (page_size >= 4 and @mod(page_size, 4) == 0) {
-        const idx_4d = idx_pad.reshape(.{ .b = num_q_tokens, .blk = num_idx_blks, .q4 = @divExact(DECODE_BLK, 4), .r4 = 4 });
-        const r4_iota = zml.Tensor.iota(.init(.{ .r4 = 4 }, .i32), .r4).broad(idx_4d.shape());
-        const q4_base = idx_4d.slice(.r4, .{ .end = 1 }).broad(idx_4d.shape());
-        const q4_ok = q4_base.remainderConst(4).cmp(.EQ, .scalar(0, .i32))
-            .logical(.AND, idx_4d.cmp(.EQ, q4_base.add(r4_iota)));
-        const is_quad4 = valid_cnt.cmp(.EQ, .scalar(DECODE_BLK, .i32))
-            .logical(.AND, q4_ok.all(.r4).squeeze(.r4).all(.q4).squeeze(.q4));
-        blk_kind_raw = is_prefix_ramp.select(
-            ramp_code,
-            is_quad4.select(zml.Tensor.scalar(@as(i32, 2), .i32).broad(valid_cnt.shape()), zml.Tensor.scalar(@as(i32, 3), .i32).broad(valid_cnt.shape())),
+    // For batched decode (bs >= 16) on TPU7x with 16-bit KV and 1 local KV head (Qwen4 TP=8),
+    // offload scattered KV gathering to all 32 SparseCore subcores (3-slot x 4-stream indirect DMA,
+    // zero VPU repacking) and overlap waves with a 4-stage contiguous TensorCore attention kernel.
+    const chunks_per_head = @divExact(head_dim, LANES);
+    const sc_gather_slots: i64 = if (chunks_per_head <= 2) 3 else 2;
+    const sc_gather_vmem_words = sc_gather_slots * chunks_per_head * 4 * 16 * LANES + 2 * topk_pad + pages_per_seq_pad + seqs_pad + qsl_pad + LANES;
+    const wave_size: i64 = if (num_q_tokens >= 32) 16 else 8;
+    const n_waves_i64 = @divCeil(num_q_tokens, wave_size);
+    const max_tiles_per_q = @divCeil(topk, kv_tile);
+    const max_wave_tiles = wave_size * max_tiles_per_q;
+    const tc_io_bytes = wave_size * num_kv_heads * hg_pad * head_dim * @divExact(@as(i64, 4), kvPackingOf(q_dtype));
+    const can_sc_gather = (cap == .v7 or cap == .v7x) and
+        (kv_dtype == .bf16 or kv_dtype == .f16) and
+        (num_kv_heads == 1) and
+        (chunks_per_head <= 4) and
+        (num_q_tokens >= 16) and
+        (topk >= 256) and
+        (n_waves_i64 <= 8) and
+        (sc_gather_vmem_words <= 112 * 1024) and
+        (max_wave_tiles <= 4096) and
+        (tc_io_bytes <= 4 * 1024 * 1024);
+
+    if (can_sc_gather) {
+        return callDecodeScGather(
+            q_pad,
+            kv_pages,
+            idx_pad,
+            sl_i32,
+            bt_i32,
+            qsl_i32,
+            sm_scale,
+            hg,
+            hg_pad,
+            topk,
+            topk_pad,
+            kv_tile,
+            q_dtype,
+            kv_dtype,
+            wave_size,
+            sc_gather_slots,
         );
     }
-    blk_kind_raw = is_empty.select(zml.Tensor.zeroes(valid_cnt.shape()), blk_kind_raw);
-    const blk_kind_pad = if (num_idx_blks_pad > num_idx_blks)
-        blk_kind_raw.pad(0, .{ .blk = zml.Tensor.Pad{ .high = num_idx_blks_pad - num_idx_blks } })
-    else
-        blk_kind_raw;
+
+    const phys_slot, const run_len, const run_meta = if (use_sc_runs) blk_sc: {
+        const bt_pad = if (pages_per_seq_pad > pages_per_seq)
+            bt_i32.withTags(.{ .s, .p }).pad(0, .{ .p = zml.Tensor.Pad{ .high = pages_per_seq_pad - pages_per_seq } })
+        else
+            bt_i32;
+        const sl_pad = if (seqs_pad > max_num_seqs)
+            sl_i32.withTags(.{.s}).pad(0, .{ .s = zml.Tensor.Pad{ .high = seqs_pad - max_num_seqs } })
+        else
+            sl_i32.withTags(.{.s});
+        const qsl_padded = if (qsl_pad > max_num_seqs + 1)
+            qsl_i32.withTags(.{.e}).pad(0, .{ .e = zml.Tensor.Pad{ .high = qsl_pad - (max_num_seqs + 1) } })
+        else
+            qsl_i32.withTags(.{.e});
+        const sc_cfg: PrepareRunsScCfg = .{
+            .num_q_tokens = num_q_tokens,
+            .topk = topk,
+            .topk_pad = topk_pad,
+            .total_num_pages = total_num_pages,
+            .page_size = page_size,
+            .max_num_seqs = max_num_seqs,
+            .seqs_pad = seqs_pad,
+            .qsl_pad = qsl_pad,
+            .pages_per_seq = pages_per_seq,
+            .pages_per_seq_pad = pages_per_seq_pad,
+        };
+        const sc_out = PrepareRunsScKernel.call(
+            .{
+                .indices = idx_pad,
+                .block_table = bt_pad,
+                .seq_lens = sl_pad,
+                .query_start_len = qsl_padded,
+            },
+            .{
+                .run_phys = zml.Shape.init(.{ .b = num_q_tokens, .topk = topk_pad }, .i32),
+                .run_len = zml.Shape.init(.{ .b = num_q_tokens, .topk = topk_pad }, .i32),
+                .run_meta = zml.Shape.init(.{ .b = num_q_tokens, .m = LANES }, .i32),
+            },
+            .{
+                .cfg = sc_cfg,
+                .extras = .{
+                    .device_type = .sparsecore,
+                    .tiling = .compact,
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                    .disable_bounds_checks = true,
+                    .disable_semaphore_checks = true,
+                    .needs_layout_passes = false,
+                },
+            },
+        );
+        break :blk_sc .{ sc_out.run_phys, sc_out.run_len, sc_out.run_meta };
+    } else blk_tc: {
+        // Fallback for non-v7x TPUs or oversized VMEM shapes: VPU gather + suffix-doubling.
+        const q_iota = zml.Tensor.iota(.init(.{ .b = num_q_tokens }, .i32), .b);
+        const seq_ends = qsl_i32.withTags(.{.e}).slice(.e, .{ .start = 1 });
+        const q_seq_idx = q_iota.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32))
+            .cmp(.GE, seq_ends.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32)))
+            .convert(.i32)
+            .sum(.e)
+            .squeeze(.e);
+        const q_active = q_seq_idx.cmp(.LT, .scalar(max_num_seqs, .i32));
+        const safe_seq = q_seq_idx.minimum(.scalar(max_num_seqs - 1, .i32));
+        const q_seq_len = sl_i32.withTags(.{.s}).gather(.{ .s = safe_seq }, .{}).mask(q_active, 0);
+
+        const is_valid = idx_pad.cmp(.GE, .scalar(0, .i32))
+            .logical(.AND, idx_pad.cmp(.LT, q_seq_len.broad(idx_pad.shape())));
+        const safe_idx = is_valid.select(idx_pad, zml.Tensor.zeroes(idx_pad.shape()));
+        const log_page = safe_idx.divByConst(page_size).minimum(.scalar(@as(i32, @intCast(pages_per_seq - 1)), .i32));
+        const in_page = safe_idx.remainderConst(page_size);
+        const phys_page = bt_i32.withTags(.{ .s, .p })
+            .gather(.{ .s = safe_seq.broad(log_page.shape()), .p = log_page }, .{})
+            .maximum(.scalar(0, .i32))
+            .minimum(.scalar(@as(i32, @intCast(total_num_pages - 1)), .i32));
+        const ps = is_valid.select(phys_page.scale(page_size).add(in_page), zml.Tensor.scalar(@as(i32, -1), .i32).broad(idx_pad.shape()));
+
+        const next_slot = zml.Tensor.concatenate(&.{
+            ps.slice(.topk, .{ .start = 1 }),
+            zml.Tensor.scalar(@as(i32, -2), .i32).broad(.init(.{ .b = num_q_tokens, .topk = 1 }, .i32)),
+        }, .topk);
+        const next_valid = next_slot.cmp(.GE, .scalar(0, .i32));
+        const next_is_neg1 = next_slot.cmp(.EQ, .scalar(-1, .i32));
+        const valid_link = next_valid.logical(.AND, next_slot.cmp(.EQ, ps.addConstant(1)));
+        var link = is_valid.select(valid_link, next_is_neg1);
+        var run_len_mag = zml.Tensor.scalar(@as(i32, 1), .i32).broad(ps.shape());
+
+        var stride: i64 = 1;
+        while (stride < kv_tile and stride < topk_pad) : (stride *= 2) {
+            const len_shifted = run_len_mag.slice(.topk, .{ .start = stride }).pad(0, .{ .topk = zml.Tensor.Pad{ .high = stride } });
+            const link_shifted = link.slice(.topk, .{ .start = stride }).pad(false, .{ .topk = zml.Tensor.Pad{ .high = stride } });
+            run_len_mag = link.select(run_len_mag.add(len_shifted), run_len_mag);
+            link = link.logical(.AND, link_shifted);
+        }
+        const rl = is_valid.select(run_len_mag, run_len_mag.negate());
+        const dummy_meta = zml.Tensor.zeroes(.init(.{ .b = num_q_tokens, .m = LANES }, .i32));
+        break :blk_tc .{ ps, rl, dummy_meta };
+    };
 
     const cfg: DecodeCfg = .{
         .num_q_tokens = num_q_tokens,
@@ -430,27 +623,24 @@ fn callDecode(
         .total_num_pages = total_num_pages,
         .page_size = page_size,
         .max_num_seqs = max_num_seqs,
-        .pages_per_seq = pages_per_seq,
-        .pages_per_seq_pad = pages_per_seq_pad,
         .topk = topk,
         .topk_pad = topk_pad,
-        .num_idx_blks_pad = num_idx_blks_pad,
         .kv_tile = kv_tile,
         .q_dtype = q_dtype,
         .kv_dtype = kv_dtype,
         .sm_scale = sm_scale,
+        .compacted_runs = use_sc_runs,
     };
 
     const mlir_ctx = zml.Compiler.current().mlir_ctx;
     const out = DecodeKernel.call(
         .{
-            .kv_lens = seq_lens,
-            .query_start_len = query_start_len,
-            .block_table = bt_pad,
+            .query_start_len = qsl_i32,
             .q = q_pad,
             .kv_pages = kv_pages,
-            .indices = idx_pad,
-            .blk_kind = blk_kind_pad,
+            .phys_slot = phys_slot,
+            .run_len = run_len,
+            .run_meta = run_meta,
         },
         .{ .o = q_pad.shape() },
         .{
@@ -458,7 +648,7 @@ fn callDecode(
             .extras = .{
                 .device_type = .tc,
                 .disable_bounds_checks = true,
-                .input_memory_spaces = &.{ null, null, .hbm, .hbm, .hbm, .hbm, .hbm },
+                .input_memory_spaces = &.{ null, .hbm, .hbm, .hbm, .hbm, .hbm },
                 .output_memory_spaces = &.{.hbm},
                 .additional_attributes = &.{
                     .named(mlir_ctx, "kernel_name", .string(mlir_ctx, "sparse_paged_attention_decode_kernel")),
@@ -469,6 +659,376 @@ fn callDecode(
 
     const tagged = out.withTags(.{ .b, .hkv, .hg, .hd });
     return if (hg_pad > hg) tagged.slice(.hg, .{ .end = hg }) else tagged;
+}
+
+fn schedulingGroupAttr(id: i32) mlir.NamedAttribute {
+    const mlir_ctx = zml.Compiler.current().mlir_ctx;
+    var num_buf: [24]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable;
+    return .named(mlir_ctx, "mhlo.frontend_attributes", .dict(mlir_ctx, &.{
+        .named(mlir_ctx, "_scheduling_group_id", .string(mlir_ctx, id_str)),
+    }));
+}
+
+fn callDecodeScGather(
+    q_pad: zml.Tensor, // [num_q_tokens, 1, hg_pad, head_dim]
+    kv_pages: zml.Tensor, // [total_num_pages, page_size, 2, head_dim]
+    idx_pad: zml.Tensor, // [num_q_tokens, topk_pad] i32
+    sl_i32: zml.Tensor, // [max_num_seqs] i32
+    bt_i32: zml.Tensor, // [max_num_seqs, pages_per_seq] i32
+    qsl_i32: zml.Tensor, // [max_num_seqs + 1] i32
+    sm_scale: f32,
+    hg: i64,
+    hg_pad: i64,
+    topk: i64,
+    topk_pad: i64,
+    kv_tile: i64,
+    q_dtype: mtt.DType,
+    kv_dtype: mtt.DType,
+    wave_size: i64,
+    slots: i64,
+) zml.Tensor {
+    const num_q_tokens = q_pad.dim(0);
+    const num_kv_heads = q_pad.dim(1);
+    const head_dim = q_pad.dim(3);
+    const total_num_pages = kv_pages.dim(0);
+    const page_size = kv_pages.dim(1);
+    const max_num_seqs = bt_i32.dim(0);
+    const pages_per_seq = bt_i32.dim(1);
+    const pages_per_seq_pad = std.mem.alignForward(i64, pages_per_seq, LANES);
+    const seqs_pad = std.mem.alignForward(i64, max_num_seqs, LANES);
+    const qsl_pad = std.mem.alignForward(i64, max_num_seqs + 1, LANES);
+    const chunks_per_head = @divExact(head_dim, LANES);
+
+    const bt_pad = if (pages_per_seq_pad > pages_per_seq)
+        bt_i32.withTags(.{ .s, .p }).pad(0, .{ .p = zml.Tensor.Pad{ .high = pages_per_seq_pad - pages_per_seq } })
+    else
+        bt_i32;
+    const sl_pad = if (seqs_pad > max_num_seqs)
+        sl_i32.withTags(.{.s}).pad(0, .{ .s = zml.Tensor.Pad{ .high = seqs_pad - max_num_seqs } })
+    else
+        sl_i32.withTags(.{.s});
+    const qsl_padded = if (qsl_pad > max_num_seqs + 1)
+        qsl_i32.withTags(.{.e}).pad(0, .{ .e = zml.Tensor.Pad{ .high = qsl_pad - (max_num_seqs + 1) } })
+    else
+        qsl_i32.withTags(.{.e});
+
+    const q_tagged = q_pad.withTags(.{ .b, .hkv, .hg, .hd });
+    const n_waves: usize = @intCast(@divCeil(num_q_tokens, wave_size));
+    std.debug.assert(n_waves >= 1 and n_waves <= 8);
+
+    const mlir_ctx = zml.Compiler.current().mlir_ctx;
+    const launchGather = struct {
+        fn call(
+            kv_p: zml.Tensor,
+            idx_w: zml.Tensor,
+            bt_p: zml.Tensor,
+            sl_p: zml.Tensor,
+            qsl_p: zml.Tensor,
+            q_off: i64,
+            wq: i64,
+            tot_q: i64,
+            hkv: i64,
+            hd: i64,
+            cph: i64,
+            tot_p: i64,
+            ps: i64,
+            tk: i64,
+            tk_pad: i64,
+            kv_dt: mtt.DType,
+            m_seqs: i64,
+            s_pad: i64,
+            q_pad_len: i64,
+            pps: i64,
+            pps_pad: i64,
+            n_slots: i64,
+            sched_id: ?i32,
+        ) GatherKvScKernel.Results {
+            const sc_cfg: GatherKvScCfg = .{
+                .q_offset = q_off,
+                .wave_q = wq,
+                .total_q_tokens = tot_q,
+                .num_kv_heads = hkv,
+                .head_dim = hd,
+                .total_num_pages = tot_p,
+                .page_size = ps,
+                .topk = tk,
+                .topk_pad = tk_pad,
+                .kv_dtype = kv_dt,
+                .max_num_seqs = m_seqs,
+                .seqs_pad = s_pad,
+                .qsl_pad = q_pad_len,
+                .pages_per_seq = pps,
+                .pages_per_seq_pad = pps_pad,
+                .slots = n_slots,
+            };
+            var attrs_buf: [1]mlir.NamedAttribute = undefined;
+            const attrs: []const mlir.NamedAttribute = if (sched_id) |sid| blk_a: {
+                attrs_buf[0] = schedulingGroupAttr(sid);
+                break :blk_a attrs_buf[0..1];
+            } else &.{};
+            return GatherKvScKernel.call(
+                .{
+                    .kv_pages = kv_p,
+                    .indices = idx_w,
+                    .block_table = bt_p,
+                    .seq_lens = sl_p,
+                    .query_start_len = qsl_p,
+                },
+                .{
+                    .gathered_kv = zml.Shape.init(.{ .b = wq, .c = cph, .topk = tk_pad, .l = LANES }, .i32),
+                    .run_meta = zml.Shape.init(.{ .b = wq, .m = LANES }, .i32),
+                },
+                .{
+                    .cfg = sc_cfg,
+                    .extras = .{
+                        .device_type = .sparsecore,
+                        .tiling = .compact,
+                        .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{ .hbm, .hbm },
+                        .disable_bounds_checks = true,
+                        .disable_semaphore_checks = true,
+                        .needs_layout_passes = false,
+                        .additional_attributes = attrs,
+                    },
+                },
+            );
+        }
+    }.call;
+
+    const launchDecode = struct {
+        fn call(
+            ctx: *mlir.Context,
+            qsl: zml.Tensor,
+            meta: zml.Tensor,
+            q_w: zml.Tensor,
+            gkv: zml.Tensor,
+            q_off: i64,
+            wq: i64,
+            tot_q: i64,
+            hkv: i64,
+            hg_: i64,
+            hg_p: i64,
+            hd: i64,
+            m_seqs: i64,
+            tk: i64,
+            tk_pad: i64,
+            kt: i64,
+            q_dt: mtt.DType,
+            kv_dt: mtt.DType,
+            scale: f32,
+            sched_id: ?i32,
+        ) zml.Tensor {
+            const dc_cfg: DecodeContiguousCfg = .{
+                .q_offset = q_off,
+                .wave_q = wq,
+                .total_q_tokens = tot_q,
+                .num_kv_heads = hkv,
+                .hg = hg_,
+                .hg_pad = hg_p,
+                .head_dim = hd,
+                .max_num_seqs = m_seqs,
+                .topk = tk,
+                .topk_pad = tk_pad,
+                .kv_tile = kt,
+                .max_wave_tiles = wq * @divCeil(tk, kt),
+                .q_dtype = q_dt,
+                .kv_dtype = kv_dt,
+                .sm_scale = scale,
+            };
+            var attrs_buf: [2]mlir.NamedAttribute = undefined;
+            attrs_buf[0] = .named(ctx, "kernel_name", .string(ctx, "sparse_paged_attention_decode_contig_kernel"));
+            const attrs: []const mlir.NamedAttribute = if (sched_id) |sid| blk_a: {
+                attrs_buf[1] = schedulingGroupAttr(sid);
+                break :blk_a attrs_buf[0..2];
+            } else attrs_buf[0..1];
+            return DecodeContiguousKernel.call(
+                .{
+                    .query_start_len = qsl,
+                    .run_meta = meta,
+                    .q = q_w,
+                    .gathered_kv = gkv,
+                },
+                .{ .o = q_w.shape() },
+                .{
+                    .cfg = dc_cfg,
+                    .extras = .{
+                        .device_type = .tc,
+                        .disable_bounds_checks = true,
+                        .input_memory_spaces = &.{ null, null, .hbm, .hbm },
+                        .output_memory_spaces = &.{.hbm},
+                        .additional_attributes = attrs,
+                    },
+                },
+            ).o;
+        }
+    }.call;
+
+    if (n_waves == 1) {
+        const g = launchGather(
+            kv_pages,
+            idx_pad,
+            bt_pad,
+            sl_pad,
+            qsl_padded,
+            0,
+            num_q_tokens,
+            num_q_tokens,
+            num_kv_heads,
+            head_dim,
+            chunks_per_head,
+            total_num_pages,
+            page_size,
+            topk,
+            topk_pad,
+            kv_dtype,
+            max_num_seqs,
+            seqs_pad,
+            qsl_pad,
+            pages_per_seq,
+            pages_per_seq_pad,
+            slots,
+            null,
+        );
+        const out_w = launchDecode(
+            mlir_ctx,
+            qsl_i32,
+            g.run_meta,
+            q_tagged,
+            g.gathered_kv,
+            0,
+            num_q_tokens,
+            num_q_tokens,
+            num_kv_heads,
+            hg,
+            hg_pad,
+            head_dim,
+            max_num_seqs,
+            topk,
+            topk_pad,
+            kv_tile,
+            q_dtype,
+            kv_dtype,
+            sm_scale,
+            null,
+        );
+        const tagged = out_w.withTags(.{ .b, .hkv, .hg, .hd });
+        return if (hg_pad > hg) tagged.slice(.hg, .{ .end = hg }) else tagged;
+    }
+
+    var gids: [8]i32 = undefined;
+    for (0..n_waves - 1) |i| gids[i] = @intCast(zml.Compiler.current().nextCompositeId());
+
+    var outs: [8]zml.Tensor = undefined;
+    const end0: i64 = @min(wave_size, num_q_tokens);
+    var prev_g = launchGather(
+        kv_pages,
+        idx_pad.slice(.b, .{ .start = 0, .end = end0 }),
+        bt_pad,
+        sl_pad,
+        qsl_padded,
+        0,
+        end0,
+        num_q_tokens,
+        num_kv_heads,
+        head_dim,
+        chunks_per_head,
+        total_num_pages,
+        page_size,
+        topk,
+        topk_pad,
+        kv_dtype,
+        max_num_seqs,
+        seqs_pad,
+        qsl_pad,
+        pages_per_seq,
+        pages_per_seq_pad,
+        slots,
+        null,
+    );
+    var prev_q_off: i64 = 0;
+    var prev_wq: i64 = end0;
+    var prev_q_slice = q_tagged.slice(.b, .{ .start = 0, .end = end0 });
+
+    for (1..n_waves + 1) |w| {
+        const has_next = w < n_waves;
+        const gid: ?i32 = if (has_next) gids[w - 1] else null;
+        const nxt_off: i64 = @as(i64, @intCast(w)) * wave_size;
+        const nxt_end: i64 = @min(nxt_off + wave_size, num_q_tokens);
+        const nxt_wq: i64 = nxt_end - nxt_off;
+        var nxt_idx = if (has_next) idx_pad.slice(.b, .{ .start = nxt_off, .end = nxt_end }) else idx_pad;
+        var nxt_q_slice = if (has_next) q_tagged.slice(.b, .{ .start = nxt_off, .end = nxt_end }) else prev_q_slice;
+
+        var gkv = prev_g.gathered_kv;
+        var gmeta = prev_g.run_meta;
+        var fenced: stdx.BoundedArray(*zml.Tensor, 6) = .empty;
+        fenced.appendAssumeCapacity(&gkv);
+        fenced.appendAssumeCapacity(&gmeta);
+        fenced.appendAssumeCapacity(&prev_q_slice);
+        if (w >= 2) fenced.appendAssumeCapacity(&outs[w - 2]);
+        if (has_next) {
+            fenced.appendAssumeCapacity(&nxt_idx);
+            fenced.appendAssumeCapacity(&nxt_q_slice);
+        }
+        zml.ops.optimizationBarrier(fenced.constSlice());
+
+        outs[w - 1] = launchDecode(
+            mlir_ctx,
+            qsl_i32,
+            gmeta,
+            prev_q_slice,
+            gkv,
+            prev_q_off,
+            prev_wq,
+            num_q_tokens,
+            num_kv_heads,
+            hg,
+            hg_pad,
+            head_dim,
+            max_num_seqs,
+            topk,
+            topk_pad,
+            kv_tile,
+            q_dtype,
+            kv_dtype,
+            sm_scale,
+            gid,
+        );
+
+        if (has_next) {
+            prev_g = launchGather(
+                kv_pages,
+                nxt_idx,
+                bt_pad,
+                sl_pad,
+                qsl_padded,
+                nxt_off,
+                nxt_wq,
+                num_q_tokens,
+                num_kv_heads,
+                head_dim,
+                chunks_per_head,
+                total_num_pages,
+                page_size,
+                topk,
+                topk_pad,
+                kv_dtype,
+                max_num_seqs,
+                seqs_pad,
+                qsl_pad,
+                pages_per_seq,
+                pages_per_seq_pad,
+                slots,
+                gid,
+            );
+            prev_q_off = nxt_off;
+            prev_wq = nxt_wq;
+            prev_q_slice = nxt_q_slice;
+        }
+    }
+
+    const cat = zml.Tensor.concatenate(outs[0..n_waves], 0).withTags(.{ .b, .hkv, .hg, .hd });
+    return if (hg_pad > hg) cat.slice(.hg, .{ .end = hg }) else cat;
 }
 
 fn prefillQBlk(hg: i64) i64 {
@@ -642,18 +1202,38 @@ fn loadStrided2D(b: *mtt.Builder, ref: mtt.Value, start_row: i64, stride: i32, o
 
 const KvPair = struct { k: mtt.Value, v: mtt.Value };
 
-fn unpackKvFromFlat(b: *mtt.Builder, flat: mtt.Value, kv_dtype: mtt.DType, num_kv_heads: i64, kv_tile: i64, head_dim: i64, h_idx: i64) KvPair {
+/// Unpacks `(K, V)` for head `h_idx` from flattened `[kv_tile * 2 * num_kv_heads, head_dim]`.
+/// When `kv_mask` is non-null, scrubs invalid rows to `+0.0` before unpacking packed `bf16`/`f16`
+/// words (avoiding per-K/V `f32` round-trips while eliminating any NaN/Inf in uninitialized VMEM).
+fn unpackKvFromFlat(
+    b: *mtt.Builder,
+    flat: mtt.Value,
+    kv_dtype: mtt.DType,
+    num_kv_heads: i64,
+    kv_tile: i64,
+    head_dim: i64,
+    h_idx: i64,
+    kv_mask: ?mtt.Value,
+) KvPair {
     const packing = kvPackingOf(kv_dtype);
     if (packing == 1) {
         const stride: i32 = @intCast(2 * num_kv_heads);
-        return .{
-            .k = loadStrided2D(b, flat, 2 * h_idx, stride, kv_tile, head_dim),
-            .v = loadStrided2D(b, flat, 2 * h_idx + 1, stride, kv_tile, head_dim),
-        };
+        var k = loadStrided2D(b, flat, 2 * h_idx, stride, kv_tile, head_dim);
+        var v = loadStrided2D(b, flat, 2 * h_idx + 1, stride, kv_tile, head_dim);
+        if (kv_mask) |mask| {
+            const z = b.zeros(&.{ kv_tile, head_dim }, .f32);
+            k = b.select(mask, k, z);
+            v = b.select(mask, v, z);
+        }
+        return .{ .k = k, .v = v };
     }
 
     const ref_i32 = b.memRefBitcastShape(flat, &.{ kv_tile * num_kv_heads, head_dim }, .i32);
-    const b_i32 = loadStrided2D(b, ref_i32, h_idx, @intCast(num_kv_heads), kv_tile, head_dim);
+    const b_raw = loadStrided2D(b, ref_i32, h_idx, @intCast(num_kv_heads), kv_tile, head_dim);
+    const b_i32 = if (kv_mask) |mask|
+        b.select(mask, b_raw, b.zeros(&.{ kv_tile, head_dim }, .i32))
+    else
+        b_raw;
     const sh = &[_]i64{ kv_tile, head_dim };
     if (kv_dtype == .bf16) {
         const bk = b.shli(b_i32, b.splat(@as(i32, 16), sh, .i32));
@@ -688,9 +1268,92 @@ fn modByConst(b: *mtt.Builder, val: mtt.Value, comptime_d: i64) mtt.Value {
     return b.remsi(val, b.constant(.i32, comptime_d));
 }
 
-/// Online-softmax FlashAttention step updating `(m_ref[h], l_ref[h], acc_ref[h])`.
-/// Leaves rows with all-false `score_mask` completely untouched (`m_ref` preserves `-inf`
-/// until the first valid key is seen).
+/// Online-softmax FlashAttention step updating `(m_ref[h], l_ref[h], acc_ref[h])` using
+/// native TPU `math.exp2` with `sm_scale * log2(e)`.
+/// - When `score_mask` is `null`, assumes all `kv_tile` columns are valid (full-tile fast path).
+/// - When `first_tile` is `true`, initializes `(m_ref, l_ref, acc_ref)` directly without reading
+///   previous state or rescaling `acc`.
+fn onlineSoftmaxStepOpts(
+    b: *mtt.Builder,
+    m_ref: mtt.Value,
+    l_ref: mtt.Value,
+    acc_ref: mtt.Value,
+    h_idx: mtt.Value,
+    q_h: mtt.Value,
+    k_clean: mtt.Value,
+    v_clean: mtt.Value,
+    score_mask: ?mtt.Value,
+    q_rows: i64,
+    kv_tile: i64,
+    head_dim: i64,
+    kv_dtype: mtt.DType,
+    sm_scale: f32,
+    comptime first_tile: bool,
+) void {
+    const z0_i = b.constIndex(0);
+    const neg_inf_kv = b.splat(-std.math.inf(f32), &.{ q_rows, kv_tile }, .f32);
+    const neg_inf_128 = b.splat(-std.math.inf(f32), &.{ q_rows, LANES }, .f32);
+    const zeros_kv = b.zeros(&.{ q_rows, kv_tile }, .f32);
+    const zeros_128 = b.zeros(&.{ q_rows, LANES }, .f32);
+    const zeros_acc = b.zeros(&.{ q_rows, head_dim }, .f32);
+    const scale_log2e: f32 = sm_scale * @as(f32, std.math.log2e);
+    const scale_v = b.splat(scale_log2e, &.{ q_rows, kv_tile }, .f32);
+
+    const qk_raw = b.matmulOpts(q_h, k_clean, zeros_kv, .{ .transpose_rhs = true });
+    const qk = b.mulf(qk_raw, scale_v);
+    const qk_for_max = if (score_mask) |sm| b.select(sm, qk, neg_inf_kv) else qk;
+
+    const m_tile_1d = b.multiReduction(.maximumf, qk_for_max, b.splat(-std.math.inf(f32), &.{q_rows}, .f32), &.{1});
+    const m_tile_128 = b.broadcastTo(b.shapeCast(m_tile_1d, &.{ q_rows, 1 }), &.{ q_rows, LANES });
+
+    if (first_tile) {
+        const m_safe = b.select(b.cmpf(.ogt, m_tile_128, neg_inf_128), m_tile_128, zeros_128);
+        const m_safe_kv = broadcastCols(b, m_safe, kv_tile);
+        const p_f32 = if (score_mask) |sm| blk_m: {
+            const qk_shifted = b.select(sm, b.subf(qk, m_safe_kv), zeros_kv);
+            break :blk_m b.select(sm, b.mathExp2(qk_shifted), zeros_kv);
+        } else b.mathExp2(b.subf(qk, m_safe_kv));
+
+        const l_tile_1d = b.multiReduction(.add, p_f32, b.zeros(&.{q_rows}, .f32), &.{1});
+        const l_next = b.broadcastTo(b.shapeCast(l_tile_1d, &.{ q_rows, 1 }), &.{ q_rows, LANES });
+        const p_mat = if (kv_dtype == .f32) p_f32 else p_f32.to(kv_dtype);
+        const acc_next = b.matmulOpts(p_mat, v_clean, zeros_acc, .{});
+
+        b.vectorStoreAt(m_ref, b.shapeCast(m_tile_128, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
+        b.vectorStoreAt(l_ref, b.shapeCast(l_next, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
+        b.vectorStoreAt(acc_ref, b.shapeCast(acc_next, &.{ 1, q_rows, head_dim }), &.{ h_idx, z0_i, z0_i });
+        return;
+    }
+
+    const m_prev = b.shapeCast(b.vectorLoadShape(m_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, LANES }), &.{ q_rows, LANES });
+    const l_prev = b.shapeCast(b.vectorLoadShape(l_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, LANES }), &.{ q_rows, LANES });
+    const acc_prev = b.shapeCast(b.vectorLoadShape(acc_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, head_dim }), &.{ q_rows, head_dim });
+
+    const m_raw = b.maximumf(m_prev, m_tile_128);
+    const m_safe = b.select(b.cmpf(.ogt, m_raw, neg_inf_128), m_raw, zeros_128);
+    const prev_valid = b.cmpf(.ogt, m_prev, neg_inf_128);
+    const alpha_128 = b.select(prev_valid, b.mathExp2(b.select(prev_valid, b.subf(m_prev, m_safe), zeros_128)), zeros_128);
+
+    const m_safe_kv = broadcastCols(b, m_safe, kv_tile);
+    const p_f32 = if (score_mask) |sm| blk_m: {
+        const qk_shifted = b.select(sm, b.subf(qk, m_safe_kv), zeros_kv);
+        break :blk_m b.select(sm, b.mathExp2(qk_shifted), zeros_kv);
+    } else b.mathExp2(b.subf(qk, m_safe_kv));
+
+    const l_tile_1d = b.multiReduction(.add, p_f32, b.zeros(&.{q_rows}, .f32), &.{1});
+    const l_tile_128 = b.broadcastTo(b.shapeCast(l_tile_1d, &.{ q_rows, 1 }), &.{ q_rows, LANES });
+    const l_next = b.addf(b.mulf(l_prev, alpha_128), l_tile_128);
+
+    const p_mat = if (kv_dtype == .f32) p_f32 else p_f32.to(kv_dtype);
+    const pv = b.matmulOpts(p_mat, v_clean, zeros_acc, .{});
+    const alpha_hd = broadcastCols(b, alpha_128, head_dim);
+    const acc_next = b.addf(b.mulf(acc_prev, alpha_hd), pv);
+
+    b.vectorStoreAt(m_ref, b.shapeCast(m_raw, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
+    b.vectorStoreAt(l_ref, b.shapeCast(l_next, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
+    b.vectorStoreAt(acc_ref, b.shapeCast(acc_next, &.{ 1, q_rows, head_dim }), &.{ h_idx, z0_i, z0_i });
+}
+
 fn onlineSoftmaxStep(
     b: *mtt.Builder,
     m_ref: mtt.Value,
@@ -707,59 +1370,19 @@ fn onlineSoftmaxStep(
     kv_dtype: mtt.DType,
     sm_scale: f32,
 ) void {
-    const z0_i = b.constIndex(0);
-    const neg_inf_kv = b.splat(-std.math.inf(f32), &.{ q_rows, kv_tile }, .f32);
-    const neg_inf_128 = b.splat(-std.math.inf(f32), &.{ q_rows, LANES }, .f32);
-    const zeros_kv = b.zeros(&.{ q_rows, kv_tile }, .f32);
-    const zeros_128 = b.zeros(&.{ q_rows, LANES }, .f32);
-    const zeros_acc = b.zeros(&.{ q_rows, head_dim }, .f32);
-    const scale_v = b.splat(sm_scale, &.{ q_rows, kv_tile }, .f32);
-
-    const qk_raw = b.matmulOpts(q_h, k_clean, zeros_kv, .{ .transpose_rhs = true });
-    const qk = b.mulf(qk_raw, scale_v);
-    const qk_for_max = b.select(score_mask, qk, neg_inf_kv);
-
-    const m_tile_1d = b.multiReduction(.maximumf, qk_for_max, b.splat(-std.math.inf(f32), &.{q_rows}, .f32), &.{1});
-    const m_tile_128 = b.broadcastTo(b.shapeCast(m_tile_1d, &.{ q_rows, 1 }), &.{ q_rows, LANES });
-
-    const m_prev = b.shapeCast(b.vectorLoadShape(m_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, LANES }), &.{ q_rows, LANES });
-    const l_prev = b.shapeCast(b.vectorLoadShape(l_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, LANES }), &.{ q_rows, LANES });
-    const acc_prev = b.shapeCast(b.vectorLoadShape(acc_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, q_rows, head_dim }), &.{ q_rows, head_dim });
-
-    const m_raw = b.maximumf(m_prev, m_tile_128);
-    const m_safe = b.select(b.cmpf(.ogt, m_raw, neg_inf_128), m_raw, zeros_128);
-    const prev_valid = b.cmpf(.ogt, m_prev, neg_inf_128);
-    const alpha_128 = b.select(prev_valid, b.exp(b.select(prev_valid, b.subf(m_prev, m_safe), zeros_128)), zeros_128);
-
-    const m_safe_kv = broadcastCols(b, m_safe, kv_tile);
-    const qk_shifted = b.select(score_mask, b.subf(qk, m_safe_kv), zeros_kv);
-    const p_f32 = b.select(score_mask, b.exp(qk_shifted), zeros_kv);
-
-    const l_tile_1d = b.multiReduction(.add, p_f32, b.zeros(&.{q_rows}, .f32), &.{1});
-    const l_tile_128 = b.broadcastTo(b.shapeCast(l_tile_1d, &.{ q_rows, 1 }), &.{ q_rows, LANES });
-    const l_next = b.addf(b.mulf(l_prev, alpha_128), l_tile_128);
-
-    const p_mat = if (kv_dtype == .f32) p_f32 else p_f32.to(kv_dtype);
-    const pv = b.matmulOpts(p_mat, v_clean, zeros_acc, .{});
-    const alpha_hd = broadcastCols(b, alpha_128, head_dim);
-    const acc_next = b.addf(b.mulf(acc_prev, alpha_hd), pv);
-
-    b.vectorStoreAt(m_ref, b.shapeCast(m_raw, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
-    b.vectorStoreAt(l_ref, b.shapeCast(l_next, &.{ 1, q_rows, LANES }), &.{ h_idx, z0_i, z0_i });
-    b.vectorStoreAt(acc_ref, b.shapeCast(acc_next, &.{ 1, q_rows, head_dim }), &.{ h_idx, z0_i, z0_i });
+    onlineSoftmaxStepOpts(b, m_ref, l_ref, acc_ref, h_idx, q_h, k_clean, v_clean, score_mask, q_rows, kv_tile, head_dim, kv_dtype, sm_scale, false);
 }
 
 // ==================== Kernel 1: Decode / General Per-Query ====================
 
 fn runDecode(b: *mtt.Builder, cfg: DecodeCfg) mtt.FinishError!void {
     const a = try b.declareArgsOpts(.{
-        .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .query_start_len = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .block_table = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq_pad }, .dtype = .i32, .memory_space = .hbm } },
         .q = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.num_kv_heads, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .hbm } },
         .kv_pages = .{ .ref = .{ .shape = &.{ cfg.total_num_pages, cfg.page_size, 2 * cfg.num_kv_heads, cfg.head_dim }, .dtype = cfg.kv_dtype, .memory_space = .hbm } },
-        .indices = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm } },
-        .blk_kind = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.num_idx_blks_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .phys_slot = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .run_len = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .run_meta = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, LANES }, .dtype = .i32, .memory_space = .hbm } },
         .o = .{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.num_kv_heads, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .hbm, .role = .output } },
         // VMEM scratch
         .kv_buf = .{ .ref = .{ .shape = &.{ 2, cfg.kv_tile, 2 * cfg.num_kv_heads, cfg.head_dim }, .dtype = cfg.kv_dtype, .memory_space = .vmem, .role = .scratch } },
@@ -770,17 +1393,17 @@ fn runDecode(b: *mtt.Builder, cfg: DecodeCfg) mtt.FinishError!void {
         .l_ref = .{ .ref = .{ .shape = &.{ cfg.num_kv_heads, cfg.hg_pad, LANES }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
         .acc_ref = .{ .ref = .{ .shape = &.{ cfg.num_kv_heads, cfg.hg_pad, cfg.head_dim }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
         // SMEM scratch
-        .seq_pages_smem = .{ .ref = .{ .shape = &.{cfg.pages_per_seq_pad}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
-        .idx_smem = .{ .ref = .{ .shape = &.{ 2, cfg.topk_pad }, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
-        .blk_kind_smem = .{ .ref = .{ .shape = &.{ 2, cfg.num_idx_blks_pad }, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .phys_smem = .{ .ref = .{ .shape = &.{ 2, cfg.topk_pad }, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .run_smem = .{ .ref = .{ .shape = &.{ 2, cfg.topk_pad }, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .meta_smem = .{ .ref = .{ .shape = &.{ 2, LANES }, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
         .o_pending_smem = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
         // Strictly separated DMA semaphores
         .kv_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
         .q_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
         .o_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
-        .idx_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
-        .bk_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
-        .page_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+        .phys_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .run_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .meta_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
     }, &.{}, .{
         .core_type = .tc,
         .emit_scalar_prefetch_attr = true,
@@ -789,11 +1412,17 @@ fn runDecode(b: *mtt.Builder, cfg: DecodeCfg) mtt.FinishError!void {
         .scratch_operands = 17,
     });
 
+    // Zero-copy view of 4D kv_pages [P, page_size, 2*hkv, hd] as flat 3D [P*page_size, 2*hkv, hd]
+    // (TPU tiling only applies to the minor (2*hkv, hd) axes).
+    const kv_flat = b.memRefReshape(a.kv_pages, &.{ cfg.totalSlots(), 2 * cfg.num_kv_heads, cfg.head_dim });
+    // kv_buf is strictly DMA-written (zero VPU stores), allowing Mosaic to overlap next-tile DMAs with VPU loads.
+    const kv_buf = b.annotate(a.kv_buf, .{ .no_store = true });
+
     const c0 = b.constant(.i32, 0);
     const c1 = b.constant(.i32, 1);
     const neg1 = b.constant(.i32, -1);
     const num_q_c = b.constant(.i32, cfg.num_q_tokens);
-    const max_seqs_c = b.constant(.i32, cfg.max_num_seqs);
+    const kv_tile_c = b.constant(.i32, cfg.kv_tile);
 
     b.scalarStore(a.o_pending_smem, neg1, &.{b.constIndex(0)});
     b.scalarStore(a.o_pending_smem, neg1, &.{b.constIndex(1)});
@@ -838,267 +1467,452 @@ fn runDecode(b: *mtt.Builder, cfg: DecodeCfg) mtt.FinishError!void {
         fn call(bb: *mtt.Builder, c_cfg: DecodeCfg, args_: anytype, q_idx: mtt.Value, slot: mtt.Value, wait: bool) void {
             const z0 = bb.constant(.i32, 0);
             const q_sem = bb.semAt(args_.q_sem, &.{slot});
-            const i_sem = bb.semAt(args_.idx_sem, &.{slot});
-            const bk_sem = bb.semAt(args_.bk_sem, &.{slot});
+            const p_sem = bb.semAt(args_.phys_sem, &.{slot});
+            const r_sem = bb.semAt(args_.run_sem, &.{slot});
             const q_src = bb.memRefAt(args_.q, &.{ q_idx, z0, z0, z0 }, &.{ c_cfg.num_kv_heads, c_cfg.hg_pad, c_cfg.head_dim }, &.{});
             const q_dst = bb.memRefAt(args_.q_buf, &.{ slot, z0, z0, z0 }, &.{ c_cfg.num_kv_heads, c_cfg.hg_pad, c_cfg.head_dim }, &.{});
-            const i_src = bb.memRefAt(args_.indices, &.{ q_idx, z0 }, &.{c_cfg.topk_pad}, &.{});
-            const i_dst = bb.memRefAt(args_.idx_smem, &.{ slot, z0 }, &.{c_cfg.topk_pad}, &.{});
-            const bk_src = bb.memRefAt(args_.blk_kind, &.{ q_idx, z0 }, &.{c_cfg.num_idx_blks_pad}, &.{});
-            const bk_dst = bb.memRefAt(args_.blk_kind_smem, &.{ slot, z0 }, &.{c_cfg.num_idx_blks_pad}, &.{});
+            const p_src = bb.memRefAt(args_.phys_slot, &.{ q_idx, z0 }, &.{c_cfg.topk_pad}, &.{});
+            const p_dst = bb.memRefAt(args_.phys_smem, &.{ slot, z0 }, &.{c_cfg.topk_pad}, &.{});
+            const r_src = bb.memRefAt(args_.run_len, &.{ q_idx, z0 }, &.{c_cfg.topk_pad}, &.{});
+            const r_dst = bb.memRefAt(args_.run_smem, &.{ slot, z0 }, &.{c_cfg.topk_pad}, &.{});
             if (!wait) {
                 bb.enqueueDma(q_src, q_dst, q_sem, .{});
-                bb.enqueueDma(i_src, i_dst, i_sem, .{});
-                bb.enqueueDma(bk_src, bk_dst, bk_sem, .{});
+                bb.enqueueDma(p_src, p_dst, p_sem, .{});
+                bb.enqueueDma(r_src, r_dst, r_sem, .{});
+                if (c_cfg.compacted_runs) {
+                    const m_sem = bb.semAt(args_.meta_sem, &.{slot});
+                    const m_src = bb.memRefAt(args_.run_meta, &.{ q_idx, z0 }, &.{LANES}, &.{});
+                    const m_dst = bb.memRefAt(args_.meta_smem, &.{ slot, z0 }, &.{LANES}, &.{});
+                    bb.enqueueDma(m_src, m_dst, m_sem, .{});
+                }
             } else {
                 bb.waitDma2(q_sem, q_src, q_dst, .{});
-                bb.waitDma2(i_sem, i_src, i_dst, .{});
-                bb.waitDma2(bk_sem, bk_src, bk_dst, .{});
+                bb.waitDma2(p_sem, p_src, p_dst, .{});
+                bb.waitDma2(r_sem, r_src, r_dst, .{});
+                if (c_cfg.compacted_runs) {
+                    const m_sem = bb.semAt(args_.meta_sem, &.{slot});
+                    const m_src = bb.memRefAt(args_.run_meta, &.{ q_idx, z0 }, &.{LANES}, &.{});
+                    const m_dst = bb.memRefAt(args_.meta_smem, &.{ slot, z0 }, &.{LANES}, &.{});
+                    bb.waitDma2(m_sem, m_src, m_dst, .{});
+                }
             }
         }
     }.call;
 
     const waitKvTile = struct {
-        fn call(bb: *mtt.Builder, c_cfg: DecodeCfg, args_: anytype, buf_slot: mtt.Value, n_valid: mtt.Value) void {
+        fn call(bb: *mtt.Builder, c_cfg: DecodeCfg, args_: anytype, kv_f: mtt.Value, kv_b: mtt.Value, buf_slot: mtt.Value, n_valid: mtt.Value) void {
             const z0 = bb.constant(.i32, 0);
             const one = bb.constant(.i32, 1);
             const sem = bb.semAt(args_.kv_sem, &.{buf_slot});
-            const full_p = divByConst(bb, n_valid, c_cfg.page_size);
-            const rem_t = modByConst(bb, n_valid, c_cfg.page_size);
-            var wl = bb.openFor(z0, full_p, one, .{});
-            {
-                const src = bb.memRefAt(args_.kv_pages, &.{ z0, z0, z0, z0 }, &.{ c_cfg.page_size, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{});
-                const dst = bb.memRefAt(args_.kv_buf, &.{ buf_slot, z0, z0, z0 }, &.{ c_cfg.page_size, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{});
+            const total_slots = c_cfg.totalSlots();
+            if (total_slots >= c_cfg.kv_tile) {
+                const src = bb.memRefAt(kv_f, &.{ z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{n_valid});
+                const dst = bb.memRefAt(kv_b, &.{ buf_slot, z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{n_valid});
                 bb.waitDma2(sem, src, dst, .{});
-                wl.close();
-            }
-            var if_r = bb.openIf(bb.cmpi(.sgt, rem_t, z0));
-            {
-                const src = bb.memRefAt(args_.kv_pages, &.{ z0, z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{rem_t});
-                const dst = bb.memRefAt(args_.kv_buf, &.{ buf_slot, z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{rem_t});
-                bb.waitDma2(sem, src, dst, .{});
-                if_r.close();
+            } else {
+                const full_c = divByConst(bb, n_valid, total_slots);
+                const rem_t = modByConst(bb, n_valid, total_slots);
+                var wl = bb.openFor(z0, full_c, one, .{});
+                {
+                    const src = bb.memRefAt(kv_f, &.{ z0, z0, z0 }, &.{ total_slots, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{});
+                    const dst = bb.memRefAt(kv_b, &.{ buf_slot, z0, z0, z0 }, &.{ total_slots, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{});
+                    bb.waitDma2(sem, src, dst, .{});
+                    wl.close();
+                }
+                var if_r = bb.openIf(bb.cmpi(.sgt, rem_t, z0));
+                {
+                    const src = bb.memRefAt(kv_f, &.{ z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{rem_t});
+                    const dst = bb.memRefAt(kv_b, &.{ buf_slot, z0, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{rem_t});
+                    bb.waitDma2(sem, src, dst, .{});
+                    if_r.close();
+                }
             }
         }
     }.call;
 
-    // Coalesces contiguous in-page token runs directly from 4D `kv_pages` into `kv_buf[buf_slot, 0..n_valid)`.
-    // Uses VPU-classified 64-index blocks (`blk_kind_smem`) to skip empty blocks in 1 cycle, emit direct
-    // page DMAs for contiguous prefix ramps, and step by 4 on aligned compressed-indexer quads.
-    const fillTile = struct {
-        fn call(bb: *mtt.Builder, c_cfg: DecodeCfg, args_: anytype, idx_slot: mtt.Value, buf_slot: mtt.Value, seq_len: mtt.Value, start_cursor: mtt.Value) [2]mtt.Value {
+    const computeTile = struct {
+        fn runHeads(
+            bb: *mtt.Builder,
+            c_cfg: DecodeCfg,
+            args_: anytype,
+            kv_b: mtt.Value,
+            q_slot_i: mtt.Value,
+            buf_s: mtt.Value,
+            cur_cnt: mtt.Value,
+            tile_len: i64,
+            comptime masked: bool,
+            comptime first_tile: bool,
+        ) void {
             const z0 = bb.constant(.i32, 0);
-            const one = bb.constant(.i32, 1);
-            const two = bb.constant(.i32, 2);
-            const four = bb.constant(.i32, 4);
-            const blk_c = bb.constant(.i32, DECODE_BLK);
-            const topk_c = bb.constant(.i32, c_cfg.topk);
-            const kv_tile_c = bb.constant(.i32, c_cfg.kv_tile);
-            const page_sz_c = bb.constant(.i32, c_cfg.page_size);
-            const max_page_c = bb.constant(.i32, c_cfg.pages_per_seq - 1);
-            const max_phys_p = bb.constant(.i32, c_cfg.total_num_pages - 1);
-            const idx_i = bb.toIndex(idx_slot);
-            const sem = bb.semAt(args_.kv_sem, &.{buf_slot});
+            const z0_i = bb.constIndex(0);
+            const score_mask: ?mtt.Value = if (masked)
+                bb.cmpi(.slt, bb.iota(&.{ c_cfg.hg_pad, tile_len }, .i32, &.{1}), bb.splat(cur_cnt, &.{ c_cfg.hg_pad, tile_len }, .i32))
+            else
+                null;
+            const kv_mask: ?mtt.Value = if (masked)
+                bb.cmpi(.slt, bb.iota(&.{ tile_len, c_cfg.head_dim }, .i32, &.{0}), bb.splat(cur_cnt, &.{ tile_len, c_cfg.head_dim }, .i32))
+            else
+                null;
+            const slot_ref = bb.memRefAt(kv_b, &.{ buf_s, z0, z0, z0 }, &.{ tile_len, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{});
+            const flat_kv = bb.memRefReshape(slot_ref, &.{ tile_len * 2 * c_cfg.num_kv_heads, c_cfg.head_dim });
 
-            var lp = bb.openWhile(.{ start_cursor, z0 }, .{ .i32, .i32 });
-            {
-                const cur = lp.before_carried[0];
-                const dst = lp.before_carried[1];
-                lp.yieldBefore(bb.andi(bb.cmpi(.slt, cur, topk_c), bb.cmpi(.slt, dst, kv_tile_c)), .{ cur, dst });
+            for (0..@intCast(c_cfg.num_kv_heads)) |hu| {
+                const h_i64: i64 = @intCast(hu);
+                const h_idx = bb.constIndex(h_i64);
+                const q_h = bb.shapeCast(
+                    bb.vectorLoadShape(args_.q_buf, &.{ q_slot_i, h_idx, z0_i, z0_i }, &.{ 1, 1, c_cfg.hg_pad, c_cfg.head_dim }),
+                    &.{ c_cfg.hg_pad, c_cfg.head_dim },
+                );
+                const kv = unpackKvFromFlat(bb, flat_kv, c_cfg.kv_dtype, c_cfg.num_kv_heads, tile_len, c_cfg.head_dim, h_i64, kv_mask);
+                const k_clean = if (c_cfg.q_dtype == c_cfg.kv_dtype) kv.k else kv.k.to(c_cfg.q_dtype);
+                onlineSoftmaxStepOpts(
+                    bb,
+                    args_.m_ref,
+                    args_.l_ref,
+                    args_.acc_ref,
+                    h_idx,
+                    q_h,
+                    k_clean,
+                    kv.v,
+                    score_mask,
+                    c_cfg.hg_pad,
+                    tile_len,
+                    c_cfg.head_dim,
+                    c_cfg.kv_dtype,
+                    c_cfg.sm_scale,
+                    first_tile,
+                );
             }
-            {
-                const cur = lp.after_carried[0];
-                const dst = lp.after_carried[1];
-                const blk = divByConst(bb, cur, DECODE_BLK);
-                const off = modByConst(bb, cur, DECODE_BLK);
-                const blk_start = bb.muli(blk, blk_c);
-                const blk_end = bb.minsi(bb.addi(blk_start, blk_c), topk_c);
-                const kind = bb.scalarLoad(args_.blk_kind_smem, &.{ idx_i, bb.toIndex(blk) });
-
-                var if_empty = bb.openIfElse(bb.cmpi(.eq, kind, z0), .{ .i32, .i32 });
-                {
-                    // Case 0: empty 64-index block — skip in 1 cycle.
-                    if_empty.yieldThen(.{ blk_end, dst });
-                }
-                {
-                    var if_ramp = bb.openIfElse(bb.cmpi(.sgt, kind, four), .{ .i32, .i32 });
-                    {
-                        // Case 4+n: contiguous prefix ramp of `ramp_n` valid tokens starting at `idx_smem[blk_start]`.
-                        const ramp_n = bb.subi(kind, four);
-                        const rem_ramp = bb.maxsi(z0, bb.subi(ramp_n, off));
-                        const take_total = bb.minsi(rem_ramp, bb.subi(kv_tile_c, dst));
-                        const base_pos = bb.addi(bb.scalarLoad(args_.idx_smem, &.{ idx_i, bb.toIndex(blk_start) }), off);
-
-                        var r_emit = bb.openWhile(.{z0}, .{.i32});
-                        {
-                            r_emit.yieldBefore(bb.cmpi(.slt, r_emit.before_carried[0], take_total), .{r_emit.before_carried[0]});
-                        }
-                        {
-                            const em = r_emit.after_carried[0];
-                            const p = bb.addi(base_pos, em);
-                            const log_p = bb.minsi(divByConst(bb, p, c_cfg.page_size), max_page_c);
-                            const in_p = modByConst(bb, p, c_cfg.page_size);
-                            const raw_phys = bb.scalarLoad(args_.seq_pages_smem, &.{bb.toIndex(log_p)});
-                            const phys_p = bb.maxsi(z0, bb.minsi(raw_phys, max_phys_p));
-                            const chunk = bb.minsi(bb.subi(take_total, em), bb.subi(page_sz_c, in_p));
-
-                            const src = bb.memRefAt(args_.kv_pages, &.{ phys_p, in_p, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{chunk});
-                            const dst_ref = bb.memRefAt(args_.kv_buf, &.{ buf_slot, bb.addi(dst, em), z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{chunk});
-                            bb.enqueueDma(src, dst_ref, sem, .{});
-                            r_emit.yieldAfter(.{bb.addi(em, chunk)});
-                        }
-                        const done_ramp = bb.cmpi(.sge, bb.addi(off, take_total), ramp_n);
-                        const next_cur = bb.select(done_ramp, blk_end, bb.addi(cur, take_total));
-                        if_ramp.yieldThen(.{ next_cur, bb.addi(dst, take_total) });
-                    }
-                    {
-                        const rem_dst = bb.subi(kv_tile_c, dst);
-                        const use_quad = if (c_cfg.page_size >= 4 and @mod(c_cfg.page_size, 4) == 0)
-                            bb.andi(bb.cmpi(.eq, kind, two), bb.andi(bb.cmpi(.eq, bb.andi(off, bb.constant(.i32, 3)), z0), bb.cmpi(.sge, rem_dst, four)))
-                        else
-                            bb.cmpi(.slt, z0, z0);
-
-                        var if_quad = bb.openIfElse(use_quad, .{ .i32, .i32 });
-                        {
-                            // Case 2: 16 aligned valid 4-token groups — coalesce in steps of 4.
-                            const pos = bb.scalarLoad(args_.idx_smem, &.{ idx_i, bb.toIndex(cur) });
-                            const log_p = bb.minsi(divByConst(bb, pos, c_cfg.page_size), max_page_c);
-                            const in_p = modByConst(bb, pos, c_cfg.page_size);
-                            const raw_phys = bb.scalarLoad(args_.seq_pages_smem, &.{bb.toIndex(log_p)});
-                            const phys_p = bb.maxsi(z0, bb.minsi(raw_phys, max_phys_p));
-
-                            const max_q = bb.andi(bb.minsi(bb.minsi(bb.subi(blk_end, cur), rem_dst), bb.subi(page_sz_c, in_p)), bb.constant(.i32, -4));
-                            var qlp = bb.openWhile(.{four}, .{.i32});
-                            {
-                                const r = qlp.before_carried[0];
-                                const in_b = bb.cmpi(.slt, r, max_q);
-                                const safe_c = bb.minsi(bb.addi(cur, r), bb.subi(topk_c, one));
-                                const nxt_pos = bb.scalarLoad(args_.idx_smem, &.{ idx_i, bb.toIndex(safe_c) });
-                                qlp.yieldBefore(bb.andi(in_b, bb.cmpi(.eq, nxt_pos, bb.addi(pos, r))), .{r});
-                            }
-                            {
-                                qlp.yieldAfter(.{bb.addi(qlp.after_carried[0], four)});
-                            }
-                            const run_len = qlp.results[0];
-                            const src = bb.memRefAt(args_.kv_pages, &.{ phys_p, in_p, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{run_len});
-                            const dst_ref = bb.memRefAt(args_.kv_buf, &.{ buf_slot, dst, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{run_len});
-                            bb.enqueueDma(src, dst_ref, sem, .{});
-                            if_quad.yieldThen(.{ bb.addi(cur, run_len), bb.addi(dst, run_len) });
-                        }
-                        {
-                            // Case 3: general scalar coalescing fallback.
-                            const pos = bb.scalarLoad(args_.idx_smem, &.{ idx_i, bb.toIndex(cur) });
-                            const valid = bb.andi(bb.cmpi(.sge, pos, z0), bb.cmpi(.slt, pos, seq_len));
-                            var if_v = bb.openIfElse(valid, .{ .i32, .i32 });
-                            {
-                                const log_p = bb.minsi(divByConst(bb, pos, c_cfg.page_size), max_page_c);
-                                const in_p = modByConst(bb, pos, c_cfg.page_size);
-                                const raw_phys = bb.scalarLoad(args_.seq_pages_smem, &.{bb.toIndex(log_p)});
-                                const phys_p = bb.maxsi(z0, bb.minsi(raw_phys, max_phys_p));
-
-                                const rem_idx = bb.subi(blk_end, cur);
-                                const rem_page = bb.subi(page_sz_c, in_p);
-                                const rem_seq = bb.subi(seq_len, pos);
-                                const max_run = bb.minsi(bb.minsi(rem_idx, rem_dst), bb.minsi(rem_page, rem_seq));
-
-                                var rlp = bb.openWhile(.{one}, .{.i32});
-                                {
-                                    const r = rlp.before_carried[0];
-                                    const in_b = bb.cmpi(.slt, r, max_run);
-                                    const safe_c = bb.minsi(bb.addi(cur, r), bb.subi(topk_c, one));
-                                    const nxt_pos = bb.scalarLoad(args_.idx_smem, &.{ idx_i, bb.toIndex(safe_c) });
-                                    const contig = bb.cmpi(.eq, nxt_pos, bb.addi(pos, r));
-                                    rlp.yieldBefore(bb.andi(in_b, contig), .{r});
-                                }
-                                {
-                                    rlp.yieldAfter(.{bb.addi(rlp.after_carried[0], one)});
-                                }
-                                const run_len = rlp.results[0];
-
-                                const src = bb.memRefAt(args_.kv_pages, &.{ phys_p, in_p, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{run_len});
-                                const dst_ref = bb.memRefAt(args_.kv_buf, &.{ buf_slot, dst, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{run_len});
-                                bb.enqueueDma(src, dst_ref, sem, .{});
-                                if_v.yieldThen(.{ bb.addi(cur, run_len), bb.addi(dst, run_len) });
-                            }
-                            {
-                                if_v.yieldElse(.{ bb.addi(cur, one), dst });
-                            }
-                            if_quad.yieldElse(.{ if_v.results[0], if_v.results[1] });
-                        }
-                        if_ramp.yieldElse(.{ if_quad.results[0], if_quad.results[1] });
-                    }
-                    if_empty.yieldElse(.{ if_ramp.results[0], if_ramp.results[1] });
-                }
-                lp.yieldAfter(.{ if_empty.results[0], if_empty.results[1] });
-            }
-            return .{ lp.results[0], lp.results[1] };
         }
-    }.call;
+
+        fn dispatch(
+            bb: *mtt.Builder,
+            c_cfg: DecodeCfg,
+            args_: anytype,
+            kv_b: mtt.Value,
+            q_slot: mtt.Value,
+            buf_s: mtt.Value,
+            cur_cnt: mtt.Value,
+            is_first: mtt.Value,
+        ) void {
+            const q_slot_i = bb.toIndex(q_slot);
+            const kt_c = bb.constant(.i32, c_cfg.kv_tile);
+            var if_full = bb.openIfElse(bb.cmpi(.eq, cur_cnt, kt_c), .{});
+            {
+                var if_f0 = bb.openIfElse(is_first, .{});
+                {
+                    runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, false, true);
+                    if_f0.elseBranch();
+                    runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, false, false);
+                    if_f0.close();
+                }
+                if_full.elseBranch();
+                {
+                    if (c_cfg.kv_tile >= 256) {
+                        var if_sm = bb.openIfElse(bb.cmpi(.sle, cur_cnt, bb.constant(.i32, LANES)), .{});
+                        {
+                            var if_s0 = bb.openIfElse(is_first, .{});
+                            {
+                                runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, LANES, true, true);
+                                if_s0.elseBranch();
+                                runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, LANES, true, false);
+                                if_s0.close();
+                            }
+                            if_sm.elseBranch();
+                            {
+                                var if_p0 = bb.openIfElse(is_first, .{});
+                                {
+                                    runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, true, true);
+                                    if_p0.elseBranch();
+                                    runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, true, false);
+                                    if_p0.close();
+                                }
+                            }
+                            if_sm.close();
+                        }
+                    } else {
+                        var if_p0 = bb.openIfElse(is_first, .{});
+                        {
+                            runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, true, true);
+                            if_p0.elseBranch();
+                            runHeads(bb, c_cfg, args_, kv_b, q_slot_i, buf_s, cur_cnt, c_cfg.kv_tile, true, false);
+                            if_p0.close();
+                        }
+                    }
+                }
+                if_full.close();
+            }
+        }
+    }.dispatch;
 
     // Active queries only: [0, total_active_q).
     var if_any_q = b.openIf(bbCmpGt(b, total_active_q, c0));
     {
-        copyQueryRow(b, cfg, a, c0, c0, false);
+        if (cfg.compacted_runs) {
+            // Compacted valid-only run emitter (from PrepareRunsScKernel): zero invalid skips,
+            // zero per-run minsi on full runs, plus cross-query kv_buf prefetching.
+            const fillCompactedTile = struct {
+                fn call(
+                    bb: *mtt.Builder,
+                    c_cfg: DecodeCfg,
+                    args_: anytype,
+                    kv_f: mtt.Value,
+                    kv_b: mtt.Value,
+                    idx_slot: mtt.Value,
+                    buf_slot: mtt.Value,
+                    raw_runs: mtt.Value,
+                    want: mtt.Value,
+                    r_in: mtt.Value,
+                    p_in: mtt.Value,
+                    l_in: mtt.Value,
+                ) [3]mtt.Value {
+                    const z0 = bb.constant(.i32, 0);
+                    const one = bb.constant(.i32, 1);
+                    const sentinel = bb.addi(want, one);
+                    const idx_i = bb.toIndex(idx_slot);
+                    const sem = bb.semAt(args_.kv_sem, &.{buf_slot});
 
-        var q_lp = b.openFor(c0, total_active_q, c1, .{ c0, neg1 });
-        {
-            const q_idx = q_lp.iv;
-            const seq_in = q_lp.carried[0];
-            const loaded_seq_in = q_lp.carried[1];
+                    // Emit all whole runs that fit within [dst, want).
+                    var lp = bb.openWhile(.{ z0, r_in, p_in, l_in }, .{ .i32, .i32, .i32, .i32 });
+                    {
+                        const dst = lp.before_carried[0];
+                        const r_c = lp.before_carried[1];
+                        const p_c = lp.before_carried[2];
+                        const l_c = lp.before_carried[3];
+                        lp.yieldBefore(bb.cmpi(.sle, bb.addi(dst, l_c), want), .{ dst, r_c, p_c, l_c });
+                    }
+                    {
+                        const dst = lp.after_carried[0];
+                        const r_c = lp.after_carried[1];
+                        const p_c = lp.after_carried[2];
+                        const l_c = lp.after_carried[3];
+                        const src = bb.memRefAt(kv_f, &.{ p_c, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{l_c});
+                        const dst_ref = bb.memRefAt(kv_b, &.{ buf_slot, dst, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{l_c});
+                        bb.enqueueDma(src, dst_ref, sem, .{});
+                        const next_r = bb.addi(r_c, one);
+                        var if_more = bb.openIfElse(bb.cmpi(.slt, next_r, raw_runs), .{ .i32, .i32 });
+                        {
+                            const nr_i = bb.toIndex(next_r);
+                            if_more.yieldThen(.{
+                                bb.scalarLoad(args_.phys_smem, &.{ idx_i, nr_i }),
+                                bb.scalarLoad(args_.run_smem, &.{ idx_i, nr_i }),
+                            });
+                        }
+                        {
+                            if_more.yieldElse(.{ z0, sentinel });
+                        }
+                        lp.yieldAfter(.{ bb.addi(dst, l_c), next_r, if_more.results[0], if_more.results[1] });
+                    }
 
-            const q_slot = b.andi(q_idx, c1);
-            const next_q_slot = b.subi(c1, q_slot);
-            const next_q = b.addi(q_idx, c1);
+                    // At most one run straddles the tile boundary.
+                    const dst_after = lp.results[0];
+                    const r_after = lp.results[1];
+                    const p_after = lp.results[2];
+                    const l_after = lp.results[3];
+                    var if_rem = bb.openIfElse(bb.cmpi(.slt, dst_after, want), .{ .i32, .i32 });
+                    {
+                        const take = bb.subi(want, dst_after);
+                        const src = bb.memRefAt(kv_f, &.{ p_after, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{take});
+                        const dst_ref = bb.memRefAt(kv_b, &.{ buf_slot, dst_after, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{take});
+                        bb.enqueueDma(src, dst_ref, sem, .{});
+                        if_rem.yieldThen(.{ bb.addi(p_after, take), bb.subi(l_after, take) });
+                    }
+                    {
+                        if_rem.yieldElse(.{ p_after, l_after });
+                    }
+                    return .{ r_after, if_rem.results[0], if_rem.results[1] };
+                }
+            }.call;
 
-            var if_nq = b.openIf(b.cmpi(.slt, next_q, total_active_q));
+            const startQueryTile0 = struct {
+                fn call(
+                    bb: *mtt.Builder,
+                    c_cfg: DecodeCfg,
+                    args_: anytype,
+                    kv_f: mtt.Value,
+                    kv_b: mtt.Value,
+                    slot: mtt.Value,
+                    buf_slot: mtt.Value,
+                ) [5]mtt.Value {
+                    const z0 = bb.constant(.i32, 0);
+                    const slot_i = bb.toIndex(slot);
+                    const raw_runs = bb.scalarLoad(args_.meta_smem, &.{ slot_i, bb.constIndex(0) });
+                    const tot = bb.scalarLoad(args_.meta_smem, &.{ slot_i, bb.constIndex(1) });
+                    var if_pos = bb.openIfElse(bb.cmpi(.sgt, tot, z0), .{ .i32, .i32, .i32 });
+                    {
+                        const p0 = bb.scalarLoad(args_.phys_smem, &.{ slot_i, bb.constIndex(0) });
+                        const l0 = bb.scalarLoad(args_.run_smem, &.{ slot_i, bb.constIndex(0) });
+                        const want0 = bb.minsi(bb.constant(.i32, c_cfg.kv_tile), tot);
+                        const nxt = fillCompactedTile(bb, c_cfg, args_, kv_f, kv_b, slot, buf_slot, raw_runs, want0, z0, p0, l0);
+                        if_pos.yieldThen(.{ nxt[0], nxt[1], nxt[2] });
+                    }
+                    {
+                        if_pos.yieldElse(.{ z0, z0, z0 });
+                    }
+                    return .{ raw_runs, tot, if_pos.results[0], if_pos.results[1], if_pos.results[2] };
+                }
+            }.call;
+
+            copyQueryRow(b, cfg, a, c0, c0, false);
+            copyQueryRow(b, cfg, a, c0, c0, true);
+            const init_q = startQueryTile0(b, cfg, a, kv_flat, kv_buf, c0, c0);
+
+            var q_lp = b.openFor(c0, total_active_q, c1, .{ c0, init_q[0], init_q[1], init_q[2], init_q[3], init_q[4] });
             {
-                copyQueryRow(b, cfg, a, next_q, next_q_slot, false);
-                if_nq.close();
-            }
-            copyQueryRow(b, cfg, a, q_idx, q_slot, true);
+                const q_idx = q_lp.iv;
+                const cur_buf_in = q_lp.carried[0];
+                const cur_runs = q_lp.carried[1];
+                const cur_tot = q_lp.carried[2];
+                const cur_r0 = q_lp.carried[3];
+                const cur_p0 = q_lp.carried[4];
+                const cur_l0 = q_lp.carried[5];
 
-            // Advance `seq_idx` past any empty/completed sequences.
-            var s_adv = b.openWhile(.{seq_in}, .{.i32});
+                const q_slot = b.andi(q_idx, c1);
+                const next_q_slot = b.subi(c1, q_slot);
+                const next_q = b.addi(q_idx, c1);
+                const has_next_q = b.cmpi(.slt, next_q, total_active_q);
+
+                var if_nq = b.openIf(has_next_q);
+                {
+                    copyQueryRow(b, cfg, a, next_q, next_q_slot, false);
+                    if_nq.close();
+                }
+                waitOutputSlot(b, cfg, a, q_slot);
+
+                const z0_i = b.constIndex(0);
+                const q_slot_i = b.toIndex(q_slot);
+
+                var if_tot = b.openIfElse(b.cmpi(.sgt, cur_tot, c0), .{ .i32, .i32, .i32, .i32, .i32, .i32 });
+                {
+                    const num_tiles = divByConst(b, b.addi(cur_tot, b.constant(.i32, cfg.kv_tile - 1)), cfg.kv_tile);
+                    var t_lp = b.openFor(c0, num_tiles, c1, .{ cur_buf_in, cur_r0, cur_p0, cur_l0, c0, c0 });
+                    {
+                        const t_idx = t_lp.iv;
+                        const buf_s = t_lp.carried[0];
+                        const r_c = t_lp.carried[1];
+                        const p_c = t_lp.carried[2];
+                        const l_c = t_lp.carried[3];
+                        const next_buf = b.subi(c1, buf_s);
+
+                        const tile_base = b.muli(t_idx, kv_tile_c);
+                        const cur_cnt = b.minsi(kv_tile_c, b.subi(cur_tot, tile_base));
+                        const next_t = b.addi(t_idx, c1);
+
+                        var if_nt = b.openIfElse(b.cmpi(.slt, next_t, num_tiles), .{ .i32, .i32, .i32, .i32, .i32 });
+                        {
+                            const nxt_cnt = b.minsi(kv_tile_c, b.subi(cur_tot, b.addi(tile_base, kv_tile_c)));
+                            const nxt = fillCompactedTile(b, cfg, a, kv_flat, kv_buf, q_slot, next_buf, cur_runs, nxt_cnt, r_c, p_c, l_c);
+                            if_nt.yieldThen(.{ nxt[0], nxt[1], nxt[2], c0, c0 });
+                        }
+                        {
+                            // Last tile of query q: prefetch query q+1's tile 0 into next_buf to eliminate inter-query bubbles.
+                            var if_hnq = b.openIfElse(has_next_q, .{ .i32, .i32, .i32, .i32, .i32 });
+                            {
+                                copyQueryRow(b, cfg, a, next_q, next_q_slot, true);
+                                const nq = startQueryTile0(b, cfg, a, kv_flat, kv_buf, next_q_slot, next_buf);
+                                if_hnq.yieldThen(.{ nq[2], nq[3], nq[4], nq[0], nq[1] });
+                            }
+                            {
+                                if_hnq.yieldElse(.{ c0, c0, c0, c0, c0 });
+                            }
+                            if_nt.yieldElse(.{ if_hnq.results[0], if_hnq.results[1], if_hnq.results[2], if_hnq.results[3], if_hnq.results[4] });
+                        }
+
+                        waitKvTile(b, cfg, a, kv_flat, kv_buf, buf_s, cur_cnt);
+                        computeTile(b, cfg, a, kv_buf, q_slot, buf_s, cur_cnt, b.cmpi(.eq, t_idx, c0));
+                        t_lp.yield(.{ next_buf, if_nt.results[0], if_nt.results[1], if_nt.results[2], if_nt.results[3], if_nt.results[4] });
+                    }
+
+                    const z128 = b.zeros(&.{ cfg.hg_pad, LANES }, .f32);
+                    const o128 = b.splat(@as(f32, 1.0), &.{ cfg.hg_pad, LANES }, .f32);
+                    for (0..@intCast(cfg.num_kv_heads)) |hu| {
+                        const h_idx = b.constIndex(@intCast(hu));
+                        const l_val = b.shapeCast(b.vectorLoadShape(a.l_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, LANES }), &.{ cfg.hg_pad, LANES });
+                        const acc_val = b.shapeCast(b.vectorLoadShape(a.acc_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, cfg.head_dim }), &.{ cfg.hg_pad, cfg.head_dim });
+                        const denom = b.select(b.cmpf(.ogt, l_val, z128), l_val, o128);
+                        const out_f32 = b.divf(acc_val, broadcastCols(b, denom, cfg.head_dim));
+                        const out_q = if (cfg.q_dtype == .f32) out_f32 else out_f32.to(cfg.q_dtype);
+                        b.vectorStoreAt(a.o_buf, b.shapeCast(out_q, &.{ 1, 1, cfg.hg_pad, cfg.head_dim }), &.{ q_slot_i, h_idx, z0_i, z0_i });
+                    }
+                    if_tot.yieldThen(.{ t_lp.results[0], t_lp.results[4], t_lp.results[5], t_lp.results[1], t_lp.results[2], t_lp.results[3] });
+                }
+                {
+                    const z_out = b.zeros(&.{ 1, 1, cfg.hg_pad, cfg.head_dim }, cfg.q_dtype);
+                    for (0..@intCast(cfg.num_kv_heads)) |hu| {
+                        b.vectorStoreAt(a.o_buf, z_out, &.{ q_slot_i, b.constIndex(@intCast(hu)), z0_i, z0_i });
+                    }
+                    var if_hnq = b.openIfElse(has_next_q, .{ .i32, .i32, .i32, .i32, .i32 });
+                    {
+                        copyQueryRow(b, cfg, a, next_q, next_q_slot, true);
+                        const nq = startQueryTile0(b, cfg, a, kv_flat, kv_buf, next_q_slot, cur_buf_in);
+                        if_hnq.yieldThen(.{ nq[0], nq[1], nq[2], nq[3], nq[4] });
+                    }
+                    {
+                        if_hnq.yieldElse(.{ c0, c0, c0, c0, c0 });
+                    }
+                    if_tot.yieldElse(.{ cur_buf_in, if_hnq.results[0], if_hnq.results[1], if_hnq.results[2], if_hnq.results[3], if_hnq.results[4] });
+                }
+                enqueueOutputSlot(b, cfg, a, q_slot, q_idx);
+                q_lp.yield(.{ if_tot.results[0], if_tot.results[1], if_tot.results[2], if_tot.results[3], if_tot.results[4], if_tot.results[5] });
+            }
+        } else {
+            // Uncompacted fallback path (non-v7x TPUs or oversized VMEM shapes).
+            const fillTile = struct {
+                fn call(bb: *mtt.Builder, c_cfg: DecodeCfg, args_: anytype, kv_f: mtt.Value, kv_b: mtt.Value, idx_slot: mtt.Value, buf_slot: mtt.Value, start_cursor: mtt.Value) [2]mtt.Value {
+                    const z0 = bb.constant(.i32, 0);
+                    const topk_c = bb.constant(.i32, c_cfg.topk);
+                    const kt_c = bb.constant(.i32, c_cfg.kv_tile);
+                    const idx_i = bb.toIndex(idx_slot);
+                    const sem = bb.semAt(args_.kv_sem, &.{buf_slot});
+
+                    var lp = bb.openWhile(.{ start_cursor, z0 }, .{ .i32, .i32 });
+                    {
+                        const cur = lp.before_carried[0];
+                        const dst = lp.before_carried[1];
+                        lp.yieldBefore(bb.andi(bb.cmpi(.slt, cur, topk_c), bb.cmpi(.slt, dst, kt_c)), .{ cur, dst });
+                    }
+                    {
+                        const cur = lp.after_carried[0];
+                        const dst = lp.after_carried[1];
+                        const cur_i = bb.toIndex(cur);
+                        const rlen = bb.scalarLoad(args_.run_smem, &.{ idx_i, cur_i });
+                        var if_pos = bb.openIfElse(bb.cmpi(.sgt, rlen, z0), .{ .i32, .i32 });
+                        {
+                            const take = bb.minsi(rlen, bb.subi(kt_c, dst));
+                            const pslot = bb.scalarLoad(args_.phys_smem, &.{ idx_i, cur_i });
+                            const src = bb.memRefAt(kv_f, &.{ pslot, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{take});
+                            const dst_ref = bb.memRefAt(kv_b, &.{ buf_slot, dst, z0, z0 }, &.{ kDyn, 2 * c_cfg.num_kv_heads, c_cfg.head_dim }, &.{take});
+                            bb.enqueueDma(src, dst_ref, sem, .{});
+                            if_pos.yieldThen(.{ bb.addi(cur, take), bb.addi(dst, take) });
+                        }
+                        {
+                            if_pos.yieldElse(.{ bb.subi(cur, rlen), dst });
+                        }
+                        lp.yieldAfter(.{ if_pos.results[0], if_pos.results[1] });
+                    }
+                    return .{ lp.results[0], lp.results[1] };
+                }
+            }.call;
+
+            copyQueryRow(b, cfg, a, c0, c0, false);
+
+            var q_lp = b.openFor(c0, total_active_q, c1, .{});
             {
-                const s = s_adv.before_carried[0];
-                const in_b = b.cmpi(.slt, s, max_seqs_c);
-                const safe_s = b.minsi(s, b.subi(max_seqs_c, c1));
-                const s_end = b.scalarLoad(a.query_start_len, &.{b.toIndex(b.addi(safe_s, c1))});
-                s_adv.yieldBefore(b.andi(in_b, b.cmpi(.sge, q_idx, s_end)), .{s});
-            }
-            {
-                s_adv.yieldAfter(.{b.addi(s_adv.after_carried[0], c1)});
-            }
-            const seq_idx = s_adv.results[0];
+                const q_idx = q_lp.iv;
+                const q_slot = b.andi(q_idx, c1);
+                const next_q_slot = b.subi(c1, q_slot);
+                const next_q = b.addi(q_idx, c1);
 
-            waitOutputSlot(b, cfg, a, q_slot);
+                var if_nq = b.openIf(b.cmpi(.slt, next_q, total_active_q));
+                {
+                    copyQueryRow(b, cfg, a, next_q, next_q_slot, false);
+                    if_nq.close();
+                }
+                copyQueryRow(b, cfg, a, q_idx, q_slot, true);
+                waitOutputSlot(b, cfg, a, q_slot);
 
-            // Load sequence page table when switching sequences.
-            var if_load_tbl = b.openIf(b.cmpi(.ne, seq_idx, loaded_seq_in));
-            {
-                const p_sem = b.semAt(a.page_sem, &.{c0});
-                const p_src = b.memRefAt(a.block_table, &.{ seq_idx, c0 }, &.{cfg.pages_per_seq_pad}, &.{});
-                const p_dst = b.memRefAt(a.seq_pages_smem, &.{c0}, &.{cfg.pages_per_seq_pad}, &.{});
-                b.enqueueDma(p_src, p_dst, p_sem, .{});
-                b.waitDma2(p_sem, p_src, p_dst, .{});
-                if_load_tbl.close();
-            }
-
-            const z0_i = b.constIndex(0);
-            const neg_inf_128 = b.splat(-std.math.inf(f32), &.{ 1, cfg.hg_pad, LANES }, .f32);
-            const zeros_128 = b.zeros(&.{ 1, cfg.hg_pad, LANES }, .f32);
-            const zeros_acc = b.zeros(&.{ 1, cfg.hg_pad, cfg.head_dim }, .f32);
-            for (0..@intCast(cfg.num_kv_heads)) |hu| {
-                const h_idx = b.constIndex(@intCast(hu));
-                b.vectorStoreAt(a.m_ref, neg_inf_128, &.{ h_idx, z0_i, z0_i });
-                b.vectorStoreAt(a.l_ref, zeros_128, &.{ h_idx, z0_i, z0_i });
-                b.vectorStoreAt(a.acc_ref, zeros_acc, &.{ h_idx, z0_i, z0_i });
-            }
-
-            const seq_len = b.scalarLoad(a.kv_lens, &.{b.toIndex(seq_idx)});
-            var if_has_kv = b.openIfElse(b.cmpi(.sgt, seq_len, c0), .{.i32});
-            {
-                const first = fillTile(b, cfg, a, q_slot, c0, seq_len, c0);
+                const z0_i = b.constIndex(0);
+                const first = fillTile(b, cfg, a, kv_flat, kv_buf, q_slot, c0, c0);
                 var t_lp = b.openWhile(.{ first[0], first[1], c0, c0 }, .{ .i32, .i32, .i32, .i32 });
                 {
                     t_lp.yieldBefore(b.cmpi(.sgt, t_lp.before_carried[1], c0), t_lp.before_carried);
@@ -1110,62 +1924,39 @@ fn runDecode(b: *mtt.Builder, cfg: DecodeCfg) mtt.FinishError!void {
                     const t_idx = t_lp.after_carried[3];
                     const next_buf = b.subi(c1, buf_s);
 
-                    const nxt = fillTile(b, cfg, a, q_slot, next_buf, seq_len, cur_c);
-                    waitKvTile(b, cfg, a, buf_s, cur_cnt);
-
-                    const score_mask = b.cmpi(.slt, b.iota(&.{ cfg.hg_pad, cfg.kv_tile }, .i32, &.{1}), b.splat(cur_cnt, &.{ cfg.hg_pad, cfg.kv_tile }, .i32));
-                    const kv_mask = b.cmpi(.slt, b.iota(&.{ cfg.kv_tile, cfg.head_dim }, .i32, &.{0}), b.splat(cur_cnt, &.{ cfg.kv_tile, cfg.head_dim }, .i32));
-                    const zeros_hd_f32 = b.zeros(&.{ cfg.kv_tile, cfg.head_dim }, .f32);
-                    const slot_ref = b.memRefAt(a.kv_buf, &.{ buf_s, c0, c0, c0 }, &.{ cfg.kv_tile, 2 * cfg.num_kv_heads, cfg.head_dim }, &.{});
-                    const flat_kv = b.memRefReshape(slot_ref, &.{ cfg.kvFlatRows(), cfg.head_dim });
-                    const q_slot_i = b.toIndex(q_slot);
-
-                    for (0..@intCast(cfg.num_kv_heads)) |hu| {
-                        const h_i64: i64 = @intCast(hu);
-                        const h_idx = b.constIndex(h_i64);
-                        const q_h = b.shapeCast(
-                            b.vectorLoadShape(a.q_buf, &.{ q_slot_i, h_idx, z0_i, z0_i }, &.{ 1, 1, cfg.hg_pad, cfg.head_dim }),
-                            &.{ cfg.hg_pad, cfg.head_dim },
-                        );
-                        const kv = unpackKvFromFlat(b, flat_kv, cfg.kv_dtype, cfg.num_kv_heads, cfg.kv_tile, cfg.head_dim, h_i64);
-                        const k_clean = b.select(kv_mask, kv.k.to(.f32), zeros_hd_f32).to(cfg.q_dtype);
-                        const v_clean = b.select(kv_mask, kv.v.to(.f32), zeros_hd_f32).to(cfg.kv_dtype);
-                        onlineSoftmaxStep(b, a.m_ref, a.l_ref, a.acc_ref, h_idx, q_h, k_clean, v_clean, score_mask, cfg.hg_pad, cfg.kv_tile, cfg.head_dim, cfg.kv_dtype, cfg.sm_scale);
-                    }
+                    const nxt = fillTile(b, cfg, a, kv_flat, kv_buf, q_slot, next_buf, cur_c);
+                    waitKvTile(b, cfg, a, kv_flat, kv_buf, buf_s, cur_cnt);
+                    computeTile(b, cfg, a, kv_buf, q_slot, buf_s, cur_cnt, b.cmpi(.eq, t_idx, c0));
                     t_lp.yieldAfter(.{ nxt[0], nxt[1], next_buf, b.addi(t_idx, c1) });
                 }
-                if_has_kv.yieldThen(.{t_lp.results[3]});
-            }
-            {
-                if_has_kv.yieldElse(.{c0});
-            }
-            const tiles_done = if_has_kv.results[0];
+                const tiles_done = t_lp.results[3];
 
-            const q_slot_i = b.toIndex(q_slot);
-            var if_done = b.openIfElse(b.cmpi(.sgt, tiles_done, c0), .{});
-            {
-                const z128 = b.zeros(&.{ cfg.hg_pad, LANES }, .f32);
-                const o128 = b.splat(@as(f32, 1.0), &.{ cfg.hg_pad, LANES }, .f32);
-                for (0..@intCast(cfg.num_kv_heads)) |hu| {
-                    const h_idx = b.constIndex(@intCast(hu));
-                    const l_val = b.shapeCast(b.vectorLoadShape(a.l_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, LANES }), &.{ cfg.hg_pad, LANES });
-                    const acc_val = b.shapeCast(b.vectorLoadShape(a.acc_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, cfg.head_dim }), &.{ cfg.hg_pad, cfg.head_dim });
-                    const denom = b.select(b.cmpf(.ogt, l_val, z128), l_val, o128);
-                    const out_f32 = b.divf(acc_val, broadcastCols(b, denom, cfg.head_dim));
-                    const out_q = if (cfg.q_dtype == .f32) out_f32 else out_f32.to(cfg.q_dtype);
-                    b.vectorStoreAt(a.o_buf, b.shapeCast(out_q, &.{ 1, 1, cfg.hg_pad, cfg.head_dim }), &.{ q_slot_i, h_idx, z0_i, z0_i });
-                }
-                if_done.elseBranch();
+                const q_slot_i = b.toIndex(q_slot);
+                var if_done = b.openIfElse(b.cmpi(.sgt, tiles_done, c0), .{});
                 {
-                    const z_out = b.zeros(&.{ 1, 1, cfg.hg_pad, cfg.head_dim }, cfg.q_dtype);
+                    const z128 = b.zeros(&.{ cfg.hg_pad, LANES }, .f32);
+                    const o128 = b.splat(@as(f32, 1.0), &.{ cfg.hg_pad, LANES }, .f32);
                     for (0..@intCast(cfg.num_kv_heads)) |hu| {
-                        b.vectorStoreAt(a.o_buf, z_out, &.{ q_slot_i, b.constIndex(@intCast(hu)), z0_i, z0_i });
+                        const h_idx = b.constIndex(@intCast(hu));
+                        const l_val = b.shapeCast(b.vectorLoadShape(a.l_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, LANES }), &.{ cfg.hg_pad, LANES });
+                        const acc_val = b.shapeCast(b.vectorLoadShape(a.acc_ref, &.{ h_idx, z0_i, z0_i }, &.{ 1, cfg.hg_pad, cfg.head_dim }), &.{ cfg.hg_pad, cfg.head_dim });
+                        const denom = b.select(b.cmpf(.ogt, l_val, z128), l_val, o128);
+                        const out_f32 = b.divf(acc_val, broadcastCols(b, denom, cfg.head_dim));
+                        const out_q = if (cfg.q_dtype == .f32) out_f32 else out_f32.to(cfg.q_dtype);
+                        b.vectorStoreAt(a.o_buf, b.shapeCast(out_q, &.{ 1, 1, cfg.hg_pad, cfg.head_dim }), &.{ q_slot_i, h_idx, z0_i, z0_i });
                     }
+                    if_done.elseBranch();
+                    {
+                        const z_out = b.zeros(&.{ 1, 1, cfg.hg_pad, cfg.head_dim }, cfg.q_dtype);
+                        for (0..@intCast(cfg.num_kv_heads)) |hu| {
+                            b.vectorStoreAt(a.o_buf, z_out, &.{ q_slot_i, b.constIndex(@intCast(hu)), z0_i, z0_i });
+                        }
+                    }
+                    if_done.close();
                 }
-                if_done.close();
+                enqueueOutputSlot(b, cfg, a, q_slot, q_idx);
+                q_lp.close();
             }
-            enqueueOutputSlot(b, cfg, a, q_slot, q_idx);
-            q_lp.yield(.{ seq_idx, seq_idx });
         }
         if_any_q.close();
     }
@@ -1366,7 +2157,6 @@ fn runPrefill(b: *mtt.Builder, cfg: PrefillCfg) mtt.FinishError!void {
     const ones_qrows_128 = b.splat(@as(i32, 1), &.{ cfg.q_rows, LANES }, .i32);
     const zeros_qrows_128 = b.zeros(&.{ cfg.q_rows, LANES }, .i32);
     const kv_row_iota_hd = b.iota(&.{ cfg.kv_tile, cfg.head_dim }, .i32, &.{0});
-    const zeros_kv_hd_f32 = b.zeros(&.{ cfg.kv_tile, cfg.head_dim }, .f32);
 
     // Prefetch Q-block 0.
     copyQBlock(b, cfg, a, c0, c0, false);
@@ -1538,10 +2328,9 @@ fn runPrefill(b: *mtt.Builder, cfg: PrefillCfg) mtt.FinishError!void {
                                 b.vectorLoadShape(a.q_buf, &.{ qb_slot_i, h_idx, z0_i, z0_i }, &.{ 1, 1, cfg.q_rows, cfg.head_dim }),
                                 &.{ cfg.q_rows, cfg.head_dim },
                             );
-                            const kv = unpackKvFromFlat(b, flat_kv, cfg.kv_dtype, cfg.num_kv_heads, cfg.kv_tile, cfg.head_dim, h_i64);
-                            const k_clean = b.select(kv_mask, kv.k.to(.f32), zeros_kv_hd_f32).to(cfg.q_dtype);
-                            const v_clean = b.select(kv_mask, kv.v.to(.f32), zeros_kv_hd_f32).to(cfg.kv_dtype);
-                            onlineSoftmaxStep(b, a.m_ref, a.l_ref, a.acc_ref, h_idx, q_h, k_clean, v_clean, score_mask, cfg.q_rows, cfg.kv_tile, cfg.head_dim, cfg.kv_dtype, cfg.sm_scale);
+                            const kv = unpackKvFromFlat(b, flat_kv, cfg.kv_dtype, cfg.num_kv_heads, cfg.kv_tile, cfg.head_dim, h_i64, kv_mask);
+                            const k_clean = if (cfg.q_dtype == cfg.kv_dtype) kv.k else kv.k.to(cfg.q_dtype);
+                            onlineSoftmaxStep(b, a.m_ref, a.l_ref, a.acc_ref, h_idx, q_h, k_clean, kv.v, score_mask, cfg.q_rows, cfg.kv_tile, cfg.head_dim, cfg.kv_dtype, cfg.sm_scale);
                         }
                         t_lp.yieldAfter(.{ next_t, next_buf });
                     }
@@ -1918,4 +2707,948 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
     const dup_hbm = b.memRefSlice(a.dup_flags, &.{b.muli(unit, c16)}, &.{cfg.lanes}, &.{});
     b.enqueueDma(a.dup_buf, dup_hbm, sem, .{});
     b.waitDma2(sem, a.dup_buf, dup_hbm, .{});
+}
+
+fn divByConstVec(b: *mtt.Builder, val: mtt.Value, comptime_d: i64, lanes: i64) mtt.Value {
+    if (comptime_d == 1) return val;
+    if (std.math.isPowerOfTwo(@as(u64, @intCast(comptime_d)))) {
+        const shift: i32 = @intCast(std.math.log2_int(u64, @intCast(comptime_d)));
+        return b.shrui(val, b.splat(shift, &.{lanes}, .i32));
+    }
+    return b.divsi(val, b.splat(@as(i32, @intCast(comptime_d)), &.{lanes}, .i32));
+}
+
+fn modByConstVec(b: *mtt.Builder, val: mtt.Value, comptime_d: i64, lanes: i64) mtt.Value {
+    if (comptime_d == 1) return b.zeros(&.{lanes}, .i32);
+    if (std.math.isPowerOfTwo(@as(u64, @intCast(comptime_d)))) {
+        return b.andi(val, b.splat(@as(i32, @intCast(comptime_d - 1)), &.{lanes}, .i32));
+    }
+    return b.remsi(val, b.splat(@as(i32, @intCast(comptime_d)), &.{lanes}, .i32));
+}
+
+fn mulByConstVec(b: *mtt.Builder, val: mtt.Value, comptime_d: i64, lanes: i64) mtt.Value {
+    if (comptime_d == 1) return val;
+    if (std.math.isPowerOfTwo(@as(u64, @intCast(comptime_d)))) {
+        const shift: i32 = @intCast(std.math.log2_int(u64, @intCast(comptime_d)));
+        return b.shli(val, b.splat(shift, &.{lanes}, .i32));
+    }
+    return b.muli(val, b.splat(@as(i32, @intCast(comptime_d)), &.{lanes}, .i32));
+}
+
+fn scPrefixSum16(b: *mtt.Builder, vec: mtt.Value) mtt.Value {
+    const all_ones = b.splat(@as(i64, 1), &.{16}, .i1);
+    return b.scan(vec, .sum, all_ones);
+}
+
+/// SparseCore parallel physical-run preparer (2 cores x 16 subcores = 32 parallel units,
+/// `needs_layout_passes = false` with hardware `tpu.scan` + `loadGather` + `storeScatter`).
+/// For each query row, resolves valid logical indices through `block_table` into flat physical
+/// KV slots, compacts contiguous physical runs (dropping all `-1` / out-of-range entries while
+/// preserving duplicate indices as separate runs), and emits `(run_phys, run_len, run_meta)`
+/// where `run_meta[q, 0] = raw_runs` and `run_meta[q, 1] = total_tokens`.
+fn runPrepareRunsSc(b: *mtt.Builder, cfg: PrepareRunsScCfg) mtt.FinishError!void {
+    std.debug.assert(cfg.lanes == 16);
+    std.debug.assert(@mod(cfg.topk_pad, LANES) == 0 and cfg.topk_pad >= LANES);
+    std.debug.assert(@mod(cfg.pages_per_seq_pad, LANES) == 0 and cfg.pages_per_seq_pad >= cfg.pages_per_seq);
+    std.debug.assert(@mod(cfg.seqs_pad, LANES) == 0 and cfg.seqs_pad >= cfg.max_num_seqs);
+    std.debug.assert(@mod(cfg.qsl_pad, LANES) == 0 and cfg.qsl_pad >= cfg.max_num_seqs + 1);
+
+    const units = cfg.num_cores * cfg.num_subcores;
+    const Spec = mtt.ArgSpec.Kind;
+    const a = try b.declareArgsOpts(.{
+        .core_idx = Spec{ .scalar = .i32 },
+        .subcore_idx = Spec{ .scalar = .i32 },
+        .indices = Spec{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .block_table = Spec{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .seq_lens = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .hbm } },
+        .query_start_len = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .hbm } },
+        .run_phys = Spec{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        .run_len = Spec{ .ref = .{ .shape = &.{ cfg.num_q_tokens, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        .run_meta = Spec{ .ref = .{ .shape = &.{ cfg.num_q_tokens, LANES }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        .sl_buf = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .qsl_buf = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .bt_buf = Spec{ .ref = .{ .shape = &.{cfg.pages_per_seq_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .idx_buf = Spec{ .ref = .{ .shape = &.{cfg.topk_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .out_phys_buf = Spec{ .ref = .{ .shape = &.{cfg.topk_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .out_len_buf = Spec{ .ref = .{ .shape = &.{cfg.topk_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .out_meta_buf = Spec{ .ref = .{ .shape = &.{LANES}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .dma_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+    }, &.{}, .{
+        .core_type = .sc_vector_subcore,
+        .dimension_semantics = &.{ .core_parallel, .subcore_parallel },
+        .iteration_bounds = &.{ cfg.num_cores, cfg.num_subcores },
+        .emit_scalar_prefetch_attr = true,
+        .pallas_window_params = true,
+        .window_hbm_refs = true,
+        .sc_transform_indices = true,
+        .scratch_operands = 8,
+    });
+
+    const scalarVmem = struct {
+        fn load(bb: *mtt.Builder, ref: mtt.Value, idx: mtt.Value) mtt.Value {
+            return bb.vectorExtract(bb.loadGather(ref, &.{bb.splat(idx, &.{16}, .i32)}, .{}), &.{0});
+        }
+    }.load;
+
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c16 = b.constant(.i32, cfg.lanes);
+    const max_seqs_c = b.constant(.i32, cfg.max_num_seqs);
+    const num_q_c = b.constant(.i32, cfg.num_q_tokens);
+    const topk_pad_c = b.constant(.i32, cfg.topk_pad);
+
+    const zero_v = b.zeros(&.{cfg.lanes}, .i32);
+    const ones_v = b.splat(@as(i32, 1), &.{cfg.lanes}, .i32);
+    const neg1_v = b.splat(@as(i32, -1), &.{cfg.lanes}, .i32);
+    const neg2_v = b.splat(@as(i32, -2), &.{cfg.lanes}, .i32);
+    const topk_v = b.splat(@as(i32, @intCast(cfg.topk)), &.{cfg.lanes}, .i32);
+    const max_page_v = b.splat(@as(i32, @intCast(cfg.pages_per_seq - 1)), &.{cfg.lanes}, .i32);
+    const max_phys_page_v = b.splat(@as(i32, @intCast(cfg.total_num_pages - 1)), &.{cfg.lanes}, .i32);
+    const max_idx_v = b.splat(@as(i32, @intCast(cfg.topk_pad - 1)), &.{cfg.lanes}, .i32);
+    const lane_iota = b.iota(&.{cfg.lanes}, .i32, &.{0});
+    const is_lane0 = b.cmpi(.eq, lane_iota, zero_v);
+    const is_lane1 = b.cmpi(.eq, lane_iota, ones_v);
+
+    const sem = b.semAt(a.dma_sem, &.{c0});
+    b.enqueueDma(a.seq_lens, a.sl_buf, sem, .{});
+    b.enqueueDma(a.query_start_len, a.qsl_buf, sem, .{});
+    b.waitDma2(sem, a.seq_lens, a.sl_buf, .{});
+    b.waitDma2(sem, a.query_start_len, a.qsl_buf, .{});
+
+    // Zero all 128 words of out_meta_buf once; per-query updates write only words 0..15.
+    var zm = b.openFor(c0, b.constant(.i32, LANES), c16, .{});
+    {
+        b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.toIndex(zm.iv)});
+        zm.close();
+    }
+
+    const total_active_q = b.minsi(
+        b.maxsi(scalarVmem(b, a.qsl_buf, max_seqs_c), c0),
+        num_q_c,
+    );
+    // Interleave across the 2 SparseCores first so small batches (2..32) use both cores.
+    const unit = b.addi(b.muli(a.subcore_idx, b.constant(.i32, cfg.num_cores)), a.core_idx);
+
+    var q_lp = b.openFor(unit, num_q_c, b.constant(.i32, units), .{});
+    {
+        const q = q_lp.iv;
+        const meta_dst = b.memRefAt(a.run_meta, &.{ q, c0 }, &.{LANES}, &.{});
+
+        var if_act = b.openIfElse(b.cmpi(.slt, q, total_active_q), .{});
+        {
+            // Binary search smallest `s` in [0, max_num_seqs] with qsl[s + 1] > q.
+            var bs_lp = b.openWhile(.{ c0, max_seqs_c }, .{ .i32, .i32 });
+            {
+                bs_lp.yieldBefore(b.cmpi(.slt, bs_lp.before_carried[0], bs_lp.before_carried[1]), bs_lp.before_carried);
+            }
+            {
+                const lo = bs_lp.after_carried[0];
+                const hi = bs_lp.after_carried[1];
+                const mid = b.shrui(b.addi(lo, hi), c1);
+                const end_q = scalarVmem(b, a.qsl_buf, b.addi(mid, c1));
+                const go_right = b.cmpi(.sle, end_q, q);
+                bs_lp.yieldAfter(.{ b.select(go_right, b.addi(mid, c1), lo), b.select(go_right, hi, mid) });
+            }
+            const seq_idx = bs_lp.results[0];
+            const row_valid = b.cmpi(.slt, seq_idx, max_seqs_c);
+            const safe_seq = b.minsi(seq_idx, b.subi(max_seqs_c, c1));
+            const q_sl = b.select(row_valid, scalarVmem(b, a.sl_buf, safe_seq), c0);
+
+            var if_sl = b.openIfElse(b.cmpi(.sgt, q_sl, c0), .{});
+            {
+                const idx_src = b.memRefAt(a.indices, &.{ q, c0 }, &.{cfg.topk_pad}, &.{});
+                const bt_src = b.memRefAt(a.block_table, &.{ safe_seq, c0 }, &.{cfg.pages_per_seq_pad}, &.{});
+                b.enqueueDma(idx_src, a.idx_buf, sem, .{});
+                b.enqueueDma(bt_src, a.bt_buf, sem, .{});
+                b.waitDma2(sem, idx_src, a.idx_buf, .{});
+                b.waitDma2(sem, bt_src, a.bt_buf, .{});
+
+                // Pass 1: resolve logical indices -> flat physical KV slots in-place in idx_buf.
+                const q_sl_v = b.splat(q_sl, &.{cfg.lanes}, .i32);
+                var p1 = b.openForOpts(c0, topk_pad_c, c16, .{}, .{ .sc_parallel_access = true, .sc_loop_unroll_factor = 4 });
+                {
+                    const k = p1.iv;
+                    const k_i = b.toIndex(k);
+                    const v = b.tpuVectorLoadShape(a.idx_buf, &.{k_i}, &.{cfg.lanes}, .{});
+                    const k_pos = b.addi(b.splat(k, &.{cfg.lanes}, .i32), lane_iota);
+                    const ok = b.andi(b.cmpi(.slt, k_pos, topk_v), b.andi(b.cmpi(.sge, v, zero_v), b.cmpi(.slt, v, q_sl_v)));
+                    const safe_v = b.select(ok, v, zero_v);
+                    const log_page = b.minsi(divByConstVec(b, safe_v, cfg.page_size, cfg.lanes), max_page_v);
+                    const in_page = modByConstVec(b, safe_v, cfg.page_size, cfg.lanes);
+                    const phys_page = b.maxsi(zero_v, b.minsi(b.loadGather(a.bt_buf, &.{log_page}, .{}), max_phys_page_v));
+                    const pslot = b.select(ok, b.addi(mulByConstVec(b, phys_page, cfg.page_size, cfg.lanes), in_page), neg1_v);
+                    b.vectorStoreAt(a.idx_buf, pslot, &.{k_i});
+                    p1.close();
+                }
+
+                // Pass 2: detect contiguous physical run starts/ends via hardware tpu.scan + storeScatter.
+                var p2 = b.openForOpts(c0, topk_pad_c, c16, .{ zero_v, zero_v }, .{ .sc_parallel_access = true, .sc_loop_unroll_factor = 4 });
+                {
+                    const k = p2.iv;
+                    const s_cnt = p2.carried[0];
+                    const e_cnt = p2.carried[1];
+                    const k_i = b.toIndex(k);
+                    const v = b.tpuVectorLoadShape(a.idx_buf, &.{k_i}, &.{cfg.lanes}, .{});
+                    const k_pos = b.addi(b.splat(k, &.{cfg.lanes}, .i32), lane_iota);
+
+                    const prev_idx = b.maxsi(b.subi(k_pos, ones_v), zero_v);
+                    const prev_v = b.select(b.cmpi(.eq, k_pos, zero_v), neg2_v, b.loadGather(a.idx_buf, &.{prev_idx}, .{}));
+                    const next_idx = b.minsi(b.addi(k_pos, ones_v), max_idx_v);
+                    const next_v = b.select(b.cmpi(.eq, k_pos, max_idx_v), neg2_v, b.loadGather(a.idx_buf, &.{next_idx}, .{}));
+
+                    const is_valid = b.cmpi(.sge, v, zero_v);
+                    const cont_prev = b.andi(b.cmpi(.sge, prev_v, zero_v), b.cmpi(.eq, v, b.addi(prev_v, ones_v)));
+                    const cont_next = b.andi(b.cmpi(.sge, next_v, zero_v), b.cmpi(.eq, next_v, b.addi(v, ones_v)));
+                    const is_start = b.andi(is_valid, b.xori(cont_prev, b.splat(@as(i64, 1), &.{cfg.lanes}, .i1)));
+                    const is_end = b.andi(is_valid, b.xori(cont_next, b.splat(@as(i64, 1), &.{cfg.lanes}, .i1)));
+
+                    const s_ranks = scPrefixSum16(b, b.select(is_start, ones_v, zero_v));
+                    const s_pos = b.minsi(b.maxsi(b.subi(b.addi(s_cnt, s_ranks), ones_v), zero_v), max_idx_v);
+                    b.storeScatter(a.out_phys_buf, &.{s_pos}, v, .{ .mask = is_start });
+                    const s_cnt_next = b.addi(s_cnt, b.splat(b.vectorExtract(s_ranks, &.{cfg.lanes - 1}), &.{cfg.lanes}, .i32));
+
+                    const e_ranks = scPrefixSum16(b, b.select(is_end, ones_v, zero_v));
+                    const e_pos = b.minsi(b.maxsi(b.subi(b.addi(e_cnt, e_ranks), ones_v), zero_v), max_idx_v);
+                    b.storeScatter(a.out_len_buf, &.{e_pos}, v, .{ .mask = is_end });
+                    const e_cnt_next = b.addi(e_cnt, b.splat(b.vectorExtract(e_ranks, &.{cfg.lanes - 1}), &.{cfg.lanes}, .i32));
+
+                    p2.yield(.{ s_cnt_next, e_cnt_next });
+                }
+
+                // Pass 3: compute run_len = end - start + 1 and total_tokens over ONLY the emitted runs.
+                const raw_runs = b.vectorExtract(p2.results[0], &.{0});
+                const runs_aligned16 = b.andi(b.addi(raw_runs, b.constant(.i32, 15)), b.constant(.i32, -16));
+                const raw_runs_v = b.splat(raw_runs, &.{cfg.lanes}, .i32);
+                var p3 = b.openForOpts(c0, runs_aligned16, c16, .{zero_v}, .{ .sc_parallel_access = true, .sc_loop_unroll_factor = 4 });
+                {
+                    const r = p3.iv;
+                    const tot_acc = p3.carried[0];
+                    const r_i = b.toIndex(r);
+                    const st = b.tpuVectorLoadShape(a.out_phys_buf, &.{r_i}, &.{cfg.lanes}, .{});
+                    const en = b.tpuVectorLoadShape(a.out_len_buf, &.{r_i}, &.{cfg.lanes}, .{});
+                    const in_r = b.cmpi(.slt, b.addi(b.splat(r, &.{cfg.lanes}, .i32), lane_iota), raw_runs_v);
+                    const rl = b.select(in_r, b.addi(b.subi(en, st), ones_v), zero_v);
+                    b.vectorStoreAt(a.out_len_buf, rl, &.{r_i});
+                    p3.yield(.{b.addi(tot_acc, rl)});
+                }
+                const total_tokens = b.vectorExtract(scPrefixSum16(b, p3.results[0]), &.{cfg.lanes - 1});
+
+                var meta_v = b.select(is_lane0, b.splat(raw_runs, &.{cfg.lanes}, .i32), zero_v);
+                meta_v = b.select(is_lane1, b.splat(total_tokens, &.{cfg.lanes}, .i32), meta_v);
+                b.vectorStoreAt(a.out_meta_buf, meta_v, &.{b.constIndex(0)});
+                b.enqueueDma(a.out_meta_buf, meta_dst, sem, .{});
+
+                var if_runs = b.openIf(b.cmpi(.sgt, raw_runs, c0));
+                {
+                    const dma_len = b.assumeMultiple(
+                        b.muli(b.shrui(b.addi(raw_runs, b.constant(.i32, LANES - 1)), b.constant(.i32, 7)), b.constant(.i32, LANES)),
+                        LANES,
+                    );
+                    const p_src = b.memRefSlice(a.out_phys_buf, &.{c0}, &.{kDyn}, &.{dma_len});
+                    const p_dst = b.memRefAt(a.run_phys, &.{ q, c0 }, &.{kDyn}, &.{dma_len});
+                    const l_src = b.memRefSlice(a.out_len_buf, &.{c0}, &.{kDyn}, &.{dma_len});
+                    const l_dst = b.memRefAt(a.run_len, &.{ q, c0 }, &.{kDyn}, &.{dma_len});
+                    b.enqueueDma(p_src, p_dst, sem, .{});
+                    b.enqueueDma(l_src, l_dst, sem, .{});
+                    b.waitDma2(sem, p_src, p_dst, .{});
+                    b.waitDma2(sem, l_src, l_dst, .{});
+                    if_runs.close();
+                }
+                b.waitDma2(sem, a.out_meta_buf, meta_dst, .{});
+
+                if_sl.elseBranch();
+                {
+                    b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.constIndex(0)});
+                    b.enqueueDma(a.out_meta_buf, meta_dst, sem, .{});
+                    b.waitDma2(sem, a.out_meta_buf, meta_dst, .{});
+                }
+                if_sl.close();
+            }
+            if_act.elseBranch();
+            {
+                b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.constIndex(0)});
+                b.enqueueDma(a.out_meta_buf, meta_dst, sem, .{});
+                b.waitDma2(sem, a.out_meta_buf, meta_dst, .{});
+            }
+            if_act.close();
+        }
+        q_lp.close();
+    }
+}
+
+/// SparseCore parallel KV gather kernel (2 cores x 16 subcores = 32 parallel units,
+/// `needs_layout_passes = false`):
+/// Resolves logical `indices` through `block_table`, compacts valid physical slots via hardware
+/// `tpu.scan` + `storeScatter` (skipping all `-1` / out-of-range entries), and gathers the
+/// compacted KV rows from 4D `kv_pages` zero-copy into contiguous `gathered_kv` in HBM using
+/// multi-slot x 4-stream pipelined `tpu.enqueue_indirect_dma` with zero VPU data repacking.
+fn runGatherKvSc(b: *mtt.Builder, cfg: GatherKvScCfg) mtt.FinishError!void {
+    std.debug.assert(cfg.lanes == 16);
+    std.debug.assert(cfg.num_kv_heads == 1);
+    std.debug.assert(cfg.kv_dtype == .bf16 or cfg.kv_dtype == .f16);
+    std.debug.assert(@mod(cfg.topk_pad, LANES) == 0 and cfg.topk_pad >= LANES);
+    std.debug.assert(@mod(cfg.pages_per_seq_pad, LANES) == 0 and cfg.pages_per_seq_pad >= cfg.pages_per_seq);
+    std.debug.assert(@mod(cfg.seqs_pad, LANES) == 0 and cfg.seqs_pad >= cfg.max_num_seqs);
+    std.debug.assert(@mod(cfg.qsl_pad, LANES) == 0 and cfg.qsl_pad >= cfg.max_num_seqs + 1);
+
+    const chunks = cfg.chunksPerHead();
+    const units = cfg.num_cores * cfg.num_subcores;
+    const subcores_per_q: i64 = if (cfg.wave_q <= 8) 4 else if (cfg.wave_q <= 16) 2 else 1;
+    const q_stride = @divExact(units, subcores_per_q);
+
+    const Spec = mtt.ArgSpec.Kind;
+    const a = try b.declareArgsOpts(.{
+        .core_idx = Spec{ .scalar = .i32 },
+        .subcore_idx = Spec{ .scalar = .i32 },
+        .kv_pages = Spec{ .ref = .{ .shape = &.{ cfg.total_num_pages, cfg.page_size, 2 * cfg.num_kv_heads, cfg.head_dim }, .dtype = cfg.kv_dtype, .memory_space = .hbm } },
+        .indices = Spec{ .ref = .{ .shape = &.{ cfg.wave_q, cfg.topk_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .block_table = Spec{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq_pad }, .dtype = .i32, .memory_space = .hbm } },
+        .seq_lens = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .hbm } },
+        .query_start_len = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .hbm } },
+        .gathered_kv = Spec{ .ref = .{ .shape = &.{ cfg.wave_q, chunks, cfg.topk_pad, LANES }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        .run_meta = Spec{ .ref = .{ .shape = &.{ cfg.wave_q, LANES }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        // Scratch VMEM
+        .sl_buf = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .qsl_buf = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .bt_buf = Spec{ .ref = .{ .shape = &.{cfg.pages_per_seq_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .idx_buf = Spec{ .ref = .{ .shape = &.{cfg.topk_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .pslot_buf = Spec{ .ref = .{ .shape = &.{cfg.topk_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .word_buf = Spec{ .ref = .{ .shape = &.{ cfg.slots, chunks, cfg.streams, cfg.lanes, LANES }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .out_meta_buf = Spec{ .ref = .{ .shape = &.{LANES}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        // Semaphores
+        .read_sem = .{ .sem_array = .{ .shape = &.{ cfg.slots, cfg.streams }, .kind = .dma } },
+        .write_sem = .{ .sem_array = .{ .shape = &.{cfg.slots}, .kind = .dma } },
+        .aux_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+    }, &.{}, .{
+        .core_type = .sc_vector_subcore,
+        .dimension_semantics = &.{ .core_parallel, .subcore_parallel },
+        .iteration_bounds = &.{ cfg.num_cores, cfg.num_subcores },
+        .emit_scalar_prefetch_attr = true,
+        .pallas_window_params = true,
+        .window_hbm_refs = true,
+        .sc_transform_indices = true,
+        .scratch_operands = 10,
+    });
+
+    // Zero-copy view of 4D kv_pages [P, page_size, 2, head_dim] bf16/f16 (`T(2,128)(2,1)`)
+    // as flat 2D [total_slots * (head_dim / 128), 128] i32: row (pslot * chunks + c) holds
+    // token `pslot`'s packed (K, V) words for columns [c*128 .. (c+1)*128).
+    const kv_3d = b.memRefReshape(a.kv_pages, &.{ cfg.totalSlots(), 2, cfg.head_dim });
+    const kv_i32 = b.memRefBitcastShape(kv_3d, &.{ cfg.totalSlots(), 1, cfg.head_dim }, .i32);
+    const kv_128 = b.memRefReshape(kv_i32, &.{ cfg.totalSlots() * chunks, LANES });
+
+    const scalarVmem = struct {
+        fn load(bb: *mtt.Builder, ref: mtt.Value, idx: mtt.Value) mtt.Value {
+            return bb.vectorExtract(bb.loadGather(ref, &.{bb.splat(idx, &.{16}, .i32)}, .{}), &.{0});
+        }
+    }.load;
+
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c16 = b.constant(.i32, cfg.lanes);
+    const neg1_s = b.constant(.i32, -1);
+    const max_seqs_c = b.constant(.i32, cfg.max_num_seqs);
+    const total_q_c = b.constant(.i32, cfg.total_q_tokens);
+    const wave_q_c = b.constant(.i32, cfg.wave_q);
+    const q_off_c = b.constant(.i32, cfg.q_offset);
+    const topk_pad_c = b.constant(.i32, cfg.topk_pad);
+
+    const zero_v = b.zeros(&.{cfg.lanes}, .i32);
+    const ones_v = b.splat(@as(i32, 1), &.{cfg.lanes}, .i32);
+    const neg1_v = b.splat(@as(i32, -1), &.{cfg.lanes}, .i32);
+    const topk_v = b.splat(@as(i32, @intCast(cfg.topk)), &.{cfg.lanes}, .i32);
+    const max_page_v = b.splat(@as(i32, @intCast(cfg.pages_per_seq - 1)), &.{cfg.lanes}, .i32);
+    const max_phys_page_v = b.splat(@as(i32, @intCast(cfg.total_num_pages - 1)), &.{cfg.lanes}, .i32);
+    const max_idx_v = b.splat(@as(i32, @intCast(cfg.topk_pad - 1)), &.{cfg.lanes}, .i32);
+    const lane_iota = b.iota(&.{cfg.lanes}, .i32, &.{0});
+    const is_lane0 = b.cmpi(.eq, lane_iota, zero_v);
+
+    const aux_sem = b.semAt(a.aux_sem, &.{c0});
+    b.enqueueDma(a.seq_lens, a.sl_buf, aux_sem, .{});
+    b.enqueueDma(a.query_start_len, a.qsl_buf, aux_sem, .{});
+    b.waitDma2(aux_sem, a.seq_lens, a.sl_buf, .{});
+    b.waitDma2(aux_sem, a.query_start_len, a.qsl_buf, .{});
+
+    var zm = b.openFor(c0, b.constant(.i32, LANES), c16, .{});
+    {
+        b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.toIndex(zm.iv)});
+        zm.close();
+    }
+
+    const total_active_q = b.minsi(
+        b.maxsi(scalarVmem(b, a.qsl_buf, max_seqs_c), c0),
+        total_q_c,
+    );
+
+    const unit = b.addi(b.muli(a.subcore_idx, b.constant(.i32, cfg.num_cores)), a.core_idx);
+    const my_q_start = divByConst(b, unit, subcores_per_q);
+    const my_part = modByConst(b, unit, subcores_per_q);
+    const is_part0 = b.cmpi(.eq, my_part, c0);
+
+    const emitGather = struct {
+        fn call(
+            bb: *mtt.Builder,
+            c_cfg: GatherKvScCfg,
+            args_: anytype,
+            kv_flat: mtt.Value,
+            g_step: mtt.Value,
+            slot: mtt.Value,
+            wait: bool,
+        ) void {
+            const z0 = bb.constant(.i32, 0);
+            const n1_s = bb.constant(.i32, -1);
+            const zv = bb.zeros(&.{c_cfg.lanes}, .i32);
+            const n1_v = bb.splat(@as(i32, -1), &.{c_cfg.lanes}, .i32);
+            const step_base = bb.muli(g_step, bb.constant(.i32, c_cfg.stepTokens()));
+            const n_ch = c_cfg.chunksPerHead();
+
+            var si: i64 = 0;
+            while (si < c_cfg.streams) : (si += 1) {
+                const s_c = bb.constant(.i32, si);
+                const sem = bb.semAtStepwise(args_.read_sem, &.{ slot, s_c });
+                const off = bb.addi(step_base, bb.constant(.i32, si * c_cfg.lanes));
+                if (!wait) {
+                    const pslots = bb.tpuVectorLoadShape(args_.pslot_buf, &.{bb.toIndex(off)}, &.{c_cfg.lanes}, .{});
+                    const is_v = bb.cmpi(.sge, pslots, zv);
+                    const pslots_scaled = mulByConstVec(bb, pslots, n_ch, c_cfg.lanes);
+                    var ci: i64 = 0;
+                    while (ci < n_ch) : (ci += 1) {
+                        const row_off = bb.select(
+                            is_v,
+                            if (ci == 0) pslots_scaled else bb.addi(pslots_scaled, bb.splat(@as(i32, @intCast(ci)), &.{c_cfg.lanes}, .i32)),
+                            n1_v,
+                        );
+                        const dst = bb.memRefAt(args_.word_buf, &.{ slot, bb.constant(.i32, ci), s_c, z0, z0 }, &.{ c_cfg.lanes, LANES }, &.{});
+                        bb.enqueueIndirectDma(kv_flat, dst, row_off, sem, .{ .offset_filter = n1_s });
+                    }
+                } else {
+                    var ci: i64 = 0;
+                    while (ci < n_ch) : (ci += 1) {
+                        const dst = bb.memRefAt(args_.word_buf, &.{ slot, bb.constant(.i32, ci), s_c, z0, z0 }, &.{ c_cfg.lanes, LANES }, &.{});
+                        bb.waitIndirectDma(sem, kv_flat, dst);
+                    }
+                }
+            }
+        }
+    }.call;
+
+    const emitWrite = struct {
+        fn call(
+            bb: *mtt.Builder,
+            c_cfg: GatherKvScCfg,
+            args_: anytype,
+            q_local: mtt.Value,
+            g_step: mtt.Value,
+            slot: mtt.Value,
+            wait: bool,
+        ) void {
+            const z0 = bb.constant(.i32, 0);
+            const tok_off = bb.muli(g_step, bb.constant(.i32, c_cfg.stepTokens()));
+            const sem = bb.semAt(args_.write_sem, &.{slot});
+            const n_ch = c_cfg.chunksPerHead();
+            var ci: i64 = 0;
+            while (ci < n_ch) : (ci += 1) {
+                const c_c = bb.constant(.i32, ci);
+                const src_3d = bb.memRefAt(args_.word_buf, &.{ slot, c_c, z0, z0, z0 }, &.{ c_cfg.streams, c_cfg.lanes, LANES }, &.{});
+                const src_64 = bb.memRefReshape(src_3d, &.{ c_cfg.stepTokens(), LANES });
+                const dst_64 = bb.memRefAt(args_.gathered_kv, &.{ q_local, c_c, tok_off, z0 }, &.{ c_cfg.stepTokens(), LANES }, &.{});
+                if (!wait) {
+                    bb.enqueueDma(src_64, dst_64, sem, .{});
+                } else {
+                    bb.waitDma2(sem, src_64, dst_64, .{});
+                }
+            }
+        }
+    }.call;
+
+    const slots_c = b.constant(.i32, cfg.slots);
+    const sub_q_c = b.constant(.i32, subcores_per_q);
+
+    var q_lp = b.openFor(my_q_start, wave_q_c, b.constant(.i32, q_stride), .{});
+    {
+        const q_local = q_lp.iv;
+        const q_global = b.addi(q_off_c, q_local);
+        const meta_dst = b.memRefAt(a.run_meta, &.{ q_local, c0 }, &.{LANES}, &.{});
+
+        var if_act = b.openIfElse(b.cmpi(.slt, q_global, total_active_q), .{});
+        {
+            var bs_lp = b.openWhile(.{ c0, max_seqs_c }, .{ .i32, .i32 });
+            {
+                bs_lp.yieldBefore(b.cmpi(.slt, bs_lp.before_carried[0], bs_lp.before_carried[1]), bs_lp.before_carried);
+            }
+            {
+                const lo = bs_lp.after_carried[0];
+                const hi = bs_lp.after_carried[1];
+                const mid = b.shrui(b.addi(lo, hi), c1);
+                const end_q = scalarVmem(b, a.qsl_buf, b.addi(mid, c1));
+                const go_right = b.cmpi(.sle, end_q, q_global);
+                bs_lp.yieldAfter(.{ b.select(go_right, b.addi(mid, c1), lo), b.select(go_right, hi, mid) });
+            }
+            const seq_idx = bs_lp.results[0];
+            const row_valid = b.cmpi(.slt, seq_idx, max_seqs_c);
+            const safe_seq = b.minsi(seq_idx, b.subi(max_seqs_c, c1));
+            const q_sl = b.select(row_valid, scalarVmem(b, a.sl_buf, safe_seq), c0);
+
+            var if_sl = b.openIfElse(b.cmpi(.sgt, q_sl, c0), .{});
+            {
+                const idx_src = b.memRefAt(a.indices, &.{ q_local, c0 }, &.{cfg.topk_pad}, &.{});
+                const bt_src = b.memRefAt(a.block_table, &.{ safe_seq, c0 }, &.{cfg.pages_per_seq_pad}, &.{});
+                b.enqueueDma(idx_src, a.idx_buf, aux_sem, .{});
+                b.enqueueDma(bt_src, a.bt_buf, aux_sem, .{});
+                b.waitDma2(aux_sem, idx_src, a.idx_buf, .{});
+                b.waitDma2(aux_sem, bt_src, a.bt_buf, .{});
+
+                // Fused pass: resolve logical indices -> flat physical slots AND compact valid slots.
+                const q_sl_v = b.splat(q_sl, &.{cfg.lanes}, .i32);
+                var p1 = b.openForOpts(c0, topk_pad_c, c16, .{zero_v}, .{ .sc_parallel_access = true, .sc_loop_unroll_factor = 4 });
+                {
+                    const k = p1.iv;
+                    const v_cnt = p1.carried[0];
+                    const v = b.tpuVectorLoadShape(a.idx_buf, &.{b.toIndex(k)}, &.{cfg.lanes}, .{});
+                    const k_pos = b.addi(b.splat(k, &.{cfg.lanes}, .i32), lane_iota);
+                    const ok = b.andi(b.cmpi(.slt, k_pos, topk_v), b.andi(b.cmpi(.sge, v, zero_v), b.cmpi(.slt, v, q_sl_v)));
+                    const safe_v = b.select(ok, v, zero_v);
+                    const log_page = b.minsi(divByConstVec(b, safe_v, cfg.page_size, cfg.lanes), max_page_v);
+                    const in_page = modByConstVec(b, safe_v, cfg.page_size, cfg.lanes);
+                    const phys_page = b.maxsi(zero_v, b.minsi(b.loadGather(a.bt_buf, &.{log_page}, .{}), max_phys_page_v));
+                    const pslot = b.addi(mulByConstVec(b, phys_page, cfg.page_size, cfg.lanes), in_page);
+
+                    const ranks = scPrefixSum16(b, b.select(ok, ones_v, zero_v));
+                    const dst_pos = b.minsi(b.maxsi(b.subi(b.addi(v_cnt, ranks), ones_v), zero_v), max_idx_v);
+                    b.storeScatter(a.pslot_buf, &.{dst_pos}, pslot, .{ .mask = ok });
+                    p1.yield(.{b.addi(v_cnt, b.splat(b.vectorExtract(ranks, &.{cfg.lanes - 1}), &.{cfg.lanes}, .i32))});
+                }
+                const valid_count = b.vectorExtract(p1.results[0], &.{0});
+
+                // Only part 0 writes run_meta[q_local, 0] = valid_count (overlapped with gather).
+                var if_m0 = b.openIf(is_part0);
+                {
+                    const meta_v = b.select(is_lane0, b.splat(valid_count, &.{cfg.lanes}, .i32), zero_v);
+                    b.vectorStoreAt(a.out_meta_buf, meta_v, &.{b.constIndex(0)});
+                    b.enqueueDma(a.out_meta_buf, meta_dst, aux_sem, .{});
+                    if_m0.close();
+                }
+
+                // Pad tail [valid_count, alignUp(valid_count, 64)) with -1 so offset_filter skips padding.
+                const num_steps = b.shrui(b.addi(valid_count, b.constant(.i32, 63)), b.constant(.i32, 6));
+                const pad_start = b.andi(valid_count, b.constant(.i32, -16));
+                const pad_end = b.muli(num_steps, b.constant(.i32, cfg.stepTokens()));
+                const valid_count_v = b.splat(valid_count, &.{cfg.lanes}, .i32);
+                var pad_lp = b.openFor(pad_start, pad_end, c16, .{});
+                {
+                    const j = pad_lp.iv;
+                    const j_i = b.toIndex(j);
+                    const cur = b.tpuVectorLoadShape(a.pslot_buf, &.{j_i}, &.{cfg.lanes}, .{});
+                    const j_pos = b.addi(b.splat(j, &.{cfg.lanes}, .i32), lane_iota);
+                    b.vectorStoreAt(a.pslot_buf, b.select(b.cmpi(.slt, j_pos, valid_count_v), cur, neg1_v), &.{j_i});
+                    pad_lp.close();
+                }
+
+                // Multi-slot x 4-stream pipelined indirect gather -> direct HBM write.
+                const rem_steps = b.subi(num_steps, my_part);
+                const my_steps = b.select(
+                    b.cmpi(.sgt, rem_steps, c0),
+                    divByConst(b, b.addi(rem_steps, b.constant(.i32, subcores_per_q - 1)), subcores_per_q),
+                    c0,
+                );
+                const pre_limit = b.minsi(b.constant(.i32, cfg.slots - 1), my_steps);
+                var pre_lp = b.openFor(c0, pre_limit, c1, .{});
+                {
+                    const g_step = b.addi(my_part, b.muli(pre_lp.iv, sub_q_c));
+                    emitGather(b, cfg, a, kv_128, g_step, pre_lp.iv, false);
+                    pre_lp.close();
+                }
+
+                var s_lp = b.openFor(c0, my_steps, c1, .{});
+                {
+                    const s_idx = s_lp.iv;
+                    const slot = b.remsi(s_idx, slots_c);
+                    const g_step = b.addi(my_part, b.muli(s_idx, sub_q_c));
+
+                    emitGather(b, cfg, a, kv_128, g_step, slot, true);
+
+                    var if_ww = b.openIf(b.cmpi(.sge, s_idx, c1));
+                    {
+                        const prev_s = b.subi(s_idx, c1);
+                        const prev_slot = b.remsi(prev_s, slots_c);
+                        const prev_g = b.addi(my_part, b.muli(prev_s, sub_q_c));
+                        emitWrite(b, cfg, a, q_local, prev_g, prev_slot, true);
+                        if_ww.close();
+                    }
+
+                    const pf_s = b.addi(s_idx, b.constant(.i32, cfg.slots - 1));
+                    var if_pf = b.openIf(b.cmpi(.slt, pf_s, my_steps));
+                    {
+                        const pf_slot = b.remsi(pf_s, slots_c);
+                        const pf_g = b.addi(my_part, b.muli(pf_s, sub_q_c));
+                        emitGather(b, cfg, a, kv_128, pf_g, pf_slot, false);
+                        if_pf.close();
+                    }
+
+                    emitWrite(b, cfg, a, q_local, g_step, slot, false);
+                    s_lp.close();
+                }
+
+                var if_drain = b.openIf(b.cmpi(.sgt, my_steps, c0));
+                {
+                    const last_s = b.subi(my_steps, c1);
+                    const last_slot = b.remsi(last_s, slots_c);
+                    const last_g = b.addi(my_part, b.muli(last_s, sub_q_c));
+                    emitWrite(b, cfg, a, q_local, last_g, last_slot, true);
+                    if_drain.close();
+                }
+
+                var if_m0w = b.openIf(is_part0);
+                {
+                    b.waitDma2(aux_sem, a.out_meta_buf, meta_dst, .{});
+                    if_m0w.close();
+                }
+
+                if_sl.elseBranch();
+                {
+                    var if_z0 = b.openIf(is_part0);
+                    {
+                        b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.constIndex(0)});
+                        b.enqueueDma(a.out_meta_buf, meta_dst, aux_sem, .{});
+                        b.waitDma2(aux_sem, a.out_meta_buf, meta_dst, .{});
+                        if_z0.close();
+                    }
+                }
+                if_sl.close();
+            }
+            if_act.elseBranch();
+            {
+                var if_z1 = b.openIf(is_part0);
+                {
+                    b.vectorStoreAt(a.out_meta_buf, zero_v, &.{b.constIndex(0)});
+                    b.enqueueDma(a.out_meta_buf, meta_dst, aux_sem, .{});
+                    b.waitDma2(aux_sem, a.out_meta_buf, meta_dst, .{});
+                    if_z1.close();
+                }
+            }
+            if_act.close();
+        }
+        q_lp.close();
+    }
+    _ = neg1_s;
+}
+
+/// 4-stage DMA-pipelined contiguous TensorCore decode attention kernel consuming
+/// `GatherKvScKernel`'s compacted `[wave_q, chunks, topk_pad, 128] i32` HBM buffer.
+/// Prefetches up to 3 contiguous KV tiles in flight across all queries in the wave,
+/// loads all `wave_q` queries and stores all outputs in single contiguous DMAs, and
+/// uses unmasked full-tile, small-128 tail, and first-tile fast paths with `math.exp2`.
+fn runDecodeContiguous(b: *mtt.Builder, cfg: DecodeContiguousCfg) mtt.FinishError!void {
+    std.debug.assert(cfg.num_kv_heads == 1);
+    std.debug.assert(cfg.kv_dtype == .bf16 or cfg.kv_dtype == .f16);
+    std.debug.assert(cfg.num_stages == 4);
+
+    const chunks = cfg.chunksPerHead();
+    const a = try b.declareArgsOpts(.{
+        .query_start_len = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .run_meta = .{ .ref = .{ .shape = &.{ cfg.wave_q, LANES }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .q = .{ .ref = .{ .shape = &.{ cfg.wave_q, 1, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .hbm } },
+        .gathered_kv = .{ .ref = .{ .shape = &.{ cfg.wave_q, chunks, cfg.topk_pad, LANES }, .dtype = .i32, .memory_space = .hbm } },
+        .o = .{ .ref = .{ .shape = &.{ cfg.wave_q, 1, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .hbm, .role = .output } },
+        // VMEM scratch
+        .kv_buf = .{ .ref = .{ .shape = &.{ cfg.num_stages, chunks, cfg.kv_tile, LANES }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .q_buf = .{ .ref = .{ .shape = &.{ cfg.wave_q, 1, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .vmem, .role = .scratch } },
+        .o_buf = .{ .ref = .{ .shape = &.{ cfg.wave_q, 1, cfg.hg_pad, cfg.head_dim }, .dtype = cfg.q_dtype, .memory_space = .vmem, .role = .scratch } },
+        .m_ref = .{ .ref = .{ .shape = &.{ 1, cfg.hg_pad, LANES }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
+        .l_ref = .{ .ref = .{ .shape = &.{ 1, cfg.hg_pad, LANES }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
+        .acc_ref = .{ .ref = .{ .shape = &.{ 1, cfg.hg_pad, cfg.head_dim }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
+        // Flat tile schedule in SMEM
+        .tile_q_smem = .{ .ref = .{ .shape = &.{cfg.max_wave_tiles}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .tile_off_smem = .{ .ref = .{ .shape = &.{cfg.max_wave_tiles}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .tile_cnt_smem = .{ .ref = .{ .shape = &.{cfg.max_wave_tiles}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .tile_first_smem = .{ .ref = .{ .shape = &.{cfg.max_wave_tiles}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .tile_last_smem = .{ .ref = .{ .shape = &.{cfg.max_wave_tiles}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        // Semaphores
+        .kv_sem = .{ .sem_array = .{ .shape = &.{cfg.num_stages}, .kind = .dma } },
+        .io_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+    }, &.{}, .{
+        .core_type = .tc,
+        .emit_scalar_prefetch_attr = true,
+        .pallas_window_params = true,
+        .window_hbm_refs = true,
+        .scratch_operands = 13,
+    });
+
+    const kv_buf = b.annotate(a.kv_buf, .{ .no_store = true });
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c3 = b.constant(.i32, 3);
+    const z0_i = b.constIndex(0);
+    const wave_q_c = b.constant(.i32, cfg.wave_q);
+    const kv_tile_c = b.constant(.i32, cfg.kv_tile);
+    const io_sem = b.semAt(a.io_sem, &.{c0});
+
+    // Load all wave_q queries in one contiguous DMA (overlapped with schedule building).
+    b.enqueueDma(a.q, a.q_buf, io_sem, .{});
+
+    const total_active_q = b.minsi(
+        b.maxsi(b.scalarLoad(a.query_start_len, &.{b.constIndex(cfg.max_num_seqs)}), c0),
+        b.constant(.i32, cfg.total_q_tokens),
+    );
+    const active_wave_q = b.minsi(b.maxsi(b.subi(total_active_q, b.constant(.i32, cfg.q_offset)), c0), wave_q_c);
+    const zero_out_row = b.zeros(&.{ 1, 1, cfg.hg_pad, cfg.head_dim }, cfg.q_dtype);
+
+    // Build flat tile schedule across all active queries in this wave.
+    var sched_lp = b.openFor(c0, active_wave_q, c1, .{c0});
+    {
+        const ql = sched_lp.iv;
+        const n_in = sched_lp.carried[0];
+        const vc = b.scalarLoad(a.run_meta, &.{ b.toIndex(ql), z0_i });
+        var if_vc = b.openIfElse(b.cmpi(.sgt, vc, c0), .{.i32});
+        {
+            var t_lp = b.openFor(c0, vc, kv_tile_c, .{n_in});
+            {
+                const off = t_lp.iv;
+                const idx = t_lp.carried[0];
+                const idx_i = b.toIndex(idx);
+                const cnt = b.minsi(kv_tile_c, b.subi(vc, off));
+                b.scalarStore(a.tile_q_smem, ql, &.{idx_i});
+                b.scalarStore(a.tile_off_smem, off, &.{idx_i});
+                b.scalarStore(a.tile_cnt_smem, cnt, &.{idx_i});
+                b.scalarStore(a.tile_first_smem, b.select(b.cmpi(.eq, off, c0), c1, c0), &.{idx_i});
+                b.scalarStore(a.tile_last_smem, b.select(b.cmpi(.sge, b.addi(off, kv_tile_c), vc), c1, c0), &.{idx_i});
+                t_lp.yield(.{b.addi(idx, c1)});
+            }
+            if_vc.yieldThen(.{t_lp.results[0]});
+        }
+        {
+            b.vectorStoreAt(a.o_buf, zero_out_row, &.{ b.toIndex(ql), z0_i, z0_i, z0_i });
+            if_vc.yieldElse(.{n_in});
+        }
+        sched_lp.yield(.{if_vc.results[0]});
+    }
+    const n_tiles = sched_lp.results[0];
+
+    // Zero any inactive trailing rows in this wave.
+    var z_lp = b.openFor(active_wave_q, wave_q_c, c1, .{});
+    {
+        b.vectorStoreAt(a.o_buf, zero_out_row, &.{ b.toIndex(z_lp.iv), z0_i, z0_i, z0_i });
+        z_lp.close();
+    }
+
+    const dmaTile = struct {
+        fn call(bb: *mtt.Builder, c_cfg: DecodeContiguousCfg, args_: anytype, kv_b: mtt.Value, ti: mtt.Value, stage: mtt.Value, wait: bool) void {
+            const z0 = bb.constant(.i32, 0);
+            const ti_i = bb.toIndex(ti);
+            const q_t = bb.scalarLoad(args_.tile_q_smem, &.{ti_i});
+            const off_t = bb.scalarLoad(args_.tile_off_smem, &.{ti_i});
+            const cnt_t = bb.scalarLoad(args_.tile_cnt_smem, &.{ti_i});
+            const dma_cnt = bb.andi(bb.addi(cnt_t, bb.constant(.i32, 63)), bb.constant(.i32, -64));
+            const sem = bb.semAt(args_.kv_sem, &.{stage});
+            const n_ch = c_cfg.chunksPerHead();
+            var ci: i64 = 0;
+            while (ci < n_ch) : (ci += 1) {
+                const c_c = bb.constant(.i32, ci);
+                const src = bb.memRefAt(args_.gathered_kv, &.{ q_t, c_c, off_t, z0 }, &.{ kDyn, LANES }, &.{dma_cnt});
+                const dst = bb.memRefAt(kv_b, &.{ stage, c_c, z0, z0 }, &.{ kDyn, LANES }, &.{dma_cnt});
+                if (!wait) {
+                    bb.enqueueDma(src, dst, sem, .{});
+                } else {
+                    bb.waitDma2(sem, src, dst, .{});
+                }
+            }
+        }
+    }.call;
+
+    const computeContigTile = struct {
+        fn runBody(
+            bb: *mtt.Builder,
+            c_cfg: DecodeContiguousCfg,
+            args_: anytype,
+            kv_b: mtt.Value,
+            q_i: mtt.Value,
+            stage_i: mtt.Value,
+            cur_cnt: mtt.Value,
+            tile_len: i64,
+            comptime masked: bool,
+            comptime first_tile: bool,
+        ) void {
+            const z_i = bb.constIndex(0);
+            const score_mask: ?mtt.Value = if (masked)
+                bb.cmpi(.slt, bb.iota(&.{ c_cfg.hg_pad, tile_len }, .i32, &.{1}), bb.splat(cur_cnt, &.{ c_cfg.hg_pad, tile_len }, .i32))
+            else
+                null;
+            const kv_mask: ?mtt.Value = if (masked)
+                bb.cmpi(.slt, bb.iota(&.{ tile_len, c_cfg.head_dim }, .i32, &.{0}), bb.splat(cur_cnt, &.{ tile_len, c_cfg.head_dim }, .i32))
+            else
+                null;
+
+            const n_ch: usize = @intCast(c_cfg.chunksPerHead());
+            const k_val, const v_val = if (!masked and c_cfg.kv_dtype == .bf16) blk_strided: {
+                // Full-tile unmasked BF16 fast path: bitcast each [tile_len, 128] i32 chunk to
+                // [2 * tile_len, 128] bf16 and stride-2 load K (even rows) and V (odd rows)
+                // directly from VMEM, eliminating shli/andi/arithTruncf unpacking ALU ops.
+                const z0 = bb.constant(.i32, 0);
+                const k_parts = bb.arena.allocator().alloc(mtt.Value, n_ch) catch @panic("sparse_attention OOM");
+                const v_parts = bb.arena.allocator().alloc(mtt.Value, n_ch) catch @panic("sparse_attention OOM");
+                for (0..n_ch) |ci| {
+                    const chunk_i32 = bb.memRefAt(kv_b, &.{ stage_i, bb.constant(.i32, @as(i64, @intCast(ci))), z0, z0 }, &.{ tile_len, LANES }, &.{});
+                    const chunk_bf16 = bb.memRefBitcastShape(chunk_i32, &.{ 2 * tile_len, LANES }, .bf16);
+                    k_parts[ci] = bb.stridedLoadShape(chunk_bf16, &.{ z_i, z_i }, &.{ 2, 1 }, &.{ tile_len, LANES });
+                    v_parts[ci] = bb.stridedLoadShape(chunk_bf16, &.{ bb.constIndex(1), z_i }, &.{ 2, 1 }, &.{ tile_len, LANES });
+                }
+                break :blk_strided .{
+                    if (n_ch == 1) k_parts[0] else bb.concatenate(k_parts, 1),
+                    if (n_ch == 1) v_parts[0] else bb.concatenate(v_parts, 1),
+                };
+            } else blk_unpack: {
+                const parts = bb.arena.allocator().alloc(mtt.Value, n_ch) catch @panic("sparse_attention OOM");
+                for (0..n_ch) |ci| {
+                    parts[ci] = bb.shapeCast(
+                        bb.vectorLoadShape(kv_b, &.{ bb.toIndex(stage_i), bb.constIndex(@intCast(ci)), z_i, z_i }, &.{ 1, 1, tile_len, LANES }),
+                        &.{ tile_len, LANES },
+                    );
+                }
+                const b_raw = if (n_ch == 1) parts[0] else bb.concatenate(parts, 1);
+                const b_i32 = if (kv_mask) |m| bb.select(m, b_raw, bb.zeros(&.{ tile_len, c_cfg.head_dim }, .i32)) else b_raw;
+
+                const sh = &[_]i64{ tile_len, c_cfg.head_dim };
+                if (c_cfg.kv_dtype == .bf16) {
+                    const bk = bb.shli(b_i32, bb.splat(@as(i32, 16), sh, .i32));
+                    const bv = bb.andi(b_i32, bb.splat(@as(i32, @bitCast(@as(u32, 0xFFFF0000))), sh, .i32));
+                    break :blk_unpack .{ bb.arithTruncf(bk.bitCast(.f32), .bf16), bb.arithTruncf(bv.bitCast(.f32), .bf16) };
+                }
+                const k_bits = bb.trunci(b_i32, .i16);
+                const v_bits = bb.trunci(bb.shrui(b_i32, bb.splat(@as(i32, 16), sh, .i32)), .i16);
+                break :blk_unpack .{ k_bits.bitCast(.f16), v_bits.bitCast(.f16) };
+            };
+            const k_clean = if (c_cfg.q_dtype == c_cfg.kv_dtype) k_val else k_val.to(c_cfg.q_dtype);
+            const q_h = bb.shapeCast(
+                bb.vectorLoadShape(args_.q_buf, &.{ q_i, z_i, z_i, z_i }, &.{ 1, 1, c_cfg.hg_pad, c_cfg.head_dim }),
+                &.{ c_cfg.hg_pad, c_cfg.head_dim },
+            );
+            onlineSoftmaxStepOpts(
+                bb,
+                args_.m_ref,
+                args_.l_ref,
+                args_.acc_ref,
+                z_i,
+                q_h,
+                k_clean,
+                v_val,
+                score_mask,
+                c_cfg.hg_pad,
+                tile_len,
+                c_cfg.head_dim,
+                c_cfg.kv_dtype,
+                c_cfg.sm_scale,
+                first_tile,
+            );
+        }
+
+        fn dispatch(
+            bb: *mtt.Builder,
+            c_cfg: DecodeContiguousCfg,
+            args_: anytype,
+            kv_b: mtt.Value,
+            q_i: mtt.Value,
+            stage_i: mtt.Value,
+            cur_cnt: mtt.Value,
+            is_first: mtt.Value,
+        ) void {
+            const kt_c = bb.constant(.i32, c_cfg.kv_tile);
+            var if_full = bb.openIfElse(bb.cmpi(.eq, cur_cnt, kt_c), .{});
+            {
+                var if_f0 = bb.openIfElse(is_first, .{});
+                {
+                    runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, false, true);
+                    if_f0.elseBranch();
+                    runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, false, false);
+                    if_f0.close();
+                }
+                if_full.elseBranch();
+                {
+                    if (c_cfg.kv_tile >= 256) {
+                        var if_sm = bb.openIfElse(bb.cmpi(.sle, cur_cnt, bb.constant(.i32, LANES)), .{});
+                        {
+                            var if_s0 = bb.openIfElse(is_first, .{});
+                            {
+                                runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, LANES, true, true);
+                                if_s0.elseBranch();
+                                runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, LANES, true, false);
+                                if_s0.close();
+                            }
+                            if_sm.elseBranch();
+                            {
+                                var if_p0 = bb.openIfElse(is_first, .{});
+                                {
+                                    runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, true, true);
+                                    if_p0.elseBranch();
+                                    runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, true, false);
+                                    if_p0.close();
+                                }
+                            }
+                            if_sm.close();
+                        }
+                    } else {
+                        var if_p0 = bb.openIfElse(is_first, .{});
+                        {
+                            runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, true, true);
+                            if_p0.elseBranch();
+                            runBody(bb, c_cfg, args_, kv_b, q_i, stage_i, cur_cnt, c_cfg.kv_tile, true, false);
+                            if_p0.close();
+                        }
+                    }
+                }
+                if_full.close();
+            }
+        }
+    }.dispatch;
+
+    // Pre-fill up to 3 stages of the 4-stage DMA ring.
+    const pre_tiles = b.minsi(c3, n_tiles);
+    var pre_lp = b.openFor(c0, pre_tiles, c1, .{});
+    {
+        dmaTile(b, cfg, a, kv_buf, pre_lp.iv, pre_lp.iv, false);
+        pre_lp.close();
+    }
+
+    b.waitDma2(io_sem, a.q, a.q_buf, .{});
+
+    const z128 = b.zeros(&.{ cfg.hg_pad, LANES }, .f32);
+    const o128 = b.splat(@as(f32, 1.0), &.{ cfg.hg_pad, LANES }, .f32);
+
+    var ti_lp = b.openFor(c0, n_tiles, c1, .{});
+    {
+        const ti = ti_lp.iv;
+        const stage = b.andi(ti, c3);
+        const pf_ti = b.addi(ti, c3);
+        var if_pf = b.openIf(b.cmpi(.slt, pf_ti, n_tiles));
+        {
+            dmaTile(b, cfg, a, kv_buf, pf_ti, b.andi(pf_ti, c3), false);
+            if_pf.close();
+        }
+
+        dmaTile(b, cfg, a, kv_buf, ti, stage, true);
+
+        const ti_i = b.toIndex(ti);
+        const q_t = b.scalarLoad(a.tile_q_smem, &.{ti_i});
+        const cnt_t = b.scalarLoad(a.tile_cnt_smem, &.{ti_i});
+        const is_first = b.cmpi(.ne, b.scalarLoad(a.tile_first_smem, &.{ti_i}), c0);
+        const is_last = b.cmpi(.ne, b.scalarLoad(a.tile_last_smem, &.{ti_i}), c0);
+        const q_i = b.toIndex(q_t);
+
+        computeContigTile(b, cfg, a, kv_buf, q_i, stage, cnt_t, is_first);
+
+        var if_last = b.openIf(is_last);
+        {
+            const l_val = b.shapeCast(b.vectorLoadShape(a.l_ref, &.{ z0_i, z0_i, z0_i }, &.{ 1, cfg.hg_pad, LANES }), &.{ cfg.hg_pad, LANES });
+            const acc_val = b.shapeCast(b.vectorLoadShape(a.acc_ref, &.{ z0_i, z0_i, z0_i }, &.{ 1, cfg.hg_pad, cfg.head_dim }), &.{ cfg.hg_pad, cfg.head_dim });
+            const denom = b.select(b.cmpf(.ogt, l_val, z128), l_val, o128);
+            const out_f32 = b.divf(acc_val, broadcastCols(b, denom, cfg.head_dim));
+            const out_q = if (cfg.q_dtype == .f32) out_f32 else out_f32.to(cfg.q_dtype);
+            b.vectorStoreAt(a.o_buf, b.shapeCast(out_q, &.{ 1, 1, cfg.hg_pad, cfg.head_dim }), &.{ q_i, z0_i, z0_i, z0_i });
+            if_last.close();
+        }
+        ti_lp.close();
+    }
+
+    // Store all wave_q outputs in one contiguous DMA.
+    b.enqueueDma(a.o_buf, a.o, io_sem, .{});
+    b.waitDma2(io_sem, a.o_buf, a.o, .{});
 }
