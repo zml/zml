@@ -34,6 +34,9 @@ pub const Cfg = struct {
     out_dtype: mtt.DType = .bf16,
     lhs_block_k: i64 = 0,
     rhs_k_major: bool = false,
+    /// When true (batched, no lhs_scale), `lhs` is 2D `[m, batch_size * k]` and `out` is 2D
+    /// `[m, batch_size * n]` so `[M, B, K]` callers avoid transposing `M` and `B` around the kernel.
+    batch_inner: bool = false,
     impl: KernelImpl = .dual_mxu,
     capability: Capability = .v7x,
 
@@ -112,6 +115,7 @@ fn validateCommon(cfg: Cfg) void {
     std.debug.assert(@mod(cfg.bn, 256) == 0);
     if (!cfg.rhs_k_major) std.debug.assert(@mod(cfg.bn, cfg.computeTileN()) == 0);
     if (cfg.rhs_k_major) std.debug.assert(cfg.block_n > 1);
+    if (cfg.batch_inner) std.debug.assert(cfg.batch_size > 1 and !cfg.hasLhsScale());
     std.debug.assert(@mod(cfg.n, cfg.bn) == 0);
     std.debug.assert(isSupportedScaleDtype(cfg.rhs_scale_dtype));
     std.debug.assert(cfg.out_dtype == .bf16 or cfg.out_dtype == .f32);
@@ -761,6 +765,10 @@ fn lhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopa
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
     const g = decodeGrid(b, ctx.cfg, indices);
     if (g.batch) |b_idx| {
+        if (ctx.cfg.batch_inner) {
+            const k_col = b.addi(b.muli(b_idx, b.constant(.i32, ctx.cfg.nIn())), g.k);
+            return makeIndex(b, &.{ .{ .scalar = g.m }, .{ .scalar = k_col } });
+        }
         return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.m }, .{ .scalar = g.k } });
     }
     return makeIndex(b, &.{ .{ .scalar = g.m }, .{ .scalar = g.k } });
@@ -822,6 +830,10 @@ fn outIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopa
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
     const g = decodeGrid(b, ctx.cfg, indices);
     if (g.batch) |b_idx| {
+        if (ctx.cfg.batch_inner) {
+            const n_col = b.addi(b.muli(b_idx, b.constant(.i32, ctx.cfg.nOut())), g.n);
+            return makeIndex(b, &.{ .{ .scalar = g.m }, .{ .scalar = n_col } });
+        }
         return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.m }, .{ .scalar = g.n } });
     }
     return makeIndex(b, &.{ .{ .scalar = g.m }, .{ .scalar = g.n } });
@@ -1010,12 +1022,22 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
     const a_arena = b.arena.allocator();
     const has_batch = cfg.batch_size > 1;
 
-    const lhs_shape: []const i64 = if (has_batch) &.{ cfg.batch_size, cfg.m, cfg.k } else &.{ cfg.m, cfg.k };
+    const lhs_shape: []const i64 = if (cfg.batch_inner)
+        &.{ cfg.m, cfg.batch_size * cfg.k }
+    else if (has_batch)
+        &.{ cfg.batch_size, cfg.m, cfg.k }
+    else
+        &.{ cfg.m, cfg.k };
     const rhs_shape: []const i64 = if (cfg.rhs_k_major)
         (if (has_batch) &.{ cfg.batch_size, cfg.k, cfg.n } else &.{ cfg.k, cfg.n })
     else
         (if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k } else &.{ cfg.n, cfg.k });
-    const out_shape: []const i64 = if (has_batch) &.{ cfg.batch_size, cfg.m, cfg.n } else &.{ cfg.m, cfg.n };
+    const out_shape: []const i64 = if (cfg.batch_inner)
+        &.{ cfg.m, cfg.batch_size * cfg.n }
+    else if (has_batch)
+        &.{ cfg.batch_size, cfg.m, cfg.n }
+    else
+        &.{ cfg.m, cfg.n };
 
     const rhs_scale_shape: []const i64 = if (cfg.rhs_k_major)
         (if (has_batch) &.{ cfg.batch_size, cfg.k_s_pad, cfg.n_s_pad } else &.{ cfg.k_s_pad, cfg.n_s_pad })
@@ -1026,7 +1048,7 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
     else
         (if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k_s_pad } else &.{ cfg.n, cfg.k_s_pad });
 
-    const lhs_block_dims: []const pipeline.BlockDim = if (has_batch)
+    const lhs_block_dims: []const pipeline.BlockDim = if (has_batch and !cfg.batch_inner)
         &.{ .squeezed, .{ .blocked = cfg.bm }, .{ .blocked = cfg.in_block_size } }
     else
         &.{ .{ .blocked = cfg.bm }, .{ .blocked = cfg.in_block_size } };
@@ -1045,7 +1067,7 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
     else
         (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } });
 
-    const out_block_dims: []const pipeline.BlockDim = if (has_batch)
+    const out_block_dims: []const pipeline.BlockDim = if (has_batch and !cfg.batch_inner)
         &.{ .squeezed, .{ .blocked = cfg.bm }, .{ .blocked = cfg.bn } }
     else
         &.{ .{ .blocked = cfg.bm }, .{ .blocked = cfg.bn } };

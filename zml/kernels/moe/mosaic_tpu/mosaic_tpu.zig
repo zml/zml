@@ -192,7 +192,7 @@ fn alignHiddenByGroup(
     const hidden_dim = hidden.dim(.in);
     const use_sc_gather = gmm_ep.supportsSparseCoreActiveRows(cap) and
         hidden.dtype() == .bf16 and
-        tokens >= 16 and
+        tokens >= 128 and
         @mod(tokens, 2) == 0 and
         @mod(hidden_dim, 128) == 0 and
         @mod(tile_m, 16) == 0 and

@@ -1136,20 +1136,25 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
             return .{ .actual = scattered.replicate(), .expected = replicated };
         }
     };
-    for ([_]i64{ 2, 32, 256 }) |toks| {
+    for ([_]struct { toks: i64, width: i64 }{
+        .{ .toks = 2, .width = 512 },
+        .{ .toks = 32, .width = 512 },
+        .{ .toks = 256, .width = 512 },
+        .{ .toks = 128, .width = 5120 },
+    }) |cfg| {
         const sc_case: Case = .{
             .backend = .mosaic_tpu,
             .scheme = .mxfp4,
             .placement = .before_down,
-            .tokens = toks,
+            .tokens = cfg.toks,
             .topk = 6,
             .experts = 8,
-            .width = 512,
+            .width = cfg.width,
             .intermediate = 256,
             .activation = .{ .swiglu = .{ .limit = 10.0 } },
             .expert_mesh = mesh,
         };
-        const in_shape = Shape.init(.{ .t = toks, .d = sc_case.width }, .bf16);
+        const in_shape = Shape.init(.{ .t = cfg.toks, .d = sc_case.width }, .bf16);
         const in_slice = try zml.Slice.alloc(std.testing.allocator, in_shape);
         defer in_slice.free(std.testing.allocator);
         for (in_slice.items(zml.floats.BFloat16), 0..) |*v, idx| {

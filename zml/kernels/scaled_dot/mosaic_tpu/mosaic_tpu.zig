@@ -378,9 +378,18 @@ fn runLocal(
     const n_orig = rhs.dim(layout.rhs_n);
 
     const rhs_k_major = scales.block_n > 1 and layout.rhs_k < layout.rhs_n;
-    const lhs_perm = layout.lhsPerm();
+    const lhs_block_k = scales.lhs_block_k orelse 0;
+    const lhs_free_contiguous = blk: {
+        if (!batched or lhs_block_k > 0) break :blk false;
+        const lb = layout.lhs_b.?;
+        if (lb != @as(i64, @intCast(layout.lhs_free.len)) or layout.lhs_k != lb + 1) break :blk false;
+        for (layout.lhs_free.constSlice(), 0..) |ax, i| {
+            if (ax != @as(i64, @intCast(i))) break :blk false;
+        }
+        break :blk true;
+    };
+
     const rhs_perm = layout.rhsPerm(rhs_k_major);
-    const lhs_work = toRows(stripTags(lhs_src).transpose(lhs_perm.constSlice()), batch_opt, m_eff, k_orig);
     const rhs_work = if (rhs_k_major)
         toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, k_orig, n_orig)
     else
@@ -392,9 +401,9 @@ fn runLocal(
     else
         toRows(rs_t, batch_opt, rhs_scale.dim(layout.rhs_n), rhs_scale.dim(layout.rhs_k));
 
-    const lhs_block_k = scales.lhs_block_k orelse 0;
     const ls_norm: ?Tensor = if (lhs_block_k > 0) blk: {
         const ls = lhs_scale.?;
+        const lhs_perm = layout.lhsPerm();
         const ls_t = transposeScale(ls, lhs_src, lhs_perm.constSlice(), layout.lhs_b);
         const ls_raw = toRows(ls_t, batch_opt, m_eff, ls.dim(layout.lhs_k));
         break :blk if (ls_raw.dtype() == .f8e8m0) ls_raw.bitCast(.u8) else ls_raw;
@@ -412,7 +421,7 @@ fn runLocal(
         k_orig,
         scales.block_n,
         scales.block_k,
-        zml.kernel.mosaic_tpu.from(lhs_work.dtype()),
+        zml.kernel.mosaic_tpu.from(lhs_src.dtype()),
         rs_mtt_dt,
         ls_mtt_dt,
         zml.kernel.mosaic_tpu.from(out_dtype),
@@ -420,16 +429,25 @@ fn runLocal(
         rhs_k_major,
     );
 
-    const m_ax: usize = if (batched) 1 else 0;
-    const lhs_k_ax: usize = if (batched) 2 else 1;
+    const batch_inner = lhs_free_contiguous and p.k_pad == k_orig and p.n_pad == n_orig;
+    const m_ax: usize = if (batched and !batch_inner) 1 else 0;
+    const lhs_k_ax: usize = if (batched and !batch_inner) 2 else 1;
     const rhs_n_ax: usize = if (rhs_k_major) (if (batched) 2 else 1) else (if (batched) 1 else 0);
     const rhs_k_ax: usize = if (rhs_k_major) (if (batched) 1 else 0) else (if (batched) 2 else 1);
 
-    const lhs_padded = padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
+    const lhs_padded = if (batch_inner)
+        padHigh(stripTags(lhs_src).reshape(.{ m_eff, batch_size * k_orig }), 0, p.m_pad - m_eff)
+    else blk: {
+        const lhs_perm = layout.lhsPerm();
+        const lhs_work = toRows(stripTags(lhs_src).transpose(lhs_perm.constSlice()), batch_opt, m_eff, k_orig);
+        break :blk padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
+    };
     const rhs_padded = padHigh(padHigh(rhs_work, rhs_n_ax, p.n_pad - n_orig), rhs_k_ax, p.k_pad - k_orig);
     const rhs_scale_prepared = prepareRhsScale(rs_norm, batched, batch_size, p, scales.block_n, scales.block_k, rhs_k_major);
 
-    const out_shape = if (batched)
+    const out_shape = if (batch_inner)
+        Shape.init(.{ p.m_pad, batch_size * p.n_pad }, out_dtype)
+    else if (batched)
         Shape.init(.{ batch_size, p.m_pad, p.n_pad }, out_dtype)
     else
         Shape.init(.{ p.m_pad, p.n_pad }, out_dtype);
@@ -454,6 +472,7 @@ fn runLocal(
         .out_dtype = zml.kernel.mosaic_tpu.from(out_dtype),
         .lhs_block_k = lhs_block_k,
         .rhs_k_major = rhs_k_major,
+        .batch_inner = batch_inner,
         .impl = p.impl,
         .capability = cap,
     };
@@ -478,6 +497,15 @@ fn runLocal(
             .output_memory_spaces = &.{.hbm},
         } },
     ).out;
+
+    if (batch_inner) {
+        var out_2d = out_padded;
+        if (p.m_pad > m_eff) out_2d = out_2d.slice(0, .{ .end = m_eff });
+        // Restore `[B, M, N]` logical order; callers that transpose back to `[M, B, N]` cancel this to zero-copy.
+        const out_3d = out_2d.reshape(.{ m_eff, batch_size, n_orig }).transpose(.{ 1, 0, 2 });
+        const shaped = out_3d.reshape(result.withDtype(out_3d.dtype()));
+        return if (out_3d.dtype() == result.dtype()) shaped else shaped.convert(result.dtype());
+    }
 
     var out_sliced = out_padded;
     if (p.m_pad > m_eff) out_sliced = out_sliced.slice(m_ax, .{ .end = m_eff });

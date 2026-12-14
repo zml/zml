@@ -1592,13 +1592,145 @@ pub const CombineActiveRowsScCfg = struct {
     lanes: i64 = 16,
 };
 
+const CombineSideConsts = struct {
+    c0: mtt.Value,
+    c1: mtt.Value,
+    c2: mtt.Value,
+    c4: mtt.Value,
+    c15: mtt.Value,
+    c64: mtt.Value,
+    col_w_c: mtt.Value,
+    c16_v: mtt.Value,
+    mask_ffff_v: mtt.Value,
+    rn_bias_v: mtt.Value,
+    hi16_mask_v: mtt.Value,
+};
+
+fn emitCombineSide(
+    comptime is_odd: bool,
+    comptime merge_dst: bool,
+    b: *mtt.Builder,
+    cfg: CombineActiveRowsScCfg,
+    in_buf: mtt.Value,
+    tok_routes: mtt.Value,
+    v_shifts: mtt.Value,
+    idx0: mtt.Value,
+    dst_row: mtt.Value,
+    t_base: mtt.Value,
+    t_cnt: mtt.Value,
+    col_width: i64,
+    consts: CombineSideConsts,
+) void {
+    const is_one = b.cmpi(.eq, t_cnt, consts.c1);
+    var if_one = b.openIfElse(is_one, .{});
+    {
+        {
+            const k0 = b.scalarLoad(tok_routes, &.{b.toIndex(t_base)});
+            const sh0 = b.splat(b.scalarLoad(v_shifts, &.{b.toIndex(k0)}), &.{cfg.lanes}, .i32);
+            const in0 = b.memRefAt(in_buf, &.{ b.addi(idx0, b.shrui(k0, consts.c4)), b.andi(k0, consts.c15), consts.c0 }, &.{col_width}, &.{});
+            var vc = b.openFor(consts.c0, consts.col_w_c, consts.c64, .{});
+            {
+                inline for (0..4) |u| {
+                    const vc_idx = b.toIndex(if (u == 0) vc.iv else b.addi(vc.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
+                    const raw = b.shrui(b.tpuVectorLoadShape(in0, &.{vc_idx}, &.{cfg.lanes}, .{}), sh0);
+                    const packed_v = if (is_odd) b.shli(raw, consts.c16_v) else b.andi(raw, consts.mask_ffff_v);
+                    const out_v = if (merge_dst)
+                        b.ori(b.tpuVectorLoadShape(dst_row, &.{vc_idx}, &.{cfg.lanes}, .{}), packed_v)
+                    else
+                        packed_v;
+                    b.vectorStoreAt(dst_row, out_v, &.{vc_idx});
+                }
+                vc.close();
+            }
+        }
+        if_one.elseBranch();
+        const is_two = b.cmpi(.eq, t_cnt, consts.c2);
+        var if_two = b.openIfElse(is_two, .{});
+        {
+            {
+                const k0 = b.scalarLoad(tok_routes, &.{b.toIndex(t_base)});
+                const k1 = b.scalarLoad(tok_routes, &.{b.toIndex(b.addi(t_base, consts.c1))});
+                const sh0 = b.splat(b.scalarLoad(v_shifts, &.{b.toIndex(k0)}), &.{cfg.lanes}, .i32);
+                const sh1 = b.splat(b.scalarLoad(v_shifts, &.{b.toIndex(k1)}), &.{cfg.lanes}, .i32);
+                const in0 = b.memRefAt(in_buf, &.{ b.addi(idx0, b.shrui(k0, consts.c4)), b.andi(k0, consts.c15), consts.c0 }, &.{col_width}, &.{});
+                const in1 = b.memRefAt(in_buf, &.{ b.addi(idx0, b.shrui(k1, consts.c4)), b.andi(k1, consts.c15), consts.c0 }, &.{col_width}, &.{});
+                var vc = b.openFor(consts.c0, consts.col_w_c, consts.c64, .{});
+                {
+                    inline for (0..4) |u| {
+                        const vc_idx = b.toIndex(if (u == 0) vc.iv else b.addi(vc.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
+                        const w0 = b.tpuVectorLoadShape(in0, &.{vc_idx}, &.{cfg.lanes}, .{});
+                        const w1 = b.tpuVectorLoadShape(in1, &.{vc_idx}, &.{cfg.lanes}, .{});
+                        const f0 = b.bitCast(b.shli(b.shrui(w0, sh0), consts.c16_v), .f32);
+                        const f1 = b.bitCast(b.shli(b.shrui(w1, sh1), consts.c16_v), .f32);
+                        const sum_i = b.bitCast(b.addf(f0, f1), .i32);
+                        const rounded = if (is_odd)
+                            b.andi(b.addi(sum_i, consts.rn_bias_v), consts.hi16_mask_v)
+                        else
+                            b.shrui(b.addi(sum_i, consts.rn_bias_v), consts.c16_v);
+                        const out_v = if (merge_dst)
+                            b.ori(b.tpuVectorLoadShape(dst_row, &.{vc_idx}, &.{cfg.lanes}, .{}), rounded)
+                        else
+                            rounded;
+                        b.vectorStoreAt(dst_row, out_v, &.{vc_idx});
+                    }
+                    vc.close();
+                }
+            }
+            if_two.elseBranch();
+            {
+                const k0 = b.scalarLoad(tok_routes, &.{b.toIndex(t_base)});
+                const sh0 = b.splat(b.scalarLoad(v_shifts, &.{b.toIndex(k0)}), &.{cfg.lanes}, .i32);
+                const in0 = b.memRefAt(in_buf, &.{ b.addi(idx0, b.shrui(k0, consts.c4)), b.andi(k0, consts.c15), consts.c0 }, &.{col_width}, &.{});
+                var vc = b.openFor(consts.c0, consts.col_w_c, consts.c64, .{});
+                {
+                    var vc_idxs: [4]mtt.Value = undefined;
+                    var init_f: [4]mtt.Value = undefined;
+                    inline for (0..4) |u| {
+                        vc_idxs[u] = b.toIndex(if (u == 0) vc.iv else b.addi(vc.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
+                        const w0 = b.tpuVectorLoadShape(in0, &.{vc_idxs[u]}, &.{cfg.lanes}, .{});
+                        init_f[u] = b.bitCast(b.shli(b.shrui(w0, sh0), consts.c16_v), .f32);
+                    }
+                    var j_loop = b.openFor(consts.c1, t_cnt, consts.c1, .{ init_f[0], init_f[1], init_f[2], init_f[3] });
+                    {
+                        const kj = b.scalarLoad(tok_routes, &.{b.toIndex(b.addi(t_base, j_loop.iv))});
+                        const shj = b.splat(b.scalarLoad(v_shifts, &.{b.toIndex(kj)}), &.{cfg.lanes}, .i32);
+                        const inj = b.memRefAt(in_buf, &.{ b.addi(idx0, b.shrui(kj, consts.c4)), b.andi(kj, consts.c15), consts.c0 }, &.{col_width}, &.{});
+                        var next_f: [4]mtt.Value = undefined;
+                        inline for (0..4) |u| {
+                            const wj = b.tpuVectorLoadShape(inj, &.{vc_idxs[u]}, &.{cfg.lanes}, .{});
+                            const fj = b.bitCast(b.shli(b.shrui(wj, shj), consts.c16_v), .f32);
+                            next_f[u] = b.addf(j_loop.carried[u], fj);
+                        }
+                        j_loop.yield(.{ next_f[0], next_f[1], next_f[2], next_f[3] });
+                    }
+                    inline for (0..4) |u| {
+                        const sum_i = b.bitCast(j_loop.results[u], .i32);
+                        const rounded = if (is_odd)
+                            b.andi(b.addi(sum_i, consts.rn_bias_v), consts.hi16_mask_v)
+                        else
+                            b.shrui(b.addi(sum_i, consts.rn_bias_v), consts.c16_v);
+                        const out_v = if (merge_dst)
+                            b.ori(b.tpuVectorLoadShape(dst_row, &.{vc_idxs[u]}, &.{cfg.lanes}, .{}), rounded)
+                        else
+                            rounded;
+                        b.vectorStoreAt(dst_row, out_v, &.{vc_idxs[u]});
+                    }
+                    vc.close();
+                }
+            }
+            if_two.close();
+        }
+        if_one.close();
+    }
+}
+
 /// SparseCore gather-and-accumulate combine kernel: for each 16-token block (8 i32 rows = 2 HBM tiles),
 /// compacts only valid local routes (`route_pos >= 0`, mean 12 of 16 indirect DMA lanes under EP=8 -> 75% util),
-/// gathers ONLY active rows from `src: bf16 [size_m, hidden_dim]` via wide indirect DMA,
-/// skips FP32 conversion/accumulation/rounding for 0-route and 1-route tokens (~83% under EP=8!),
-/// and writes RNE-rounded `bf16` to `out: bf16 [tokens_pad, hidden_dim]`.
+/// double-buffers up to 32 active routes (`chunks <= 2`, covering ~99.9% of blocks even on hot EP shards)
+/// across column blocks with register-only accumulation (zero `acc_buf` VMEM spills), and skips FP32
+/// conversion/accumulation/rounding for 0-route and 1-route tokens (~83% under EP=8!).
 fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.FinishError!void {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(20000);
     const tokens_blk: i64 = 16;
     const out_rows_blk: i64 = 8;
     const tokens_blk_u: usize = @intCast(tokens_blk);
@@ -1625,11 +1757,11 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
         .tok_cnt = Spec{ .ref = .{ .shape = &.{tokens_blk}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
         .tok_routes = Spec{ .ref = .{ .shape = &.{max_routes_per_blk}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
         .v_words_vmem = Spec{ .ref = .{ .shape = &.{max_routes_per_blk}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
-        .in_buf = Spec{ .ref = .{ .shape = &.{ 2, cfg.lanes, col_width }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .in_buf = Spec{ .ref = .{ .shape = &.{ 4, cfg.lanes, col_width }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .acc_buf = Spec{ .ref = .{ .shape = &.{ tokens_blk, col_width }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
         .out_buf = Spec{ .ref = .{ .shape = &.{ 2, out_rows_blk, col_width }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .dma_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
-        .rd_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .rd_sem = .{ .sem_array = .{ .shape = &.{4}, .kind = .dma } },
         .wr_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
     }, &.{}, .{
         .core_type = .sc_vector_subcore,
@@ -1648,6 +1780,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
     const c3 = b.constant(.i32, 3);
     const c4 = b.constant(.i32, 4);
     const c8 = b.constant(.i32, 8);
+    const c15 = b.constant(.i32, 15);
     const c16 = b.constant(.i32, 16);
     const c64 = b.constant(.i32, 64);
     const col_w_c = b.constant(.i32, col_width);
@@ -1685,7 +1818,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
         b.waitDma2(dma_sem, pos_hbm, a.pos_buf, .{});
 
         // Compact valid local routes (>= 0) for this 16-token block into [0..count)
-        // and record per-token route indices for the direct 0/1-route fast path.
+        // and record per-token route indices for the direct 0/1-route and register-sum paths.
         var compact_loop = b.openFor(c0, max_routes_c, c1, .{c0});
         {
             const idx = compact_loop.iv;
@@ -1707,7 +1840,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
             compact_loop.yield(.{b.select(is_valid, b.addi(cnt, c1), cnt)});
         }
         const count = compact_loop.results[0];
-        const chunks = b.divsi(b.addi(count, b.constant(.i32, 15)), c16);
+        const chunks = b.divsi(b.addi(count, c15), c16);
         const padded_count = b.muli(chunks, c16);
 
         // Pad tail entries [count..padded_count) with valid word offset 0 and tok = -1.
@@ -1736,29 +1869,47 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
         var if_has = b.openIfElse(b.cmpi(.sgt, count, c0), .{});
         {
             const half_size_m = @divExact(cfg.size_m, 2);
-            const single_chunk = b.cmpi(.eq, chunks, c1);
+            const fast_path = b.cmpi(.sle, chunks, c2);
+            const has_second = b.cmpi(.eq, chunks, c2);
             const words0 = b.tpuVectorLoadShape(a.v_words_vmem, &.{b.constIndex(0)}, &.{cfg.lanes}, .{});
+            const words1 = b.tpuVectorLoadShape(a.v_words_vmem, &.{b.constIndex(16)}, &.{cfg.lanes}, .{});
 
-            // Double-buffered single-chunk path (~90% of 16-token blocks under EP=8),
-            // bypassing FP32 conversion, accumulation, and rounding for 0/1-route tokens.
-            var if_single = b.openIfElse(single_chunk, .{});
+            // Double-buffered path for <= 32 routes (chunks == 1 or 2, ~99.9% of blocks even on hot EP shards),
+            // bypassing FP32 conversion for 0/1-route tokens and accumulating >=2-route tokens in registers.
+            var if_fast = b.openIfElse(fast_path, .{});
             {
                 const src_col0 = b.memRefSlice(src_i32, &.{ c0, c0 }, &.{ half_size_m, col_width }, &.{});
-                const in0 = b.memRefAt(a.in_buf, &.{ c0, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
-                b.enqueueIndirectDma(src_col0, in0, words0, b.semAt(a.rd_sem, &.{c0}), .{});
+                const in0_0 = b.memRefAt(a.in_buf, &.{ c0, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                b.enqueueIndirectDma(src_col0, in0_0, words0, b.semAt(a.rd_sem, &.{c0}), .{});
+                var if_pf0_2 = b.openIf(has_second);
+                {
+                    const in0_1 = b.memRefAt(a.in_buf, &.{ c1, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                    b.enqueueIndirectDma(src_col0, in0_1, words1, b.semAt(a.rd_sem, &.{c1}), .{});
+                    if_pf0_2.close();
+                }
 
                 var col_loop = b.openFor(c0, num_col_blks_c, c1, .{});
                 {
                     const col_blk = col_loop.iv;
                     const slot = b.andi(col_blk, c1);
                     const next_slot = b.xori(slot, c1);
+                    const idx0 = b.shli(slot, c1);
+                    const idx1 = b.ori(idx0, c1);
+                    const next_idx0 = b.shli(next_slot, c1);
+                    const next_idx1 = b.ori(next_idx0, c1);
                     const col_off = b.muli(col_blk, col_w_c);
 
                     var if_pref = b.openIf(b.cmpi(.slt, b.addi(col_blk, c1), num_col_blks_c));
                     {
                         const next_src = b.memRefSlice(src_i32, &.{ c0, b.addi(col_off, col_w_c) }, &.{ half_size_m, col_width }, &.{});
-                        const next_in = b.memRefAt(a.in_buf, &.{ next_slot, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
-                        b.enqueueIndirectDma(next_src, next_in, words0, b.semAt(a.rd_sem, &.{next_slot}), .{});
+                        const next_in0 = b.memRefAt(a.in_buf, &.{ next_idx0, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                        b.enqueueIndirectDma(next_src, next_in0, words0, b.semAt(a.rd_sem, &.{next_idx0}), .{});
+                        var if_pref_2 = b.openIf(has_second);
+                        {
+                            const next_in1 = b.memRefAt(a.in_buf, &.{ next_idx1, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                            b.enqueueIndirectDma(next_src, next_in1, words1, b.semAt(a.rd_sem, &.{next_idx1}), .{});
+                            if_pref_2.close();
+                        }
                         if_pref.close();
                     }
 
@@ -1775,12 +1926,16 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                     }
 
                     const cur_src = b.memRefSlice(src_i32, &.{ c0, col_off }, &.{ half_size_m, col_width }, &.{});
-                    const cur_in = b.memRefAt(a.in_buf, &.{ slot, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
-                    b.waitIndirectDma(b.semAt(a.rd_sem, &.{slot}), cur_src, cur_in);
+                    const cur_in0 = b.memRefAt(a.in_buf, &.{ idx0, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                    b.waitIndirectDma(b.semAt(a.rd_sem, &.{idx0}), cur_src, cur_in0);
+                    var if_wait_2 = b.openIf(has_second);
+                    {
+                        const cur_in1 = b.memRefAt(a.in_buf, &.{ idx1, c0, c0 }, &.{ cfg.lanes, col_width }, &.{});
+                        b.waitIndirectDma(b.semAt(a.rd_sem, &.{idx1}), cur_src, cur_in1);
+                        if_wait_2.close();
+                    }
 
                     const cur_out = b.memRefAt(a.out_buf, &.{ slot, c0, c0 }, &.{ out_rows_blk, col_width }, &.{});
-                    const acc_even_tmp = b.memRefAt(a.acc_buf, &.{ c0, c0 }, &.{col_width}, &.{});
-                    const acc_odd_tmp = b.memRefAt(a.acc_buf, &.{ c1, c0 }, &.{col_width}, &.{});
 
                     var p_loop = b.openFor(c0, c8, c1, .{});
                     {
@@ -1817,8 +1972,8 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                                         const ko = b.scalarLoad(a.tok_routes, &.{b.toIndex(to_base)});
                                         const she_v = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(ke)}), &.{cfg.lanes}, .i32);
                                         const sho_v = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(ko)}), &.{cfg.lanes}, .i32);
-                                        const in_e = b.memRefAt(cur_in, &.{ ke, c0 }, &.{col_width}, &.{});
-                                        const in_o = b.memRefAt(cur_in, &.{ ko, c0 }, &.{col_width}, &.{});
+                                        const in_e = b.memRefAt(a.in_buf, &.{ b.addi(idx0, b.shrui(ke, c4)), b.andi(ke, c15), c0 }, &.{col_width}, &.{});
+                                        const in_o = b.memRefAt(a.in_buf, &.{ b.addi(idx0, b.shrui(ko, c4)), b.andi(ko, c15), c0 }, &.{col_width}, &.{});
                                         var vc_loop = b.openFor(c0, col_w_c, c64, .{});
                                         {
                                             inline for (0..4) |u| {
@@ -1836,7 +1991,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                                         {
                                             const ke = b.scalarLoad(a.tok_routes, &.{b.toIndex(te_base)});
                                             const she_v = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(ke)}), &.{cfg.lanes}, .i32);
-                                            const in_e = b.memRefAt(cur_in, &.{ ke, c0 }, &.{col_width}, &.{});
+                                            const in_e = b.memRefAt(a.in_buf, &.{ b.addi(idx0, b.shrui(ke, c4)), b.andi(ke, c15), c0 }, &.{col_width}, &.{});
                                             var vc_loop = b.openFor(c0, col_w_c, c64, .{});
                                             {
                                                 inline for (0..4) |u| {
@@ -1851,7 +2006,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                                         {
                                             const ko = b.scalarLoad(a.tok_routes, &.{b.toIndex(to_base)});
                                             const sho_v = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(ko)}), &.{cfg.lanes}, .i32);
-                                            const in_o = b.memRefAt(cur_in, &.{ ko, c0 }, &.{col_width}, &.{});
+                                            const in_o = b.memRefAt(a.in_buf, &.{ b.addi(idx0, b.shrui(ko, c4)), b.andi(ko, c15), c0 }, &.{col_width}, &.{});
                                             var vc_loop = b.openFor(c0, col_w_c, c64, .{});
                                             {
                                                 inline for (0..4) |u| {
@@ -1867,70 +2022,31 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                                     if_both_1.close();
                                 }
                                 if_dir.elseBranch();
-                                // At least one token in this pair has >= 2 routes: sum each token in F32 into acc_tmp[0..1].
-                                inline for (.{ .{ te_base, cnt_e, acc_even_tmp }, .{ to_base, cnt_o, acc_odd_tmp } }) |side| {
-                                    const t_base = side[0];
-                                    const t_cnt = side[1];
-                                    const acc_r = side[2];
-                                    var if_t = b.openIfElse(b.cmpi(.sgt, t_cnt, c0), .{});
-                                    {
-                                        // First route initializes acc_r directly (no zero-fill needed).
-                                        const k0 = b.scalarLoad(a.tok_routes, &.{b.toIndex(t_base)});
-                                        const sh0 = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(k0)}), &.{cfg.lanes}, .i32);
-                                        const in0_r = b.memRefAt(cur_in, &.{ k0, c0 }, &.{col_width}, &.{});
-                                        var vc0 = b.openFor(c0, col_w_c, c64, .{});
-                                        {
-                                            inline for (0..4) |u| {
-                                                const vc_idx = b.toIndex(if (u == 0) vc0.iv else b.addi(vc0.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
-                                                const w = b.tpuVectorLoadShape(in0_r, &.{vc_idx}, &.{cfg.lanes}, .{});
-                                                const val_f32 = b.bitCast(b.shli(b.shrui(w, sh0), c16_v), .f32);
-                                                b.vectorStoreAt(acc_r, val_f32, &.{vc_idx});
-                                            }
-                                            vc0.close();
-                                        }
-                                        // Remaining routes 1..t_cnt accumulate in FP32.
-                                        var j_loop = b.openFor(c1, t_cnt, c1, .{});
-                                        {
-                                            const kj = b.scalarLoad(a.tok_routes, &.{b.toIndex(b.addi(t_base, j_loop.iv))});
-                                            const shj = b.splat(b.scalarLoad(a.v_shifts, &.{b.toIndex(kj)}), &.{cfg.lanes}, .i32);
-                                            const inj_r = b.memRefAt(cur_in, &.{ kj, c0 }, &.{col_width}, &.{});
-                                            var vcj = b.openFor(c0, col_w_c, c64, .{});
-                                            {
-                                                inline for (0..4) |u| {
-                                                    const vc_idx = b.toIndex(if (u == 0) vcj.iv else b.addi(vcj.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
-                                                    const w = b.tpuVectorLoadShape(inj_r, &.{vc_idx}, &.{cfg.lanes}, .{});
-                                                    const val_f32 = b.bitCast(b.shli(b.shrui(w, shj), c16_v), .f32);
-                                                    const prev = b.tpuVectorLoadShape(acc_r, &.{vc_idx}, &.{cfg.lanes}, .{});
-                                                    b.vectorStoreAt(acc_r, b.addf(prev, val_f32), &.{vc_idx});
-                                                }
-                                                vcj.close();
-                                            }
-                                            j_loop.close();
-                                        }
-                                        if_t.elseBranch();
-                                        var zc_side = b.openFor(c0, col_w_c, c64, .{});
-                                        {
-                                            inline for (0..4) |u| {
-                                                const vc_idx = b.toIndex(if (u == 0) zc_side.iv else b.addi(zc_side.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
-                                                b.vectorStoreAt(acc_r, zero_f32_v, &.{vc_idx});
-                                            }
-                                            zc_side.close();
-                                        }
-                                        if_t.close();
-                                    }
-                                }
-                                // Pack acc_even_tmp + acc_odd_tmp -> dst_row.
-                                var vc_pk = b.openFor(c0, col_w_c, c64, .{});
+                                // At least one token in this pair has >= 2 routes: accumulate in registers (zero acc_buf spills).
+                                const side_consts: CombineSideConsts = .{
+                                    .c0 = c0,
+                                    .c1 = c1,
+                                    .c2 = c2,
+                                    .c4 = c4,
+                                    .c15 = c15,
+                                    .c64 = c64,
+                                    .col_w_c = col_w_c,
+                                    .c16_v = c16_v,
+                                    .mask_ffff_v = mask_ffff_v,
+                                    .rn_bias_v = rn_bias_v,
+                                    .hi16_mask_v = hi16_mask_v,
+                                };
+                                var if_has_e = b.openIfElse(b.cmpi(.sgt, cnt_e, c0), .{});
                                 {
-                                    inline for (0..4) |u| {
-                                        const vc_idx = b.toIndex(if (u == 0) vc_pk.iv else b.addi(vc_pk.iv, b.constant(.i32, @as(i64, @intCast(u * 16)))));
-                                        const ue = b.bitCast(b.tpuVectorLoadShape(acc_even_tmp, &.{vc_idx}, &.{cfg.lanes}, .{}), .i32);
-                                        const uo = b.bitCast(b.tpuVectorLoadShape(acc_odd_tmp, &.{vc_idx}, &.{cfg.lanes}, .{}), .i32);
-                                        const be = b.shrui(b.addi(ue, rn_bias_v), c16_v);
-                                        const bo = b.andi(b.addi(uo, rn_bias_v), hi16_mask_v);
-                                        b.vectorStoreAt(dst_row, b.ori(be, bo), &.{vc_idx});
+                                    emitCombineSide(false, false, b, cfg, a.in_buf, a.tok_routes, a.v_shifts, idx0, dst_row, te_base, cnt_e, col_width, side_consts);
+                                    var if_has_o = b.openIf(b.cmpi(.sgt, cnt_o, c0));
+                                    {
+                                        emitCombineSide(true, true, b, cfg, a.in_buf, a.tok_routes, a.v_shifts, idx0, dst_row, to_base, cnt_o, col_width, side_consts);
+                                        if_has_o.close();
                                     }
-                                    vc_pk.close();
+                                    if_has_e.elseBranch();
+                                    emitCombineSide(true, false, b, cfg, a.in_buf, a.tok_routes, a.v_shifts, idx0, dst_row, to_base, cnt_o, col_width, side_consts);
+                                    if_has_e.close();
                                 }
                                 if_dir.close();
                             }
@@ -1942,7 +2058,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                     b.enqueueDma(cur_out, out_dst, b.semAt(a.wr_sem, &.{slot}), .{});
                     col_loop.close();
                 }
-                if_single.elseBranch();
+                if_fast.elseBranch();
                 {
                     var mcol_loop = b.openFor(c0, num_col_blks_c, c1, .{});
                     {
@@ -2045,7 +2161,7 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                         b.enqueueDma(cur_out, out_dst, b.semAt(a.wr_sem, &.{slot}), .{});
                         mcol_loop.close();
                     }
-                    if_single.close();
+                    if_fast.close();
                 }
             }
             if (num_col_blks >= 2) {
