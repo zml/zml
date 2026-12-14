@@ -115,11 +115,16 @@ const Layout = struct {
         return res;
     }
 
-    fn rhsPerm(self: Layout) Axes {
+    fn rhsPerm(self: Layout, k_major: bool) Axes {
         var res: Axes = .empty;
         if (self.rhs_b) |b| res.appendAssumeCapacity(b);
-        res.appendAssumeCapacity(self.rhs_n);
-        res.appendAssumeCapacity(self.rhs_k);
+        if (k_major) {
+            res.appendAssumeCapacity(self.rhs_k);
+            res.appendAssumeCapacity(self.rhs_n);
+        } else {
+            res.appendAssumeCapacity(self.rhs_n);
+            res.appendAssumeCapacity(self.rhs_k);
+        }
         return res;
     }
 };
@@ -365,13 +370,20 @@ fn runLocal(
     const k_orig = rhs.dim(layout.rhs_k);
     const n_orig = rhs.dim(layout.rhs_n);
 
+    const rhs_k_major = scales.block_n > 1 and layout.rhs_k < layout.rhs_n;
     const lhs_perm = layout.lhsPerm();
-    const rhs_perm = layout.rhsPerm();
+    const rhs_perm = layout.rhsPerm(rhs_k_major);
     const lhs_work = toRows(stripTags(lhs_src).transpose(lhs_perm.constSlice()), batch_opt, m_eff, k_orig);
-    const rhs_work = toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, n_orig, k_orig);
+    const rhs_work = if (rhs_k_major)
+        toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, k_orig, n_orig)
+    else
+        toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, n_orig, k_orig);
 
     const rs_t = transposeScale(rhs_scale, rhs, rhs_perm.constSlice(), layout.rhs_b);
-    const rs_norm = toRows(rs_t, batch_opt, rhs_scale.dim(layout.rhs_n), rhs_scale.dim(layout.rhs_k));
+    const rs_norm = if (rhs_k_major)
+        toRows(rs_t, batch_opt, rhs_scale.dim(layout.rhs_k), rhs_scale.dim(layout.rhs_n))
+    else
+        toRows(rs_t, batch_opt, rhs_scale.dim(layout.rhs_n), rhs_scale.dim(layout.rhs_k));
 
     const lhs_block_k = scales.lhs_block_k orelse 0;
     const ls_norm: ?Tensor = if (lhs_block_k > 0) blk: {
@@ -398,15 +410,17 @@ fn runLocal(
         ls_mtt_dt,
         zml.kernel.mosaic_tpu.from(out_dtype),
         lhs_block_k,
+        rhs_k_major,
     );
 
     const m_ax: usize = if (batched) 1 else 0;
-    const k_ax: usize = if (batched) 2 else 1;
-    const n_ax: usize = if (batched) 1 else 0;
+    const lhs_k_ax: usize = if (batched) 2 else 1;
+    const rhs_n_ax: usize = if (rhs_k_major) (if (batched) 2 else 1) else (if (batched) 1 else 0);
+    const rhs_k_ax: usize = if (rhs_k_major) (if (batched) 1 else 0) else (if (batched) 2 else 1);
 
-    const lhs_padded = padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), k_ax, p.k_pad - k_orig);
-    const rhs_padded = padHigh(padHigh(rhs_work, n_ax, p.n_pad - n_orig), k_ax, p.k_pad - k_orig);
-    const rhs_scale_prepared = prepareRhsScale(rs_norm, batched, batch_size, p, scales.block_n, scales.block_k);
+    const lhs_padded = padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
+    const rhs_padded = padHigh(padHigh(rhs_work, rhs_n_ax, p.n_pad - n_orig), rhs_k_ax, p.k_pad - k_orig);
+    const rhs_scale_prepared = prepareRhsScale(rs_norm, batched, batch_size, p, scales.block_n, scales.block_k, rhs_k_major);
 
     const out_shape = if (batched)
         Shape.init(.{ batch_size, p.m_pad, p.n_pad }, out_dtype)
@@ -432,6 +446,7 @@ fn runLocal(
         .lhs_scale_dtype = ls_mtt_dt,
         .out_dtype = zml.kernel.mosaic_tpu.from(out_dtype),
         .lhs_block_k = lhs_block_k,
+        .rhs_k_major = rhs_k_major,
         .impl = p.impl,
         .capability = cap,
     };
@@ -473,9 +488,16 @@ fn prepareRhsScale(
     p: plan.Plan,
     block_n: i64,
     block_k: i64,
+    rhs_k_major: bool,
 ) Tensor {
     // Convert .f8e8m0 -> .u8 so zero-padding is byte 0x00 (2^-127) and Mosaic receives compact 1B i8 scales.
     const rs_raw = if (rs.dtype() == .f8e8m0) rs.bitCast(.u8) else rs;
+    if (rhs_k_major) {
+        const k_ax: usize = if (has_batch) 1 else 0;
+        const n_ax: usize = if (has_batch) 2 else 1;
+        stdx.debug.assert(p.k_s_pad >= rs_raw.dim(k_ax) and p.n_s_pad >= rs_raw.dim(n_ax), "prepareRhsScale: scale pad ({d}, {d}) smaller than rhs_scale ({d}, {d})", .{ p.k_s_pad, p.n_s_pad, rs_raw.dim(k_ax), rs_raw.dim(n_ax) });
+        return padHigh(padHigh(rs_raw, k_ax, p.k_s_pad - rs_raw.dim(k_ax)), n_ax, p.n_s_pad - rs_raw.dim(n_ax));
+    }
     const n_ax: usize = if (has_batch) 1 else 0;
     const k_ax: usize = if (has_batch) 2 else 1;
     if (block_n > 1) {

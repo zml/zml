@@ -191,6 +191,51 @@ fn alignHiddenByGroup(
         token_indices_sorted,
         .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
     );
+    const hidden_dim = hidden.dim(.in);
+    const use_sc_gather = gmm_ep.supportsSparseCoreActiveRows(cap) and
+        hidden.dtype() == .bf16 and
+        tokens >= 16 and
+        @mod(tokens, 2) == 0 and
+        @mod(hidden_dim, 128) == 0 and
+        @mod(tile_m, 16) == 0 and
+        @mod(layout.max_padded_rows, 16) == 0;
+    if (use_sc_gather) {
+        const size_group = layout.group_sizes.dim(.expert);
+        const group_pad = std.mem.alignForward(i64, size_group, 16);
+        const gs_pad = if (group_pad > size_group)
+            layout.group_sizes.withTags(.{.expert}).pad(0, .{ .expert = Tensor.Pad{ .high = group_pad - size_group } })
+        else
+            layout.group_sizes.withTags(.{.expert});
+        const padded_rows = gmm_ep.GatherActiveRowsScKernel.call(.{
+            .group_sizes = gs_pad,
+            .padded_token_ids = padded_token_ids,
+            .src = hidden,
+        }, .{
+            .out = zml.Shape.init(.{ .token = layout.max_padded_rows, .in = hidden_dim }, .bf16),
+        }, .{
+            .cfg = .{
+                .tokens = tokens,
+                .size_m = layout.max_padded_rows,
+                .hidden_dim = hidden_dim,
+                .size_group = size_group,
+                .group_pad = group_pad,
+            },
+            .extras = .{
+                .device_type = .sparsecore,
+                .tiling = .compact,
+                .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                .output_memory_spaces = &.{.hbm},
+                .disable_bounds_checks = true,
+                .disable_semaphore_checks = true,
+            },
+        }).out;
+        return .{
+            .rows = padded_rows,
+            .group_sizes = layout.group_sizes,
+            .positions = layout.positions,
+            .padded_token_ids = padded_token_ids,
+        };
+    }
     const zero_row = Tensor.zeroes(hidden.shape().setDim(.token, 1));
     const hidden_with_zero = Tensor.concatenate(&.{ hidden, zero_row }, .token);
     const padded_rows = hidden_with_zero.gather(.{ .token = padded_token_ids.rename(.{ .token = .padded }) }, .{}).rename(.{ .padded = .token });
@@ -308,7 +353,7 @@ const SwigluParams = struct {
     bias: ?f32 = null,
 };
 
-fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, group_sizes: Tensor, result_dtype: zml.DataType, fuse_act: gmm_ep.Cfg.FuseAct, swiglu: SwigluParams, tile_m: i64, quantize_input: bool) Tensor {
+fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, group_sizes: Tensor, result_dtype: zml.DataType, fuse_act: gmm_ep.Cfg.FuseAct, swiglu: SwigluParams, route_weights: ?Tensor, tile_m: i64, quantize_input: bool) Tensor {
     // Mosaic has no vector<f16> load on TPU. Widen exactly for the MXU
     // and round back at the original projection boundary.
     const lhs = if (input.dtype() == .f16) input.convert(.f32) else input;
@@ -348,6 +393,14 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         break :blk scale;
     } else null;
 
+    const weight_rows: i64 = if (route_weights != null) @divCeil(@divCeil(lhs.dim(.token), lanes), sublanes) * sublanes else 0;
+    const rw_2d: ?Tensor = if (route_weights) |rw| blk: {
+        const w_pad = weight_rows * lanes - lhs.dim(.token);
+        const rw_f32 = rw.convert(.f32);
+        const padded = if (w_pad > 0) rw_f32.pad(0, .{ .token = Tensor.Pad{ .high = w_pad } }) else rw_f32;
+        break :blk padded.reshape(.{ .r = weight_rows, .c = lanes });
+    } else null;
+
     var cfg: gmm_ep.Cfg = .{
         .size_m = lhs.dim(.token),
         .size_k = if (scales != null) aligned_k else k,
@@ -374,6 +427,8 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         else
             sublanes,
         .fuse_act = fuse_act,
+        .has_route_weights = rw_2d != null,
+        .weight_rows = weight_rows,
         .swiglu_limit = swiglu.limit,
         .swiglu_bias = swiglu.bias,
         .capability = cap,
@@ -386,7 +441,10 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
     const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
     const vmem_bytes: i64 = if (cfg.rhsTileN() > 4 * @as(i64, cap.mxuColumnSize())) @divFloor(vmem_cap * 3, 4) else @divFloor(vmem_cap, 2);
     const out = if (scales) |block_scales|
-        gmm_ep.ScaledKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
+        if (rw_2d) |rw|
+            gmm_ep.ScaledWeightedKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales, .route_weights = rw }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
+        else
+            gmm_ep.ScaledKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
     else
         gmm_ep.TpuKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out;
 
@@ -398,6 +456,7 @@ fn nativeMx4RowTile(cap: Capability, routes: i64, experts: i64, local_experts: i
     // The dual-MXU bf16 path is bound by weight reads and dequantization, so a taller row tile
     // costs little on cold experts and saves re-dequantizing weights for hot prefill experts.
     if (fast_dual_mxu and !fp8_input and local_experts <= 128) {
+        if (routes >= 24576) return 128;
         if (routes >= 3072) return 64;
         if (routes >= 1536) return 32;
         return 16;
@@ -518,13 +577,25 @@ pub fn fusedExperts(
     const fuse_swiglu = fuse_aligned_intermediate and canFuseMx4Swiglu(cap, gate_up, opts.activation, hidden.dtype(), hidden.dim(.in), mid, tile_m, quantize_input);
     const fast_bf16_down_out = fast_dual_mxu and hidden.dtype() == .bf16 and down_.bias == null and opts.routing_weight_placement == .before_down;
     const down_out_dim = down.weight.dim(.out);
-    const use_combine_kernel = gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
+    const use_sc_combine_kernel = gmm_ep.supportsSparseCoreActiveRows(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
+        tokens >= 256 and @mod(down_out_dim, 128) == 0 and @mod(tile_m, 16) == 0;
+    const use_combine_kernel = !use_sc_combine_kernel and gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
         tokens > 1 and tokens <= 1024 and @mod(down_out_dim, 2 * @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
 
     const aligned_hidden = alignHiddenByGroup(cap, hidden, sorted_route, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m, if (use_combine_kernel) lanes else tile_m);
     const gather_pos_1 = aligned_hidden.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
 
     var down_out = if (fuse_aligned_intermediate) blk: {
+        const fuse_route_weights = fuse_swiglu and opts.routing_weight_placement == .before_down and tile_m <= 128 and @mod(128, tile_m) == 0;
+        const aligned_weights: ?Tensor = if (opts.routing_weight_placement == .before_down)
+            Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
+                .scatterSlices(
+                .{ .token = aligned_hidden.positions },
+                router_weights_sorted.mask(local_route_mask_sorted, 0),
+                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+            )
+        else
+            null;
         var activated = if (fuse_swiglu)
             groupedProjection(
                 cap,
@@ -534,27 +605,22 @@ pub fn fusedExperts(
                 hidden.dtype(),
                 .silu,
                 .{ .limit = opts.activation.swiglu.limit, .bias = opts.activation.swiglu.bias },
+                if (fuse_route_weights) aligned_weights else null,
                 tile_m,
                 quantize_input,
             )
         else act_blk: {
-            const gate_up_aligned = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input);
+            const gate_up_aligned = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input);
             const projected = if (gate_up.scales != null) gate_up_aligned.convert(hidden.dtype()).optimizationBarrier() else gate_up_aligned;
             break :act_blk opts.activation.applyActivation(projected, .concatenated);
         };
-        if (opts.routing_weight_placement == .before_down) {
-            const aligned_weights = Tensor.zeroes(.init(.{ .token = aligned_hidden.rows.dim(.token) }, router_weights_sorted.dtype()))
-                .scatterSlices(
-                .{ .token = aligned_hidden.positions },
-                router_weights_sorted.mask(local_route_mask_sorted, 0),
-                .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
-            );
+        if (opts.routing_weight_placement == .before_down and !fuse_route_weights) {
             if (fuse_swiglu) {
                 activated = activated.convert(.f32)
-                    .mul(aligned_weights.convert(.f32).broad(activated.shape().withDtype(.f32)))
+                    .mul(aligned_weights.?.convert(.f32).broad(activated.shape().withDtype(.f32)))
                     .convert(hidden.dtype());
             } else {
-                activated = activated.mul(aligned_weights.convert(activated.dtype()).broad(activated.shape()));
+                activated = activated.mul(aligned_weights.?.convert(activated.dtype()).broad(activated.shape()));
             }
         }
         if (!fuse_swiglu) {
@@ -562,9 +628,10 @@ pub fn fusedExperts(
             if (quantize_input) activated = activated.optimizationBarrier();
         }
         const down_out_dtype = if (fast_bf16_down_out or down.scales == null) hidden.dtype() else zml.DataType.f32;
-        const down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, tile_m, quantize_input);
+        const down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, null, tile_m, quantize_input);
         // Rows already weighted and without a down bias are combined straight from the aligned layout.
         if (down_.bias == null and opts.routing_weight_placement == .before_down and tokens > 1) {
+            if (use_sc_combine_kernel) return combineActiveRowsSc(down_aligned, sorted_route, aligned_hidden.positions, tokens, ids.dim(.topk));
             if (use_combine_kernel) return combineAlignedRows(cap, down_aligned, aligned_hidden.group_sizes, aligned_hidden.padded_token_ids.?, tokens);
             // Compose aligned-row lookup and unsorted restore into a single BF16 gather.
             const restore_indices = sorted_route.argsort(.perm, .{ .descending = false }).rename(.{ .perm = .restore });
@@ -577,7 +644,7 @@ pub fn fusedExperts(
         }
         break :blk down_aligned.gather(.{ .token = gather_pos_1 }, .{}).rename(.{ .route = .token });
     } else blk: {
-        var gate_up_out = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input)
+        var gate_up_out = groupedProjection(cap, aligned_hidden.rows, gate_up, aligned_hidden.group_sizes, if (gate_up.scales != null) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
             .gather(.{ .token = gather_pos_1 }, .{})
             .rename(.{ .route = .token });
         gate_up_out = gate_up_out.mask(local_route_mask_sorted.broad(gate_up_out.shape().withDtype(.bool)), 0);
@@ -595,7 +662,7 @@ pub fn fusedExperts(
 
         const aligned_activated = alignSortedRowsByGroup(cap, activated, expert_ids_sorted, local_route_mask_sorted, group_sizes, tile_m);
         const gather_pos_2 = aligned_activated.positions.mask(local_route_mask_sorted, 0).rename(.{ .token = .route });
-        break :blk groupedProjection(cap, aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, .{}, tile_m, quantize_input)
+        break :blk groupedProjection(cap, aligned_activated.rows, down, aligned_activated.group_sizes, if (down.scales != null) .f32 else hidden.dtype(), .none, .{}, null, tile_m, quantize_input)
             .gather(.{ .token = gather_pos_2 }, .{})
             .rename(.{ .route = .token });
     };
@@ -621,6 +688,53 @@ pub fn fusedExperts(
 /// Sums route contributions over `axis`, accumulating in F32 when `f32_sum`.
 fn sumRoutes(routes: Tensor, axis: anytype, f32_sum: bool) Tensor {
     return if (f32_sum) routes.convert(.f32).sum(axis).squeeze(axis).convert(routes.dtype()) else routes.sum(axis).squeeze(axis);
+}
+
+/// Gathers and sums each token's active local expert rows via SparseCore, skipping remote (-1) routes.
+fn combineActiveRowsSc(rows: Tensor, sorted_route: Tensor, positions: Tensor, tokens: i64, topk: i64) Tensor {
+    const size_m = rows.dim(.token);
+    const size_n = rows.dim(.out);
+    const routes = sorted_route.dim(.perm);
+    const topk_stride = std.mem.alignForward(i64, topk, 8);
+    const tokens_pad = std.mem.alignForward(i64, tokens, 16);
+
+    // Map each original route `k * tokens + t` directly to its aligned row (or -1 if remote), avoiding a second argsort.
+    const route_pos_flat = Tensor.scalar(@as(i32, -1), .i32).broad(.init(.{ .route = routes }, .i32))
+        .scatterSlices(
+        .{ .route = sorted_route.rename(.{ .perm = .route }) },
+        positions.rename(.{ .token = .route }),
+        .{ .indices_are_unique = true, .update_fn = Tensor.ScatterOpts.override },
+    );
+    var route_pos_2d = route_pos_flat.reshape(.{ .topk = topk, .t = tokens }).transpose(.{ .t, .topk });
+    if (tokens_pad > tokens or topk_stride > topk) {
+        route_pos_2d = route_pos_2d.pad(-1, .{
+            .t = Tensor.Pad{ .high = tokens_pad - tokens },
+            .topk = Tensor.Pad{ .high = topk_stride - topk },
+        });
+    }
+    const route_pos_1d = route_pos_2d.flatten().withTags(.{.pos});
+    const out = gmm_ep.CombineActiveRowsScKernel.call(.{
+        .route_pos = route_pos_1d,
+        .src = rows,
+    }, .{
+        .out = zml.Shape.init(.{ .t = tokens_pad, .d = size_n }, .bf16),
+    }, .{
+        .cfg = .{
+            .tokens_pad = tokens_pad,
+            .size_m = size_m,
+            .hidden_dim = size_n,
+            .topk_stride = topk_stride,
+        },
+        .extras = .{
+            .device_type = .sparsecore,
+            .tiling = .compact,
+            .input_memory_spaces = &.{ .hbm, .hbm },
+            .output_memory_spaces = &.{.hbm},
+            .disable_bounds_checks = true,
+            .disable_semaphore_checks = true,
+        },
+    }).out;
+    return if (tokens_pad == tokens) out else out.slice(.t, .{ .end = tokens });
 }
 
 /// Sums each token's weighted expert rows straight from the aligned layout with `CombineTokensKernel`.

@@ -29,6 +29,8 @@ const Args = struct {
     warmup: u32 = 10,
     iters: u32 = 100,
     profile: bool = false,
+    k_major: bool = false,
+    verify: bool = false,
 };
 
 const Inputs = struct {
@@ -37,9 +39,15 @@ const Inputs = struct {
     rhs_scale: zml.Tensor,
 };
 
+const VerifyOutputs = struct {
+    actual: zml.Tensor,
+    expected: zml.Tensor,
+};
+
 const Model = struct {
     m: i64,
     n: i64,
+    k_major: bool = false,
 
     pub fn forward(self: Model, in: Inputs) zml.Tensor {
         return scaled_dot.call(
@@ -52,16 +60,38 @@ const Model = struct {
                 .lhs_batching = &.{},
                 .rhs_batching = &.{},
                 .lhs_contracting = &.{1},
-                .rhs_contracting = &.{1},
+                .rhs_contracting = if (self.k_major) &.{0} else &.{1},
             },
         );
+    }
+
+    pub fn forwardVerify(self: Model, in: Inputs) VerifyOutputs {
+        const actual = self.forward(in);
+        const raw_scales = if (in.rhs_scale.dtype() == .u8) in.rhs_scale.bitCast(.f8e8m0) else in.rhs_scale;
+        const scales_f32 = raw_scales.convert(.f32);
+        var expanded = scales_f32;
+        for (0..2) |axis| {
+            const factor = @divExact(in.rhs.dim(axis), scales_f32.dim(axis));
+            const sh = expanded.shape().insert(axis + 1, .{factor});
+            const axes = zml.Shape.range(sh.rank(), .i64).remove(axis + 1);
+            expanded = expanded.broadcast(sh, axes.dims()).reshape(expanded.shape().setDim(axis, in.rhs.dim(axis)));
+        }
+        const rhs_f32 = in.rhs.convert(.f32).mul(expanded);
+        const expected = in.lhs.convert(.f32).dot(rhs_f32, .k).convert(.bf16);
+        return .{ .actual = actual, .expected = expected };
     }
 };
 
 fn scaleShape(args: Args) zml.Shape {
     return switch (args.scheme) {
-        .fp8_block128 => .init(.{ .n = @divCeil(args.n, 128), .k = @divCeil(args.k, 128) }, .f32),
-        .fp8_block32 => .init(.{ .n = @divCeil(args.n, 32), .k = @divCeil(args.k, 32) }, .f8e8m0),
+        .fp8_block128 => if (args.k_major)
+            .init(.{ .k = @divCeil(args.k, 128), .n = @divCeil(args.n, 128) }, .f32)
+        else
+            .init(.{ .n = @divCeil(args.n, 128), .k = @divCeil(args.k, 128) }, .f32),
+        .fp8_block32 => if (args.k_major)
+            .init(.{ .k = @divCeil(args.k, 32), .n = @divCeil(args.n, 32) }, .u8)
+        else
+            .init(.{ .n = @divCeil(args.n, 32), .k = @divCeil(args.k, 32) }, .f8e8m0),
         .mxfp8 => .init(.{ .n = args.n, .k = @divCeil(args.k, 32) }, .f8e8m0),
     };
 }
@@ -82,8 +112,12 @@ fn fillBuffer(
         .f8e4m3fn => for (slice.items(zml.floats.Float8E4M3FN)) |*v| {
             v.* = .fromF32(rng.floatNorm(f32) * 0.1);
         },
-        .f32 => @memset(slice.items(f32), 1.0),
-        .f8e8m0 => @memset(slice.items(u8), 0x7f),
+        .f32 => for (slice.items(f32)) |*v| {
+            v.* = @as(f32, @floatFromInt(1 + rng.intRangeAtMost(u8, 0, 6))) / 4.0;
+        },
+        .f8e8m0, .u8 => for (slice.items(u8)) |*v| {
+            v.* = 0x7c + rng.intRangeAtMost(u8, 0, 6);
+        },
         else => unreachable,
     }
     return zml.Buffer.fromSlice(io, platform, slice);
@@ -155,15 +189,11 @@ pub fn main(init: std.process.Init) !void {
 
     const tensors: Inputs = .{
         .lhs = .init(.{ .m = args.m, .k = args.k }, .bf16),
-        .rhs = .init(.{ .n = args.n, .k = args.k }, .f8e4m3fn),
+        .rhs = if (args.k_major) .init(.{ .k = args.k, .n = args.n }, .f8e4m3fn) else .init(.{ .n = args.n, .k = args.k }, .f8e4m3fn),
         .rhs_scale = .fromShape(scaleShape(args)),
     };
 
-    const compile_start = std.Io.Clock.awake.now(io);
-    const model: Model = .{ .m = args.m, .n = args.n };
-    var exe = try platform.compile(allocator, io, model, .forward, .{tensors}, .{ .program_name = "scaled_dot_bench" });
-    defer exe.deinit();
-    log.info("Compiled in {f}", .{compile_start.untilNow(io, .awake)});
+    const model: Model = .{ .m = args.m, .n = args.n, .k_major = args.k_major };
 
     var prng: std.Random.DefaultPrng = .init(0);
     const rng = prng.random();
@@ -173,6 +203,46 @@ pub fn main(init: std.process.Init) !void {
         .rhs_scale = try fillBuffer(allocator, io, platform, tensors.rhs_scale.shape(), rng),
     };
     defer zml.Buffer.deinitAll(Inputs, &inputs);
+
+    if (args.verify) {
+        var verify_exe = try platform.compile(allocator, io, model, .forwardVerify, .{tensors}, .{ .program_name = "scaled_dot_verify" });
+        defer verify_exe.deinit();
+        var verify_runner = try verify_exe.runner(allocator);
+        defer verify_runner.deinit(allocator);
+        var out: zml.Bufferized(VerifyOutputs) = undefined;
+        verify_runner.run(io, .{inputs}, .{&out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(VerifyOutputs, &out);
+        var act_s = try out.actual.toSliceAlloc(allocator, io);
+        defer act_s.free(allocator);
+        var exp_s = try out.expected.toSliceAlloc(allocator, io);
+        defer exp_s.free(allocator);
+        const act = act_s.items(zml.floats.BFloat16);
+        const exp = exp_s.items(zml.floats.BFloat16);
+        var max_abs: f32 = 0;
+        var sum_sq: f64 = 0;
+        var sum_ref_sq: f64 = 0;
+        var nans: usize = 0;
+        for (act, exp) |a_bf, e_bf| {
+            const a = a_bf.toF32();
+            const e = e_bf.toF32();
+            if (std.math.isNan(a) or std.math.isInf(a)) nans += 1;
+            const d = @abs(a - e);
+            if (d > max_abs) max_abs = d;
+            sum_sq += @as(f64, d) * @as(f64, d);
+            sum_ref_sq += @as(f64, e) * @as(f64, e);
+        }
+        const rel_l2 = @sqrt(sum_sq / @max(sum_ref_sq, 1e-12));
+        log.info("VERIFY m={d} k={d} n={d} k_major={} nans={d} max_abs={d:.5} rel_l2={d:.6}", .{
+            args.m, args.k, args.n, args.k_major, nans, max_abs, rel_l2,
+        });
+        if (nans > 0 or rel_l2 > 0.02) return error.VerificationFailed;
+        return;
+    }
+
+    const compile_start = std.Io.Clock.awake.now(io);
+    var exe = try platform.compile(allocator, io, model, .forward, .{tensors}, .{ .program_name = "scaled_dot_bench" });
+    defer exe.deinit();
+    log.info("Compiled in {f}", .{compile_start.untilNow(io, .awake)});
 
     var runner = try exe.runner(allocator);
     defer runner.deinit(allocator);

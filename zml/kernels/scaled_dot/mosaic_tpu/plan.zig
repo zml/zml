@@ -84,9 +84,16 @@ fn computeScalePads(
     block_n: i64,
     block_k: i64,
     rhs_scale_dt: mtt.DType,
+    rhs_k_major: bool,
 ) struct { n_s_pad: i64, k_s_pad: i64 } {
     const lanes: i64 = capability.numLanes();
     if (block_n > 1) {
+        if (rhs_k_major) {
+            return .{
+                .k_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(k_pad, block_k), sublaneTile(capability, rhs_scale_dt)),
+                .n_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(n_pad, block_n), lanes),
+            };
+        }
         return .{
             .n_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(n_pad, block_n), sublaneTile(capability, rhs_scale_dt)),
             .k_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(k_pad, block_k), lanes),
@@ -98,10 +105,11 @@ fn computeScalePads(
     };
 }
 
-/// Whether the W8A16 kernel decodes a compact `[n_s_pad, k_s_pad]` rhs scale to F32 in VMEM once.
-pub fn canPredecodeRhsScale(capability: Capability, block_n: i64, n_s_pad: i64, k_s_pad: i64, rhs_scale_dt: mtt.DType) bool {
+/// Whether the W8A16 kernel decodes a compact scale tensor to F32 in VMEM once.
+pub fn canPredecodeRhsScale(capability: Capability, block_n: i64, n_s_pad: i64, k_s_pad: i64, rhs_scale_dt: mtt.DType, rhs_k_major: bool) bool {
     const predecode_budget = @divFloor(@as(i64, @intCast(capability.vmemCapacityBytes())), 16);
-    return block_n > 1 and dtypeBytes(rhs_scale_dt) < 4 and vmemBytes(capability, n_s_pad, k_s_pad, .f32) <= predecode_budget;
+    const bytes = if (rhs_k_major) vmemBytes(capability, k_s_pad, n_s_pad, .f32) else vmemBytes(capability, n_s_pad, k_s_pad, .f32);
+    return block_n > 1 and dtypeBytes(rhs_scale_dt) < 4 and bytes <= predecode_budget;
 }
 
 fn estimateVmem(
@@ -122,6 +130,7 @@ fn estimateVmem(
     out_dt: mtt.DType,
     lhs_block_k: i64,
     unpadded_m: bool,
+    rhs_k_major: bool,
 ) i64 {
     const lanes: i64 = capability.numLanes();
     const mxu_cols: i64 = capability.mxuColumnSize();
@@ -129,17 +138,17 @@ fn estimateVmem(
     const lhs_bufs: i64 = if (batch_size == 1 and m_pad == bm and n_in == 1) 1 else 2;
     const rhs_bufs: i64 = if (batch_size == 1 and n_pad == bn and n_in == 1) 1 else 3;
     const out_bufs: i64 = if (batch_size == 1 and m_pad == bm and n_pad == bn) 1 else 2;
-    const sp = computeScalePads(capability, n_pad, k_pad, in_block_size, block_n, block_k, rhs_scale_dt);
+    const sp = computeScalePads(capability, n_pad, k_pad, in_block_size, block_n, block_k, rhs_scale_dt, rhs_k_major);
 
     const v_lhs = lhs_bufs * vmemBytes(capability, bm, in_block_size, lhs_dt) +
         if (unpadded_m and batch_size == 1 and m_pad == bm and n_in == 1) vmemBytes(capability, bm, in_block_size, .bf16) else 0;
-    const v_rhs = rhs_bufs * vmemBytes(capability, bn, in_block_size, .f8e4m3fn);
+    const v_rhs = rhs_bufs * (if (rhs_k_major) vmemBytes(capability, in_block_size, bn, .f8e4m3fn) else vmemBytes(capability, bn, in_block_size, .f8e4m3fn));
     const v_rscale_raw = if (block_n > 1)
-        (if (batch_size > 1) @as(i64, 2) else @as(i64, 1)) * vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt)
+        (if (batch_size > 1) @as(i64, 2) else @as(i64, 1)) * (if (rhs_k_major) vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, rhs_scale_dt) else vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt))
     else
         2 * vmemBytes(capability, bn, sp.k_s_pad, rhs_scale_dt);
-    const v_rscale_f32 = if (canPredecodeRhsScale(capability, block_n, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt))
-        vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, .f32)
+    const v_rscale_f32 = if (canPredecodeRhsScale(capability, block_n, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt, rhs_k_major))
+        (if (rhs_k_major) vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, .f32) else vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, .f32))
     else
         0;
     const v_lscale = if (lhs_block_k > 0)
@@ -159,16 +168,39 @@ fn estimateVmem(
 }
 
 /// Orders `bn` candidates: exact divisors of `n` first (avoids HBM weight copy), then <=25% pad
-/// largest-first, then remaining smallest-first.
-fn pickBnOrder(n: i64) [3]i64 {
-    if (n <= 256) return .{ 256, 512, 1024 };
-    var out: [3]i64 = undefined;
+/// largest-first, then remaining smallest-first. For K-major weights, also includes larger tiles
+/// (`4096, 2048`) when K is small (e.g. `wq_b`) and exact odd-256 multiples (e.g. `1792`) so both
+/// MXUs stay active without padding HBM weights.
+fn pickBnOrder(n: i64, k_aligned: i64, m_aligned: i64, rhs_k_major: bool) struct { items: [6]i64, len: usize } {
+    var out: [6]i64 = undefined;
     var count: usize = 0;
-    for ([_]i64{ 1024, 512, 256 }) |bn| {
+    if (n <= 256) {
+        out[0] = 256;
+        out[1] = 512;
+        out[2] = 1024;
+        return .{ .items = out, .len = 3 };
+    }
+    if (rhs_k_major and k_aligned <= 2048 and m_aligned <= 64) {
+        for ([_]i64{ 4096, 2048 }) |bn| {
+            if (@mod(n, bn) == 0) {
+                out[count] = bn;
+                count += 1;
+            }
+        }
+    }
+    for ([_]i64{ 1024, 512 }) |bn| {
         if (@mod(n, bn) == 0) {
             out[count] = bn;
             count += 1;
         }
+    }
+    if (rhs_k_major and @mod(n, 256) == 0 and @mod(n, 512) == 256 and n >= 768 and n <= 2048) {
+        out[count] = n;
+        count += 1;
+    }
+    if (@mod(n, 256) == 0) {
+        out[count] = 256;
+        count += 1;
     }
     for ([_]i64{ 1024, 512, 256 }) |bn| {
         const n_pad = std.mem.alignForwardAnyAlign(i64, n, bn);
@@ -184,7 +216,7 @@ fn pickBnOrder(n: i64) [3]i64 {
             count += 1;
         }
     }
-    return out;
+    return .{ .items = out, .len = count };
 }
 
 pub fn selectPlan(
@@ -200,6 +232,7 @@ pub fn selectPlan(
     lhs_scale_dt: mtt.DType,
     out_dt: mtt.DType,
     lhs_block_k: i64,
+    rhs_k_major: bool,
 ) Plan {
     const mxu_cols: i64 = capability.mxuColumnSize();
     const vmem_limit = vmemLimitBytes(capability);
@@ -229,7 +262,7 @@ pub fn selectPlan(
     const unpadded_m = (batch_size == 1 and m < min_bm and lhs_dt == .bf16 and lhs_block_k == 0);
     const m_aligned = if (unpadded_m) m else std.mem.alignForwardAnyAlign(i64, m, min_bm);
     const k_aligned = std.mem.alignForwardAnyAlign(i64, k, mxu_cols);
-    const bn_order = pickBnOrder(n);
+    const bn_order = pickBnOrder(n, k_aligned, m_aligned, rhs_k_major);
 
     // Build tile height candidates: prefer single M tile when `m_aligned <= 1024`, then powers of two down to `min_bm`.
     var bm_cands: [9]i64 = undefined;
@@ -265,12 +298,18 @@ pub fn selectPlan(
             if (m_pad > m_aligned and (m_pad - m) * 4 > m) continue;
             const bm_vec = std.mem.alignForwardAnyAlign(i64, bm, min_bm);
             const m_est = if (unpadded_m) bm_vec else m_pad;
-            for (bn_order) |bn| {
+            for (bn_order.items[0..bn_order.len]) |bn| {
                 const n_pad = std.mem.alignForwardAnyAlign(i64, n, bn);
+                // Avoid single-buffered full-matrix DMA stalls on whole-N tiles (e.g. `wq_a` N=1792, K=5120):
+                // split along K so weight DMAs overlap with MXU compute across tiles.
+                if (rhs_k_major and n_pad == bn and in_blk == k_aligned and n_pad * k_aligned >= 4 * MiB and k_aligned >= 2048) continue;
+                // Don't settle for single-MXU `bn = 256` or padded `bn` on an exact odd-256 multiple (`N = 768, 1280, 1792`)
+                // when K can be split so the unpadded whole-N dual-MXU+tail tile runs on both MXUs with zero HBM weight pad.
+                if (rhs_k_major and (bn == 256 or n_pad != n) and @mod(n, 256) == 0 and @mod(n, 512) == 256 and n >= 768 and n <= 2048 and in_blk > 1024) continue;
                 const n_lane_mult: i64 = @min(@as(i64, capability.numMxus()), if (bn >= 2 * mxu_cols) @as(i64, 2) else @as(i64, 1));
                 const impl: KernelImpl = if (supportsDualMxu(capability, n_lane_mult) and bm_vec <= max_dual_bm) .dual_mxu else .tpu_matmul;
-                const sp = computeScalePads(capability, n_pad, k_aligned, in_blk, block_n, block_k, rhs_scale_dt);
-                const v_need = estimateVmem(capability, batch_size, m_est, n_pad, k_aligned, bm_vec, bn, in_blk, block_n, block_k, n_lane_mult, lhs_dt, rhs_scale_dt, lhs_scale_dt, out_dt, lhs_block_k, unpadded_m);
+                const sp = computeScalePads(capability, n_pad, k_aligned, in_blk, block_n, block_k, rhs_scale_dt, rhs_k_major);
+                const v_need = estimateVmem(capability, batch_size, m_est, n_pad, k_aligned, bm_vec, bn, in_blk, block_n, block_k, n_lane_mult, lhs_dt, rhs_scale_dt, lhs_scale_dt, out_dt, lhs_block_k, unpadded_m, rhs_k_major);
                 if (@divCeil(v_need * 5, 4) <= vmem_limit) {
                     return .{
                         .impl = impl,
@@ -295,7 +334,7 @@ pub fn selectPlan(
     const fb_bm_vec = std.mem.alignForwardAnyAlign(i64, fb_bm, min_bm);
     const fb_m = std.mem.alignForwardAnyAlign(i64, m, fb_bm);
     const fb_n = std.mem.alignForwardAnyAlign(i64, n, mxu_cols);
-    const fb_sp = computeScalePads(capability, fb_n, k_aligned, mxu_cols, block_n, block_k, rhs_scale_dt);
+    const fb_sp = computeScalePads(capability, fb_n, k_aligned, mxu_cols, block_n, block_k, rhs_scale_dt, rhs_k_major);
     return .{
         .impl = if (supportsDualMxu(capability, 1) and fb_bm_vec <= max_dual_bm) .dual_mxu else .tpu_matmul,
         .m_pad = fb_m,

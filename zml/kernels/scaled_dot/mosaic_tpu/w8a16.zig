@@ -33,6 +33,7 @@ pub const Cfg = struct {
     lhs_scale_dtype: mtt.DType = .f32,
     out_dtype: mtt.DType = .bf16,
     lhs_block_k: i64 = 0,
+    rhs_k_major: bool = false,
     impl: KernelImpl = .dual_mxu,
     capability: Capability = .v7x,
 
@@ -76,7 +77,11 @@ pub const Cfg = struct {
     }
 
     pub fn stepsN(self: Cfg) i64 {
-        return @divExact(self.bn, self.computeTileN());
+        return @divFloor(self.bn, self.computeTileN());
+    }
+
+    pub fn hasTail256(self: Cfg) bool {
+        return @mod(self.bn, self.computeTileN()) != 0;
     }
 
     pub fn saveAcc(self: Cfg) bool {
@@ -104,7 +109,9 @@ fn validateCommon(cfg: Cfg) void {
     std.debug.assert(cfg.block_n == 1 or cfg.block_n == 32 or cfg.block_n == 128);
     std.debug.assert(cfg.block_k == 32 or cfg.block_k == 128);
     std.debug.assert(cfg.n_lane_mult >= 1 and cfg.n_lane_mult <= @min(@as(i64, cfg.capability.numMxus()), 2));
-    std.debug.assert(@mod(cfg.bn, cfg.computeTileN()) == 0);
+    std.debug.assert(@mod(cfg.bn, 256) == 0);
+    if (!cfg.rhs_k_major) std.debug.assert(@mod(cfg.bn, cfg.computeTileN()) == 0);
+    if (cfg.rhs_k_major) std.debug.assert(cfg.block_n > 1);
     std.debug.assert(@mod(cfg.n, cfg.bn) == 0);
     std.debug.assert(isSupportedScaleDtype(cfg.rhs_scale_dtype));
     std.debug.assert(cfg.out_dtype == .bf16 or cfg.out_dtype == .f32);
@@ -133,13 +140,17 @@ pub fn validateConfig(cfg: Cfg) void {
 }
 
 /// Decodes a 2D VMEM vector `<rows x cols x dt>` into `<rows x cols x f32>`.
-/// For `.f8e8m0` / `.i8`, uses `tpu.bitcast(.i8)` + unsigned `arith.extui(..., .i32)` + `shli 23` +
-/// exact E8M0 edge selection (`0 -> 1 << 22` i.e. `2^-127`, `255 -> 0x7fc0_0000` i.e. `NaN`) -> `bitCast(.f32)`.
-pub fn decodeScaleVecToF32(b: *mtt.Builder, vec: mtt.Value, shape: []const i64, dt: mtt.DType) mtt.Value {
+/// On TPU v7/v7x, uses hardware `.f8e8m0 -> .f32` conversion directly; on older targets,
+/// falls back to exact integer bit construction (`0 -> 2^-127`, `255 -> NaN`).
+pub fn decodeScaleVecToF32(b: *mtt.Builder, vec: mtt.Value, shape: []const i64, dt: mtt.DType, cap: Capability) mtt.Value {
     return switch (dt) {
         .f32 => vec,
         .bf16, .f16 => b.arithExtf(vec, .f32),
         .f8e8m0, .i8 => blk: {
+            if (cap == .v7 or cap == .v7x) {
+                const as_e8m0 = if (dt == .i8) b.bitCast(vec, .f8e8m0) else vec;
+                break :blk as_e8m0.to(.f32);
+            }
             const as_i8 = if (dt == .f8e8m0) b.bitCast(vec, .i8) else vec;
             const exp_u32 = b.extui(as_i8, .i32);
             const normal_bits = b.shli(exp_u32, b.splat(@as(i32, 23), shape, .i32));
@@ -182,18 +193,20 @@ fn expandScaleCols128To256(
 
 /// Matches the planner's VMEM estimate, which reserves the F32 copy under the same condition.
 fn canPredecodeRhsScale(cfg: Cfg) bool {
-    return plan.canPredecodeRhsScale(cfg.capability, cfg.block_n, cfg.n_s_pad, cfg.k_s_pad, cfg.rhs_scale_dtype);
+    return plan.canPredecodeRhsScale(cfg.capability, cfg.block_n, cfg.n_s_pad, cfg.k_s_pad, cfg.rhs_scale_dtype, cfg.rhs_k_major);
 }
 
 fn decodeRhsScaleMemrefToF32(b: *mtt.Builder, cfg: Cfg, src_ref: mtt.Value, dst_f32_ref: mtt.Value) void {
     const load_rows = cfg.sublaneTile(cfg.rhs_scale_dtype);
     const lanes: i64 = cfg.capability.numLanes();
+    const s_rows = if (cfg.rhs_k_major) cfg.k_s_pad else cfg.n_s_pad;
+    const s_cols = if (cfg.rhs_k_major) cfg.n_s_pad else cfg.k_s_pad;
     var r_s: i64 = 0;
-    while (r_s < cfg.n_s_pad) : (r_s += load_rows) {
+    while (r_s < s_rows) : (r_s += load_rows) {
         var c_s: i64 = 0;
-        while (c_s < cfg.k_s_pad) : (c_s += lanes) {
+        while (c_s < s_cols) : (c_s += lanes) {
             const raw = b.vectorLoadShape(src_ref, &.{ b.constIndex(r_s), b.constIndex(c_s) }, &.{ load_rows, lanes });
-            const f32_v = decodeScaleVecToF32(b, raw, &.{ load_rows, lanes }, cfg.rhs_scale_dtype);
+            const f32_v = decodeScaleVecToF32(b, raw, &.{ load_rows, lanes }, cfg.rhs_scale_dtype, cfg.capability);
             b.vectorStoreAt(dst_f32_ref, f32_v, &.{ b.constIndex(r_s), b.constIndex(c_s) });
         }
     }
@@ -208,11 +221,13 @@ const DequantHoist = struct {
 fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
     const load_rows: i64 = if (cfg.block_n == 1) cfg.capability.mxuColumnSize() else cfg.sublaneTile(cfg.rhs_scale_dtype);
     const effective_rows: i64 = if (cfg.block_n > 1) @min(load_rows, cfg.capability.numSublanes()) else load_rows;
-    const grp_32: ?mtt.Value = if (cfg.block_k == 32)
+    const col_block = if (cfg.rhs_k_major) cfg.block_n else cfg.block_k;
+    const row_block = if (cfg.rhs_k_major) cfg.block_k else cfg.block_n;
+    const grp_32: ?mtt.Value = if (col_block == 32)
         b.shrsi(b.iota(&.{ effective_rows, 128 }, .i32, &.{1}), b.splat(@as(i32, 5), &.{ effective_rows, 128 }, .i32))
     else
         null;
-    const row_idx_256: ?mtt.Value = switch (cfg.block_n) {
+    const row_idx_256: ?mtt.Value = switch (row_block) {
         1, 32 => null,
         128 => b.shrsi(b.iota(&.{ 256, 256 }, .i32, &.{0}), b.splat(@as(i32, 7), &.{ 256, 256 }, .i32)),
         else => unreachable,
@@ -222,6 +237,97 @@ fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
         .row_idx_256 = row_idx_256,
         .load_rows = load_rows,
     };
+}
+
+/// Loads & dequantizes one `[256_k, 256_n]` RHS tile from K-major `rhs_ref` + `[k_s_pad, n_s_pad]` `rhs_s_ref`.
+fn dequantRhsTileBf16KMajor(
+    b: *mtt.Builder,
+    cfg: Cfg,
+    rhs_ref: mtt.Value,
+    rhs_s_ref: mtt.Value,
+    n_tile_idx: mtt.Value,
+    n_off_local: i64,
+    k_off: i64,
+    k_tile_idx: mtt.Value,
+    k_step: usize,
+    hoist: DequantHoist,
+) mtt.Value {
+    const rhs_fp8 = b.vectorLoadShape(rhs_ref, &.{ b.constIndex(k_off), b.constIndex(n_off_local) }, &.{ 256, 256 });
+    const k_s_per_step: i64 = @divExact(256, cfg.block_k);
+    const load_rows = hoist.load_rows;
+    const c0_idx = b.constIndex(0);
+
+    var row_off_in_vec: ?mtt.Value = null;
+    const k_s_start: mtt.Value = if (cfg.nIn() == 1)
+        b.constant(.i32, @as(i64, @intCast(k_step)) * k_s_per_step)
+    else blk: {
+        const k_s_per_in_blk: i64 = @divExact(cfg.in_block_size, cfg.block_k);
+        break :blk b.addi(
+            b.muli(k_tile_idx, b.constant(.i32, k_s_per_in_blk)),
+            b.constant(.i32, @as(i64, @intCast(k_step)) * k_s_per_step),
+        );
+    };
+    const row_base: mtt.Value = if (cfg.block_k == 32 and load_rows == 8)
+        b.assumeMultiple(k_s_start, 8)
+    else blk: {
+        const load_rows_i32 = b.constant(.i32, load_rows);
+        row_off_in_vec = b.remui(k_s_start, load_rows_i32);
+        break :blk b.assumeMultiple(b.muli(b.divui(k_s_start, load_rows_i32), load_rows_i32), @intCast(load_rows));
+    };
+
+    const n_s_per_bn: i64 = @divExact(cfg.bn, cfg.block_n);
+    const n_s_local: i64 = @divExact(n_off_local, cfg.block_n);
+    var col_off_in_128: mtt.Value = undefined;
+    const col_base: mtt.Value = if (cfg.nOut() == 1) blk: {
+        col_off_in_128 = b.constant(.i32, @mod(n_s_local, 128));
+        break :blk b.constant(.i32, @divFloor(n_s_local, 128) * 128);
+    } else blk: {
+        const n_s_start = b.addi(
+            b.muli(n_tile_idx, b.constant(.i32, n_s_per_bn)),
+            b.constant(.i32, n_s_local),
+        );
+        const c128 = b.constant(.i32, 128);
+        col_off_in_128 = b.remui(n_s_start, c128);
+        break :blk b.assumeMultiple(b.muli(b.divui(n_s_start, c128), c128), 128);
+    };
+
+    const s_slice = b.memRefSlice(rhs_s_ref, &.{ row_base, col_base }, &.{ load_rows, 128 }, &.{});
+    const s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
+    const s_raw_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype, cfg.capability);
+    const s_128_f32: mtt.Value = if (load_rows > 8) blk: {
+        const num_chunks: usize = @divExact(@as(usize, @intCast(load_rows)), 8);
+        const chunk_idx = b.shrsi(row_off_in_vec.?, b.constant(.i32, 3));
+        var chosen = b.vectorExtractStridedSlice(s_raw_f32, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+        for (1..num_chunks) |c| {
+            const chunk_c = b.vectorExtractStridedSlice(s_raw_f32, &.{ @as(i64, @intCast(c)) * 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+            const is_c = b.cmpi(.eq, chunk_idx, b.constant(.i32, @as(i32, @intCast(c))));
+            chosen = b.select(is_c, chunk_c, chosen);
+        }
+        row_off_in_vec = if (cfg.block_k == 32) null else b.andi(row_off_in_vec.?, b.constant(.i32, 7));
+        break :blk chosen;
+    } else s_raw_f32;
+
+    const effective_rows: i64 = @min(load_rows, 8);
+    const s_256_f32 = expandScaleCols128To256(b, s_128_f32, effective_rows, col_off_in_128, cfg.block_n, hoist.grp_32);
+
+    if (row_off_in_vec == null and cfg.block_k == 32) {
+        var chunks: [8]mtt.Value = undefined;
+        for (0..8) |r| {
+            const row_r = b.vectorExtractStridedSlice(s_256_f32, &.{ @intCast(r), 0 }, &.{ 1, 256 }, &.{ 1, 1 });
+            const row_16_bf16 = b.broadcastTo(row_r, &.{ 16, 256 }).to(.bf16);
+            chunks[r] = b.concatenate(&.{ row_16_bf16, row_16_bf16 }, 0);
+        }
+        const scale_256_bf16 = b.concatenate(&chunks, 0);
+        return b.mulf(b.arithExtf(rhs_fp8, .bf16), scale_256_bf16);
+    }
+
+    const base_idx = hoist.row_idx_256.?;
+    const row_idx = if (row_off_in_vec) |roff|
+        b.addi(base_idx, b.splat(roff, &.{ 256, 256 }, .i32))
+    else
+        base_idx;
+    const scale_256 = b.dynamicGather(s_256_f32, row_idx, &.{0});
+    return b.arithTruncf(b.mulf(b.arithExtf(rhs_fp8, .f32), scale_256), .bf16);
 }
 
 /// Loads & dequantizes one `[256, 256]` RHS tile from `rhs_ref` + `rhs_s_ref` into `<256 x 256 x bf16>`.
@@ -238,6 +344,9 @@ fn dequantRhsTileBf16(
     hoist: DequantHoist,
     mxfp8_cached_s128: ?*?mtt.Value,
 ) mtt.Value {
+    if (cfg.rhs_k_major) {
+        return dequantRhsTileBf16KMajor(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist);
+    }
     const rhs_fp8 = b.vectorLoadShape(rhs_ref, &.{ b.constIndex(n_off_local), b.constIndex(k_off) }, &.{ 256, 256 });
     const k_s_per_step: i64 = @divExact(256, cfg.block_k); // 8 for bk=32, 2 for bk=128
     const load_rows = hoist.load_rows;
@@ -258,7 +367,7 @@ fn dequantRhsTileBf16(
                     &.{ b.constIndex(n_off_local), b.constIndex(col_base) },
                     &.{ 256, 128 },
                 );
-                slot.* = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype);
+                slot.* = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype, cfg.capability);
             }
             s_128_f32 = slot.*.?;
         } else {
@@ -267,7 +376,7 @@ fn dequantRhsTileBf16(
                 &.{ b.constIndex(n_off_local), b.constIndex(col_base) },
                 &.{ 256, 128 },
             );
-            s_128_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype);
+            s_128_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ 256, 128 }, cfg.rhs_scale_dtype, cfg.capability);
         }
         col_off_in_128 = b.constant(.i32, @mod(k_s_local, 128));
     } else {
@@ -302,9 +411,20 @@ fn dequantRhsTileBf16(
             break :blk b.assumeMultiple(b.muli(b.divui(k_s_start, c128), c128), 128);
         };
 
-        const s_slice = b.memRefSlice(rhs_s_ref, &.{ row_base, col_base }, &.{ load_rows, 128 }, &.{});
-        const s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
-        const s_raw_f32 = decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype);
+        const s_raw_f32 = if (cfg.block_n == 32 and load_rows == 8 and cfg.nIn() == 1 and mxfp8_cached_s128 != null) blk_c: {
+            const slot = mxfp8_cached_s128.?;
+            const k_steps_per_128: usize = @intCast(@divExact(128, k_s_per_step));
+            if (@mod(k_step, k_steps_per_128) == 0 or slot.* == null) {
+                const s_slice = b.memRefSlice(rhs_s_ref, &.{ row_base, col_base }, &.{ load_rows, 128 }, &.{});
+                const s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
+                slot.* = decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype, cfg.capability);
+            }
+            break :blk_c slot.*.?;
+        } else blk_nc: {
+            const s_slice = b.memRefSlice(rhs_s_ref, &.{ row_base, col_base }, &.{ load_rows, 128 }, &.{});
+            const s_128_raw = b.vectorLoadShape(s_slice, &.{ c0_idx, c0_idx }, &.{ load_rows, 128 });
+            break :blk_nc decodeScaleVecToF32(b, s_128_raw, &.{ load_rows, 128 }, cfg.rhs_scale_dtype, cfg.capability);
+        };
         s_128_f32 = if (load_rows > 8) blk: {
             // Narrow `<load_rows x 128 x f32>` (`16` or `32` rows) to a single `<8 x 128 x f32>` sublane chunk
             // (1 VREG along dim 0) so the `block_n == 32` row broadcast and the `block_n == 128` `dynamicGather`
@@ -328,17 +448,22 @@ fn dequantRhsTileBf16(
     const effective_rows: i64 = if (cfg.block_n > 1) @min(load_rows, 8) else load_rows;
     const s_256_f32 = expandScaleCols128To256(b, s_128_f32, effective_rows, col_off_in_128, cfg.block_k, hoist.grp_32);
 
-    const scale_256: mtt.Value = if (cfg.block_n == 1)
-        s_256_f32
-    else if (row_off_in_vec == null and cfg.block_n == 32) blk: {
-        // Broadcast each of the 8 scale rows to its 32 weight rows, without a 256x256 index vector.
+    if (row_off_in_vec == null and cfg.block_n == 32) {
+        // Broadcast each of the 8 scale rows to 16 BF16 rows (2 VREGs), then reuse 2x to 32 rows.
+        // Multiply directly in BF16 (exact for E8M0 power-of-2 scales and halves VPU register traffic).
         var chunks: [8]mtt.Value = undefined;
         for (0..8) |r| {
             const row_r = b.vectorExtractStridedSlice(s_256_f32, &.{ @intCast(r), 0 }, &.{ 1, 256 }, &.{ 1, 1 });
-            chunks[r] = b.broadcastTo(row_r, &.{ 32, 256 });
+            const row_16_bf16 = b.broadcastTo(row_r, &.{ 16, 256 }).to(.bf16);
+            chunks[r] = b.concatenate(&.{ row_16_bf16, row_16_bf16 }, 0);
         }
-        break :blk b.concatenate(&chunks, 0);
-    } else blk: {
+        const scale_256_bf16 = b.concatenate(&chunks, 0);
+        return b.mulf(b.arithExtf(rhs_fp8, .bf16), scale_256_bf16);
+    }
+
+    const scale_256: mtt.Value = if (cfg.block_n == 1)
+        s_256_f32
+    else blk: {
         const base_idx = hoist.row_idx_256.?;
         const row_idx = if (row_off_in_vec) |roff|
             b.addi(base_idx, b.splat(roff, &.{ 256, 256 }, .i32))
@@ -383,7 +508,7 @@ fn loadLhsTileBf16(
     const col_base = @divFloor(k_s_local, 128) * 128;
     const col_off = b.constant(.i32, @mod(k_s_local, 128));
     const s_128 = b.vectorLoadShape(ls_win, &.{ c0, b.constIndex(col_base) }, &.{ rows, 128 });
-    const s_128_f32 = decodeScaleVecToF32(b, s_128, &.{ rows, 128 }, cfg.lhs_scale_dtype);
+    const s_128_f32 = decodeScaleVecToF32(b, s_128, &.{ rows, 128 }, cfg.lhs_scale_dtype, cfg.capability);
     const scale_256 = expandScaleCols128To256(b, s_128_f32, rows, col_off, cfg.lhs_block_k, null);
     return b.arithTruncf(b.mulf(x_f32, scale_256), .bf16);
 }
@@ -401,46 +526,53 @@ fn computeTileFullK(
     k_tile_idx: mtt.Value,
     n_off_local: i64,
     rows: i64,
+    tile_n_mult: i64,
 ) mtt.Value {
     const steps_k: usize = @intCast(cfg.stepsK());
-    const compute_tile_n = cfg.computeTileN();
+    const compute_tile_n = 256 * tile_n_mult;
     const hoist = initDequantHoist(b, cfg);
+    const transpose_rhs = !cfg.rhs_k_major;
 
     if (cfg.impl == .tpu_matmul) {
-        const dnums = b.dotDimensionNumbers(&.{1}, &.{1}, &.{0}, &.{0}, &.{ 0, 0, 1, 0 }, &.{}, &.{});
+        const dnums = if (cfg.rhs_k_major)
+            b.dotDimensionNumbers(&.{1}, &.{0}, &.{0}, &.{1}, &.{ 0, 0, 1, 0 }, &.{}, &.{})
+        else
+            b.dotDimensionNumbers(&.{1}, &.{1}, &.{0}, &.{0}, &.{ 0, 0, 1, 0 }, &.{}, &.{});
         var acc = b.zeros(&.{ rows, compute_tile_n }, .f32);
         var mxfp8_cache0: ?mtt.Value = null;
         var mxfp8_cache1: ?mtt.Value = null;
+        const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
         for (0..steps_k) |k_step| {
             const k_off: i64 = @intCast(k_step * 256);
             const lhs_k = loadLhsTileBf16(b, cfg, lhs_ref, lhs_s_ref, k_step, k_off, rows);
-            const rhs_k: mtt.Value = if (cfg.n_lane_mult == 1)
-                dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null)
+            const rhs_k: mtt.Value = if (tile_n_mult == 1)
+                dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cache_s128) &mxfp8_cache0 else null)
             else blk: {
-                const r0 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
-                const r1 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_off, k_tile_idx, k_step, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
-                break :blk b.concatenate(&.{ r0, r1 }, 0);
+                const r0 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, if (cache_s128) &mxfp8_cache0 else null);
+                const r1 = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_off, k_tile_idx, k_step, hoist, if (cache_s128) &mxfp8_cache1 else null);
+                break :blk b.concatenate(&.{ r0, r1 }, if (cfg.rhs_k_major) 1 else 0);
             };
             acc = b.matmulOpts(lhs_k, rhs_k, acc, .{ .dimension_numbers = dnums });
         }
         return acc;
     }
 
-    // Explicit `dual_mxu` (or single-MXU 0 when `n_lane_mult == 1`):
-    // `matmulPushRhs(.transpose = true)` + `matmulAccLhs` across ALL `steps_k`, single `matmulPop`.
+    // Explicit `dual_mxu` (or single-MXU 0 when `tile_n_mult == 1`):
+    // `matmulPushRhs` + `matmulAccLhs` across ALL `steps_k`, single `matmulPop`.
     const out_vmem = b.memRefAlloca(&.{ rows, compute_tile_n }, .f32, .vmem);
     const region = b.openRegion();
     {
         const acc0 = b.allocAcc(.{ rows, 256 }, .f32, 0);
-        const acc1 = if (cfg.n_lane_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
+        const acc1 = if (tile_n_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
         var mxfp8_cache0: ?mtt.Value = null;
         var mxfp8_cache1: ?mtt.Value = null;
+        const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
 
-        const rhs0_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, 0, k_tile_idx, 0, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
-        b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = true });
-        if (cfg.n_lane_mult == 2) {
-            const rhs1_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, 0, k_tile_idx, 0, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
-            b.matmulPushRhs(rhs1_first, 1, .{ .staging_register = 0, .transpose = true });
+        const rhs0_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache0 else null);
+        b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = transpose_rhs });
+        if (tile_n_mult == 2) {
+            const rhs1_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache1 else null);
+            b.matmulPushRhs(rhs1_first, 1, .{ .staging_register = 0, .transpose = transpose_rhs });
         }
 
         for (0..steps_k) |k_step| {
@@ -451,22 +583,22 @@ fn computeTileFullK(
             if (k_step + 1 < steps_k) {
                 const k_next_off: i64 = @intCast((k_step + 1) * 256);
                 const reg_next: i32 = @intCast((k_step + 1) % 2);
-                const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_next_off, k_tile_idx, k_step + 1, hoist, if (cfg.block_n == 1) &mxfp8_cache0 else null);
-                b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = true });
-                if (cfg.n_lane_mult == 2) {
-                    const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_next_off, k_tile_idx, k_step + 1, hoist, if (cfg.block_n == 1) &mxfp8_cache1 else null);
-                    b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = true });
+                const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_next_off, k_tile_idx, k_step + 1, hoist, if (cache_s128) &mxfp8_cache0 else null);
+                b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = transpose_rhs });
+                if (tile_n_mult == 2) {
+                    const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local + 256, k_next_off, k_tile_idx, k_step + 1, hoist, if (cache_s128) &mxfp8_cache1 else null);
+                    b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = transpose_rhs });
                 }
             }
 
             b.matmulAccLhs(acc0, lhs_k, .{ .load_staged_rhs = reg_cur });
-            if (cfg.n_lane_mult == 2) {
+            if (tile_n_mult == 2) {
                 b.matmulAccLhs(acc1, lhs_k, .{ .load_staged_rhs = reg_cur });
             }
         }
 
         const res0 = b.matmulPop(acc0);
-        if (cfg.n_lane_mult == 2) {
+        if (tile_n_mult == 2) {
             const res1 = b.matmulPop(acc1);
             b.refStore(out_vmem, b.concatenate(&.{ res0, res1 }, 1));
         } else {
@@ -475,6 +607,110 @@ fn computeTileFullK(
     }
     b.closeRegion(region);
     return b.refLoad(out_vmem);
+}
+
+/// Fuses all N-steps (+ optional 256-col tail) inside ONE `tpu.region`, pipelining `rhs_first` of
+/// step `j+1` across the final `matmulAccLhs` of step `j` and writing directly to `out_ref` (no `out_vmem`).
+fn computeAllStepsDualMxuDirect(
+    b: *mtt.Builder,
+    cfg: Cfg,
+    orig_bm: i64,
+    lhs_ref: mtt.Value,
+    lhs_s_ref: ?mtt.Value,
+    rhs_ref: mtt.Value,
+    rhs_s_ref: mtt.Value,
+    out_ref: mtt.Value,
+    n_tile_idx: mtt.Value,
+    k_tile_idx: mtt.Value,
+    rows: i64,
+    unpadded_m: bool,
+) void {
+    const steps_k: usize = @intCast(cfg.stepsK());
+    const steps_n: usize = @intCast(cfg.stepsN());
+    const has_tail = cfg.hasTail256();
+    const total_steps: usize = steps_n + @intFromBool(has_tail);
+    const compute_tile_n = cfg.computeTileN();
+    const hoist = initDequantHoist(b, cfg);
+    const transpose_rhs = !cfg.rhs_k_major;
+    const c0 = b.constIndex(0);
+    const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
+
+    const region = b.openRegion();
+    {
+        var reg_toggle: usize = 0;
+        var mxfp8_cache0: ?mtt.Value = null;
+        var mxfp8_cache1: ?mtt.Value = null;
+
+        // Pre-stage j = 0, k_step = 0 into staging register 0.
+        const first_mult: i64 = if (steps_n > 0) cfg.n_lane_mult else 1;
+        const rhs0_init = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, 0, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache0 else null);
+        b.matmulPushRhs(rhs0_init, 0, .{ .staging_register = 0, .transpose = transpose_rhs });
+        if (first_mult == 2) {
+            const rhs1_init = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, 256, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache1 else null);
+            b.matmulPushRhs(rhs1_init, 1, .{ .staging_register = 0, .transpose = transpose_rhs });
+        }
+
+        for (0..total_steps) |j| {
+            const is_tail = has_tail and j == steps_n;
+            const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
+            const cur_mult: i64 = if (is_tail) 1 else cfg.n_lane_mult;
+            const acc0 = b.allocAcc(.{ rows, 256 }, .f32, 0);
+            const acc1 = if (cur_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
+
+            for (0..steps_k) |k_step| {
+                const k_off: i64 = @intCast(k_step * 256);
+                const reg_cur: i32 = @intCast(reg_toggle % 2);
+                const reg_next: i32 = @intCast((reg_toggle + 1) % 2);
+                const lhs_k = loadLhsTileBf16(b, cfg, lhs_ref, lhs_s_ref, k_step, k_off, rows);
+
+                if (k_step + 1 < steps_k) {
+                    const k_next_off: i64 = @intCast((k_step + 1) * 256);
+                    const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off, k_next_off, k_tile_idx, k_step + 1, hoist, if (cache_s128) &mxfp8_cache0 else null);
+                    b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = transpose_rhs });
+                    if (cur_mult == 2) {
+                        const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off + 256, k_next_off, k_tile_idx, k_step + 1, hoist, if (cache_s128) &mxfp8_cache1 else null);
+                        b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = transpose_rhs });
+                    }
+                } else if (j + 1 < total_steps) {
+                    const next_is_tail = has_tail and (j + 1) == steps_n;
+                    const next_n_off: i64 = @as(i64, @intCast(j + 1)) * compute_tile_n;
+                    const next_mult: i64 = if (next_is_tail) 1 else cfg.n_lane_mult;
+                    mxfp8_cache0 = null;
+                    mxfp8_cache1 = null;
+                    const rhs0_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, next_n_off, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache0 else null);
+                    b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = transpose_rhs });
+                    if (next_mult == 2) {
+                        const rhs1_next = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, next_n_off + 256, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache1 else null);
+                        b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = transpose_rhs });
+                    }
+                }
+
+                b.matmulAccLhs(acc0, lhs_k, .{ .load_staged_rhs = reg_cur });
+                if (cur_mult == 2) {
+                    b.matmulAccLhs(acc1, lhs_k, .{ .load_staged_rhs = reg_cur });
+                }
+                reg_toggle += 1;
+            }
+
+            const res0 = b.matmulPop(acc0);
+            if (unpadded_m) {
+                const s0 = b.vectorExtractStridedSlice(res0, &.{ 0, 0 }, &.{ orig_bm, 256 }, &.{ 1, 1 });
+                b.vectorStoreAt(out_ref, s0.to(cfg.out_dtype), &.{ c0, b.constIndex(n_off) });
+                if (cur_mult == 2) {
+                    const res1 = b.matmulPop(acc1);
+                    const s1 = b.vectorExtractStridedSlice(res1, &.{ 0, 0 }, &.{ orig_bm, 256 }, &.{ 1, 1 });
+                    b.vectorStoreAt(out_ref, s1.to(cfg.out_dtype), &.{ c0, b.constIndex(n_off + 256) });
+                }
+            } else {
+                b.vectorStoreAt(out_ref, res0.to(cfg.out_dtype), &.{ c0, b.constIndex(n_off) });
+                if (cur_mult == 2) {
+                    const res1 = b.matmulPop(acc1);
+                    b.vectorStoreAt(out_ref, res1.to(cfg.out_dtype), &.{ c0, b.constIndex(n_off + 256) });
+                }
+            }
+        }
+    }
+    b.closeRegion(region);
 }
 
 // ============================================================================
@@ -533,6 +769,12 @@ fn lhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopa
 fn rhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
     const g = decodeGrid(b, ctx.cfg, indices);
+    if (ctx.cfg.rhs_k_major) {
+        if (g.batch) |b_idx| {
+            return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = g.n } });
+        }
+        return makeIndex(b, &.{ .{ .scalar = g.k }, .{ .scalar = g.n } });
+    }
     if (g.batch) |b_idx| {
         return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.n }, .{ .scalar = g.k } });
     }
@@ -624,8 +866,10 @@ fn pipelineBody(
     const g = decodeGrid(b, cfg, indices);
 
     const lhs_ref = refs[0].view(b, &.{ cfg.bm, cfg.in_block_size });
-    const rhs_ref = refs[1].view(b, &.{ cfg.bn, cfg.in_block_size });
-    const rhs_s_win_shape: []const i64 = if (cfg.block_n > 1)
+    const rhs_ref = refs[1].view(b, if (cfg.rhs_k_major) &.{ cfg.in_block_size, cfg.bn } else &.{ cfg.bn, cfg.in_block_size });
+    const rhs_s_win_shape: []const i64 = if (cfg.rhs_k_major)
+        &.{ cfg.k_s_pad, cfg.n_s_pad }
+    else if (cfg.block_n > 1)
         &.{ cfg.n_s_pad, cfg.k_s_pad }
     else
         &.{ cfg.bn, cfg.k_s_pad };
@@ -634,6 +878,8 @@ fn pipelineBody(
     const out_ref = refs[if (has_lhs_scale) 4 else 3].view(b, &.{ cfg.bm, cfg.bn });
 
     const steps_n: usize = @intCast(cfg.stepsN());
+    const has_tail = cfg.hasTail256();
+    const total_steps: usize = steps_n + @intFromBool(has_tail);
     const compute_tile_n = cfg.computeTileN();
     const is_first_k = if (cfg.saveAcc()) b.cmpi(.eq, g.k, b.constant(.i32, 0)) else undefined;
     const is_last_k = if (cfg.saveAcc()) b.cmpi(.eq, g.k, b.constant(.i32, cfg.nIn() - 1)) else undefined;
@@ -663,26 +909,39 @@ fn pipelineBody(
         compute_cfg.bm = rows;
         break :blk pad_buf;
     } else lhs_ref;
+
+    const max_acc_slots: i64 = if (cfg.capability.numAccumulators()) |acc| @intCast(acc) else 0;
+    const acc_slots_per_step: i64 = @divExact(rows, cfg.capability.numSublanes());
+    if (cfg.impl == .dual_mxu and !cfg.saveAcc() and @as(i64, @intCast(total_steps)) * acc_slots_per_step <= max_acc_slots) {
+        b.traceStart(10, "w8a16_dot");
+        computeAllStepsDualMxuDirect(b, compute_cfg, cfg.bm, eff_lhs_ref, ls_win, rhs_ref, eff_rhs_s_ref, out_ref, g.n, g.k, rows, unpadded_m);
+        b.traceStop();
+        return;
+    }
+
     var acc_unpadded: ?[]mtt.Value = if (unpadded_m)
-        b.arena.allocator().alloc(mtt.Value, steps_n) catch @panic("w8a16 prefill acc_unpadded OOM")
+        b.arena.allocator().alloc(mtt.Value, total_steps) catch @panic("w8a16 prefill acc_unpadded OOM")
     else
         null;
 
-    for (0..steps_n) |j| {
+    for (0..total_steps) |j| {
+        const is_tail = has_tail and j == steps_n;
+        const tile_mult: i64 = if (is_tail) 1 else cfg.n_lane_mult;
+        const tile_n = 256 * tile_mult;
         const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
         const n_off_idx = b.constIndex(n_off);
 
         b.traceStart(10, "w8a16_dot");
-        const acc_j = computeTileFullK(b, compute_cfg, eff_lhs_ref, ls_win, rhs_ref, eff_rhs_s_ref, g.n, g.k, n_off, rows);
+        const acc_j = computeTileFullK(b, compute_cfg, eff_lhs_ref, ls_win, rhs_ref, eff_rhs_s_ref, g.n, g.k, n_off, rows, tile_mult);
         b.traceStop();
 
         if (cfg.saveAcc()) {
-            var if_first = b.openIfElse(is_first_k, .{b.vectorTy(&.{ rows, compute_tile_n }, .f32)});
+            var if_first = b.openIfElse(is_first_k, .{b.vectorTy(&.{ rows, tile_n }, .f32)});
             {
                 if_first.yieldThen(.{acc_j});
             }
             {
-                const prev = b.vectorLoadShape(ctx.acc_scratch.?, &.{ c0, n_off_idx }, &.{ rows, compute_tile_n });
+                const prev = b.vectorLoadShape(ctx.acc_scratch.?, &.{ c0, n_off_idx }, &.{ rows, tile_n });
                 if_first.yieldElse(.{b.addf(acc_j, prev)});
             }
             const total_j = if_first.results[0];
@@ -752,10 +1011,15 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
     const has_batch = cfg.batch_size > 1;
 
     const lhs_shape: []const i64 = if (has_batch) &.{ cfg.batch_size, cfg.m, cfg.k } else &.{ cfg.m, cfg.k };
-    const rhs_shape: []const i64 = if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k } else &.{ cfg.n, cfg.k };
+    const rhs_shape: []const i64 = if (cfg.rhs_k_major)
+        (if (has_batch) &.{ cfg.batch_size, cfg.k, cfg.n } else &.{ cfg.k, cfg.n })
+    else
+        (if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k } else &.{ cfg.n, cfg.k });
     const out_shape: []const i64 = if (has_batch) &.{ cfg.batch_size, cfg.m, cfg.n } else &.{ cfg.m, cfg.n };
 
-    const rhs_scale_shape: []const i64 = if (cfg.block_n > 1)
+    const rhs_scale_shape: []const i64 = if (cfg.rhs_k_major)
+        (if (has_batch) &.{ cfg.batch_size, cfg.k_s_pad, cfg.n_s_pad } else &.{ cfg.k_s_pad, cfg.n_s_pad })
+    else if (cfg.block_n > 1)
         (if (has_batch) &.{ cfg.batch_size, cfg.n_s_pad, cfg.k_s_pad } else &.{ cfg.n_s_pad, cfg.k_s_pad })
     else if (cfg.nIn() > 1)
         (if (has_batch) &.{ cfg.batch_size, cfg.nIn(), cfg.n, cfg.k_s_pad } else &.{ cfg.nIn(), cfg.n, cfg.k_s_pad })
@@ -767,12 +1031,14 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
     else
         &.{ .{ .blocked = cfg.bm }, .{ .blocked = cfg.in_block_size } };
 
-    const rhs_block_dims: []const pipeline.BlockDim = if (has_batch)
-        &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } }
+    const rhs_block_dims: []const pipeline.BlockDim = if (cfg.rhs_k_major)
+        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.in_block_size }, .{ .blocked = cfg.bn } } else &.{ .{ .blocked = cfg.in_block_size }, .{ .blocked = cfg.bn } })
     else
-        &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } };
+        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } });
 
-    const rhs_scale_block_dims: ?[]const pipeline.BlockDim = if (cfg.block_n > 1)
+    const rhs_scale_block_dims: ?[]const pipeline.BlockDim = if (cfg.rhs_k_major)
+        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.n_s_pad } } else null)
+    else if (cfg.block_n > 1)
         (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.n_s_pad }, .{ .blocked = cfg.k_s_pad } } else null)
     else if (cfg.nIn() > 1)
         (if (has_batch) &.{ .squeezed, .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } })
@@ -816,7 +1082,7 @@ fn runImpl(comptime has_lhs_scale: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishEr
 
     const acc_scratch: ?mtt.Value = if (cfg.saveAcc()) b.memRefAlloca(&.{ cfg.bmVec(), cfg.bn }, .f32, .vmem) else null;
     const rhs_s_f32_scratch: ?mtt.Value = if (canPredecodeRhsScale(cfg))
-        b.memRefAlloca(&.{ cfg.n_s_pad, cfg.k_s_pad }, .f32, .vmem)
+        b.memRefAlloca(if (cfg.rhs_k_major) &.{ cfg.k_s_pad, cfg.n_s_pad } else &.{ cfg.n_s_pad, cfg.k_s_pad }, .f32, .vmem)
     else
         null;
     const predecoded_rhs_scale_in_prologue = (!has_batch and rhs_s_f32_scratch != null);
