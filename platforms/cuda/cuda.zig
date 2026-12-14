@@ -47,6 +47,11 @@ pub fn needsCudaCompat(io: std.Io, sandbox_path: []const u8) !bool {
         log.err("Failed to run CUDA compatibility probe: {any}", .{err});
         return err;
     };
+
+    if (res != .exited) {
+        return error.UnexpectedError;
+    }
+
     const result: compat_probe.ExitCode = @fromBackingInt(@intCast(res.exited));
 
     return switch (result) {
