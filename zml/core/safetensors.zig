@@ -645,6 +645,59 @@ pub fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionE
     return error.FileNotFound;
 }
 
+pub const Entry = struct { name: []const u8, shape: Shape };
+
+/// Writes a complete safetensors file: header, then each tensor's bytes.
+/// All tensors must be in host memory at once. For large models, use
+/// `writeHeader` followed by one `w.writeAll` per tensor, so tensors
+/// can be fetched from device memory.
+pub fn write(allocator: std.mem.Allocator, w: *std.Io.Writer, entries: []const Entry, metadata: []const [2][]const u8, data: []const []const u8) !void {
+    if (entries.len != data.len) return error.SizeMismatch;
+    for (entries, data) |entry, bytes| {
+        if (bytes.len != entry.shape.byteSize()) return error.SizeMismatch;
+    }
+
+    try writeHeader(allocator, w, entries, metadata);
+    for (data) |bytes| try w.writeAll(bytes);
+}
+
+/// Writes the safetensors header (u64 length + JSON with 8 bytes pad).
+/// Each tensor's raw bytes should then be written in the same order as entries
+/// e.g.: w.writeAll(std.mem.sliceAsBytes(data)).
+pub fn writeHeader(allocator: std.mem.Allocator, w: *std.Io.Writer, entries: []const Entry, metadata: []const [2][]const u8) !void {
+    var json: std.Io.Writer.Allocating = .init(allocator);
+    defer json.deinit();
+
+    try json.writer.writeAll("{\n");
+    var sep: []const u8 = "";
+    if (metadata.len > 0) {
+        try json.writer.writeAll("  \"__metadata__\": {");
+        for (0.., metadata) |i, kv| {
+            if (i > 0) try json.writer.writeAll(",");
+            try json.writer.print("{f}:{f}", .{ std.json.fmt(kv[0], .{}), std.json.fmt(kv[1], .{}) });
+        }
+        try json.writer.writeAll("}");
+        sep = ",\n";
+    }
+    var offset: u64 = 0;
+    for (entries) |entry| {
+        const end_offset = offset + entry.shape.byteSize();
+        const safetensors_dtype = try dtypeToString(entry.shape.dtype());
+        try json.writer.writeAll(sep);
+        try json.writer.print(
+            \\  {f}: {{"dtype":"{s}","shape":{f},"data_offsets":[{d},{d}]}}
+        , .{ std.json.fmt(entry.name, .{}), safetensors_dtype, std.json.fmt(entry.shape.dims(), .{ .whitespace = .minified }), offset, end_offset });
+        sep = ",\n";
+        offset = end_offset;
+    }
+    try json.writer.writeAll("\n}");
+    const pad = (8 - json.written().len % 8) % 8;
+    for (0..pad) |_| try json.writer.writeByte(' ');
+
+    try w.writeInt(u64, json.written().len, .little);
+    try w.writeAll(json.written());
+}
+
 const safetensors_dtype_to_zml_dtype = std.StaticStringMap(DataType).initComptime(.{
     .{ "F64", .f64 },
     .{ "F32", .f32 },
@@ -669,4 +722,62 @@ fn stringToDtype(safetensor_dtype: []const u8) !DataType {
         log.err("Unsupported safetensor data type: {s}", .{safetensor_dtype});
         return error.UnsupportedDataType;
     };
+}
+
+fn dtypeToString(dtype: DataType) ![]const u8 {
+    for (safetensors_dtype_to_zml_dtype.keys(), safetensors_dtype_to_zml_dtype.values()) |st_dt, zml_dt| {
+        if (zml_dt == dtype) return st_dt;
+    }
+    log.err("Safetensors doesn't support data type {}", .{dtype});
+    return error.UnsupportedDataType;
+}
+
+test "writeHeader round-trip" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const b = [_]f32{ -1, -2, -3, -4 };
+    const c = [_]f32{ 7, 8 };
+    const tricky = "we\"ird\\name";
+
+    // Write: header, then each tensor's bytes in the same order as the entries.
+    {
+        const file = try tmp.dir.createFile(io, "test.safetensors", .{});
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = file.writer(io, &buf);
+        try writeHeader(allocator, &fw.interface, &.{
+            .{ .name = "a", .shape = Shape.init(.{ 2, 3 }, .f32) },
+            .{ .name = "b", .shape = Shape.init(.{4}, .f32) },
+            .{ .name = tricky, .shape = Shape.init(.{2}, .f32) },
+        }, &.{.{ "format", "pt" }});
+        try fw.interface.writeAll(std.mem.sliceAsBytes(&a));
+        try fw.interface.writeAll(std.mem.sliceAsBytes(&b));
+        try fw.interface.writeAll(std.mem.sliceAsBytes(&c));
+        try fw.interface.flush();
+    }
+
+    // Read back with the existing parser and reader.
+    const file = try tmp.dir.openFile(io, "test.safetensors", .{});
+    defer file.close(io);
+    var registry: TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try registry.parseSafetensors(io, allocator, file);
+
+    try std.testing.expect(registry.tensors.get("a").?.shape.eql(Shape.init(.{ 2, 3 }, .f32)));
+    try std.testing.expect(registry.tensors.get("b").?.shape.eql(Shape.init(.{4}, .f32)));
+    try std.testing.expect(registry.tensors.get(tricky).?.shape.eql(Shape.init(.{2}, .f32)));
+    try std.testing.expectEqualStrings("{\"format\":\"pt\"}", registry.metadata);
+
+    var buf: [4096]u8 = undefined;
+    inline for (.{ .{ "a", &a }, .{ "b", &b }, .{ tricky, &c } }) |case| {
+        var back: @TypeOf(case[1].*) = undefined;
+        var r = try registry.reader(io, case[0], &buf);
+        defer r.deinit();
+        try r.interface.readSliceAll(std.mem.sliceAsBytes(&back));
+        try std.testing.expectEqualSlices(f32, case[1], &back);
+    }
 }
