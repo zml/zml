@@ -648,6 +648,7 @@ pub const Platform = struct {
             logical,
             .suggest(logical, &platform.physical_mesh),
         ) catch |err| switch (err) {
+            error.ExistingMesh => std.debug.panic("Another mesh already exists with this name: {s}", .{name}),
             error.InvalidPhysicalMesh, error.InvalidStrategy, error.InvalidPhysicalAxis, error.OverlappingLogicalAxes => {
                 std.debug.panic("ZML failed to create a valid mesh for logical mesh: {f}\nand physical_mesh: {f}\nPlease report this bug.", .{ logical, platform.physical_mesh });
             },
@@ -663,9 +664,9 @@ pub const Platform = struct {
     pub fn registerMeshWithStrategy(platform: *Platform, name: []const u8, logical: Sharding.LogicalMesh, strategy: Sharding.Strategy) !*const Sharding.Mesh {
         const arena = platform.arena.allocator();
         const entry = try platform.meshes.getOrPut(arena, name);
-        if (entry.found_existing) {
-            std.debug.panic("Another mesh already exists with this name: {s}", .{name});
-        }
+        if (entry.found_existing) return error.ExistingMesh;
+
+        errdefer _ = platform.meshes.pop();
 
         const owned_name = try arena.dupe(u8, name);
         const owned_mesh = try arena.create(Sharding.Mesh);
@@ -674,6 +675,41 @@ pub const Platform = struct {
         entry.value_ptr.* = owned_mesh;
 
         return owned_mesh;
+    }
+
+    test "registerMeshWithStrategy doesn't override an existing mesh" {
+        var platform: Platform = undefined;
+        platform.arena = .init(std.testing.allocator);
+        defer platform.arena.deinit();
+        platform.meshes = .empty;
+        platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+        }));
+
+        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const strategy: Sharding.Strategy = .parseBindings(.{ .batch = .link_x });
+        const existing = try platform.registerMeshWithStrategy("existing", logical, strategy);
+
+        try std.testing.expectEqual(existing, platform.meshes.get("existing").?);
+        try std.testing.expectError(error.ExistingMesh, platform.registerMeshWithStrategy("existing", logical, strategy));
+    }
+
+    test "registerMeshWithStrategy removes the registry entry when Mesh.init fails" {
+        var platform: Platform = undefined;
+        platform.arena = .init(std.testing.allocator);
+        defer platform.arena.deinit();
+        platform.meshes = .empty;
+        platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+        }));
+
+        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const invalid: Sharding.Strategy = .parseBindings(.{ .batch = .link_y });
+
+        try std.testing.expectError(error.InvalidPhysicalAxis, platform.registerMeshWithStrategy("retry", logical, invalid));
+        try std.testing.expectEqual(@as(usize, 0), platform.meshes.count());
     }
 
     fn memoryFromPjrt(self: *const Platform, pjrt_memory: *const pjrt.Memory) *const Memory {
@@ -1399,13 +1435,14 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
     });
     defer pjrt_buffer.deinit(pjrt_api);
 
-    pjrt_buffer = try pjrt_buffer.copyToMemory(pjrt_api, first_non_device_memory);
+    const host_pjrt_buffer = try pjrt_buffer.copyToMemory(pjrt_api, first_non_device_memory);
+    defer host_pjrt_buffer.deinit(pjrt_api);
 
-    const event = pjrt_buffer.readyEvent(pjrt_api);
+    const event = host_pjrt_buffer.readyEvent(pjrt_api);
     defer event.deinit(pjrt_api);
     try event.awaitRaw(pjrt_api);
 
-    const host_visible_data: [*]u8 = @ptrCast(@alignCast(try pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api)));
+    const host_visible_data: [*]u8 = @ptrCast(@alignCast(try host_pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api)));
 
     const slice: zml.Slice = .init(shape, host_visible_data[0..shape.byteSize()]);
     const name = call_frame.attrs.getByName(.string, "name").?.slice();
