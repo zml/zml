@@ -548,7 +548,9 @@ fn findActiveMesh(tensors: []const ?Tensor) ?*const Mesh {
         const t = maybe_t orelse continue;
         const mesh = t.shape()._sharding.mesh orelse continue;
         const sharded = for (0..t.rank()) |ax| {
-            if (t.shape().partition(ax).meshAxis() != null) break true;
+            if (t.shape().partition(ax).meshAxis()) |mesh_ax| {
+                if (mesh.grid.axis_sizes[mesh_ax] > 1) break true;
+            }
         } else false;
         if (!sharded) continue;
         if (active) |prev| {

@@ -3903,7 +3903,8 @@ pub const Tensor = struct {
                 }
                 break :blk .{ .values = values, .indices = indices };
             },
-            .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => blk: {
+            .tpu => self.tpuTopK(a, k, opts),
+            .cpu, .cuda, .rocm, .oneapi, .metal, .furiosa => blk: {
                 var sorted = self.sort(a, .{ .descending = opts.descending });
                 sorted.values = sorted.values.slice(a, .{ .end = k });
                 sorted.indices = sorted.indices.slice(a, .{ .end = k });
@@ -3915,6 +3916,132 @@ pub const Tensor = struct {
             result.indices._shape._tags.set(a, new_name.ptr);
         }
         return result;
+    }
+
+    fn tpuTopK(self: Tensor, a: u4, k: u32, opts: TopKOpts) SortRes {
+        const ctx = Compiler.current();
+        if (ctx.manual_computation_depth == 0) {
+            if (self._shape._sharding.mesh) |mesh| {
+                if (self._shape.partition(a).meshAxis()) |mesh_ax| {
+                    const shards: i64 = mesh.grid.axis_sizes[mesh_ax];
+                    const axis_dim = self.dim(a);
+                    const local_dim = @divExact(axis_dim, shards);
+                    if (shards > 1 and k < local_dim and axis_dim <= std.math.maxInt(i32)) {
+                        var src: Shape.TagsArray = .empty;
+                        var tgt: Shape.TagsArray = .empty;
+                        var valid_tags = true;
+                        for (0..self.rank()) |i| {
+                            if (self._shape.partition(i).meshAxis()) |ax_m| {
+                                const t = self._shape.tag(i);
+                                if (t == Shape.TagUnknown) {
+                                    valid_tags = false;
+                                    break;
+                                }
+                                src.appendAssumeCapacity(t);
+                                tgt.appendAssumeCapacity(mesh.logical.axes.get(ax_m));
+                            }
+                        }
+                        if (valid_tags) {
+                            const in_spec: Sharding.Partitioning.Logical = .{ .mapping = .{ .src = src, .tgt = tgt } };
+                            const axis_tag = mesh.logical.axes.get(mesh_ax);
+                            const out_vals_shape = self._shape.setDim(a, @as(i64, k) * shards);
+                            const out_idxs_shape = out_vals_shape.withDtype(.i32);
+                            const LocalOut = struct { values: Tensor, indices: Tensor };
+                            const LocalOutShapes = struct { values: Shape, indices: Shape };
+                            const Body = struct {
+                                x: Tensor,
+                                a: u4,
+                                k: u32,
+                                opts: TopKOpts,
+                                mesh: *const Sharding.Mesh,
+                                axis_tag: Shape.Tag,
+                                local_dim: i32,
+
+                                fn run(in: @This(), _: LocalOutShapes) LocalOut {
+                                    const local = in.x.tpuTopKLocal(in.a, in.k, in.opts);
+                                    const shard_id = ops.axisIndex(in.mesh, in.axis_tag).convert(.i32);
+                                    const offset = shard_id.scale(in.local_dim).broad(local.indices.shape());
+                                    return .{ .values = local.values, .indices = local.indices.add(offset) };
+                                }
+                            };
+                            const partial = ops.manualComputation(
+                                Body.run,
+                                Body{
+                                    .x = self,
+                                    .a = a,
+                                    .k = k,
+                                    .opts = opts,
+                                    .mesh = mesh,
+                                    .axis_tag = axis_tag,
+                                    .local_dim = @intCast(local_dim),
+                                },
+                                LocalOutShapes{ .values = out_vals_shape, .indices = out_idxs_shape },
+                                mesh,
+                                .{
+                                    .in_specs = .{ .x = in_spec },
+                                    .out_specs = .{ .values = in_spec, .indices = in_spec },
+                                },
+                            );
+                            const gathered_part = self._shape._sharding.partition.set(a, .replicated);
+                            const gathered_vals = partial.values.withPartitioning(mesh, gathered_part);
+                            const gathered_idxs = partial.indices.withPartitioning(mesh, gathered_part);
+                            const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
+                            const sorted = ops.sort(.{ gathered_vals, gathered_idxs }, a, struct {
+                                fn call(values: ops.SortArgs, _: ops.SortArgs, direction_: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
+                                    return values.left.cmp(direction_, values.right);
+                                }
+                            }.call, .{direction}, true);
+                            return .{
+                                .values = sorted[0].slice(a, .{ .end = k }),
+                                .indices = sorted[1].slice(a, .{ .end = k }),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        return self.tpuTopKLocal(a, k, opts);
+    }
+
+    fn tpuTopKLocal(self: Tensor, a: u4, k: u32, opts: TopKOpts) SortRes {
+        const axis_dim = self.dim(a);
+        // For small k (e.g. MoE Router top-6 over 384 experts), iterative argMax
+        // stays in VPU registers and avoids O(N log^2 N) bitonic sort overhead.
+        if (k <= 8 and self.dtype().isFloat() and axis_dim > k and axis_dim >= 32 and axis_dim <= std.math.maxInt(i32)) {
+            const work = if (opts.descending) self else self.negate();
+            const min_val = Tensor.constant(work.dtype().minValue()).broad(work._shape);
+            const idx_iota = Tensor.arange(.{ .end = axis_dim }, .i32).broadcast(work._shape, &.{a});
+
+            const max_idx_sentinel = Tensor.scalar(std.math.maxInt(i32), .i32).broad(idx_iota._shape);
+            var vals: [8]Tensor = undefined;
+            var idxs: [8]Tensor = undefined;
+            var taken: ?Tensor = null;
+            for (0..k) |i| {
+                const cur = if (taken) |mask_t| mask_t.select(min_val, work) else work;
+                const cur_idx = if (taken) |mask_t| mask_t.select(max_idx_sentinel, idx_iota) else idx_iota;
+                const best_val, const best_idx = ops.reduce(
+                    .{ cur, cur_idx },
+                    .{ Tensor.constant(work.dtype().minValue()), Tensor.scalar(std.math.maxInt(i32), .i32) },
+                    &.{a},
+                    ArgMaxRes.cmp,
+                    .{},
+                );
+                vals[i] = if (opts.descending) best_val else best_val.negate();
+                idxs[i] = best_idx;
+                if (i + 1 < k) {
+                    const is_best = idx_iota.cmp(.EQ, best_idx.broad(idx_iota._shape));
+                    taken = if (taken) |mask_t| mask_t.logical(.OR, is_best) else is_best;
+                }
+            }
+            return .{
+                .values = Tensor.concatenate(vals[0..k], a),
+                .indices = Tensor.concatenate(idxs[0..k], a),
+            };
+        }
+        var sorted = self.sort(a, .{ .descending = opts.descending });
+        sorted.values = sorted.values.slice(a, .{ .end = k });
+        sorted.indices = sorted.indices.slice(a, .{ .end = k });
+        return sorted;
     }
 
     pub const MaxPoolRes = ArgMaxRes;
