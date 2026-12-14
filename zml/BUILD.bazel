@@ -20,6 +20,7 @@ zig_library(
         "//zml/attention:options",
         "//zml/constants",
         "//zml/core",
+        "//zml/distributed",
         "//zml/kernels/flash_attention",
         "//zml/kernels/moe",
         "//zml/kernels/paged_attention",
