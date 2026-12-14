@@ -58,7 +58,7 @@ const log = std.log.scoped(.@"zml/Compiler");
 /// To reduce along one logical mesh axis, use `allReduceOnAxis`.
 pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@TypeOf(inputs)) {
     const count = Compiler.current().meshes[0].numDevices();
-    var devices: [Platform.MAX_NUM_DEVICES]i64 = undefined;
+    var devices: [Platform.MAX_NUM_GLOBAL_DEVICES]i64 = undefined;
     for (devices[0..count], 0..) |*device, i| device.* = @intCast(i);
     return allReduceGroups(inputs, func_, devices[0..count], count);
 }
@@ -95,8 +95,8 @@ pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@
 pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
     const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical reduction axis");
     const size = mesh.grid.axis_sizes[logical_axis];
-    var groups: [Platform.MAX_NUM_DEVICES]i64 = undefined;
-    var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
+    var groups: [Platform.MAX_NUM_GLOBAL_DEVICES]i64 = undefined;
+    var replica_indices: [Platform.MAX_NUM_GLOBAL_DEVICES]usize = @splat(0);
     const replicas = mesh.numReplicas();
     for (0..mesh.numDevices()) |device| {
         const coords = mesh.grid.logical_coords[device];
@@ -295,7 +295,7 @@ fn AllReduceReturnType(comptime InputsT: type) type {
 /// along one axis while `partitionId()` identifies a partition across the whole mesh.
 pub fn axisIndex(mesh: *const Sharding.Mesh, axis: anytype) Tensor {
     const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical mesh axis");
-    var coords: [Platform.MAX_NUM_DEVICES]u32 = undefined;
+    var coords: [Platform.MAX_NUM_GLOBAL_DEVICES]u32 = undefined;
     for (coords[0..mesh.numDevices()], 0..) |*coord, i| coord.* = mesh.grid.logical_coords[i][logical_axis];
     return Tensor.constantTensor(.init(.{ .device = mesh.numDevices() }, .u32), std.mem.sliceAsBytes(coords[0..mesh.numDevices()]))
         .gather(.{ .device = partitionId() }, .{});

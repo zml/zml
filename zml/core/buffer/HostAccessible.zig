@@ -85,7 +85,7 @@ const Mapping = struct {
 const HostPinnedAllocations = struct {
     entries: std.MultiArrayList(Allocation) = .empty,
     /// The regions the entries hold, in order of first appearance.
-    regions: stdx.BoundedArray(Region, Platform.MAX_NUM_DEVICES) = .empty,
+    regions: stdx.BoundedArray(Region, Platform.MAX_NUM_LOCAL_DEVICES) = .empty,
 
     const empty: HostPinnedAllocations = .{};
 
@@ -149,7 +149,7 @@ const HostPinnedAllocations = struct {
     fn refreshPointers(self: *HostPinnedAllocations, api: *const pjrt.Api, handles: []const *pjrt.Buffer) !void {
         const shard_indices = self.entries.items(.shard_index);
         // Read every pointer before replacing any, so a failure keeps the previous ones.
-        var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
+        var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
         for (shard_indices, ptrs[0..shard_indices.len]) |shard_index, *ptr| {
             ptr.* = @ptrCast(try handles[shard_index].opaqueDeviceMemoryDataPointer(api));
         }
@@ -1638,9 +1638,9 @@ test "HostAccessible.View blocks merge shuffled shards and group replicas" {
 }
 
 test "HostAccessible.View blocks group the maximum number of replicas" {
-    var storage: [Platform.MAX_NUM_DEVICES][4]i32 = @splat(@splat(-1));
-    var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
-    const origins: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
+    var storage: [Platform.MAX_NUM_LOCAL_DEVICES][4]i32 = @splat(@splat(-1));
+    var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
+    const origins: [Platform.MAX_NUM_LOCAL_DEVICES]usize = @splat(0);
     for (&ptrs, &storage) |*ptr, *items| ptr.* = @ptrCast(items);
     const shape_: Shape = .init(.{4}, .i32);
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shape_, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
@@ -1650,7 +1650,7 @@ test "HostAccessible.View blocks group the maximum number of replicas" {
     const block = iterator.next().?;
     try std.testing.expectEqual(0, block.offset);
     try std.testing.expectEqual(4, block.len);
-    try std.testing.expectEqual(Platform.MAX_NUM_DEVICES, block.replicas.len);
+    try std.testing.expectEqual(Platform.MAX_NUM_LOCAL_DEVICES, block.replicas.len);
     try std.testing.expectEqual(null, iterator.next());
     // The descriptors remain valid after advancing the iterator.
     for (0..block.replicas.len, &storage) |i, *replica| {
@@ -1663,15 +1663,15 @@ test "HostAccessible.View blocks group the maximum number of replicas" {
 }
 
 test "HostAccessible.View visits the maximum number of distinct shuffled regions" {
-    var storage: [Platform.MAX_NUM_DEVICES]i32 = @splat(-1);
-    var ptrs: [Platform.MAX_NUM_DEVICES][*]u8 = undefined;
-    var origins: [Platform.MAX_NUM_DEVICES]usize = undefined;
+    var storage: [Platform.MAX_NUM_LOCAL_DEVICES]i32 = @splat(-1);
+    var ptrs: [Platform.MAX_NUM_LOCAL_DEVICES][*]u8 = undefined;
+    var origins: [Platform.MAX_NUM_LOCAL_DEVICES]usize = undefined;
     for (&ptrs, &origins, 0..) |*ptr, *origin, shard| {
         const index = storage.len - shard - 1;
         ptr.* = @ptrCast(&storage[index]);
         origin.* = index;
     }
-    const shape_: Shape = .init(.{Platform.MAX_NUM_DEVICES}, .i32);
+    const shape_: Shape = .init(.{Platform.MAX_NUM_LOCAL_DEVICES}, .i32);
     const shard_shape: Shape = .init(.{1}, .i32);
     const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, .strides(.{ .byte_strides = &.{4} }), &origins, &ptrs);
     defer pinned.deinit(std.testing.allocator);

@@ -296,7 +296,10 @@ pub const Platform = struct {
     replicated_mesh: *const zml.Mesh,
     io_impl: IoImpl,
 
-    pub const MAX_NUM_DEVICES: u16 = if (Target.tpu.isEnabled()) 64 else 32;
+    /// Devices of this process: bounds the shards a `Buffer` holds.
+    pub const MAX_NUM_LOCAL_DEVICES: u16 = if (Target.tpu.isEnabled()) 64 else 32;
+    /// Devices of the job, across processes: bounds meshes and collective groups.
+    pub const MAX_NUM_GLOBAL_DEVICES: u16 = 64;
 
     pub const IoImpl = enum {
         threaded,
@@ -311,8 +314,8 @@ pub const Platform = struct {
         errdefer pjrt_client.deinit(api);
         const pjrt_devices = pjrt_client.addressableDevices(api);
         try validateDeviceCount(target, pjrt_devices.len);
-        if (pjrt_devices.len > MAX_NUM_DEVICES) {
-            log.warn("platform {} got {} devices, but ZML only support up to {} devices. Some devices won't be used.", .{ target, pjrt_devices.len, MAX_NUM_DEVICES });
+        if (pjrt_devices.len > MAX_NUM_LOCAL_DEVICES) {
+            log.warn("platform {} got {} devices, but ZML only support up to {} devices. Some devices won't be used.", .{ target, pjrt_devices.len, MAX_NUM_LOCAL_DEVICES });
         }
 
         const pjrt_memories = pjrt_client.addressableMemories(api);
