@@ -1,0 +1,23 @@
+load("@rules_zig//zig:defs.bzl", "zig_binary")
+
+zig_binary(
+    name = "parakeet_tdt",
+    srcs = ["model.zig"],
+    main = "main.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//mlir/dialects/stablehlo",
+        "//zml",
+    ],
+)
+
+zig_binary(
+    name = "benchmark",
+    srcs = ["model.zig"],
+    main = "benchmark.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//mlir/dialects/stablehlo",
+        "//zml",
+    ],
+)
