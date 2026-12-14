@@ -1,12 +1,12 @@
 const std = @import("std");
 
+const meta = @import("zml/meta");
 const mlir = @import("mlir");
 const shardy = @import("mlir/dialects/shardy");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
 
 const Compiler = @import("../Compiler.zig");
-const meta = @import("zml/meta");
 const mlirx = @import("../mlirx.zig");
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");

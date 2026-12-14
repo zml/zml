@@ -91,7 +91,7 @@ const TclSplitExp = struct {
 test "tcl multi-chip kernels run on two furiosa chips" {
     const allocator = std.testing.allocator;
     const platform = zml.testing.env();
-    if (platform.target != .furiosa or platform.devices.len != 2) return error.SkipZigTest;
+    if (platform.target != .furiosa or platform.local_devices.len != 2) return error.SkipZigTest;
     const tp = zml.testing.tpMesh();
     const x_shape = zml.Shape.init(.{ .c = 2, .a = 1024 }, .f32).withPartitioning(tp, .{ .c = .model });
     const Mod = struct {

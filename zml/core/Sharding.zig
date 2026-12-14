@@ -4,13 +4,12 @@ const builtin = @import("builtin");
 
 const func = @import("mlir/dialects/func");
 const mlir = @import("mlir");
-const pjrt = @import("pjrt");
 const platforms = @import("platforms");
 const shardy = @import("mlir/dialects/shardy");
 const stdx = @import("stdx");
 
+const GlobalDevice = @import("platform.zig").GlobalDevice;
 const Platform = @import("platform.zig").Platform;
-const PlatformDevice = @import("platform.zig").Device;
 const Shape = @import("shape.zig").Shape;
 const Slice = @import("slice.zig").Slice;
 const Target = @import("platform.zig").Target;
@@ -20,7 +19,7 @@ const Sharding = @This();
 mesh: ?*const Mesh,
 partition: Partitioning,
 
-pub const MAX_MESH_RANK = 4;
+pub const MAX_MESH_RANK = 5;
 
 /// Full replication across participating devices.
 /// For buffers, each device holds a complete copy. Applied as a graph constraint,
@@ -562,7 +561,7 @@ pub const Device = struct {
     const undefined_coords: Coords = @splat(0xff);
 
     fn hasValidCoords(device: Device) bool {
-        return @as(u32, @bitCast(device.coords)) != @as(u32, @bitCast(undefined_coords));
+        return !std.mem.eql(u8, &device.coords, &undefined_coords);
     }
 };
 
@@ -573,6 +572,7 @@ pub const PhysicalAxisTag = enum {
     link_y, // Torus/Mesh Dim Y (TPU, Trainium)
     link_z, // Torus/Mesh Dim Z (TPU v3/v4/v5)
     bus, // PCIe / NUMA (Potential isolation boundary)
+    network, // Between partitions (TPU slices, NVLink domains or hosts), slowest tier
 };
 
 /// Ring geometry style for 1D neighbor-only interconnects.
@@ -627,10 +627,10 @@ pub const PhysicalNode = union(enum) {
         };
     }
 
-    pub fn device(device_: PlatformDevice) PhysicalNode {
+    pub fn device(device_: GlobalDevice) PhysicalNode {
         return .{
             .leaf = .{
-                .id = @intCast(device_.id()),
+                .id = device_.id(),
                 .coords = Device.undefined_coords,
             },
         };
@@ -726,7 +726,9 @@ pub const PhysicalMesh = struct {
     target: Target,
     root: PhysicalNode,
     axis_traversal: AxisTraversal,
-    devices_in_canonical_order: []Device,
+    /// The leaves in canonical order. Internal to the sharding logic: outside of it,
+    /// `Platform.global_devices` holds the devices in this order.
+    _devices: []Device,
 
     /// Build a PhysicalMesh from a tree:
     /// - clone the tree into `allocator`
@@ -741,7 +743,7 @@ pub const PhysicalMesh = struct {
     }
 
     fn fromOwnedTree(allocator: std.mem.Allocator, target: Target, root: PhysicalNode) !PhysicalMesh {
-        try validateGeometry(root);
+        try validateGeometry(root, 0);
 
         var owned_root = root;
         var path: Device.Coords = @splat(0);
@@ -751,10 +753,10 @@ pub const PhysicalMesh = struct {
             .target = target,
             .root = owned_root,
             .axis_traversal = .init(owned_root),
-            .devices_in_canonical_order = undefined,
+            ._devices = undefined,
         };
-        try mesh.populateDevicesInCanonicalOrder(allocator);
-        for (mesh.devices_in_canonical_order) |device| {
+        try mesh.populateDevices(allocator);
+        for (mesh._devices) |device| {
             std.debug.assert(device.hasValidCoords());
         }
         return mesh;
@@ -763,7 +765,7 @@ pub const PhysicalMesh = struct {
     pub fn torus1d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         const nodes = try allocator.alloc(PhysicalNode, devices.len);
         for (nodes, devices) |*node, device| {
@@ -776,7 +778,7 @@ pub const PhysicalMesh = struct {
     pub fn torus2d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         // Find the best split: 4 -> 2x2, 6 -> 2x3, 8 -> 2x4
         var link_x: usize = 1;
@@ -813,7 +815,7 @@ pub const PhysicalMesh = struct {
     pub fn torus3d(
         allocator: std.mem.Allocator,
         target: Target,
-        devices: []const PlatformDevice,
+        devices: []const GlobalDevice,
     ) !Sharding.PhysicalMesh {
         if (devices.len < 8) return error.NotEnoughDevices;
         if (devices.len > 8) @panic("TODO: adapt logic from torus2D");
@@ -843,11 +845,11 @@ pub const PhysicalMesh = struct {
         return .fromTree(allocator, target, topology);
     }
 
-    fn populateDevicesInCanonicalOrder(self: *PhysicalMesh, allocator: std.mem.Allocator) !void {
+    fn populateDevices(self: *PhysicalMesh, allocator: std.mem.Allocator) !void {
         var devices_: std.ArrayList(Device) = .empty;
         errdefer devices_.deinit(allocator);
         try devicesNodeInto(allocator, self.root, &devices_);
-        self.devices_in_canonical_order = try devices_.toOwnedSlice(allocator);
+        self._devices = try devices_.toOwnedSlice(allocator);
 
         const Order = struct {
             mesh: *const PhysicalMesh,
@@ -858,17 +860,12 @@ pub const PhysicalMesh = struct {
             }
         };
 
-        std.mem.sort(Device, self.devices_in_canonical_order, Order{ .mesh = self }, Order.lessThan);
+        std.mem.sort(Device, self._devices, Order{ .mesh = self }, Order.lessThan);
     }
 
     fn cloneNode(allocator: std.mem.Allocator, node: PhysicalNode) !PhysicalNode {
         return switch (node) {
-            .leaf => |d| .{
-                .leaf = .{
-                    .id = d.id,
-                    .coords = d.coords,
-                },
-            },
+            .leaf => |d| .{ .leaf = d },
             .branch => |b| blk: {
                 const children = try allocator.alloc(PhysicalNode, b.children.len);
                 errdefer allocator.free(children);
@@ -897,15 +894,16 @@ pub const PhysicalMesh = struct {
     }
 
     pub fn deinit(self: *PhysicalMesh, allocator: std.mem.Allocator) void {
-        allocator.free(self.devices_in_canonical_order);
+        allocator.free(self._devices);
         freeNode(allocator, self.root);
         self.* = undefined;
     }
 
-    fn validateGeometry(node: PhysicalNode) !void {
+    fn validateGeometry(node: PhysicalNode, depth: usize) !void {
         switch (node) {
             .leaf => return,
             .branch => |b| {
+                if (depth == MAX_MESH_RANK) return error.UnsupportedMeshRank;
                 if (b.children.len == 0) return error.InvalidPhysicalMesh;
 
                 switch (b.geometry) {
@@ -936,7 +934,7 @@ pub const PhysicalMesh = struct {
                     .point_to_point, .tree, .isolated => {},
                 }
 
-                for (b.children) |child| try validateGeometry(child);
+                for (b.children) |child| try validateGeometry(child, depth + 1);
             },
         }
     }
@@ -969,6 +967,13 @@ pub const PhysicalMesh = struct {
 
     pub fn countDevices(self: PhysicalMesh) usize {
         return self.root.countDevices();
+    }
+
+    pub fn canonicalPosition(self: *const PhysicalMesh, device_id: u32) ?usize {
+        for (self._devices, 0..) |device, i| {
+            if (device.id == device_id) return i;
+        }
+        return null;
     }
 
     fn devicesNodeInto(allocator: std.mem.Allocator, node: PhysicalNode, out: *std.ArrayList(Device)) !void {
@@ -1049,9 +1054,9 @@ pub const PhysicalMesh = struct {
     /// This is used by Strategy.suggest to match intent to bandwidth.
     pub fn shardableAxes(self: PhysicalMesh) []const PhysicalAxisTag {
         return switch (self.target) {
-            .tpu => &.{ .link, .link_x, .link_y, .link_z },
+            .tpu => &.{ .link, .link_x, .link_y, .link_z, .network },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
-            .cuda, .rocm => &.{.link},
+            .cuda, .rocm => &.{ .link, .network },
             .cpu, .metal, .furiosa => &.{.bus},
             .oneapi => &.{ .link, .bus },
         };
@@ -1090,7 +1095,6 @@ pub const PhysicalMesh = struct {
         }
     }
 
-    /// CoordsTopology builds a mesh from PJRT `coords` attributes.
     const CoordsTopology = struct {
         const CoordLayout = struct {
             rank: usize,
@@ -1102,45 +1106,10 @@ pub const PhysicalMesh = struct {
             linear: usize,
         };
 
-        fn parseDevice(device: PlatformDevice) !Device {
-            const api = device.platform.pjrt_api;
-            const coords_attr = device.pjrt_desc.attribute(api, "coords") orelse return error.MissingDeviceCoords;
-            const coords: Device.Coords = coords: switch (coords_attr) {
-                .int64list => |values| {
-                    var coords: Device.Coords = @splat(0);
-                    if (values.len == 0 or values.len > MAX_MESH_RANK) return error.InvalidDeviceCoords;
-                    for (coords[0..values.len], values) |*coord, value| {
-                        if (value < 0) return error.InvalidDeviceCoords;
-                        coord.* = @intCast(value);
-                    }
-                    break :coords coords;
-                },
-                else => return error.InvalidDeviceCoords,
-            };
-
-            return .{ .id = device.id(), .coords = coords };
-        }
-
-        pub fn collect(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) ![]Device {
-            const placements = try allocator.alloc(Device, platform_devices.len);
-            errdefer allocator.free(placements);
-
-            for (platform_devices, 0..) |device, i| {
-                placements[i] = try parseDevice(device);
-            }
-            return placements;
-        }
-
-        pub fn layout(placements: []Device, max_rank: usize) !CoordLayout {
+        /// Normalizes the first `rank` coords of every device to start at zero.
+        pub fn layout(placements: []Device, rank: usize) !CoordLayout {
             if (placements.len == 0) return error.InvalidPhysicalMesh;
-
-            const rank = placements[0].coords.len;
-            if (rank == 0) return error.InvalidDeviceCoords;
-            if (rank > max_rank) return error.UnsupportedDeviceCoordsRank;
-
-            for (placements[1..]) |coord_placement| {
-                if (coord_placement.coords.len != rank) return error.InvalidDeviceCoordsRank;
-            }
+            std.debug.assert(rank > 0 and rank <= MAX_MESH_RANK);
 
             var axis_sizes: [MAX_MESH_RANK]usize = @splat(1);
             // Visible device coordinates may start above zero. For example, shift
@@ -1224,8 +1193,7 @@ pub const PhysicalMesh = struct {
             base_offset: usize,
         ) !PhysicalNode {
             if (depth == axis_sizes.len) {
-                const device = &indexed[base_offset].placement;
-                return .{ .leaf = device.* };
+                return .{ .leaf = .{ .id = indexed[base_offset].placement.id, .coords = Device.undefined_coords } };
             }
 
             const children = try allocator.alloc(PhysicalNode, axis_sizes[depth]);
@@ -1259,91 +1227,131 @@ pub const PhysicalMesh = struct {
         }
     };
 
-    pub fn auto(allocator: std.mem.Allocator, target: Target, platform_devices: []const PlatformDevice) !PhysicalMesh {
+    /// Builds the mesh of every device in the job, local or remote, from their topology.
+    pub fn auto(allocator: std.mem.Allocator, target: Target, devices: []const GlobalDevice) !PhysicalMesh {
+        if (devices.len == 0) return error.InvalidPhysicalMesh;
+
         const root = try switch (target) {
-            .cpu => cpu(allocator, platform_devices),
-            .cuda, .rocm => gpu(allocator, platform_devices),
-            .tpu => tpu(allocator, platform_devices),
-            .neuron => return neuron(allocator, platform_devices),
-            .oneapi, .metal, .furiosa => cpu(allocator, platform_devices),
+            .cuda, .rocm => gpu(allocator, devices),
+            .tpu => tpu(allocator, devices),
+            .neuron => neuron(allocator, devices),
+            .cpu, .oneapi, .metal, .furiosa => cpu(allocator, devices),
         };
         errdefer freeNode(allocator, root);
+        return fromOwnedTree(allocator, target, root);
+    }
 
-        // We check a posteriori that the device id is a valid offset into platform.devices.
-        // This is generally true because platform.devices is sorted by id and ids are 0-N.
-        // For platforms where this isn't true like Neuron,
-        // the platform specific builder need to correctly update the ids so that it's true.
-        const mesh = try fromOwnedTree(allocator, target, root);
-        for (mesh.devices_in_canonical_order) |pl| {
-            const device = platform_devices[pl.id];
-            std.debug.assert(pl.hasValidCoords());
-            std.debug.assert(device.id() == pl.id);
+    fn joinPartitions(
+        allocator: std.mem.Allocator,
+        devices: []const GlobalDevice,
+        comptime meshPartition: fn (std.mem.Allocator, []const GlobalDevice) anyerror!Tree,
+    ) !Tree {
+        const sorted = try allocator.dupe(GlobalDevice, devices);
+        defer allocator.free(sorted);
+        std.mem.sort(GlobalDevice, sorted, {}, struct {
+            fn lessThan(_: void, lhs: GlobalDevice, rhs: GlobalDevice) bool {
+                if (partitionIndex(lhs) != partitionIndex(rhs)) return partitionIndex(lhs) < partitionIndex(rhs);
+                return lhs.id() < rhs.id();
+            }
+        }.lessThan);
+        var partition_count: usize = 1;
+        for (sorted[1..], sorted[0 .. sorted.len - 1]) |device, previous| {
+            if (partitionIndex(device) != partitionIndex(previous)) partition_count += 1;
         }
 
-        return mesh;
+        const partitions = try allocator.alloc(PhysicalNode, partition_count);
+        var built: usize = 0;
+        errdefer {
+            for (partitions[0..built]) |partition| freeNode(allocator, partition);
+            allocator.free(partitions);
+        }
+
+        var start: usize = 0;
+        for (partitions) |*partition| {
+            var end = start + 1;
+            while (end < sorted.len and partitionIndex(sorted[end]) == partitionIndex(sorted[start])) : (end += 1) {}
+            partition.* = try meshPartition(allocator, sorted[start..end]);
+            built += 1;
+            start = end;
+        }
+
+        if (partition_count > 1) return .axis(.network, .tree, partitions);
+        const only = partitions[0];
+        allocator.free(partitions);
+        return only;
     }
 
-    pub fn cpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
-        const nodes = try allocator.alloc(PhysicalNode, platform_devices.len);
-
-        for (nodes, platform_devices) |*n, d| n.* = .device(d);
-
-        return .{
-            .branch = .{
-                .tag = .bus,
-                .geometry = .tree,
-                .children = nodes,
-            },
+    /// Devices sharing a fast interconnect share a partition: on GPU one NVLink
+    /// fabric or host, on TPU one slice. `.network` joins partitions.
+    fn partitionIndex(device: GlobalDevice) u64 {
+        const partition_index = switch (device.topology) {
+            .cuda, .rocm => |topology| topology.partition_index,
+            .tpu => |topology| topology.slice_index,
+            .cpu, .neuron, .oneapi, .metal, .furiosa => null,
         };
+        return partition_index orelse device.processIndex();
     }
 
-    pub fn gpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
-        const placements = try CoordsTopology.collect(allocator, platform_devices);
+    fn cpu(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
+        const nodes = try allocator.alloc(PhysicalNode, devices.len);
+        for (nodes, devices) |*node, device| node.* = .device(device);
+        return .axis(.bus, .tree, nodes);
+    }
+
+    fn gpu(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
+        return joinPartitions(allocator, devices, gpuPartition);
+    }
+
+    /// The devices of a partition, across hosts when they share a fabric, form one `.link`
+    /// axis, ordered by `coords`: process then local device. The axis is treated as
+    /// all-to-all, which holds with NVSwitch but not on PCIe-only hosts.
+    fn gpuPartition(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
+        const placements = try allocator.alloc(Device, devices.len);
         defer allocator.free(placements);
+        for (devices, placements) |device, *placement| {
+            const coords = switch (device.topology) {
+                .cuda, .rocm => |topology| topology.coords,
+                else => unreachable,
+            };
+            placement.* = .{ .id = device.id(), .coords = coords };
+        }
 
         const layout = try CoordsTopology.layout(placements, MAX_MESH_RANK);
         const indexed = try CoordsTopology.sorted(allocator, placements, layout.rank, layout.axis_sizes[0..layout.rank]);
         defer allocator.free(indexed);
 
-        const nodes = try allocator.alloc(PhysicalNode, platform_devices.len);
-        for (nodes, indexed, 0..) |*n, entry, i| {
-            const linear_coord: Device.Coords = .{ @intCast(i), 0, 0, 0 };
-            n.* = .{ .leaf = .{ .id = entry.placement.id, .coords = linear_coord } };
-        }
-
-        return .{
-            .branch = .{
-                .tag = .link,
-                .geometry = .point_to_point,
-                .children = nodes,
-            },
-        };
+        const nodes = try allocator.alloc(PhysicalNode, indexed.len);
+        for (nodes, indexed) |*node, entry| node.* = .{ .leaf = .{ .id = entry.placement.id, .coords = Device.undefined_coords } };
+        return .axis(.link, .point_to_point, nodes);
     }
 
-    pub fn tpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
-        if (platform_devices.len == 0) return error.InvalidPhysicalMesh;
+    fn tpu(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
+        return joinPartitions(allocator, devices, tpuSlice);
+    }
 
-        const placements = try CoordsTopology.collect(allocator, platform_devices);
+    fn tpuSlice(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
+        const placements = try allocator.alloc(Device, devices.len);
         defer allocator.free(placements);
-
-        for (platform_devices, placements) |device, *placement| {
-            const core = device.pjrt_desc.attribute(device.platform.pjrt_api, "core_on_chip") orelse continue;
-            if (core != .int64) return error.InvalidDeviceCoords;
-            placement.coords[3] = std.math.cast(u8, core.int64) orelse return error.InvalidDeviceCoords;
+        for (devices, placements) |device, *placement| {
+            const topology = device.topology.tpu;
+            placement.* = .{ .id = device.id(), .coords = @splat(0) };
+            placement.coords[0..3].* = topology.coords;
+            if (topology.core_on_chip) |core_on_chip| {
+                placement.coords[3] = core_on_chip;
+            }
         }
 
         // PJRT separates chip coords (x, y, z) from core_on_chip. The fourth
         // axis connects cores as PJRT devices on the same chip, as in JAX:
         // https://github.com/jax-ml/jax/blob/main/jax/_src/mesh_utils.py#L635-L711
-        // With one PJRT device per chip the final axis is trimmed below.
+        // Size-1 axes are kept, as in JAX, so every TPU slice has all four axes
+        // and `.network` joins several slices as a fifth.
         const axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
         const axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
 
         const layout = try CoordsTopology.layout(placements, axis_tags.len);
-        var rank = layout.rank;
-        var axis_sizes = layout.axis_sizes;
-
-        while (rank > 1 and axis_sizes[rank - 1] == 1) : (rank -= 1) {}
+        const axis_sizes = layout.axis_sizes;
+        const rank = axis_tags.len;
         const indexed = try CoordsTopology.sorted(allocator, placements, rank, axis_sizes[0..rank]);
         defer allocator.free(indexed);
 
@@ -1361,17 +1369,17 @@ pub const PhysicalMesh = struct {
         return CoordsTopology.buildMeshNode(allocator, indexed, axis_sizes[0..rank], axis_tags[0..rank], axis_geometries[0..rank], axis_strides[0..rank], 0, 0);
     }
 
-    pub fn neuron(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !PhysicalMesh {
+    fn neuron(allocator: std.mem.Allocator, devices: []const GlobalDevice) !Tree {
         if (comptime !platforms.isEnabled(.neuron)) {
             return error.UnsupportedPlatform;
         }
 
         const neuron_topology = @import("platforms/neuron/topology");
 
-        const nc_ids = try allocator.alloc(usize, platform_devices.len);
+        const nc_ids = try allocator.alloc(usize, devices.len);
         defer allocator.free(nc_ids);
-        for (platform_devices, nc_ids) |device, *nc_id| {
-            nc_id.* = @intCast(device.localHardwareId());
+        for (devices, nc_ids) |device, *nc_id| {
+            nc_id.* = device.topology.neuron.nc_id;
         }
 
         var topology = try neuron_topology.visibleMeshFromNcIds(allocator, nc_ids);
@@ -1397,29 +1405,28 @@ pub const PhysicalMesh = struct {
             });
         }
 
-        var coords_buf: [MAX_MESH_RANK]usize = @splat(0);
+        const device_ids = try allocator.alloc(u32, topology.placements.len);
+        defer allocator.free(device_ids);
+        for (topology.placements, device_ids) |placement, *device_id| {
+            device_id.* = devices[placement.input_index].id();
+        }
+
         var next_device: usize = 0;
 
         const Node = struct {
             fn build(
                 allocator_: std.mem.Allocator,
-                platform_devices_: []const PlatformDevice,
-                placements: []const neuron_topology.Placement,
+                device_ids_: []const u32,
                 axis_tags_: []const PhysicalAxisTag,
                 axis_sizes_: []const usize,
                 axis_geometries_: []const AxisGeometry,
                 depth: usize,
-                coords_buf_: *[MAX_MESH_RANK]usize,
                 next_device_: *usize,
             ) !PhysicalNode {
                 if (depth == axis_tags_.len) {
-                    const placement_ = placements[next_device_.*];
+                    const device_id = device_ids_[next_device_.*];
                     next_device_.* += 1;
-
-                    var coords: Device.Coords = @splat(0);
-                    for (coords_buf_[0..axis_tags_.len], 0..) |coord, i| coords[i] = @intCast(coord);
-
-                    return .{ .leaf = .{ .id = @intCast(placement_.nc_id), .coords = coords } };
+                    return .{ .leaf = .{ .id = device_id, .coords = Device.undefined_coords } };
                 }
 
                 const children = try allocator_.alloc(PhysicalNode, axis_sizes_[depth]);
@@ -1429,17 +1436,14 @@ pub const PhysicalMesh = struct {
                     allocator_.free(children);
                 }
 
-                for (children, 0..) |*child, i| {
-                    coords_buf_[depth] = i;
+                for (children) |*child| {
                     child.* = try @This().build(
                         allocator_,
-                        platform_devices_,
-                        placements,
+                        device_ids_,
                         axis_tags_,
                         axis_sizes_,
                         axis_geometries_,
                         depth + 1,
-                        coords_buf_,
                         next_device_,
                     );
                     built += 1;
@@ -1455,31 +1459,15 @@ pub const PhysicalMesh = struct {
             }
         };
 
-        const root = try Node.build(
+        return Node.build(
             allocator,
-            platform_devices,
-            topology.placements,
+            device_ids,
             axis_tags.slice(),
             axis_sizes.slice(),
             axis_geometries.slice(),
             0,
-            &coords_buf,
             &next_device,
         );
-        const mesh: PhysicalMesh = try fromOwnedTree(allocator, .neuron, root);
-        for (mesh.devices_in_canonical_order) |*dev| {
-            // In Node.build we use nc_id as the Device id.
-            // But now we want to use the id to get the offset into platform.devices.
-            const dev_nc_id = dev.id;
-            for (0.., topology.placements) |order, placement_| {
-                if (placement_.nc_id == dev_nc_id) {
-                    dev.id = @intCast(order);
-                    std.debug.assert(platform_devices[order].localHardwareId() == dev_nc_id);
-                    break;
-                }
-            }
-        }
-        return mesh;
     }
 };
 
@@ -1638,7 +1626,7 @@ pub const Mesh = struct {
         strategy: Strategy,
     ) !Mesh {
         const num_devices = physical.countDevices();
-        std.debug.assert(num_devices == physical.devices_in_canonical_order.len);
+        std.debug.assert(num_devices == physical._devices.len);
         const axis_order = physical.axisOrder().slice();
         if (axis_order.len == 0) return error.InvalidPhysicalMesh;
         if (strategy.bindings.len == 0) return error.InvalidStrategy;
@@ -1668,7 +1656,7 @@ pub const Mesh = struct {
             .bindings = bindings,
         };
         mesh.grid = try DeviceGrid.init(&mesh, &strategy);
-        std.debug.assert(num_devices == physical.devices_in_canonical_order.len);
+        std.debug.assert(num_devices == physical._devices.len);
         std.debug.assert(@mod(mesh.numDevices(), mesh.numPartitions()) == 0);
         return mesh;
     }
@@ -1689,8 +1677,8 @@ pub const Mesh = struct {
         };
     }
 
-    pub fn devicesInCanonicalOrder(mesh: *const Mesh) []const Device {
-        return mesh.physical.devices_in_canonical_order;
+    fn devicesInCanonicalOrder(mesh: *const Mesh) []const Device {
+        return mesh.physical._devices;
     }
 
     pub fn logicalIndexFromCoords(self: *const Mesh, coords: []const u8) usize {
@@ -1711,7 +1699,7 @@ pub const Mesh = struct {
     }
 
     pub fn numDevices(self: *const Mesh) u32 {
-        return @intCast(self.physical.devices_in_canonical_order.len);
+        return @intCast(self.physical._devices.len);
     }
 
     pub fn numReplicas(self: *const Mesh) u32 {
@@ -1927,25 +1915,6 @@ pub const Mesh = struct {
             ids[tile_index * replicas_per_tile + replica_indices[tile_index]] = @intCast(partition_index);
             replica_indices[tile_index] += 1;
         }
-        return ids;
-    }
-
-    pub fn deviceAssignment(self: *const Mesh, allocator: std.mem.Allocator) ![]u32 {
-        const count = self.physical.devices_in_canonical_order.len;
-
-        var ids = try allocator.alloc(u32, count);
-        @memset(ids, std.math.maxInt(u32));
-
-        for (self.physical.devices_in_canonical_order) |d| {
-            const coords = d.coords;
-            const idx = self.physical.linearIndexFromCoords(coords);
-            ids[idx] = d.id;
-        }
-
-        for (ids) |id| {
-            if (id == std.math.maxInt(u32)) return error.MissingDeviceInTile;
-        }
-
         return ids;
     }
 
@@ -2290,7 +2259,8 @@ pub const Strategy = struct {
         const base_order = physical.shardableAxes();
         var available: stdx.BoundedArray(PhysicalAxisTag, MAX_MESH_RANK) = .empty;
         for (base_order) |tag| {
-            if (physical.hasAxis(tag)) available.appendAssumeCapacity(tag);
+            // Size-1 axes (e.g. TPU cores on single-core chips) can't shard anything.
+            if (physical.hasAxis(tag) and physical.axis(tag) > 1) available.appendAssumeCapacity(tag);
         }
 
         if (available.len == 0) {
@@ -2449,7 +2419,7 @@ pub const Placement = struct {
         return slice.constData().ptr;
     }
 
-    /// device_index is a canonical ordinal, never a PJRT device ID.
+    /// device_index is a canonical position (see `Platform.global_devices`), never a PJRT device ID.
     /// base_ptr must reference validated contiguous data for the global shape.
     pub fn shardPtr(pl: *const Placement, device_index: usize, base_ptr: [*]const u8) [*]const u8 {
         return base_ptr + pl.byteOffset(device_index);
@@ -2989,7 +2959,7 @@ test "GSPMD tiles use tensor axis order and logical partition indices" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(7 - i);
     const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
     const shape = Shape.init(.{ .batch = 8, .model = 8 }, .f32).withPartitioning(&mesh_, .{ .batch = .batch, .model = .model });
     const ids = try mesh_.gspmdTileAssignment(arena.allocator(), shape);
@@ -3001,16 +2971,16 @@ test "DeviceGrid stores aligned logical coordinates in canonical order" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(3 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(3 - i);
     const mesh_ = try Mesh.init("grid", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), .parseBindings(.{ .model = .link_y, .data = .link_x }));
-    const expected = [_][4]u8{ .{ 0, 0, 0, 0 }, .{ 1, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 1, 1, 0, 0 } };
+    const expected = [_][MAX_MESH_RANK]u8{ .{ 0, 0, 0, 0, 0 }, .{ 1, 0, 0, 0, 0 }, .{ 0, 1, 0, 0, 0 }, .{ 1, 1, 0, 0, 0 } };
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&mesh_.grid.logical_coords) % 16);
     for (mesh_.grid.logical_coords[0..mesh_.grid.device_count], expected, 0..) |coords, want, i| {
-        try std.testing.expectEqual(@intFromPtr(&mesh_.grid.logical_coords) + 4 * i, @intFromPtr(&mesh_.grid.logical_coords[i]));
-        const actual: [4]u8 = coords;
+        try std.testing.expectEqual(@intFromPtr(&mesh_.grid.logical_coords) + MAX_MESH_RANK * i, @intFromPtr(&mesh_.grid.logical_coords[i]));
+        const actual: [MAX_MESH_RANK]u8 = coords;
         try std.testing.expectEqualSlices(u8, &want, &actual);
     }
-    try std.testing.expectEqual(@as(usize, 4), @sizeOf(DeviceGrid.Coordinates));
+    try std.testing.expectEqual(@as(usize, MAX_MESH_RANK), @sizeOf(DeviceGrid.Coordinates));
     const shape = Shape.init(.{ .m = 16, .n = 24 }, .f32).withPartitioning(&mesh_, .{ .m = .model, .n = .data });
     const placement = try Sharding.Placement.init(&shape);
     const offsets = [_]usize{ 0, 768, 48, 816 };
@@ -3042,7 +3012,7 @@ test "partial bindings share physical axes and combine portions in order" {
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.data));
     try std.testing.expectEqual(1, mesh_.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[i];
         try std.testing.expectEqual((device.coords[1] / 2) * 2 + device.coords[0] % 2, coords[0]);
         try std.testing.expectEqual((device.coords[0] / 2) * 2 + device.coords[1] % 2, coords[1]);
@@ -3065,7 +3035,7 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.data));
     try std.testing.expectEqual(1, mesh_.numPartitionsForLogicalAxis(.unused));
     try std.testing.expectEqual(2, mesh_.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         try std.testing.expectEqual(device.coords[0] % 2, mesh_.grid.logical_coords[i][0]);
     }
 
@@ -3081,7 +3051,7 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
     const folded = try Mesh.init("folded", &physical, try LogicalMesh.init(.{.model}, &.{.balanced}, &.{8}), strategy);
     try std.testing.expectEqual(8, folded.numPartitions());
     try std.testing.expectEqual(3, folded.numReplicas());
-    for (physical.devices_in_canonical_order, 0..) |device, i| {
+    for (physical._devices, 0..) |device, i| {
         try std.testing.expectEqual((device.coords[1] * 4 + device.coords[0]) % 8, folded.grid.logical_coords[i][0]);
     }
     for ([_]i32{ 5, 32 }) |dimension| {
@@ -3115,7 +3085,7 @@ test "DeviceGrid resolves folds once in strategy order" {
     const allocator = arena.allocator();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 3, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(11 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(11 - i);
     var strategy: Strategy = .parseBindings(.{ .model = .{ .link_x, .link_z } });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
     const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced }), strategy);
@@ -3159,7 +3129,7 @@ test "Placement owns dimensions and byte steps across copies" {
     original.local_dims.buffer[0] = 99;
     original.byte_steps[0] = 100;
     try std.testing.expectEqualSlices(i64, &.{ 3, 5 }, copied.local_dims.constSlice());
-    try std.testing.expectEqualSlices(u64, &.{ 60, 0, 0, 0 }, &copied.byte_steps);
+    try std.testing.expectEqualSlices(u64, &.{ 60, 0, 0, 0, 0 }, &copied.byte_steps);
     const source = Shape.init(.{ .m = 3, .n = 5 }, .f32);
     try std.testing.expect(copied.localShape(source).eqlWithTags(source));
     var data: [3 * 5 * 4]u8 = undefined;
@@ -3224,7 +3194,7 @@ test "GSPMD attributes use logical tile sizes and replica groups" {
     defer ctx.deinit();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
+    for (physical._devices, 0..) |*device, i| device.id = @intCast(7 - i);
     const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced, .unused = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
 
     const Case = struct { shape: Shape, expected: []const u8 };

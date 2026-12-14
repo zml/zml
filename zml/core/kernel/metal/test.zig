@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const metal = @import("metal.zig");
 const zml = @import("../../core.zig");
+const metal = @import("metal.zig");
 
 /// `out[i] = a[i] * scale + b[i]` over `n` floats.
 const MetalAxpy = struct {
@@ -39,7 +39,7 @@ test "metal kernels run on metal" {
     if (platform.target != .metal) return error.SkipZigTest;
     const cc = zml.platform.metal.computeCapability(platform) orelse return error.TestExpectedEqual;
     try std.testing.expect(cc.len > 0 and !std.mem.eql(u8, cc, "unknown"));
-    const has_nax_attr = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "has_nax") orelse return error.TestExpectedEqual;
+    const has_nax_attr = platform.local_devices[0].global.attribute("has_nax") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(has_nax_attr.int64 != 0, zml.platform.metal.hasNax(platform));
     if (std.c.getenv("XLA_METAL_DISABLE_NAX")) |raw| {
         const val = std.mem.span(raw);
