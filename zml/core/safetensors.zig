@@ -321,22 +321,12 @@ pub const TensorRegistry = struct {
             std.debug.assert(std.mem.startsWith(u8, value.file_uri, repo_name));
             const local_name = value.file_uri[repo_name.len + 1 ..];
             const end_offset = value.offset + value.byteSize();
-            const safetensors_dtype: []const u8 = dt: {
-                for (safetensors_dtype_to_zml_dtype.keys(), safetensors_dtype_to_zml_dtype.values()) |st_dt, zml_dt| {
-                    if (zml_dt == value.shape._dtype) break :dt st_dt;
-                }
-                // Note: we could bitcast to u8,
-                // but reaching this panic implies the user didn't loaded this TensorRegistry
-                // from a safetensors file, and manually created the dict.
-                // In which case, they know what they are doing,
-                // and can easily insert the bitcast themselves.
-                std.debug.panic("Safetensors doesn't support data type {}", .{value.shape._dtype});
-            };
+            const safetensors_dtype = try dtypeToString(value.shape.dtype());
             const comma = if (i + 1 == n) "" else ",";
             try out.print(
-                \\  "{s}": {{"filename":"{s}","shape":{f},"data_offsets":[{d},{d}],"dtype":"{s}"}}{s}
+                \\  {f}: {{"filename":{f},"shape":{f},"data_offsets":[{d},{d}],"dtype":"{s}"}}{s}
                 \\
-            , .{ key, local_name, std.json.fmt(value.shape.dims(), .{ .whitespace = .minified }), value.offset, end_offset, safetensors_dtype, comma });
+            , .{ std.json.fmt(key, .{}), std.json.fmt(local_name, .{}), std.json.fmt(value.shape.dims(), .{ .whitespace = .minified }), value.offset, end_offset, safetensors_dtype, comma });
         }
 
         try out.writeAll(
