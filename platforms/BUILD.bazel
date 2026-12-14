@@ -1,5 +1,5 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
-load("@rules_zig//zig:defs.bzl", "zig_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 load("@rules_zig//zig:toolchain.bzl", "zig_target_toolchain")
 load("//bazel:zig_options.bzl", "zig_option", "zig_options")
 
@@ -96,6 +96,11 @@ zig_library(
         "//platforms/{}".format(runtime)
         for runtime in PLATFORMS.keys()
     ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":platforms"],
 )
 
 _LINUX_GLIBC_ABI = "gnu.2.28"

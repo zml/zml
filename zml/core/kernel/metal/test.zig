@@ -41,6 +41,7 @@ test "metal kernels run on metal" {
     try std.testing.expect(caps.arch.slice().len > 0);
     try std.testing.expect(caps.limits.gpuCoreCount > 0);
     try std.testing.expect(caps.limits.maxThreadgroupMemoryBytes > 0);
+    try std.testing.expectEqual(caps.limits.gpuCoreCount, platform.capabilities.gpu().?.coreCount());
     for (platform.devices) |device| {
         const gpu = device.capabilities.metal;
         try std.testing.expect(caps.eql(gpu));

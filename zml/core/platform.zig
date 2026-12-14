@@ -753,12 +753,6 @@ pub const Platform = struct {
             }),
         };
     }
-
-    /// Number of execution cores (such as GPU streaming multiprocessors or TPU tensor cores) available on a specific hardware device
-    pub fn coreCountPerDevice(platform: *const zml.Platform) ?u32 {
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return null;
-        return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
-    }
 };
 
 pub const CreateOptions = struct {
@@ -1055,7 +1049,7 @@ test "platform capabilities require homogeneous devices" {
     };
     const common = try commonDevicesCapabilities(&.{ first, first });
     try std.testing.expectEqual(Capabilities.Cuda.Arch.sm90, common.cuda.arch);
-    try std.testing.expectEqual(132, common.cuda.limits.smCount);
+    try std.testing.expectEqual(132, common.gpu().?.coreCount());
     try std.testing.expectEqual(50 * 1024 * 1024, common.cuda.limits.l2CacheBytes);
     try std.testing.expectEqual(227 * 1024, common.cuda.limits.sharedMemoryPerBlockOptin);
     try std.testing.expectEqual(228 * 1024, common.cuda.limits.sharedMemoryPerSm);
@@ -1076,4 +1070,15 @@ test "platform capabilities require homogeneous devices" {
     var diffArch = first;
     diffArch.capabilities.cuda.arch = .sm103;
     try std.testing.expectError(error.HeterogeneousDevices, commonDevicesCapabilities(&.{ first, diffArch, first }));
+
+    // Metal case-insensitive architecture names count as homogeneous.
+    var metalLower = first;
+    metalLower.capabilities = .{ .metal = .{
+        .arch = Capabilities.Metal.Arch.fromName("applegpu_g16s").?,
+        .limits = .{ .gpuCoreCount = 40, .maxThreadgroupMemoryBytes = 32 * 1024, .hasNax = false },
+    } };
+    var metalUpper = metalLower;
+    metalUpper.capabilities.metal.arch = Capabilities.Metal.Arch.fromName("APPLEGPU_G16S").?;
+    const metalCommon = try commonDevicesCapabilities(&.{ metalLower, metalUpper });
+    try std.testing.expectEqual(@as(u32, 40), metalCommon.gpu().?.coreCount());
 }
