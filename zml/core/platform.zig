@@ -695,7 +695,7 @@ pub const Platform = struct {
         try std.testing.expectError(error.ExistingMesh, platform.registerMeshWithStrategy("existing", logical, strategy));
     }
 
-    test "registerMeshWithStrategy removes the registry entry when Mesh.init fails" {
+    test "registerMeshWithStrategy doesn't leak dangling entries when Mesh.init fails" {
         var platform: Platform = undefined;
         platform.arena = .init(std.testing.allocator);
         defer platform.arena.deinit();
