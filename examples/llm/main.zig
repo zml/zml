@@ -163,6 +163,7 @@ pub fn main(init: std.process.Init) !void {
         tokenizer,
         compiled_model,
         &model_buffers,
+        @intCast(std.Io.Clock.now(.real, io).toNanoseconds()),
     );
     defer llm_chat.deinit();
 
