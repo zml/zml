@@ -9,8 +9,6 @@ const stdx = @import("stdx");
 pub const Target = @import("platforms").Platform;
 
 const Exe = @import("exe.zig").Exe;
-const flashinfer_cutlass_contract = @import("flashinfer_cutlass/contract.zig");
-const flashinfer_cutlass_runtime = @import("flashinfer_cutlass/runtime.zig");
 const pjrtx = @import("pjrtx.zig");
 const Sharding = @import("Sharding.zig");
 const zml = @import("core.zig");
@@ -259,7 +257,7 @@ fn sortDevicesById(target: Target, devices: []Device) void {
 // State union tagged on target platform to handle related resources
 pub const State = union(Target) {
     cpu: void,
-    cuda: CudaState,
+    cuda: void,
     rocm: void,
     tpu: void,
     neuron: void,
@@ -267,21 +265,10 @@ pub const State = union(Target) {
     metal: void,
     furiosa: void,
 
-    pub const CudaState = struct {
-        flashinfer_cutlass_moe_runners: ?*flashinfer_cutlass_runtime.Runners = null,
-
-        fn deinit(self: *CudaState) void {
-            if (self.flashinfer_cutlass_moe_runners) |runners| {
-                runners.deinit();
-                self.flashinfer_cutlass_moe_runners = null;
-            }
-        }
-    };
-
     pub fn init(target: Target) State {
         return switch (target) {
             .cpu => .{ .cpu = {} },
-            .cuda => .{ .cuda = .{} },
+            .cuda => .{ .cuda = {} },
             .rocm => .{ .rocm = {} },
             .tpu => .{ .tpu = {} },
             .neuron => .{ .neuron = {} },
@@ -292,10 +279,7 @@ pub const State = union(Target) {
     }
 
     pub fn deinit(self: *State) void {
-        switch (self.*) {
-            .cuda => |*cuda_state| cuda_state.deinit(),
-            else => {},
-        }
+        _ = self;
     }
 };
 
@@ -391,14 +375,6 @@ pub const Platform = struct {
             platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
         }
 
-        switch (target) {
-            .cuda => {
-                cuda.initFlashinferCutlass(platform, io) catch |err| {
-                    log.warn("Failed to initialize Flashinfer CUTLASS MoE: {}", .{err});
-                };
-            },
-            else => {},
-        }
 
         platform.registerFfi(
             .{
@@ -909,29 +885,6 @@ pub const cuda = struct {
                 break ComputeCapability.parse(attr.value().string);
             }
         } else null;
-    }
-
-    fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
-        if (comptime !Target.cuda.isEnabled()) return error.UnsupportedPlatform;
-        const cc = computeCapability(platform) orelse return error.UnsupportedArchitecture;
-
-        const allocator = platform.arena.allocator();
-        const runners = try allocator.create(flashinfer_cutlass_runtime.Runners);
-        errdefer allocator.destroy(runners);
-
-        try flashinfer_cutlass_runtime.load(allocator, io, cc.sm());
-
-        runners.* = .{};
-        errdefer runners.deinit();
-
-        try platform.registerFfi(.{
-            .name = flashinfer_cutlass_contract.name,
-            .handler = flashinfer_cutlass_runtime.handler,
-            .traits = .{ .command_buffer_compatible = true },
-            .platform_name = if (flashinfer_cutlass_contract.compute_on_host) "Host" else null,
-        });
-
-        platform.state.cuda.flashinfer_cutlass_moe_runners = runners;
     }
 };
 

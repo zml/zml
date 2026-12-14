@@ -155,7 +155,7 @@ pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row
 
     for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
         switch (layout.packing) {
-            .swizzled_scales, .flashinfer_nvfp4 => {
+            .swizzled_scales => {
                 const q = &projection.quantization.?;
                 q.scales = swizzleScales(q.scales);
                 q.swizzled_scales = true;

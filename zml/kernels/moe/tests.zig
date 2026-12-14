@@ -642,18 +642,6 @@ test "Triton MoE prefill launch buckets fit shared memory" {
     }
 }
 
-test "FlashInfer compatibility matrix" {
-    const platform = zml.testing.env();
-
-    const pipeline: Pipeline = .{ .platform = platform };
-
-    // Only default SwiGLU, no linear bias, and routing after the down projection.
-    try pipeline.run(std.testing.io, std.testing.allocator, .flashinfer_cutlass, .{
-        .formats = &.{.{ .scheme = .nvfp4 }},
-        .activations = &.{.{ .swiglu = .{} }},
-    }, .{});
-}
-
 test "specialized CuTe MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
     if (!zml.moe.cute.isMxfp4Supported(platform)) return error.SkipZigTest;
