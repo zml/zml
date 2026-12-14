@@ -4,7 +4,7 @@ Depend on `//mlir/dialects/rocdl` and import `mlir/dialects/rocdl` for LLVM's
 AMDGPU intrinsic dialect. The package links LLVM's `ROCDLDialect` and
 `CAPIROCDL`. `fly_rocdl` is a separate dialect and package.
 
-The pinned LLVM revision supplies 374 operations, 15 attributes, and 12 enums.
+The bindings cover 375 operations, 15 attributes, and 12 enums.
 
 - `ops` provides every operation builder. Names replace dots with underscores,
   such as `ops.raw_buffer_load` and `ops.mfma_f32_16x16x4f32`. Arguments are
