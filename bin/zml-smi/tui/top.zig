@@ -3,15 +3,14 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const data = @import("data.zig");
+const image_cache = @import("image_cache.zig");
+const theme = @import("theme.zig");
 const ui = @import("lib/ui.zig");
 const compose = @import("lib/compose.zig");
-const image_cache = @import("image_cache.zig");
-const Logo = @import("widgets/logo.zig");
 const ProcessTable = @import("widgets/process_table.zig");
 const Overview = @import("pages/overview.zig");
 const Detail = @import("pages/detail.zig");
 const StatusLine = @import("widgets/status_line.zig");
-const theme = @import("theme.zig");
 
 const min_width: u16 = 45;
 const min_height: u16 = 24;
@@ -61,6 +60,9 @@ const Model = struct {
                 try ctx.queryColor(.bg);
                 image_cache.global.loadAll(self.vx, self.allocator, self.tty.writer());
                 try ctx.tick(1000, ui.widget(self));
+            },
+            .color_scheme => |s| if (theme.setScheme(s)) {
+                ctx.redraw = true;
             },
             .color_report => |r| if (r.kind == .bg and theme.applyBackground(r.value)) {
                 ctx.redraw = true;

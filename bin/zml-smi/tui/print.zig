@@ -86,15 +86,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         // Save/restore cursor so we stay at the current position.
         const writer = tty.writer();
         try writer.writeAll("\x1b7"); // DECSC: save cursor
-        try writer.flush();
+        try writer.writeAll(vaxis.ctlseqs.color_scheme_request);
         try vx.queryColor(writer, .bg);
         try vx.queryTerminal(writer, .fromSeconds(1));
         try writer.writeAll("\x1b8"); // DECRC: restore cursor
         try writer.flush();
-        // Pick the theme from the background color reported during queryTerminal.
-        while (try loop.tryEvent()) |event| switch (event) {
+        // Pick the theme from the replies collected during queryTerminal.
+        // Prefer an explicit OSC 11 background report when both arrive.
+        var saw_bg_report = false;
+        while (loop.tryEvent() catch null) |event| switch (event) {
             .color_report => |r| if (r.kind == .bg) {
+                saw_bg_report = true;
                 _ = theme.applyBackground(r.value);
+            },
+            .color_scheme => |s| if (!saw_bg_report) {
+                _ = theme.setScheme(s);
             },
             else => {},
         };
