@@ -10,8 +10,6 @@ const BrailleChart = @This();
 values: []const u8, // 0-100
 height: u16 = 2,
 
-pub const chart_bg: vaxis.Cell.Color = .{ .rgb = .{ 30, 30, 40 } };
-
 /// Braille dot bit positions: [row_in_cell (0-3)][col_in_cell (0-1)]
 /// Each braille character is a 2x4 dot grid encoded as U+2800 + pattern byte.
 pub const dot_bits = [4][2]u8{
@@ -69,7 +67,7 @@ pub fn renderTo(self: *const BrailleChart, arena: std.mem.Allocator, surface: *v
 
             surface.writeCell(col_offset + @as(u16, @intCast(cell_col)), row_offset + @as(u16, @intCast(cell_row)), .{
                 .char = .{ .grapheme = buf, .width = 1 },
-                .style = .{ .fg = color, .bg = chart_bg },
+                .style = .{ .fg = color, .bg = theme.current.chart_bg },
             });
         }
     }

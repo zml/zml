@@ -26,7 +26,7 @@ highlighted: bool = false,
 pub const LineEntry = struct {
     label: []const u8,
     value: []const u8,
-    style: vaxis.Cell.Style = theme.value_style,
+    style: ?vaxis.Style = null, // null: theme.current.value_style
 };
 
 pub const GaugeEntry = struct {
@@ -44,17 +44,13 @@ pub const ChartEntry = struct {
 };
 
 pub fn draw(self: *const MetricCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    const bstyle: vaxis.Cell.Style = if (self.highlighted)
-        .{ .fg = theme.accent, .bold = true }
-    else
-        theme.border_style;
     const tb: TitledBorder = .{
         .child = ui.drawWidget(self, drawContent),
         .title = self.title,
         .title_image = self.title_image,
         .value_label = self.title_right,
         .cell_size = self.cell_size,
-        .border_style = bstyle,
+        .border_style = if (self.highlighted) theme.current.border_highlight_style else null,
     };
     return tb.draw(ctx);
 }
@@ -96,7 +92,7 @@ fn drawContent(self: *const MetricCard, ctx: vxfw.DrawContext) std.mem.Allocator
 
             // Label (vertically centered, col 0)
             const label_surf = try ui.drawRichLine(ctx, &.{
-                .{ .text = chart.label, .style = theme.label_style },
+                .{ .text = chart.label, .style = theme.current.label_style },
             }, max_chart_label_w);
             try sb.add(text_row, 0, label_surf);
 
@@ -119,7 +115,7 @@ fn drawContent(self: *const MetricCard, ctx: vxfw.DrawContext) std.mem.Allocator
                 const suffix_text_w: u16 = @intCast(ctx.stringWidth(suffix));
                 const suffix_col: i17 = @intCast(inner_w -| suffix_text_w);
                 const suffix_surf = try ui.drawRichLine(ctx, &.{
-                    .{ .text = suffix, .style = theme.dim_style },
+                    .{ .text = suffix, .style = theme.current.dim_style },
                 }, suffix_text_w);
                 try sb.add(text_row, suffix_col, suffix_surf);
             }
@@ -153,8 +149,8 @@ fn drawContent(self: *const MetricCard, ctx: vxfw.DrawContext) std.mem.Allocator
     // Text lines
     for (self.lines) |line| {
         const text_surf = try ui.drawRichLine(ctx, &.{
-            .{ .text = line.label, .style = theme.label_style },
-            .{ .text = line.value, .style = line.style },
+            .{ .text = line.label, .style = theme.current.label_style },
+            .{ .text = line.value, .style = line.style orelse theme.current.value_style },
         }, inner_w);
         try sb.add(row, 0, text_surf);
         row += 1;

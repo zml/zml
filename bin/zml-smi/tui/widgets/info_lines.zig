@@ -79,14 +79,14 @@ pub fn draw(self: *const InfoLines, ctx: vxfw.DrawContext) std.mem.Allocator.Err
             const pad = try ctx.arena.alloc(u8, pad_len);
             @memset(pad, '-');
             pad[pad_len - 1] = ' ';
-            break :blk try ctx.arena.dupe(vaxis.Cell.Segment, &.{
-                .{ .text = entry.label, .style = theme.header_style },
-                .{ .text = pad, .style = theme.dim_style },
-                .{ .text = entry.value, .style = theme.value_style },
+            break :blk try ctx.arena.dupe(vaxis.Segment, &.{
+                .{ .text = entry.label, .style = theme.current.header_style },
+                .{ .text = pad, .style = theme.current.dim_style },
+                .{ .text = entry.value, .style = theme.current.value_style },
             });
-        } else try ctx.arena.dupe(vaxis.Cell.Segment, &.{
-            .{ .text = entry.label, .style = theme.header_style },
-            .{ .text = entry.value, .style = theme.value_style },
+        } else try ctx.arena.dupe(vaxis.Segment, &.{
+            .{ .text = entry.label, .style = theme.current.header_style },
+            .{ .text = entry.value, .style = theme.current.value_style },
         });
 
         const text_surf = try ui.drawRichLine(ctx, segments, w);

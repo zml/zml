@@ -25,7 +25,7 @@ pub fn headerText(arena: std.mem.Allocator, id: u16, device: smi.Device) std.mem
         "";
     return .{
         .text = try std.fmt.allocPrint(arena, "Device {d}: {s}{s}", .{ id, device.name orelse "Unknown", suffix }),
-        .style = theme.header_style,
+        .style = theme.current.header_style,
         .softwrap = false,
         .overflow = .clip,
     };
