@@ -13,9 +13,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const constants = @import("zml/constants");
 const pjrt = @import("pjrt");
 const stdx = @import("stdx");
-const constants = @import("zml/constants");
 
 const Buffer = @import("../buffer.zig").Buffer;
 const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
@@ -40,7 +40,7 @@ mapping: *Mapping,
 /// llmd's decode thread.
 const Mapping = struct {
     /// The PJRT shape, which packs sub-byte elements in bytes, unlike
-    /// `buffer._shape`. Views address its elements.
+    /// `buffer._global_shape`. Views address its elements.
     packed_shape: Shape,
     shard_shape: Shape,
     layout_metadata: LayoutMetadata,
@@ -221,7 +221,7 @@ pub fn initForTests(
     }
 
     return .{
-        .buffer = .{ ._platform = undefined, ._shape = shape_, ._shards = .empty },
+        .buffer = .{ ._platform = undefined, ._global_shape = shape_, ._shards = .empty },
         .mapping = try .create(allocator, shape_, shard_shape, layout, allocations),
     };
 }
@@ -247,7 +247,7 @@ pub fn init(
 
     var buffer: Buffer = .{
         ._platform = platform,
-        ._shape = shape_,
+        ._global_shape = shape_,
         ._shards = .empty,
     };
     const metadata: PjrtBufferMetadata = .init(platform, shape_);
@@ -680,9 +680,22 @@ pub fn View(comptime T: type) type {
             offset: usize,
         };
 
+        /// Whether this process holds the element at `index`: in a job of
+        /// several processes, a sharded array's regions are only on the
+        /// processes of their devices, and the others must not be accessed.
+        pub fn isAddressable(self: Self, index: usize) bool {
+            std.debug.assert(index < self.len);
+            if (self.mapping.contiguous) return true;
+            return self.find(.unflatten(self.mapping.packed_shape, self.start + index)) != null;
+        }
+
         /// Locate the region holding an element, retaining its shard-local
         /// coordinates for physical addressing.
         fn locate(self: *const Self, global: Coordinates) Location {
+            return self.find(global) orelse @panic("The union of all regions should cover the global shape.");
+        }
+
+        fn find(self: *const Self, global: Coordinates) ?Location {
             const origins = self.mapping.allocations.entries.items(.origin);
             for (self.mapping.allocations.regions.constSlice()) |region| {
                 const origin = origins[region.start];
@@ -697,7 +710,7 @@ pub fn View(comptime T: type) type {
                     return .{ .region = region, .local = local, .offset = offset };
                 }
             }
-            @panic("The union of all regions should cover the global shape.");
+            return null;
         }
     };
 }
@@ -1852,7 +1865,7 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
     const placement: Sharding.Placement = try Sharding.Placement.init(&shape_);
     const expected_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => shape_.count() / placement.localShape(shape_).count(),
-        else => platform.local_devices.len,
+        .tpu, .neuron, .oneapi, .metal, .furiosa => platform.local_devices.len,
     };
     try std.testing.expectEqual(expected_allocations, pinned.mapping.allocations.entries.len);
 
@@ -2033,6 +2046,26 @@ test "HostAccessible.View set and get address single elements in every replica" 
     expected[10] = -5;
     try fixture.expectValues(expected);
     try std.testing.expectEqual(-5, nested.get(3));
+}
+
+test "HostAccessible.View.isAddressable tells the elements of this process's regions" {
+    // A process of a data-parallel job holding the second of two shards.
+    const shape_ = Shape.init(.{ 2, 3 }, .i32);
+    const shard_shape = Shape.init(.{ 1, 3 }, .i32);
+    const row_major: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
+    var storage = [_]i32{ 0, 0, 0 };
+    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, row_major, &.{3}, &.{@ptrCast(&storage)});
+    defer pinned.deinit(std.testing.allocator);
+
+    const values = pinned.view(i32);
+    for (0..3) |index| try std.testing.expect(!values.isAddressable(index));
+    for (3..6) |index| try std.testing.expect(values.isAddressable(index));
+
+    // Indices of a nested view are relative to its start.
+    const held = values.slice(3, 3);
+    try std.testing.expect(held.isAddressable(0));
+    held.fill(7);
+    try std.testing.expectEqualSlices(i32, &.{ 7, 7, 7 }, &storage);
 }
 
 test "HostAccessible.View copies across layouts, shards and replicas" {

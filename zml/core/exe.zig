@@ -27,8 +27,15 @@ pub const Exe = struct {
     /// Runners destroy their PJRT handles after the raw call returns.
     donated_input_indices: []const u32,
 
-    num_devices: u32,
-    num_partitions: u32,
+    /// For each local shard of a `Buffer`, the index of its device among the local
+    /// devices PJRT executes on (PJRT execution order). Its length is the number of
+    /// argument and result lists passed to PJRT.
+    ///
+    /// On GPU this is the identity: XLA lists an executable's local devices in
+    /// device assignment order, which is our canonical order, like `platform.local_devices`:
+    /// https://github.com/openxla/xla/blob/fc31477d352ed8edc223648524382f9b10a7699b/xla/pjrt/common_pjrt_client.cc#L1042-L1082
+    /// libtpu's order can't be checked (closed source), hence the mapping.
+    shard_index_to_pjrt_index: []const u16,
 
     arena: std.heap.ArenaAllocator,
 
@@ -36,8 +43,6 @@ pub const Exe = struct {
         allocator: std.mem.Allocator,
         platform: *const Platform,
         exe: *pjrt.LoadedExecutable,
-        num_devices: u32,
-        num_partitions: u32,
         input_shapes: []const Shape,
         output_shapes: []const Shape,
         input_aliasing: []const ?u32,
@@ -60,14 +65,22 @@ pub const Exe = struct {
             donated_index += 1;
         }
 
+        const addressable_devices = exe.addressableDevices(platform.pjrt_api);
+        stdx.debug.assert(addressable_devices.len == platform.local_devices.len, "Executable runs on {d} local devices, platform has {d}", .{ addressable_devices.len, platform.local_devices.len });
+        const shard_index_to_pjrt_index = try arena.allocator().alloc(u16, addressable_devices.len);
+        for (addressable_devices, 0..) |pjrt_dev, pjrt_idx| {
+            const shard_idx = platform.localIndexFromPjrtDevice(pjrt_dev) orelse
+                std.debug.panic("Executable device {d} is not addressable on process {d}", .{ pjrt_dev.getDescription(platform.pjrt_api).id(platform.pjrt_api), platform.processIndex() });
+            shard_index_to_pjrt_index[shard_idx] = @intCast(pjrt_idx);
+        }
+
         return .{
             .platform = platform,
             .exe = exe,
             .input_shapes = input_shapes_copy,
             .output_shapes = output_shapes_copy,
             .donated_input_indices = donated_input_indices,
-            .num_devices = num_devices,
-            .num_partitions = num_partitions,
+            .shard_index_to_pjrt_index = shard_index_to_pjrt_index,
             .arena = arena,
         };
     }
@@ -79,34 +92,35 @@ pub const Exe = struct {
     }
 
     pub fn args(self: *const Exe, allocator: std.mem.Allocator) !Arguments {
-        return Arguments.init(allocator, self.input_shapes, self.num_devices);
+        return Arguments.init(allocator, self.input_shapes, self.shard_index_to_pjrt_index);
     }
 
     pub fn results(self: *const Exe, allocator: std.mem.Allocator) !Results {
-        return Results.init(allocator, self.output_shapes, self.platform, self.num_devices);
+        return Results.init(allocator, self.output_shapes, self.platform, self.shard_index_to_pjrt_index);
     }
 
     pub const FlatBuffers = struct {
         buffers: []const [*]*pjrt.Buffer,
         raw_buffers: []const *pjrt.Buffer,
 
-        num_devices: usize,
+        /// Number of buffer lists: one per local device PJRT executes on.
+        pjrt_device_count: usize,
 
-        pub fn init(allocator: std.mem.Allocator, count: usize, num_devices: usize) !FlatBuffers {
-            const raw_buffers = try allocator.alloc(*pjrt.Buffer, num_devices * count);
+        pub fn init(allocator: std.mem.Allocator, buffers_per_device: usize, pjrt_device_count: usize) !FlatBuffers {
+            const raw_buffers = try allocator.alloc(*pjrt.Buffer, pjrt_device_count * buffers_per_device);
             errdefer allocator.free(raw_buffers);
 
-            const buffers = try allocator.alloc([*]*pjrt.Buffer, num_devices);
+            const buffers = try allocator.alloc([*]*pjrt.Buffer, pjrt_device_count);
             errdefer allocator.free(buffers);
 
-            for (0..num_devices) |i| {
-                buffers[i] = raw_buffers[i * count ..].ptr;
+            for (0..pjrt_device_count) |i| {
+                buffers[i] = raw_buffers[i * buffers_per_device ..].ptr;
             }
 
             return .{
                 .buffers = buffers,
                 .raw_buffers = raw_buffers,
-                .num_devices = num_devices,
+                .pjrt_device_count = pjrt_device_count,
             };
         }
 
@@ -119,10 +133,11 @@ pub const Exe = struct {
     pub const Arguments = struct {
         flat_buffers: FlatBuffers,
         expected_shapes: []const Shape,
+        shard_index_to_pjrt_index: []const u16,
         baked_count: usize = 0,
 
-        pub fn init(allocator: std.mem.Allocator, shapes: []const Shape, num_devices: usize) error{OutOfMemory}!Arguments {
-            const flat_buffers = try FlatBuffers.init(allocator, shapes.len, num_devices);
+        pub fn init(allocator: std.mem.Allocator, shapes: []const Shape, shard_index_to_pjrt_index: []const u16) error{OutOfMemory}!Arguments {
+            const flat_buffers = try FlatBuffers.init(allocator, shapes.len, shard_index_to_pjrt_index.len);
             errdefer flat_buffers.deinit(allocator);
 
             const expected_shapes = try allocator.dupe(Shape, shapes);
@@ -131,6 +146,7 @@ pub const Exe = struct {
             return .{
                 .flat_buffers = flat_buffers,
                 .expected_shapes = expected_shapes,
+                .shard_index_to_pjrt_index = shard_index_to_pjrt_index,
             };
         }
 
@@ -157,7 +173,7 @@ pub const Exe = struct {
                         .{ context_.current_index, context_.self.expected_shapes[context_.current_index], buffer.shape() },
                     );
 
-                    const expected = context_.self.flat_buffers.num_devices;
+                    const expected = context_.self.flat_buffers.pjrt_device_count;
                     const shard_count = buffer._shards.len;
 
                     stdx.debug.assert(
@@ -166,9 +182,8 @@ pub const Exe = struct {
                         .{ context_.current_index, shard_count, expected },
                     );
 
-                    for (0..expected) |device_index| {
-                        context_.self.flat_buffers.buffers[device_index][context_.current_index] =
-                            buffer._shards.get(device_index);
+                    for (context_.self.shard_index_to_pjrt_index, 0..) |pjrt_idx, shard_idx| {
+                        context_.self.flat_buffers.buffers[pjrt_idx][context_.current_index] = buffer._shards.get(shard_idx);
                     }
 
                     context_.current_index += 1;
@@ -189,8 +204,9 @@ pub const Exe = struct {
                 fn cb(context_: *LocalContext, buffer: *const Buffer) void {
                     stdx.debug.assert(context_.self.expected_shapes[context_.current_index].eql(buffer.shape()), "Expected argument {} to have shape {f}, got {f}", .{ context_.current_index, context_.self.expected_shapes[context_.current_index], buffer.shape() });
 
-                    for (0..context_.self.flat_buffers.num_devices) |device_index| {
-                        context_.self.flat_buffers.buffers[device_index][context_.current_index] = buffer._shards.get(device_index);
+                    stdx.debug.assert(buffer._shards.len == context_.self.flat_buffers.pjrt_device_count, "Argument {} has {d} shards but executable expects {d}", .{ context_.current_index, buffer._shards.len, context_.self.flat_buffers.pjrt_device_count });
+                    for (context_.self.shard_index_to_pjrt_index, 0..) |pjrt_idx, shard_idx| {
+                        context_.self.flat_buffers.buffers[pjrt_idx][context_.current_index] = buffer._shards.get(shard_idx);
                     }
 
                     context_.current_index += 1;
@@ -206,9 +222,10 @@ pub const Exe = struct {
         flat_buffers: FlatBuffers,
 
         expected_shapes: []const Shape,
+        shard_index_to_pjrt_index: []const u16,
 
-        pub fn init(allocator: std.mem.Allocator, shapes: []const Shape, platform: *const Platform, num_devices: usize) !Results {
-            const flat_buffers = try FlatBuffers.init(allocator, shapes.len, num_devices);
+        pub fn init(allocator: std.mem.Allocator, shapes: []const Shape, platform: *const Platform, shard_index_to_pjrt_index: []const u16) !Results {
+            const flat_buffers = try FlatBuffers.init(allocator, shapes.len, shard_index_to_pjrt_index.len);
             errdefer flat_buffers.deinit(allocator);
 
             const expected_shapes = try allocator.dupe(Shape, shapes);
@@ -218,6 +235,7 @@ pub const Exe = struct {
                 .platform = platform,
                 .flat_buffers = flat_buffers,
                 .expected_shapes = expected_shapes,
+                .shard_index_to_pjrt_index = shard_index_to_pjrt_index,
             };
         }
 
@@ -235,9 +253,10 @@ pub const Exe = struct {
             var context: LocalContext = .{ .self = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(context_: *LocalContext, buffer: *Buffer) void {
+                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
                     var shards: Buffer.Shards = .empty;
-                    for (0..context_.self.flat_buffers.num_devices) |device_index| {
-                        shards.appendAssumeCapacity(context_.self.flat_buffers.buffers[device_index][context_.current_index]);
+                    for (context_.self.shard_index_to_pjrt_index) |pjrt_idx| {
+                        shards.appendAssumeCapacity(context_.self.flat_buffers.buffers[pjrt_idx][context_.current_index]);
                     }
                     buffer.* = Buffer.fromPjrtBuffers(context_.self.platform, context_.self.expected_shapes[context_.current_index], shards.constSlice());
                     context_.current_index += 1;
@@ -254,10 +273,10 @@ pub const Exe = struct {
             var context: LocalContext = .{ .results = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(ctx: *LocalContext, buffer: *Buffer) void {
-                    //stdx.debug.assert(ctx.results.expected_shapes[ctx.current_index].eql(buffer.shape()), "Expected result {} to have shape {f}, got {f}", .{ ctx.current_index, ctx.results.expected_shapes[ctx.current_index], buffer.shape() });
+                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
                     var shards: Buffer.Shards = .empty;
-                    for (0..ctx.results.flat_buffers.num_devices) |device_index| {
-                        shards.appendAssumeCapacity(ctx.results.flat_buffers.buffers[device_index][ctx.current_index]);
+                    for (ctx.results.shard_index_to_pjrt_index) |pjrt_idx| {
+                        shards.appendAssumeCapacity(ctx.results.flat_buffers.buffers[pjrt_idx][ctx.current_index]);
                     }
                     buffer.* = Buffer.fromPjrtBuffers(ctx.results.platform, ctx.results.expected_shapes[ctx.current_index], shards.constSlice());
                     ctx.current_index += 1;
@@ -325,7 +344,7 @@ pub const Exe = struct {
         // Execution deletes donated inputs, but leaves their PJRT handles allocated.
         // Arguments retain the old handles even when outputs replace the caller's buffers.
         for (self.donated_input_indices) |input_index| {
-            for (arguments.flat_buffers.buffers[0..self.num_devices]) |device_buffers| {
+            for (arguments.flat_buffers.buffers) |device_buffers| {
                 device_buffers[input_index].deinit(self.platform.pjrt_api);
             }
         }
@@ -344,7 +363,8 @@ pub const Exe = struct {
 
         var events: [Platform.MAX_NUM_LOCAL_DEVICES]?*pjrt.Event = @splat(null);
 
-        const partition_events = events[0..@intCast(self.num_partitions)];
+        // PJRT returns one event per local device it executes on.
+        const partition_events = events[0..self.shard_index_to_pjrt_index.len];
         const events_slice: ?[]?*pjrt.Event = switch (self.platform.target) {
             .neuron => partition_events,
             .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => if (opts.wait) partition_events else null,
