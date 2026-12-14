@@ -135,22 +135,34 @@ pub const Allocator = struct {
         const PointerAlignedSlice = [*c]align(@alignOf(*anyopaque)) u8;
         const upb_alloc: *c.upb_alloc = alloc orelse return null;
         const self: *Allocator = @fieldParentPtr("upb_alloc", upb_alloc);
+
+        var final_size: usize = 0;
         defer {
             if (actual_size) |as| {
-                as.* = size;
+                as.* = final_size;
             }
         }
+
         if (ptr) |ptr_| {
-            const ptr_as_slice: []u8 = @as(PointerAlignedSlice, @ptrCast(@alignCast(ptr_)))[0..oldsize];
+            const ptr_as_slice = @as(PointerAlignedSlice, @ptrCast(@alignCast(ptr_)))[0..oldsize];
             if (size == 0) {
                 self.allocator.free(ptr_as_slice);
                 return null;
             } else if (size != oldsize) {
-                return (self.allocator.realloc(ptr_as_slice, size) catch return null).ptr;
+                const p = self.allocator.realloc(ptr_as_slice, size) catch {
+                    return null;
+                };
+                final_size = size;
+                return p.ptr;
             }
             @panic("Unsupported case");
         }
 
-        return @ptrCast(self.allocator.alignedAlloc(u8, std.mem.Alignment.of(*anyopaque), size) catch return null);
+        if (size == 0) return null;
+        const p = self.allocator.alignedAlloc(u8, std.mem.Alignment.of(*anyopaque), size) catch {
+            return null;
+        };
+        final_size = size;
+        return @ptrCast(p);
     }
 };
