@@ -34,7 +34,11 @@ pub fn mlpBackward(mlp: model.Mlp, input: zml.Tensor, dy: zml.Tensor) Backward(m
     const dh = geluBackward(h, dg.dx);
     const dx = linearBackward(mlp.c_fc, x, dh);
 
-    return .{ .dx = dx.dx, .grad = .{ .c_fc = dx.grad, .c_proj = dg.grad } };
+    return .{ .dx = dx.dx, .grad = .{
+        .c_fc = dx.grad,
+        .c_proj = dg.grad,
+        .gelu_tanh = mlp.gelu_tanh,
+    } };
 }
 
 pub fn crossEntropyLoss(logits: zml.Tensor, targets: zml.Tensor) zml.Tensor {

@@ -66,6 +66,24 @@ zig_binary(
     deps = ["@zml//zml"],
 )
 
+zig_binary(
+    visibility = ["//visibility:public"],
+    name = "validate-gpt2",
+    main = "validate.zig",
+    srcs = SRCS,
+    args = [
+        "$(location weights/gpt2/config.json)",
+        "$(location weights/gpt2/model.safetensors)",
+        "$(location weights/gpt2/activations.safetensors)",
+    ],
+    data = [
+        "weights/gpt2/config.json",
+        "weights/gpt2/model.safetensors",
+        "weights/gpt2/activations.safetensors",
+    ],
+    deps = ["@zml//zml"],
+)
+
 #zig_binary(
 #    name = "torch2zml",
 #    main = "torch2zml.zig",
