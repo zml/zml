@@ -844,6 +844,14 @@ pub const Tensor = struct {
             self._state.deinit();
         }
 
+        pub fn reuseBuffer(self: Rng, other: Rng) Rng {
+            stdx.debug.assert(self.algorithm == other.algorithm, "expected the same algorithm but got, {} vs {}", .{ self.algorithm, other.algorithm });
+            return .{
+                ._state = self._state.reuseBuffer(other._state),
+                .algorithm = self.algorithm,
+            };
+        }
+
         /// Returns a Tensor of the given shape, filled with uniform random bits, and a new Rng state.
         ///
         /// The given Rng state should not be used anymore (or you'll get the same numbers again).
@@ -881,7 +889,7 @@ pub const Tensor = struct {
 
             const mantissa_bit_count = @import("dtype.zig").mantissaSize(dt);
             const bit_count: usize = dt.bitSizeOf();
-            const rng_bit_count = if (mantissa_bit_count < 8) 8 else bit_count;
+            stdx.debug.assert(bit_count > mantissa_bit_count, "uniform expects storage bits ({}) to exceed mantissa bits ({}) for {t}", .{ bit_count, mantissa_bit_count, dt });
             const uint_dtype: DataType = switch (bit_count) {
                 8 => .u8,
                 16 => .u16,
@@ -893,7 +901,7 @@ pub const Tensor = struct {
             const rng, const bits = self.bitGenerator(shape_.withDtype(uint_dtype));
 
             // Erase bits outside of mantissa.
-            var float_bits = bits.shiftRightLogical(scalar(rng_bit_count - mantissa_bit_count, uint_dtype));
+            var float_bits = bits.shiftRightLogical(scalar(bit_count - mantissa_bit_count, uint_dtype));
 
             // Set exponent bits to represent e^0 (eg 127 for f32).
             float_bits = float_bits.logical(.OR, scalar(1, dt).bitCast(uint_dtype));
@@ -913,6 +921,7 @@ pub const Tensor = struct {
             const Stats = struct {
                 const Stats = @This();
 
+                all_finite: Tensor,
                 mean: Tensor,
                 variance: Tensor,
                 min: Tensor,
@@ -924,53 +933,71 @@ pub const Tensor = struct {
                     opts: struct { min: f64, max: f64 },
                 ) struct { Rng, Stats } {
                     const rng, const data = rand.uniform(shape_, .{ .min = opts.min, .max = opts.max });
-                    const mean_ = data.mean(0);
-                    const variance = data.sub(mean_.broad(data.shape())).pow(Tensor.scalar(2, .f32)).mean(0);
+                    const samples = data.convert(if (data.dtype() == .f64) .f64 else .f32);
+                    const mean_ = samples.mean(0);
+                    const variance = samples.sub(mean_.broad(samples.shape())).powByConst(2).mean(0);
                     return .{ rng, .{
+                        .all_finite = data.isFinite().all(0),
                         .mean = mean_,
                         .variance = variance,
-                        .min = data.min(0),
-                        .max = data.max(0),
+                        .min = samples.min(0),
+                        .max = samples.max(0),
                     } };
                 }
             };
 
             const platform = zml.testing.env();
-            // Compute stats over a uniform distribution on [-2, 10].
-            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Stats.uniformStats, .{ Rng.init(), Shape.init(.{1024}, .f32), .{ .min = -2, .max = 10 } }, platform, .{});
-            defer exe.deinit();
 
-            var rng_buffer = try Rng.init().initBuffer(std.testing.io, platform, 1234);
-            defer rng_buffer._state.deinit();
+            // Compute stats over a uniform distribution on [-2, 10).
+            inline for (.{ .f32, .bf16 }) |sample_dtype| {
+                var exe = try zml.module.compile(
+                    std.testing.allocator,
+                    std.testing.io,
+                    Stats.uniformStats,
+                    .{ Rng.init(), Shape.init(.{16384}, sample_dtype), .{ .min = -2, .max = 10 } },
+                    platform,
+                    .{},
+                );
+                defer exe.deinit();
 
-            var stats: zml.Bufferized(Stats) = undefined;
-            var runner = try exe.runner(std.testing.allocator);
-            defer runner.deinit(std.testing.allocator);
-            runner.run(std.testing.io, .{rng_buffer}, .{ &rng_buffer, &stats }, .{ .wait = true });
-            defer stats.mean.deinit();
-            defer stats.variance.deinit();
-            defer stats.min.deinit();
-            defer stats.max.deinit();
+                var rng_buffer = try Rng.init().initBuffer(std.testing.io, platform, 1234);
+                defer rng_buffer._state.deinit();
 
-            // Check the Rng state has been modified.
-            try std.testing.expect(try rng_buffer._state.getValue(u128, std.testing.io) != 1234);
+                var stats: zml.Bufferized(Stats) = undefined;
+                var runner = try exe.runner(std.testing.allocator);
+                defer runner.deinit(std.testing.allocator);
+                runner.run(std.testing.io, .{rng_buffer}, .{ &rng_buffer, &stats }, .{ .wait = true });
+                defer stats.all_finite.deinit();
+                defer stats.mean.deinit();
+                defer stats.variance.deinit();
+                defer stats.min.deinit();
+                defer stats.max.deinit();
 
-            // Check the mean and variance are close to theoritical values.
-            const mean_ = try stats.mean.getValue(f32, std.testing.io);
-            try std.testing.expectApproxEqAbs(4, mean_, 0.03);
+                const StatType = if (sample_dtype == .f64) f64 else f32;
+                // Check the Rng state has been modified.
+                try std.testing.expect(try rng_buffer._state.getValue(u128, std.testing.io) != 1234);
+                std.testing.expect(try stats.all_finite.getValue(bool, std.testing.io)) catch |err| {
+                    std.debug.print("uniform produced non-finite {t} samples\n", .{sample_dtype});
+                    return err;
+                };
 
-            const variance = try stats.variance.getValue(f32, std.testing.io);
-            try std.testing.expectApproxEqAbs(12.0 * 12.0 / 12.0, variance, 0.01);
+                // Allow for sampling error and rounding in the low-precision dtypes.
+                const mean_ = try stats.mean.getValue(StatType, std.testing.io);
+                try std.testing.expectApproxEqAbs(4, mean_, 0.15);
 
-            // Check that no value is outside of the interval
-            // and we have samples close to the edges.
-            const min_ = try stats.min.getValue(f32, std.testing.io);
-            try std.testing.expect(min_ >= -2);
-            try std.testing.expectApproxEqAbs(-2, min_, 0.05);
+                const variance = try stats.variance.getValue(StatType, std.testing.io);
+                try std.testing.expectApproxEqAbs(12.0 * 12.0 / 12.0, variance, 0.25);
 
-            const max_ = try stats.max.getValue(f32, std.testing.io);
-            try std.testing.expect(max_ < 10);
-            try std.testing.expectApproxEqAbs(10, max_, 0.05);
+                // Check that no value is outside of the interval
+                // and we have samples close to the edges.
+                const min_ = try stats.min.getValue(StatType, std.testing.io);
+                try std.testing.expect(min_ >= -2);
+                try std.testing.expectApproxEqAbs(-2, min_, 0.05);
+
+                const max_ = try stats.max.getValue(StatType, std.testing.io);
+                try std.testing.expect(max_ < 10);
+                try std.testing.expectApproxEqAbs(10, max_, if (sample_dtype == .bf16) 0.125 else 0.05);
+            }
         }
 
         /// Returns a Tensor of the given shape, filled with floating point numbers sampled from a normal distribution.
