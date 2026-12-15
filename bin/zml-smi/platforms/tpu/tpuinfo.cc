@@ -1,7 +1,6 @@
 #include "tpuinfo.h"
 
 #include <chrono>
-#include <map>
 #include <memory>
 #include <string>
 
@@ -40,21 +39,16 @@ extern "C" int tpu_query_int(const char* address, const char* metric_name,
   auto resp = FetchMetric(address, metric_name, &ok);
   if (!ok) return -1;
 
-  std::map<int, long long> sorted;
-  for (const auto& m : resp.metric().metrics()) {
-    int id = static_cast<int>(m.attribute().value().int_attr());
-    sorted[id] = m.gauge().as_int();
-  }
-
+  // Ids repeat when each chiplet has its own process: keep every entry.
   int i = 0;
-  for (const auto& [id, val] : sorted) {
+  for (const auto& m : resp.metric().metrics()) {
     if (i >= max_n) break;
-    
-    device_ids[i] = id;
-    values[i] = val;
+
+    device_ids[i] = m.attribute().value().int_attr();
+    values[i] = m.gauge().as_int();
     ++i;
   }
-  
+
   return i;
 }
 
@@ -65,20 +59,15 @@ extern "C" int tpu_query_double(const char* address, const char* metric_name,
   auto resp = FetchMetric(address, metric_name, &ok);
   if (!ok) return -1;
 
-  std::map<int, double> sorted;
-  for (const auto& m : resp.metric().metrics()) {
-    int id = static_cast<int>(m.attribute().value().int_attr());
-    sorted[id] = m.gauge().as_double();
-  }
-
+  // Ids repeat when each chiplet has its own process: keep every entry.
   int i = 0;
-  for (const auto& [id, val] : sorted) {
+  for (const auto& m : resp.metric().metrics()) {
     if (i >= max_n) break;
-    
-    device_ids[i] = id;
-    values[i] = val;
+
+    device_ids[i] = m.attribute().value().int_attr();
+    values[i] = m.gauge().as_double();
     ++i;
   }
-  
+
   return i;
 }

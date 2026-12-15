@@ -155,16 +155,27 @@ fn query(comptime T: type, metric: [:0]const u8) [max_devices]?u64 {
     return byId(T, ids[0..n], values[0..n]);
 }
 
+/// libtpu reports an id once per process using it: once for a whole chip, or once per chiplet when
+/// each chiplet has its own process. Memory adds up across them and duty cycle averages.
 fn byId(comptime T: type, ids: []const c_longlong, values: []const T) [max_devices]?u64 {
-    var out: [max_devices]?u64 = @splat(null);
+    var sums: [max_devices]T = @splat(0);
+    var counts: [max_devices]u32 = @splat(0);
 
     for (ids, values) |id, value| {
         const index = std.math.cast(usize, id) orelse continue;
         if (index >= max_devices) continue;
 
-        out[index] = switch (T) {
-            c_longlong => std.math.cast(u64, value),
-            f64 => if (std.math.isFinite(value)) std.math.lossyCast(u64, @round(value)) else null,
+        sums[index] += value;
+        counts[index] += 1;
+    }
+
+    var out: [max_devices]?u64 = @splat(null);
+    for (&out, sums, counts) |*slot, sum, count| {
+        if (count == 0) continue;
+
+        slot.* = switch (T) {
+            c_longlong => std.math.cast(u64, sum),
+            f64 => if (std.math.isFinite(sum)) std.math.lossyCast(u64, @round(sum / @as(f64, @floatFromInt(count)))) else null,
             else => @compileError("a metric is an int or a double"),
         };
     }
@@ -196,10 +207,12 @@ test chipOf {
 }
 
 test byId {
-    const used = byId(c_longlong, &.{ 1, 0, -1, 64 }, &.{ 2048, -5, 7, 7 });
+    const used = byId(c_longlong, &.{ 1, 0, -1, 64, 2, 2 }, &.{ 2048, -5, 7, 7, 100, 50 });
     try std.testing.expectEqual(2048, used[1]);
     try std.testing.expectEqual(null, used[0]);
-    const duty = byId(f64, &.{ 0, 1 }, &.{ 12.5, std.math.nan(f64) });
+    try std.testing.expectEqual(150, used[2]);
+    const duty = byId(f64, &.{ 0, 1, 2, 2 }, &.{ 12.5, std.math.nan(f64), 10, 20 });
     try std.testing.expectEqual(13, duty[0]);
     try std.testing.expectEqual(null, duty[1]);
+    try std.testing.expectEqual(15, duty[2]);
 }
