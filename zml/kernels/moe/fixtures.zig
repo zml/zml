@@ -139,24 +139,11 @@ fn prepareGateUp(tensor: Tensor, layout: ExpertsLayout) Tensor {
     };
 }
 
-/// `x` padded with zeros along its last axis to a multiple of `multiple`.
-fn padLast(x: Tensor, multiple: i64) Tensor {
-    const padded = std.mem.alignForward(i64, x.dim(2), multiple);
-    if (padded == x.dim(2)) return x;
-    return Tensor.concatenate(&.{ x, Tensor.zeroes(x.shape().setDim(2, padded - x.dim(2))) }, 2);
-}
-
 /// Adapt a copy of both projections to the backend's storage and layout contract.
 /// `row_scaled` NVFP4 activations are quantized row by row, without a calibrated input scale.
 pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_scaled: bool) ExpertFixture {
     var prepared = canonical;
     const scheme = canonical.gate_up.quantizationScheme();
-    if (backend == .cute and scheme == .nvfp4 and row_scaled) {
-        // The CuTe down GEMM reduces over whole K tiles: pad it with zero weights and scales.
-        const k_padding = zml.moe.cute.nvfp4KPadding(zml.Compiler.current().platform).?;
-        prepared.down.weight = padLast(prepared.down.weight, k_padding);
-        prepared.down.quantization.?.scales = padLast(prepared.down.quantization.?.scales, @divExact(k_padding, 16));
-    }
     const layout = backend.expertsLayout(scheme) catch |err| zml.stdx.debug.panic("fixture layout: {}", .{err});
     // Plain activations have one projection, so gate/up ordering does not apply.
     const gated = canonical.gate_up.weight.dim(1) == 2 * canonical.down.weight.dim(2);

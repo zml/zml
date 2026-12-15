@@ -709,7 +709,20 @@ test "CuTe NVFP4 compatibility matrix" {
         },
     }, .{});
 
-    // Activations quantized row by row; the down GEMM's reduction dimension is padded.
+    // Reduction dimensions that are whole MMAs but not whole SM100 K tiles:
+    // 1152 ends half way through a tile of 256, 576 a quarter of the way.
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{swiglu},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .width = 1152, .intermediate = 576, .tokens = 1, .topk = 2 },
+            .{ .width = 1152, .intermediate = 576, .tokens = 17, .topk = 2 },
+            .{ .width = 1152, .intermediate = 576, .tokens = 300, .topk = 4 },
+        },
+    }, .{});
+
+    // Activations quantized row by row.
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
         .formats = &.{.{ .scheme = .nvfp4 }},
         .activations = &.{capped},

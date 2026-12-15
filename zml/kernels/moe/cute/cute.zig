@@ -15,14 +15,6 @@ pub const common = @import("common/moe.zig");
 pub const sm10x = @import("sm10x/moe.zig");
 pub const sm120 = @import("sm120/moe.zig");
 
-/// NVFP4 weights are padded along K to a multiple of this many values, the K
-/// alignment of the architecture's GEMMs: 256 on SM100, 64 on SM120.
-pub fn nvfp4KPadding(platform: *const zml.Platform) ?i64 {
-    return switch (arch(platform) orelse return null) {
-        .sm10x => sm10x.nvfp4_persistent.k_alignment,
-        .sm120 => sm120.nvfp4_persistent.k_alignment,
-    };
-}
 
 // `moe.zig`'s `refAllDecls` reaches this file but not its imports, so the
 // kernel emit tests are only collected if the kernels are referenced here.
