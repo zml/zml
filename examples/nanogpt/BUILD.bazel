@@ -9,6 +9,7 @@ SRCS = [
 ]
 
 zig_binary(
+    visibility = ["//visibility:public"],
     name = "train",
     main = "train.zig",
     srcs = SRCS,
@@ -18,6 +19,7 @@ zig_binary(
 )
 
 zig_binary(
+    visibility = ["//visibility:public"],
     name = "infer",
     main = "inference.zig",
     srcs = SRCS,
@@ -27,19 +29,32 @@ zig_binary(
 )
 
 zig_binary(
+    visibility = ["//visibility:public"],
     name = "eval",
     main = "eval.zig",
     srcs = SRCS,
-    args = ["$(location weights/config.json)", "$(location weights/train.bin)", "$(location weights/val.bin)"],
-    data = ["weights/config.json", "weights/train.bin", "weights/val.bin"],
+    args = [
+        "$(location weights/config.json)",
+        "$(location weights/train.bin)",
+        "$(location weights/val.bin)",
+        "$(location weights/nanogpt-trained.safetensors)",
+    ],
+    data = [
+        "weights/config.json",
+        "weights/train.bin",
+        "weights/val.bin",
+        "weights/nanogpt-trained.safetensors",
+    ],
     deps = ["@zml//zml"],
 )
 
 zig_binary(
+    visibility = ["//visibility:public"],
     name = "validate",
     main = "validate.zig",
     srcs = SRCS,
     args = [
+        "$(location weights/config.json)",
         "$(location weights/nanogpt.safetensors)",
         "$(location weights/nanogpt.backward.safetensors)",
     ],

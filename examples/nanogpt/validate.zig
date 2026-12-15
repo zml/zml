@@ -578,20 +578,13 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
-    if (args.len != 3) {
-        log.err("Usage: {s} weights.safetensors activations.safetensors", .{args[0]});
+    if (args.len != 4) {
+        log.err("Usage: {s} config.json weights.safetensors activations.safetensors", .{args[0]});
         return error.InvalidArguments;
     }
-    const model_path, const activations_path = args[1..3].*;
-    const repo = try std.Io.Dir.cwd().openDir(
-        io,
-        "examples/nanogpt/weights/",
-        .{},
-    );
-    defer repo.close(io);
-    const parsed_config = try model.parseConfig(model.Config, allocator, io, repo);
-    defer parsed_config.deinit();
-    const config = parsed_config.value;
+
+    const config_path, const model_path, const activations_path = args[1..4].*;
+    const config = try model.parseConfig(allocator, io, config_path);
 
     var activations_registry = try zml.safetensors.TensorRegistry.fromPath(
         allocator,

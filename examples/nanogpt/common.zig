@@ -30,7 +30,7 @@ pub fn loadWeights(
 }
 
 /// Raw buffers checkpoint
-pub fn saveWeights(allocator: std.mem.Allocator, io: std.Io, path: []const u8, weights: *const zml.Bufferized(model.Gpt)) !void {
+pub fn saveRawWeights(allocator: std.mem.Allocator, io: std.Io, path: []const u8, weights: *const zml.Bufferized(model.Gpt)) !void {
     const bufs = try zml.meta.collectValues(zml.Buffer, allocator, weights);
     defer allocator.free(bufs);
 
@@ -41,6 +41,42 @@ pub fn saveWeights(allocator: std.mem.Allocator, io: std.Io, path: []const u8, w
         defer s.free(allocator);
         try file.writeStreamingAll(io, s.constData());
     }
+}
+
+pub fn saveWeights(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    gpt: *const model.Gpt,
+    store: *const zml.io.TensorStore,
+    weights: *const zml.Bufferized(model.Gpt),
+) !void {
+    const tensors = try zml.meta.collectValues(zml.Tensor, allocator, gpt);
+    defer allocator.free(tensors);
+    const bufs = try zml.meta.collectValues(zml.Buffer, allocator, weights);
+    defer allocator.free(bufs);
+
+    const entries = try allocator.alloc(zml.safetensors.Entry, bufs.len);
+    defer allocator.free(entries);
+    for (entries, tensors, bufs) |*e, t, b| {
+        const name = store.getSourcesById(t.id).?.tensors[0].name;
+        e.* = .{ .name = name, .shape = b.shape() };
+    }
+
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+
+    try zml.safetensors.writeHeader(allocator, w, entries, &.{});
+    // One tensor in host memory at a time.
+    for (bufs) |b| {
+        const s = try b.toSliceAlloc(allocator, io);
+        defer s.free(allocator);
+        try w.writeAll(s.constData());
+    }
+    try w.flush();
 }
 
 /// Reads a raw checkpoint back

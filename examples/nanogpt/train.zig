@@ -112,6 +112,7 @@ pub fn trainBatch(
 
     // zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &out.gpt);
     zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(optim.AdamW, &out.opt);
+
     return out.gpt;
 }
 
@@ -127,12 +128,7 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
     const config_path, const init_path, const out_path = args[1..4].*;
-
-    const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(config_path).?, .{});
-    defer dir.close(io);
-    const parsed_config = try model.parseConfig(model.Config, allocator, io, dir);
-    defer parsed_config.deinit();
-    const config = parsed_config.value;
+    const config = try model.parseConfig(allocator, io, config_path);
 
     var platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
@@ -147,10 +143,20 @@ pub fn main(init: std.process.Init) !void {
     var weights = try common.loadWeights(model.Gpt, &gpt, arena, io, platform, &store);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &weights);
 
-    var trained = try trainBatch(allocator, arena, io, platform, store.view(), config, gpt, weights, 5000);
+    var trained = try trainBatch(
+        allocator,
+        arena,
+        io,
+        platform,
+        store.view(),
+        config,
+        gpt,
+        weights,
+        5000,
+    );
     defer allocator.free(trained.transformer.h);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &trained);
 
-    try common.saveWeights(allocator, io, out_path, &trained);
+    try common.saveWeights(allocator, io, out_path, &gpt, &store, &trained);
     log.info("saved {s}", .{out_path});
 }

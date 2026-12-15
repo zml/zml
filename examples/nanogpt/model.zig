@@ -191,16 +191,18 @@ pub const Gpt = struct {
 };
 
 pub const Config = struct {
-    block_size: u64,
     vocab_size: u64,
     n_layer: u64,
     n_head: u64,
     n_embd: u64,
-    bias: bool,
+    block_size: u64 = 0, // nanoGPT name
+    n_positions: u64 = 0, // HF name for block_size
+    bias: bool = true, // HF GPT-2 always has biases
+    model_type: enum { nanogpt, gpt2 } = .nanogpt, // set by HF config.json
 };
 
-pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.json.Parsed(T) {
-    const file = try dir.openFile(io, "config.json", .{});
+pub fn parseConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Config {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
     var buffer: [256]u8 = undefined;
@@ -208,7 +210,12 @@ pub fn parseConfig(comptime T: type, allocator: std.mem.Allocator, io: std.Io, d
     var reader: std.json.Reader = .init(allocator, &file_reader.interface);
     defer reader.deinit();
 
-    return try std.json.parseFromTokenSource(T, allocator, &reader, .{ .ignore_unknown_fields = true });
+    const parsed = try std.json.parseFromTokenSource(Config, allocator, &reader, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    var config = parsed.value;
+    if (config.model_type == .gpt2) config.block_size = config.n_positions;
+    return config;
 }
 
 /// Exact GELU function

@@ -84,35 +84,25 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
-    if (args.len != 4) {
-        log.err("Usage: {s} config.json init.safetensors out.ckpt", .{args[0]});
+
+    if (args.len != 3) {
+        log.err("Usage: {s} config.json model.safetensors", .{args[0]});
         return error.InvalidArguments;
     }
-
-    const config_path, const shapes_path, const ckpt_path = args[1..4].*;
-
-    const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(config_path).?, .{});
-    defer dir.close(io);
-    const parsed_config = try model.parseConfig(model.Config, allocator, io, dir);
-    defer parsed_config.deinit();
-    const config = parsed_config.value;
+    const config_path, const model_path = args[1..3].*;
+    const config = try model.parseConfig(allocator, io, config_path);
 
     var platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
     log.info("platform: {s}", .{@tagName(platform.target)});
 
-    var registry = try zml.safetensors.TensorRegistry.fromPath(allocator, io, shapes_path);
+    var registry = try zml.safetensors.TensorRegistry.fromPath(allocator, io, model_path);
     defer registry.deinit();
     var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{});
     defer store.deinit();
 
     const gpt = try model.Gpt.init(arena, store.view(), config);
-
-    var weights = if (std.mem.endsWith(u8, ckpt_path, ".safetensors"))
-        try common.loadSafetensors(allocator, arena, io, platform, ckpt_path, config)
-    else
-        try common.loadCheckpoint(allocator, arena, io, platform, ckpt_path, gpt);
-    // defer allocator.free(weights.transformer.h);
+    var weights = try common.loadWeights(model.Gpt, &gpt, arena, io, platform, &store);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &weights);
 
     try inference.generate(arena, io, gpt, platform, "CORIOLANUS:\n", weights, config);
