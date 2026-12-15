@@ -1,10 +1,10 @@
 const std = @import("std");
 
+const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
 const triton = zml.kernel.triton;
-const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+
 const kernels = @import("unified_attention.zig");
 const kernels_oneapi = @import("unified_attention_oneapi.zig");
 const kernels_sparse = @import("sparse_unified_attention.zig");
@@ -455,7 +455,8 @@ pub const paged = struct {
             .tile_size = @intCast(tuning.tile_size),
             .indices_count = indices.dim(.topk),
             .num_segments = @intCast(tuning.num_segments),
-            .decode_sequence_grid = all_decode and parameters.options_.max_seqlen_q == 1,
+            // The token grid covers every sequence only when capacity is at least the batch size.
+            .decode_sequence_grid = all_decode and parameters.options_.max_seqlen_q == 1 and q.dim(.b) >= parameters.block_table.dim(.b),
             .use_sinks = opts.sink != null,
             .scale = opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(q.dim(.hd))))),
             .block_table_stride = ts[parameters.block_table.axis(.b)],
@@ -477,7 +478,7 @@ pub const paged = struct {
         };
 
         const grid: [3]i32 = .{
-            if (config.decode_sequence_grid) config.num_seqs else @intCast(q.dim(.b)),
+            @intCast(q.dim(.b)),
             @intCast(num_kv_heads),
             1,
         };
@@ -607,6 +608,7 @@ pub const paged = struct {
         const v_strides = v_cache.shape().computeElementStrides().constSlice();
 
         const kernel_config: kernels.KernelUnifiedAttention2dPtr.Config = .{
+            .query_capacity = q.dim(.b),
             .q_dtype = triton.from(q.dtype()),
             .kv_dtype = triton.from(k_cache.dtype()),
             .k_strides = .{ k_strides[0], k_strides[1], k_strides[2] },
