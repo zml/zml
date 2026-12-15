@@ -278,19 +278,19 @@ pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) GptBack
     const dtok = dx; // {b, t, d}
     const dpos = dx.sum(.b).squeeze(.b); // {t, d}
 
-    // wte embedding
-    const tok_onehot = zml.Tensor.iota(logits.shape(), .voc)
-        .cmp(.EQ, idx_.convert(.i32).broad(logits.shape()))
-        .convert(dtok.dtype()); // {b, t, voc}
-    const dwte_emb = tok_onehot.dot(dtok, .{ .b, .t }); // {voc, d}
+    // wte embedding: dwte_emb[idx[b, t]] += dtok[b, t]
+    const dwte_emb = zml.Tensor.zeroes(wte_w.shape()).scatterSlices(
+        .{ .voc = idx_.convert(.i32) }, // {b, t}
+        dtok, // {b, t, d}
+        .{ .update_fn = zml.Tensor.ScatterOpts.increment },
+    ); // {voc, d}
 
-    // wpe embedding
-    const n_pos = tr.wpe.weight.dim(0); // block_size = 256
-    const pos_shape = zml.Shape.init(.{ .t = T, .voc = n_pos }, .i32);
-    const pos_onehot = zml.Tensor.iota(pos_shape, .voc)
-        .cmp(.EQ, pos.convert(.i32).broad(pos_shape))
-        .convert(dpos.dtype()); // {t, voc}
-    const dwpe = pos_onehot.dot(dpos, .t); // {voc, d}
+    // wpe embedding: dwpe[pos[t]] += dpos[t]
+    const dwpe = zml.Tensor.zeroes(tr.wpe.weight.shape()).scatterSlices(
+        .{ .voc = pos.convert(.i32) }, // {t}
+        dpos, // {t, d}
+        .{ .update_fn = zml.Tensor.ScatterOpts.increment, .indices_are_sorted = true, .indices_are_unique = true },
+    ); // {block_size, d}
 
     const dwte = head.grad.weight.add(dwte_emb); // {voc, d}
 

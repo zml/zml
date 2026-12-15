@@ -162,30 +162,33 @@ pub const Gpt = struct {
         };
     }
 
-    pub fn forward(self: Gpt, idx: zml.Tensor) zml.Tensor {
+    /// Embeddings, transformer blocks and final LayerNorm
+    fn hidden(self: Gpt, idx: zml.Tensor) zml.Tensor {
         const idx_tagged = idx.withTags(.{ .b, .t });
         const pos = zml.Tensor.arange(.{ .end = idx_tagged.dim(.t) }, .i64).withTags(.{.t});
         const tok_emb = self.transformer.wte.forward(idx_tagged);
         const pos_emb = self.transformer.wpe.forward(pos);
         var x = tok_emb.add(pos_emb.broad(tok_emb.shape()));
-        for (self.transformer.h) |block| {
-            x = block.forward(x);
-        }
+        for (self.transformer.h) |block| x = block.forward(x);
+        return self.transformer.ln_f.forward(x);
+    }
 
-        x = self.transformer.ln_f.forward(x);
-        const last = x.slice(.t, .{ .start = x.dim(.t) - 1 });
-        const logits = last.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+    fn head(self: Gpt, x: zml.Tensor) zml.Tensor {
+        return x.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+    }
 
-        return logits;
+    /// Logits at every position: {b, t} -> {b, t, voc}.
+    pub fn logitsAll(self: Gpt, idx: zml.Tensor) zml.Tensor {
+        return self.head(self.hidden(idx));
+    }
+
+    pub fn forward(self: Gpt, idx: zml.Tensor) zml.Tensor {
+        const x = self.hidden(idx);
+        return self.head(x.slice(.t, .{ .start = x.dim(.t) - 1 }));
     }
 
     pub fn forwardAll(self: Gpt, idx: zml.Tensor, config: Config, active_length: zml.Tensor, rng: zml.Tensor.Rng) inference.Output {
-        const idx_tagged = idx.withTags(.{ .b, .t });
-        const pos = zml.Tensor.arange(.{ .end = idx_tagged.dim(.t) }, .i64).withTags(.{.t});
-        const tok_emb = self.transformer.wte.forward(idx_tagged);
-        const pos_emb = self.transformer.wpe.forward(pos);
-
-        var x = tok_emb.add(pos_emb.broad(tok_emb.shape()));
+        var x = self.hidden(idx);
         for (self.transformer.h) |block| {
             x = block.forward(x);
         }
@@ -194,7 +197,7 @@ pub const Gpt = struct {
 
         const last_index = active_length.convert(.i32).addConstant(-1);
         x = x.slice(.t, .dyn(last_index, 1)); // {b, t, d} -> {b, 1, d}
-        const logits = x.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+        const logits = self.head(x);
         const next_tokens, const new_rng = zml.nn.sampleTokens(
             logits,
             .{ .topk = @intCast(config.vocab_size), .temperature = 0.8 },
