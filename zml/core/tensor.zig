@@ -2128,6 +2128,26 @@ pub const Tensor = struct {
         );
     }
 
+    /// Returns a Tensor containing the cumulative minimum of elements over the given axis.
+    /// Output shape is the same as input shape.
+    /// [2, -1, 0, -4, 0, -3, -5, 1].cumulativeMin(0) -> [2, -1, -1, -4, -4, -4, -5, -5]
+    /// The last value contains the min of all element in the array.
+    pub fn cumulativeMin(self: Tensor, axis_: anytype) Tensor {
+        const dt = self.dtype();
+        const result = ops.reduceWindow(
+            1,
+            .{self},
+            .{.constant(dt.maxValue())},
+            .cumulative(self.shape(), axis_),
+            struct {
+                fn min(values: ops.ReduceArgs) [1]Tensor {
+                    return .{.minimum(values.left, values.right)};
+                }
+            }.min,
+        );
+        return result[0];
+    }
+
     /// Returns a transposed Tensor computed using the given axes.
     pub fn transpose(self: Tensor, axes_: anytype) Tensor {
         const axes__ = self.axes(axes_).constSlice();
