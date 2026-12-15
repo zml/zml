@@ -7,5 +7,8 @@ const mosaic_tpu = @import("zml/kernels/scaled_dot/mosaic_tpu");
 /// Axes of a `zml.nn.scaledDot`, as `dot_general` dimension numbers.
 pub const DotAxes = mosaic_tpu.DotAxes;
 
-/// Lowers `zml.nn.scaledDot` on TPU via Mosaic TPU W8A16.
+/// Options for TPU `scaled_dot.call`.
+pub const CallOpts = mosaic_tpu.CallOpts;
+
+/// Lowers `zml.nn.scaledDot` on TPU via Mosaic TPU.
 pub const call = mosaic_tpu.call;

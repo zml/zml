@@ -69,12 +69,28 @@ pub const Linear = struct {
 
     fn forwardScaled(self: Linear, lhs: Tensor, lhs_scale: ?Tensor, input_global_scale: ?Tensor, output_dtype: DataType) Tensor {
         const q = self.quantization.?;
+        const is_tpu = zml.Compiler.current().platform.target == .tpu;
         const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
-        const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
+        const weight = if (!is_tpu and isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
         const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
-        const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{ .rhs_scale_swizzled = q.swizzled_scales });
-        const y = applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
+        const fused_post_scale: ?Tensor = if (is_tpu) fusePostScale(input_global_scale, weight_global_scale) else null;
+        const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{
+            .rhs_scale_swizzled = q.swizzled_scales,
+            .scheme = q.scheme,
+            .post_scale = fused_post_scale,
+        });
+        const y = if (fused_post_scale != null) acc.convert(output_dtype) else applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
+    }
+
+    fn fusePostScale(igs: ?Tensor, wgs: ?Tensor) ?Tensor {
+        if (igs == null and wgs == null) return null;
+        if (igs) |i| if (i.shape().count() != 1) return null;
+        if (wgs) |w| {
+            if (w.shape().count() != 1 and w.rank() != 1) return null;
+            return if (igs) |i| w.convert(.f32).mul(i.convert(.f32).asScalar().broad(w.shape().withDtype(.f32))) else w;
+        }
+        return igs;
     }
 };
 
@@ -166,9 +182,10 @@ pub fn scaledDot(
 
     var lhs_contracting_axes: Axes = .empty;
     var rhs_contracting_axes: Axes = .empty;
+    const rhs_k_factor: i64 = if (isPackedFp4(opts.scheme, rhs.dtype())) 2 else 1;
     for (dot_axes.contracting.constSlice()) |c_axes| {
         const l, const r = c_axes;
-        stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r), "scaledDot expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
+        stdx.debug.assert(lhs._shape.dim(l) == rhs._shape.dim(r) * rhs_k_factor, "scaledDot expects contracting dimensions to be equal, got {} and {} in {f} and {f}", .{ l, r, lhs, rhs });
         lhs_contracting_axes.appendAssumeCapacity(lhs._shape.axis(l));
         rhs_contracting_axes.appendAssumeCapacity(rhs._shape.axis(r));
     }
@@ -199,6 +216,9 @@ pub fn scaledDot(
             .rhs_batching = rhs_batching_axes.constSlice(),
             .lhs_contracting = lhs_contracting_axes.constSlice(),
             .rhs_contracting = rhs_contracting_axes.constSlice(),
+        }, .{
+            .scheme = opts.scheme,
+            .post_scale = opts.post_scale,
         });
     }
 
@@ -239,6 +259,10 @@ pub const ScaledDotOpts = struct {
     /// each device's slice on its own.
     // TODO: fine for now, but we should find a better way to express how a scale is laid out.
     rhs_scale_swizzled: bool = false,
+    /// Explicit weight quantization scheme (required on TPU; ignored by non-TPU XLA composite).
+    scheme: ?Quantization.Scheme = null,
+    /// Optional per-tensor (scalar) or per-channel (`[N]`) post-dot multiplier fused in TPU FP32 epilogue.
+    post_scale: ?Tensor = null,
 };
 
 test "block128 scaled dot layouts" {
@@ -274,9 +298,9 @@ test "block128 scaled dot layouts" {
                 .linear = linear.forward(x, .bf16),
                 .linear_expected = linear_lhs.dot(dequantize(weight, scales), .k),
                 .actual = if (prequantized)
-                    scaledDot(input.values, weight, input.scales.convert(scales.dtype()), scales, .bf16, .k, .{})
+                    scaledDot(input.values, weight, input.scales.convert(scales.dtype()), scales, .bf16, .k, .{ .scheme = .fp8_block128 })
                 else
-                    scaledDot(x, weight, null, scales, .bf16, .k, .{}),
+                    scaledDot(x, weight, null, scales, .bf16, .k, .{ .scheme = .fp8_block128 }),
                 .expected = (if (prequantized) dequantize(input.values, input.scales.convert(scales.dtype())) else x)
                     .dot(dequantize(weight, scales), .k),
             };

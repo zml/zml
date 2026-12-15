@@ -13,6 +13,7 @@ zig_library(
         "//stdx",
         "//zml/core",
         "//zml/kernels/moe/api",
+        "//zml/kernels/scaled_dot/mosaic_tpu",
         "//zml/nn",
     ],
 )

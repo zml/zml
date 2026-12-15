@@ -1,22 +1,29 @@
-//! Mosaic TPU W8A16 lowering for `zml/kernels/scaled_dot`.
+//! Mosaic TPU quantized GEMM lowering for `zml/kernels/scaled_dot`.
 //!
-//! Handles block-32 and block-128 FP8 weights (`fp8_block32`, `mxfp8`, `fp8_block128`)
-//! with unquantized BF16/F32/F16 activations or pre-quantized FP8 activations (`block_k` 32 or 128).
-//! Sharded operands are wrapped in `zml.ops.manualComputation` on the dimensions whose shards
-//! keep whole scale blocks (reducing across `K` in F32 when the contracting axis is sharded).
+//! Dispatches from explicit `QuantSpec` (derived from `Quantization.Scheme`) to two skeletons:
+//! - Skeleton 1 (`weight_dequant`): persistent dual-MXU BF16 accumulation for block-scaled weights
+//!   (`fp8_block128`, `fp8_block32`, `mxfp8`, `mxfp4`, `nvfp4`) + optional FP32 `post_scale` epilogue.
+//! - Skeleton 2 (`post_scaled`): zero-scale K-loop + FP32 post-MXU scaling for `fp8_per_channel`
+//!   and `fp8_per_tensor`, strictly input-driven (A16W8 for BF16/F32/F16 `lhs`, native A8W8 FP8 MXU
+//!   for pre-quantized `.f8e4m3fn` `lhs` on TPU7x+).
 const std = @import("std");
 
 const constants = @import("zml/constants");
+const quantization = @import("zml/quantization");
 const stdx = @import("stdx");
 const zml = @import("zml/core");
 
 pub const plan = @import("plan.zig");
-pub const w8a16 = @import("w8a16.zig");
+pub const post_scaled = @import("post_scaled.zig");
+pub const quant = @import("quant/quant.zig");
+pub const weight_dequant = @import("weight_dequant.zig");
 
 const Capability = zml.platform.tpu.ComputeCapability;
 const DataType = zml.DataType;
 const Logical = zml.Sharding.Partitioning.Logical;
 const Mesh = zml.Mesh;
+const Quantization = quantization.Quantization;
+const QuantSpec = quant.QuantSpec;
 const Shape = zml.Shape;
 const Tensor = zml.Tensor;
 
@@ -30,7 +37,14 @@ pub const DotAxes = struct {
     rhs_contracting: []const i64,
 };
 
-/// Lowers `zml.nn.scaledDot` on TPU via Mosaic TPU W8A16.
+/// Options passed into TPU `scaled_dot.call`.
+pub const CallOpts = struct {
+    scheme: ?Quantization.Scheme = null,
+    spec: ?QuantSpec = null,
+    post_scale: ?Tensor = null,
+};
+
+/// Lowers `zml.nn.scaledDot` on TPU via Mosaic TPU.
 /// Panics if the target TPU, operand dtypes, scale layout, or sharding is unsupported.
 pub fn call(
     lhs: Tensor,
@@ -39,22 +53,36 @@ pub fn call(
     rhs_scale: Tensor,
     result: Shape,
     axes: DotAxes,
+    opts: CallOpts,
 ) Tensor {
     const cap = currentCapability();
-    stdx.debug.assert(plan.supportsW8A16(cap), "scaled_dot: TPU capability {t} is not supported by Mosaic W8A16", .{cap});
+    stdx.debug.assert(plan.supportsW8A16(cap), "scaled_dot: TPU capability {t} is not supported by Mosaic TPU", .{cap});
     const layout = Layout.init(lhs, rhs, axes);
-    const scales = classify(lhs, rhs, lhs_scale, rhs_scale, layout);
+    const spec = opts.spec orelse QuantSpec.fromTensors(
+        opts.scheme orelse stdx.debug.panic("scaled_dot: TPU requires explicit `opts.scheme` or `opts.spec`", .{}),
+        lhs,
+        rhs,
+        lhs_scale,
+        rhs_scale,
+        layout.lhs_b,
+        layout.rhs_b,
+        layout.lhs_free.constSlice(),
+        layout.lhs_k,
+        layout.rhs_k,
+        layout.rhs_n,
+        opts.post_scale != null,
+    );
 
     // Inside a `manualComputation` the operands are already local.
     if (zml.Compiler.current().manual_computation_depth > 0) {
-        return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, result, layout, scales);
+        return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, opts.post_scale, result, layout, spec);
     }
 
-    const maybe_mesh = findActiveMesh(&.{ lhs, rhs, lhs_scale, rhs_scale });
-    const mesh = maybe_mesh orelse return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, result, layout, scales);
-    if (mesh.numDevices() <= 1) return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, result, layout, scales);
+    const maybe_mesh = findActiveMesh(&.{ lhs, rhs, lhs_scale, rhs_scale, opts.post_scale });
+    const mesh = maybe_mesh orelse return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, opts.post_scale, result, layout, spec);
+    if (mesh.numDevices() <= 1) return runLocal(cap, lhs, rhs, lhs_scale, rhs_scale, opts.post_scale, result, layout, spec);
 
-    return runSharded(cap, mesh, lhs, rhs, lhs_scale, rhs_scale, result, layout, scales);
+    return runSharded(cap, mesh, lhs, rhs, lhs_scale, rhs_scale, opts.post_scale, result, layout, spec);
 }
 
 fn currentCapability() Capability {
@@ -129,79 +157,8 @@ const Layout = struct {
     }
 };
 
-const Scales = struct {
-    block_n: i64,
-    block_k: i64,
-    lhs_block_k: ?i64,
-    lhs_unquant: bool,
-};
-
-fn isSupportedScaleDtype(dt: DataType) bool {
-    return dt == .f8e8m0 or dt == .u8 or dt == .bf16 or dt == .f32;
-}
-
-fn matchBlockK(k_dim: i64, scale_k: i64, rhs_k_major: bool, scale_dt: DataType) i64 {
-    if (scale_k == @divCeil(k_dim, 32)) return 32;
-    if (scale_k == @divCeil(k_dim, 128)) return 128;
-    if (rhs_k_major and (scale_dt == .u8 or scale_dt == .f8e8m0 or scale_dt == .f32)) {
-        const k_align: i64 = if (scale_dt == .f32) 8 else 32;
-        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 32), k_align)) return 32;
-        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 128), k_align)) return 128;
-    }
-    stdx.debug.panic("scaled_dot: TPU W8A16 requires block_k of 32 or 128, got k={} with scale_k={}", .{ k_dim, scale_k });
-}
-
-/// Validates and classifies block-32 / block-128 FP8 weights with BF16/F32/F16 or FP8 activations.
-fn classify(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, layout: Layout) Scales {
-    const k_dim = rhs.dim(layout.rhs_k);
-    const n_dim = rhs.dim(layout.rhs_n);
-    stdx.debug.assert(k_dim > 0 and n_dim > 0, "scaled_dot: expected positive N and K dims, got N={}, K={}", .{ n_dim, k_dim });
-    stdx.debug.assert(rhs.dtype() == .f8e4m3fn or rhs.dtype() == .f8e5m2, "scaled_dot: TPU W8A16 requires FP8 rhs, got {f}", .{rhs});
-    stdx.debug.assert(rhs_scale.rank() == rhs.rank() and isSupportedScaleDtype(rhs_scale.dtype()), "scaled_dot: unsupported TPU W8A16 rhs_scale {f} for rhs {f}", .{ rhs_scale, rhs });
-    if (layout.rhs_b) |rb| {
-        stdx.debug.assert(rhs_scale.dim(rb) == rhs.dim(rb) or rhs_scale.dim(rb) == 1, "scaled_dot: rhs_scale batch dim {} does not match rhs batch dim {}", .{ rhs_scale.dim(rb), rhs.dim(rb) });
-    }
-
-    const k_major = layout.rhs_k < layout.rhs_n;
-    const block_k = matchBlockK(k_dim, rhs_scale.dim(layout.rhs_k), k_major, rhs_scale.dtype());
-    const rs_n = rhs_scale.dim(layout.rhs_n);
-    const expected_n_s = @divCeil(n_dim, block_k);
-    const padded_n_s = std.mem.alignForward(i64, expected_n_s, 128);
-    const block_n: i64 = if (rs_n == n_dim)
-        1
-    else if (rs_n == expected_n_s or (k_major and (rhs_scale.dtype() == .u8 or rhs_scale.dtype() == .f8e8m0 or rhs_scale.dtype() == .f32) and rs_n == padded_n_s))
-        block_k
-    else
-        stdx.debug.panic("scaled_dot: unsupported TPU W8A16 rhs_scale N dim {} for N={} (block_k={})", .{ rs_n, n_dim, block_k });
-
-    const lhs_dt = lhs.dtype();
-    const lhs_unquant = lhs_dt == .bf16 or lhs_dt == .f32 or lhs_dt == .f16;
-    const lhs_fp8 = lhs_dt == .f8e4m3fn or lhs_dt == .f8e5m2;
-    stdx.debug.assert(lhs_unquant or lhs_fp8, "scaled_dot: unsupported TPU W8A16 lhs dtype {f}", .{lhs});
-
-    var lhs_block_k: ?i64 = null;
-    if (lhs_scale) |ls| {
-        stdx.debug.assert(!lhs_unquant, "scaled_dot: TPU W8A16 does not support lhs_scale with unquantized lhs {f}", .{lhs});
-        stdx.debug.assert(ls.rank() == lhs.rank() and isSupportedScaleDtype(ls.dtype()), "scaled_dot: unsupported TPU W8A16 lhs_scale {f} for lhs {f}", .{ ls, lhs });
-        if (layout.lhs_b) |lb| {
-            stdx.debug.assert(ls.dim(lb) == lhs.dim(lb) or ls.dim(lb) == 1, "scaled_dot: lhs_scale batch dim {} does not match lhs batch dim {}", .{ ls.dim(lb), lhs.dim(lb) });
-        }
-        for (layout.lhs_free.constSlice()) |l_ax| {
-            stdx.debug.assert(ls.dim(l_ax) == lhs.dim(l_ax), "scaled_dot: TPU W8A16 requires per-row lhs_scale, got {f} for lhs {f}", .{ ls, lhs });
-        }
-        lhs_block_k = matchBlockK(k_dim, ls.dim(layout.lhs_k), false, ls.dtype());
-    }
-
-    return .{
-        .block_n = block_n,
-        .block_k = block_k,
-        .lhs_block_k = lhs_block_k,
-        .lhs_unquant = lhs_unquant,
-    };
-}
-
 /// Wraps `runLocal` in `zml.ops.manualComputation`, preserving every sharded dim that keeps
-/// whole scale blocks and all-reducing in F32 when `K` is sharded.
+/// whole scale blocks and all-reducing across `K` when the contracting axis is sharded.
 fn runSharded(
     cap: Capability,
     mesh: *const Mesh,
@@ -209,56 +166,77 @@ fn runSharded(
     rhs: Tensor,
     lhs_scale: ?Tensor,
     rhs_scale: Tensor,
+    post_scale: ?Tensor,
     result: Shape,
     layout: Layout,
-    scales: Scales,
+    spec: QuantSpec,
 ) Tensor {
     const lhs_free = layout.lhs_free.constSlice();
-    const k_dim = rhs.dim(layout.rhs_k);
+    const k_dim = spec.logicalK(rhs.dim(layout.rhs_k));
     const n_dim = rhs.dim(layout.rhs_n);
+    const block_k = spec.granularity.blockK(k_dim);
+    const block_n = spec.granularity.blockN(n_dim);
+    const rs_rank_matched = rhs_scale.rank() == rhs.rank();
 
     var b_ax: ?u3 = if (layout.lhs_b) |lb| blk: {
         const rb = layout.rhs_b.?;
-        const ax = mergeMeshAxes(&.{ meshAxis(lhs, lb), meshAxis(rhs, rb), meshAxis(lhs_scale, lb), meshAxis(rhs_scale, rb) }) orelse break :blk null;
+        const ax = mergeMeshAxes(&.{
+            meshAxis(lhs, lb),
+            meshAxis(rhs, rb),
+            if (lhs_scale != null and lhs_scale.?.rank() == lhs.rank()) meshAxis(lhs_scale, lb) else null,
+            if (rs_rank_matched) meshAxis(rhs_scale, rb) else null,
+        }) orelse break :blk null;
         const p: i64 = @intCast(mesh.grid.axis_sizes[ax]);
         if (p <= 1 or @mod(lhs.dim(lb), p) != 0) break :blk null;
         if (rhs.dim(rb) != 1 and @mod(rhs.dim(rb), p) != 0) break :blk null;
-        if (rhs_scale.dim(rb) != 1 and @mod(rhs_scale.dim(rb), p) != 0) break :blk null;
+        if (rs_rank_matched and rhs_scale.dim(rb) != 1 and @mod(rhs_scale.dim(rb), p) != 0) break :blk null;
         if (lhs_scale) |ls| {
-            if (ls.dim(lb) != 1 and @mod(ls.dim(lb), p) != 0) break :blk null;
+            if (ls.rank() == lhs.rank() and ls.dim(lb) != 1 and @mod(ls.dim(lb), p) != 0) break :blk null;
         }
         break :blk ax;
     } else null;
 
     var m_axes: [constants.MAX_RANK]?u3 = @splat(null);
     for (lhs_free, 0..) |l_ax, i| {
-        const ax = mergeMeshAxes(&.{ meshAxis(lhs, l_ax), meshAxis(lhs_scale, l_ax) }) orelse continue;
+        const ls_ax = if (lhs_scale != null and lhs_scale.?.rank() == lhs.rank()) meshAxis(lhs_scale, l_ax) else null;
+        const ax = mergeMeshAxes(&.{ meshAxis(lhs, l_ax), ls_ax }) orelse continue;
         const p: i64 = @intCast(mesh.grid.axis_sizes[ax]);
         if (p > 1 and @mod(lhs.dim(l_ax), p) == 0) m_axes[i] = ax;
     }
 
     var n_ax: ?u3 = blk: {
-        const ax = mergeMeshAxes(&.{ meshAxis(rhs, layout.rhs_n), meshAxis(rhs_scale, layout.rhs_n) }) orelse break :blk null;
+        const rs_n_mesh = if (spec.granularity == .per_tensor)
+            null
+        else if (rs_rank_matched)
+            meshAxis(rhs_scale, layout.rhs_n)
+        else
+            meshAxis(rhs_scale, 0);
+        const ps_n_mesh = if (post_scale) |ps| (if (ps.rank() == 1 and ps.dim(0) == n_dim) meshAxis(ps, 0) else null) else null;
+        const ax = mergeMeshAxes(&.{ meshAxis(rhs, layout.rhs_n), rs_n_mesh, ps_n_mesh }) orelse break :blk null;
         const p: i64 = @intCast(mesh.grid.axis_sizes[ax]);
-        const rs_n = rhs_scale.dim(layout.rhs_n);
-        if (p <= 1 or @mod(n_dim, p) != 0 or @mod(rs_n, p) != 0 or @mod(@divExact(n_dim, p), scales.block_n) != 0) {
-            break :blk null;
+        if (p <= 1 or @mod(n_dim, p) != 0) break :blk null;
+        if (spec.granularity != .per_tensor) {
+            const rs_n = if (rs_rank_matched) rhs_scale.dim(layout.rhs_n) else rhs_scale.dim(0);
+            if (@mod(rs_n, p) != 0 or @mod(@divExact(n_dim, p), block_n) != 0) break :blk null;
         }
         break :blk ax;
     };
 
     var k_ax: ?u3 = blk: {
+        const rs_k_mesh = if (spec.granularity.isBlock()) meshAxis(rhs_scale, layout.rhs_k) else null;
+        const ls_k_mesh = if (spec.activation.blockK() != null) meshAxis(lhs_scale, layout.lhs_k) else null;
         const ax = mergeMeshAxes(&.{
             meshAxis(lhs, layout.lhs_k),
             meshAxis(rhs, layout.rhs_k),
-            meshAxis(lhs_scale, layout.lhs_k),
-            meshAxis(rhs_scale, layout.rhs_k),
+            ls_k_mesh,
+            rs_k_mesh,
         }) orelse break :blk null;
         const p: i64 = @intCast(mesh.grid.axis_sizes[ax]);
-        if (p <= 1 or @mod(k_dim, p * scales.block_k) != 0 or @mod(rhs_scale.dim(layout.rhs_k), p) != 0) {
-            break :blk null;
+        if (p <= 1 or @mod(rhs.dim(layout.rhs_k), p) != 0) break :blk null;
+        if (spec.granularity.isBlock()) {
+            if (@mod(k_dim, p * block_k) != 0 or @mod(rhs_scale.dim(layout.rhs_k), p) != 0) break :blk null;
         }
-        if (scales.lhs_block_k) |lbk| {
+        if (spec.activation.blockK()) |lbk| {
             if (@mod(k_dim, p * lbk) != 0 or @mod(lhs_scale.?.dim(layout.lhs_k), p) != 0) break :blk null;
         }
         break :blk ax;
@@ -270,12 +248,13 @@ fn runSharded(
     for (m_axes[0..lhs_free.len]) |*ax| claimMeshAxis(ax, &used_mask);
     claimMeshAxis(&n_ax, &used_mask);
     claimMeshAxis(&k_ax, &used_mask);
-    stdx.debug.assert(used_mask != 0, "scaled_dot: TPU W8A16 cannot preserve block-aligned sharding for lhs {f}, rhs {f}, rhs_scale {f}", .{ lhs, rhs, rhs_scale });
+    stdx.debug.assert(used_mask != 0, "scaled_dot: TPU cannot preserve block-aligned sharding for lhs {f}, rhs {f}, rhs_scale {f}", .{ lhs, rhs, rhs_scale });
 
     var lhs_spec: Logical = .replicated;
     var rhs_spec: Logical = .replicated;
     var rs_spec: Logical = .replicated;
     var ls_spec: Logical = .replicated;
+    var ps_spec: Logical = .replicated;
     var out_spec: Logical = .replicated;
 
     const batch_rank: usize = @intFromBool(layout.lhs_b != null);
@@ -284,28 +263,35 @@ fn runSharded(
         const rb = layout.rhs_b.?;
         addLogicalAxis(&lhs_spec, @intCast(lb), mesh, ax);
         if (rhs.dim(rb) > 1) addLogicalAxis(&rhs_spec, @intCast(rb), mesh, ax);
-        if (rhs_scale.dim(rb) > 1) addLogicalAxis(&rs_spec, @intCast(rb), mesh, ax);
+        if (rs_rank_matched and rhs_scale.dim(rb) > 1) addLogicalAxis(&rs_spec, @intCast(rb), mesh, ax);
         if (lhs_scale) |ls| {
-            if (ls.dim(lb) > 1) addLogicalAxis(&ls_spec, @intCast(lb), mesh, ax);
+            if (ls.rank() == lhs.rank() and ls.dim(lb) > 1) addLogicalAxis(&ls_spec, @intCast(lb), mesh, ax);
         }
         addLogicalAxis(&out_spec, 0, mesh, ax);
     }
     for (lhs_free, 0..) |l_ax, i| {
         const ax = m_axes[i] orelse continue;
         addLogicalAxis(&lhs_spec, @intCast(l_ax), mesh, ax);
-        if (lhs_scale != null) addLogicalAxis(&ls_spec, @intCast(l_ax), mesh, ax);
+        if (lhs_scale) |ls| {
+            if (ls.rank() == lhs.rank()) addLogicalAxis(&ls_spec, @intCast(l_ax), mesh, ax);
+        }
         addLogicalAxis(&out_spec, batch_rank + i, mesh, ax);
     }
     if (n_ax) |ax| {
         addLogicalAxis(&rhs_spec, @intCast(layout.rhs_n), mesh, ax);
-        addLogicalAxis(&rs_spec, @intCast(layout.rhs_n), mesh, ax);
+        if (spec.granularity != .per_tensor) {
+            addLogicalAxis(&rs_spec, if (rs_rank_matched) @intCast(layout.rhs_n) else 0, mesh, ax);
+        }
+        if (post_scale) |ps| {
+            if (ps.rank() == 1 and ps.dim(0) == n_dim) addLogicalAxis(&ps_spec, 0, mesh, ax);
+        }
         addLogicalAxis(&out_spec, batch_rank + lhs_free.len, mesh, ax);
     }
     if (k_ax) |ax| {
         addLogicalAxis(&lhs_spec, @intCast(layout.lhs_k), mesh, ax);
         addLogicalAxis(&rhs_spec, @intCast(layout.rhs_k), mesh, ax);
-        addLogicalAxis(&rs_spec, @intCast(layout.rhs_k), mesh, ax);
-        if (lhs_scale != null) addLogicalAxis(&ls_spec, @intCast(layout.lhs_k), mesh, ax);
+        if (spec.granularity.isBlock()) addLogicalAxis(&rs_spec, @intCast(layout.rhs_k), mesh, ax);
+        if (spec.activation.blockK() != null) addLogicalAxis(&ls_spec, @intCast(layout.lhs_k), mesh, ax);
     }
 
     const Sharded = struct {
@@ -313,10 +299,11 @@ fn runSharded(
         rhs: Tensor,
         lhs_scale: ?Tensor,
         rhs_scale: Tensor,
+        post_scale: ?Tensor,
         ctx: struct {
             cap: Capability,
             layout: Layout,
-            scales: Scales,
+            spec: QuantSpec,
             mesh: *const Mesh,
             k_ax: ?u3,
         },
@@ -324,7 +311,7 @@ fn runSharded(
         fn run(in: @This(), local_result: Shape) Tensor {
             const ctx = in.ctx;
             // Reduce in the output dtype so XLA's AllReduceReassociate can merge sibling all-reduces.
-            var local = runLocal(ctx.cap, in.lhs, in.rhs, in.lhs_scale, in.rhs_scale, local_result, ctx.layout, ctx.scales);
+            var local = runLocal(ctx.cap, in.lhs, in.rhs, in.lhs_scale, in.rhs_scale, in.post_scale, local_result, ctx.layout, ctx.spec);
             if (ctx.k_ax) |ax| {
                 local = zml.ops.allReduceOnAxis(local, Tensor.add, ctx.mesh, ctx.mesh.logical.axes.get(ax));
             }
@@ -339,7 +326,8 @@ fn runSharded(
             .rhs = rhs,
             .lhs_scale = lhs_scale,
             .rhs_scale = rhs_scale,
-            .ctx = .{ .cap = cap, .layout = layout, .scales = scales, .mesh = mesh, .k_ax = k_ax },
+            .post_scale = post_scale,
+            .ctx = .{ .cap = cap, .layout = layout, .spec = spec, .mesh = mesh, .k_ax = k_ax },
         },
         result,
         mesh,
@@ -349,25 +337,53 @@ fn runSharded(
                 .rhs = rhs_spec,
                 .lhs_scale = if (lhs_scale != null) ls_spec else null,
                 .rhs_scale = rs_spec,
+                .post_scale = if (post_scale != null) ps_spec else null,
             },
             .out_specs = out_spec,
         },
     );
 }
 
-/// Runs W8A16 on local (whole or per-shard) operands.
+/// Runs Mosaic TPU quantized GEMM on local (whole or per-shard) operands.
 fn runLocal(
     cap: Capability,
     lhs: Tensor,
     rhs: Tensor,
     lhs_scale: ?Tensor,
     rhs_scale: Tensor,
+    post_scale: ?Tensor,
     result: Shape,
     layout: Layout,
-    scales: Scales,
+    spec: QuantSpec,
 ) Tensor {
+    return switch (spec.granularity) {
+        .per_channel, .per_tensor => runLocalPostScaled(cap, lhs, rhs, lhs_scale, rhs_scale, post_scale, result, layout, spec),
+        .block => |blk| runLocalWeightDequant(cap, lhs, rhs, lhs_scale, rhs_scale, post_scale, result, layout, spec, blk.block_k, blk.block_n),
+    };
+}
+
+/// Skeleton 1 (`WeightDequantBf16`): block-scaled FP8 (`fp8_block128`, `fp8_block32`, `mxfp8`)
+/// and 4-bit (`mxfp4`, `nvfp4`) with optional fused FP32 scalar / per-channel `post_scale`.
+fn runLocalWeightDequant(
+    cap: Capability,
+    lhs: Tensor,
+    rhs: Tensor,
+    lhs_scale: ?Tensor,
+    rhs_scale: Tensor,
+    post_scale: ?Tensor,
+    result: Shape,
+    layout: Layout,
+    spec: QuantSpec,
+    block_k: i64,
+    block_n: i64,
+) Tensor {
+    const is_fp4 = spec.weight_encoding.isFp4();
+    const is_int = spec.weight_encoding.isInt();
+    const is_4bit = spec.weight_encoding.bitWidth() == 4;
+    stdx.debug.assert(spec.weight_encoding.isFp8() or is_fp4 or is_int, "scaled_dot: unsupported TPU weight encoding {t}", .{spec.weight_encoding});
+    const lhs_unquant = spec.activation.isUnquantized();
     // Cast unquantized F32/F16 activations to BF16 locally so XLA fuses the cast and halves HBM traffic.
-    const lhs_src = if (scales.lhs_unquant and lhs.dtype() != .bf16) lhs.convert(.bf16) else lhs;
+    const lhs_src = if (lhs_unquant and lhs.dtype() != .bf16) lhs.convert(.bf16) else lhs;
 
     const batch_size: i64 = if (layout.lhs_b) |lb| lhs_src.dim(lb) else 1;
     const batched = batch_size > 1;
@@ -375,23 +391,51 @@ fn runLocal(
 
     var m_eff: i64 = 1;
     for (layout.lhs_free.constSlice()) |ax| m_eff *= lhs_src.dim(ax);
-    const k_orig = rhs.dim(layout.rhs_k);
+    const k_orig = spec.logicalK(rhs.dim(layout.rhs_k));
     const n_orig = rhs.dim(layout.rhs_n);
 
-    const rhs_k_major = scales.block_n > 1 and layout.rhs_k < layout.rhs_n;
-    const lhs_block_k = scales.lhs_block_k orelse 0;
-    const lhs_free_contiguous = blk: {
-        if (!batched or lhs_block_k > 0) break :blk false;
+    // K-major is mandatory for 4-bit (`Mx4`/`Nvfp4`/`IntQuant`) and block-scaled INT8, and preserved
+    // for K-major block_n>1 and K-major MXFP8 (`block_k=32, block_n=1, E8M0`).
+    const rhs_k_major = is_4bit or is_int or
+        (block_n > 1 and spec.rhs_k_major) or
+        (block_n == 1 and block_k == 32 and spec.scale_dtype == .f8e8m0 and spec.rhs_k_major);
+    const packed_4bit = is_4bit;
+    if (is_int) stdx.debug.assert(block_n == 1 and (block_k == 32 or block_k == 128), "scaled_dot: TPU block INT4/INT8 requires block_n=1 and block_k in {{32, 128}}", .{});
+
+    const lhs_block_k = spec.activation.blockK() orelse 0;
+    const lhs_scalar_scale: ?Tensor = switch (spec.activation) {
+        .per_tensor => if (lhs_scale) |ls| ls.convert(.f32).asScalar() else null,
+        .per_row => stdx.debug.panic("scaled_dot: TPU block-quantized weights do not support per-row lhs_scale", .{}),
+        .unquantized, .block_k => null,
+    };
+    const eff_post_scale = combinePostScale(post_scale, lhs_scalar_scale);
+
+    const lhs_free_contiguous = blk_c: {
+        if (!batched or lhs_block_k > 0) break :blk_c false;
         const lb = layout.lhs_b.?;
-        if (lb != @as(i64, @intCast(layout.lhs_free.len)) or layout.lhs_k != lb + 1) break :blk false;
+        if (lb != @as(i64, @intCast(layout.lhs_free.len)) or layout.lhs_k != lb + 1) break :blk_c false;
         for (layout.lhs_free.constSlice(), 0..) |ax, i| {
-            if (ax != @as(i64, @intCast(i))) break :blk false;
+            if (ax != @as(i64, @intCast(i))) break :blk_c false;
         }
-        break :blk true;
+        break :blk_c true;
     };
 
     const rhs_perm = layout.rhsPerm(rhs_k_major);
-    const rhs_work = if (rhs_k_major)
+    const rhs_work: Tensor = if (packed_4bit) blk_4b: {
+        stdx.debug.assert(@mod(k_orig, 2) == 0, "scaled_dot: 4-bit weights require even K, got {}", .{k_orig});
+        if (spec.weight_packing == .packed_2x4_k) {
+            const k_bytes = @divExact(k_orig, 2);
+            const raw = toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, k_bytes, n_orig);
+            break :blk_4b if (raw.dtype() == .i8) raw else raw.bitCast(.i8);
+        }
+        // Unpacked 4-bit (`.f4e2m1`/`.i4`/`.u4`): move K to the minor axis, pack 2 nibbles/byte into `.i8`, transpose K-major.
+        const n_major = toRows(stripTags(rhs).transpose(layout.rhsPerm(false).constSlice()), batch_opt, n_orig, k_orig);
+        const k_bytes = @divExact(k_orig, 2);
+        if (batched) {
+            break :blk_4b n_major.reshape(.{ batch_size, n_orig, k_bytes, 2 }).bitCast(.i8).transpose(.{ 0, 2, 1 });
+        }
+        break :blk_4b n_major.reshape(.{ n_orig, k_bytes, 2 }).bitCast(.i8).transpose(.{ 1, 0 });
+    } else if (rhs_k_major)
         toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, k_orig, n_orig)
     else
         toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, n_orig, k_orig);
@@ -402,12 +446,12 @@ fn runLocal(
     else
         toRows(rs_t, batch_opt, rhs_scale.dim(layout.rhs_n), rhs_scale.dim(layout.rhs_k));
 
-    const ls_norm: ?Tensor = if (lhs_block_k > 0) blk: {
+    const ls_norm: ?Tensor = if (lhs_block_k > 0) blk_ls: {
         const ls = lhs_scale.?;
         const lhs_perm = layout.lhsPerm();
         const ls_t = transposeScale(ls, lhs_src, lhs_perm.constSlice(), layout.lhs_b);
         const ls_raw = toRows(ls_t, batch_opt, m_eff, ls.dim(layout.lhs_k));
-        break :blk if (ls_raw.dtype() == .f8e8m0) ls_raw.bitCast(.u8) else ls_raw;
+        break :blk_ls if (ls_raw.dtype() == .f8e8m0) ls_raw.bitCast(.u8) else ls_raw;
     } else null;
 
     const out_dtype: DataType = if (result.dtype() == .bf16 or result.dtype() == .f32) result.dtype() else .f32;
@@ -420,14 +464,15 @@ fn runLocal(
         m_eff,
         n_orig,
         k_orig,
-        scales.block_n,
-        scales.block_k,
+        block_n,
+        block_k,
         zml.kernel.mosaic_tpu.from(lhs_src.dtype()),
         rs_mtt_dt,
         ls_mtt_dt,
         zml.kernel.mosaic_tpu.from(out_dtype),
         lhs_block_k,
         rhs_k_major,
+        packed_4bit,
     );
 
     const batch_inner = lhs_free_contiguous and p.k_pad == k_orig and p.n_pad == n_orig;
@@ -438,13 +483,15 @@ fn runLocal(
 
     const lhs_padded = if (batch_inner)
         padHigh(stripTags(lhs_src).reshape(.{ m_eff, batch_size * k_orig }), 0, p.m_pad - m_eff)
-    else blk: {
+    else blk_l: {
         const lhs_perm = layout.lhsPerm();
         const lhs_work = toRows(stripTags(lhs_src).transpose(lhs_perm.constSlice()), batch_opt, m_eff, k_orig);
-        break :blk padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
+        break :blk_l padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
     };
-    const rhs_padded = padHigh(padHigh(rhs_work, rhs_n_ax, p.n_pad - n_orig), rhs_k_ax, p.k_pad - k_orig);
-    const rhs_scale_prepared = prepareRhsScale(rs_norm, batched, batch_size, p, scales.block_n, scales.block_k, rhs_k_major);
+    const rhs_k_orig = if (packed_4bit) @divExact(k_orig, 2) else k_orig;
+    const rhs_k_pad = if (packed_4bit) @divExact(p.k_pad, 2) else p.k_pad;
+    const rhs_padded = padHigh(padHigh(rhs_work, rhs_n_ax, p.n_pad - n_orig), rhs_k_ax, rhs_k_pad - rhs_k_orig);
+    const rhs_scale_prepared = prepareRhsScale(rs_norm, batched, batch_size, p, block_n, block_k, rhs_k_major);
 
     const out_shape = if (batch_inner)
         Shape.init(.{ p.m_pad, batch_size * p.n_pad }, out_dtype)
@@ -453,7 +500,14 @@ fn runLocal(
     else
         Shape.init(.{ p.m_pad, p.n_pad }, out_dtype);
 
-    const cfg: w8a16.Cfg = .{
+    const ps_kind: weight_dequant.PostScaleKind = if (ls_norm != null or eff_post_scale == null)
+        .none
+    else if (eff_post_scale.?.shape().count() == 1)
+        .scalar
+    else
+        .per_channel;
+
+    const cfg: weight_dequant.Cfg = .{
         .batch_size = batch_size,
         .m = p.m_pad,
         .n = p.n_pad,
@@ -461,8 +515,8 @@ fn runLocal(
         .bm = p.bm,
         .bn = p.bn,
         .in_block_size = p.in_block_size,
-        .block_n = scales.block_n,
-        .block_k = scales.block_k,
+        .block_n = block_n,
+        .block_k = block_k,
         .n_s_pad = p.n_s_pad,
         .k_s_pad = p.k_s_pad,
         .n_lane_mult = p.n_lane_mult,
@@ -473,14 +527,17 @@ fn runLocal(
         .out_dtype = zml.kernel.mosaic_tpu.from(out_dtype),
         .lhs_block_k = lhs_block_k,
         .rhs_k_major = rhs_k_major,
+        .weight_encoding = spec.weight_encoding,
+        .packed_4bit = packed_4bit,
+        .post_scale_kind = ps_kind,
         .batch_inner = batch_inner,
         .impl = p.impl,
         .capability = cap,
     };
 
-    const out_padded: Tensor = if (ls_norm) |lsn| blk: {
+    const out_padded: Tensor = if (ls_norm) |lsn| blk_out: {
         const ls_prepared = prepareLhsScale(cap, lsn, batched, batch_size, p.m_pad, m_eff, cfg.nIn(), cfg.in_block_size, p.k_pad, lhs_block_k);
-        break :blk w8a16.PreQuantKernel.call(
+        break :blk_out weight_dequant.PreQuantKernel.call(
             .{ .lhs = lhs_padded, .rhs = rhs_padded, .lhs_scale = ls_prepared, .rhs_scale = rhs_scale_prepared },
             .{ .out = out_shape },
             .{ .cfg = cfg, .extras = .{
@@ -489,19 +546,278 @@ fn runLocal(
                 .output_memory_spaces = &.{.hbm},
             } },
         ).out;
-    } else w8a16.Kernel.call(
-        .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared },
-        .{ .out = out_shape },
-        .{ .cfg = cfg, .extras = .{
-            .vmem_limit_bytes = p.vmem_limit_bytes,
-            .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
-            .output_memory_spaces = &.{.hbm},
-        } },
-    ).out;
+    } else switch (ps_kind) {
+        .none => weight_dequant.Kernel.call(
+            .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared },
+            .{ .out = out_shape },
+            .{ .cfg = cfg, .extras = .{
+                .vmem_limit_bytes = p.vmem_limit_bytes,
+                .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                .output_memory_spaces = &.{.hbm},
+            } },
+        ).out,
+        .scalar => blk_ps: {
+            const ps_smem = eff_post_scale.?.convert(.f32).reshape(.{1}).bitCast(.i32);
+            break :blk_ps weight_dequant.PostScaleScalarKernel.call(
+                .{ .post_scale = ps_smem, .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared },
+                .{ .out = out_shape },
+                .{ .cfg = cfg, .extras = .{
+                    .vmem_limit_bytes = p.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ null, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
+            ).out;
+        },
+        .per_channel => blk_ps: {
+            const ps_ch = prepareCompactChannelScale(eff_post_scale.?, null, n_orig, p.n_pad);
+            break :blk_ps weight_dequant.PostScaleChannelKernel.call(
+                .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = rhs_scale_prepared, .post_scale = ps_ch },
+                .{ .out = out_shape },
+                .{ .cfg = cfg, .extras = .{
+                    .vmem_limit_bytes = p.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
+            ).out;
+        },
+    };
 
+    var final_out = finishOutput(out_padded, result, batch_inner, batched, batch_size, m_ax, p.m_pad, m_eff, p.n_pad, n_orig);
+    // Rare path: both block-quantized `lhs_scale` AND external `post_scale` present simultaneously.
+    if (ls_norm != null) {
+        if (eff_post_scale) |ps| {
+            final_out = final_out.convert(.f32).mul(ps.convert(.f32).broad(final_out.shape().withDtype(.f32))).convert(result.dtype());
+        }
+    }
+    return final_out;
+}
+
+/// Skeleton 2 (`PostScaledMxu`): `fp8_per_channel` and `fp8_per_tensor` (and INT8 in PR 4).
+/// Strictly input-driven (zero weight or activation requantization):
+/// - BF16 / F32 / F16 `lhs` -> `.bf16_cast_rhs` (A16W8).
+/// - `.f8e4m3fn` `lhs` + `.f8e4m3fn` `rhs` on TPU7x+ -> `.native_fp8` (A8W8 native FP8 MXU).
+fn runLocalPostScaled(
+    cap: Capability,
+    lhs: Tensor,
+    rhs: Tensor,
+    lhs_scale: ?Tensor,
+    rhs_scale: Tensor,
+    post_scale: ?Tensor,
+    result: Shape,
+    layout: Layout,
+    spec: QuantSpec,
+) Tensor {
+    stdx.debug.assert(spec.weight_encoding.isFp8() or spec.weight_encoding == .i8, "scaled_dot: PostScaledMxu supports FP8 and INT8 weights, got {t}", .{spec.weight_encoding});
+    stdx.debug.assert(spec.activation != .block_k, "scaled_dot: PostScaledMxu does not support block-K lhs_scale", .{});
+
+    const native_fp8 = lhs.dtype() == .f8e4m3fn and rhs.dtype() == .f8e4m3fn and cap.supportsMatmul(.f8e4m3fn, .f8e4m3fn);
+    const mxu_mode: post_scaled.MxuMode = if (native_fp8) .native_fp8 else .bf16_cast_rhs;
+    const lhs_unquant = spec.activation.isUnquantized();
+    const lhs_src = if (lhs_unquant and lhs.dtype() != .bf16) lhs.convert(.bf16) else lhs;
+
+    const batch_size: i64 = if (layout.lhs_b) |lb| lhs_src.dim(lb) else 1;
+    const batched = batch_size > 1;
+    const batch_opt: ?i64 = if (batched) batch_size else null;
+
+    var m_eff: i64 = 1;
+    for (layout.lhs_free.constSlice()) |ax| m_eff *= lhs_src.dim(ax);
+    const k_orig = rhs.dim(layout.rhs_k);
+    const n_orig = rhs.dim(layout.rhs_n);
+
+    const rhs_k_major = spec.rhs_k_major;
+    const has_lhs_row_scale = spec.activation == .per_row;
+    const lhs_scalar: ?Tensor = switch (spec.activation) {
+        .per_tensor => if (lhs_scale) |ls| decodeToF32(ls).asScalar() else null,
+        else => null,
+    };
+
+    const ps_is_channel = if (post_scale) |ps| ps.shape().count() > 1 else false;
+    const ps_scalar: ?Tensor = if (post_scale != null and !ps_is_channel) post_scale.?.convert(.f32).asScalar() else null;
+    const rhs_scale_kind: post_scaled.RhsScaleKind = if (spec.granularity == .per_channel or ps_is_channel) .per_channel else .scalar;
+
+    const out_dtype: DataType = if (result.dtype() == .bf16 or result.dtype() == .f32) result.dtype() else .f32;
+    const p = plan.selectPostScaledPlan(
+        cap,
+        batch_size,
+        m_eff,
+        n_orig,
+        k_orig,
+        zml.kernel.mosaic_tpu.from(lhs_src.dtype()),
+        zml.kernel.mosaic_tpu.from(rhs.dtype()),
+        zml.kernel.mosaic_tpu.from(out_dtype),
+        rhs_k_major,
+        native_fp8,
+        rhs_scale_kind == .per_channel,
+        has_lhs_row_scale,
+    );
+
+    const lhs_free_contiguous = blk_c: {
+        if (!batched or has_lhs_row_scale) break :blk_c false;
+        const lb = layout.lhs_b.?;
+        if (lb != @as(i64, @intCast(layout.lhs_free.len)) or layout.lhs_k != lb + 1) break :blk_c false;
+        for (layout.lhs_free.constSlice(), 0..) |ax, i| {
+            if (ax != @as(i64, @intCast(i))) break :blk_c false;
+        }
+        break :blk_c true;
+    };
+    const batch_inner = lhs_free_contiguous and p.k_pad == k_orig and p.n_pad == n_orig;
+    const m_ax: usize = if (batched and !batch_inner) 1 else 0;
+    const lhs_k_ax: usize = if (batched and !batch_inner) 2 else 1;
+    const rhs_n_ax: usize = if (rhs_k_major) (if (batched) 2 else 1) else (if (batched) 1 else 0);
+    const rhs_k_ax: usize = if (rhs_k_major) (if (batched) 1 else 0) else (if (batched) 2 else 1);
+
+    const lhs_padded = if (batch_inner)
+        padHigh(stripTags(lhs_src).reshape(.{ m_eff, batch_size * k_orig }), 0, p.m_pad - m_eff)
+    else blk_l: {
+        const lhs_perm = layout.lhsPerm();
+        const lhs_work = toRows(stripTags(lhs_src).transpose(lhs_perm.constSlice()), batch_opt, m_eff, k_orig);
+        break :blk_l padHigh(padHigh(lhs_work, m_ax, p.m_pad - m_eff), lhs_k_ax, p.k_pad - k_orig);
+    };
+
+    const rhs_perm = layout.rhsPerm(rhs_k_major);
+    const rhs_work = if (rhs_k_major)
+        toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, k_orig, n_orig)
+    else
+        toRows(stripTags(rhs).transpose(rhs_perm.constSlice()), batch_opt, n_orig, k_orig);
+    const rhs_padded = padHigh(padHigh(rhs_work, rhs_n_ax, p.n_pad - n_orig), rhs_k_ax, p.k_pad - k_orig);
+
+    // Fold all scalar factors (per_tensor rhs_scale, per_tensor lhs_scale, scalar post_scale).
+    var folded_scalar: ?Tensor = null;
+    if (spec.granularity == .per_tensor) {
+        folded_scalar = rhs_scale.convert(.f32).asScalar();
+    }
+    if (lhs_scalar) |ls| {
+        folded_scalar = if (folded_scalar) |fs| fs.mul(ls) else ls;
+    }
+    if (ps_scalar) |ps| {
+        folded_scalar = if (folded_scalar) |fs| fs.mul(ps) else ps;
+    }
+
+    const lhs_row_prepared: ?Tensor = if (has_lhs_row_scale) blk_lr: {
+        const ls_t = transposeScale(lhs_scale.?, lhs_src, layout.lhsPerm().constSlice(), layout.lhs_b);
+        const ls_f32 = decodeToF32(toRows(ls_t, batch_opt, m_eff, 1));
+        const ls_pad = padHigh(ls_f32, if (batched) 1 else 0, p.m_pad - m_eff);
+        const target_shape = if (batched) Shape.init(.{ batch_size, p.m_pad, 128 }, .f32) else Shape.init(.{ p.m_pad, 128 }, .f32);
+        break :blk_lr ls_pad.broad(target_shape);
+    } else null;
+
+    const out_shape = if (batch_inner)
+        Shape.init(.{ p.m_pad, batch_size * p.n_pad }, out_dtype)
+    else if (batched)
+        Shape.init(.{ batch_size, p.m_pad, p.n_pad }, out_dtype)
+    else
+        Shape.init(.{ p.m_pad, p.n_pad }, out_dtype);
+
+    const cfg: post_scaled.Cfg = .{
+        .batch_size = batch_size,
+        .m = p.m_pad,
+        .n = p.n_pad,
+        .k = p.k_pad,
+        .bm = p.bm,
+        .bn = p.bn,
+        .in_block_size = p.in_block_size,
+        .n_lane_mult = p.n_lane_mult,
+        .lhs_dtype = zml.kernel.mosaic_tpu.from(lhs_padded.dtype()),
+        .rhs_dtype = zml.kernel.mosaic_tpu.from(rhs_padded.dtype()),
+        .out_dtype = zml.kernel.mosaic_tpu.from(out_dtype),
+        .rhs_k_major = rhs_k_major,
+        .mxu_mode = mxu_mode,
+        .rhs_scale_kind = rhs_scale_kind,
+        .has_lhs_row_scale = has_lhs_row_scale,
+        .batch_inner = batch_inner,
+        .impl = p.impl,
+        .capability = cap,
+    };
+
+    const out_padded: Tensor = switch (rhs_scale_kind) {
+        .scalar => blk_s: {
+            const sc_f32 = folded_scalar orelse Tensor.scalar(1.0, .f32);
+            const sc_smem = sc_f32.reshape(.{1}).bitCast(.i32);
+            if (lhs_row_prepared) |lr| {
+                break :blk_s post_scaled.ScalarLhsRowKernel.call(
+                    .{ .scalar_scale = sc_smem, .lhs = lhs_padded, .rhs = rhs_padded, .lhs_scale = lr },
+                    .{ .out = out_shape },
+                    .{ .cfg = cfg, .extras = .{
+                        .vmem_limit_bytes = p.vmem_limit_bytes,
+                        .input_memory_spaces = &.{ null, .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{.hbm},
+                    } },
+                ).out;
+            }
+            break :blk_s post_scaled.ScalarKernel.call(
+                .{ .scalar_scale = sc_smem, .lhs = lhs_padded, .rhs = rhs_padded },
+                .{ .out = out_shape },
+                .{ .cfg = cfg, .extras = .{
+                    .vmem_limit_bytes = p.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ null, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
+            ).out;
+        },
+        .per_channel => blk_c: {
+            var ch_vec: Tensor = if (spec.granularity == .per_channel) blk_rs: {
+                if (rhs_scale.rank() == rhs.rank()) {
+                    const rs_t = transposeScale(rhs_scale, rhs, rhs_perm.constSlice(), layout.rhs_b);
+                    break :blk_rs if (batched)
+                        rs_t.reshape(.{ batch_size, n_orig }).convert(.f32)
+                    else
+                        rs_t.reshape(.{n_orig}).convert(.f32);
+                }
+                const rs_1d = stripTags(rhs_scale).reshape(.{n_orig}).convert(.f32);
+                break :blk_rs if (batched) rs_1d.broad(Shape.init(.{ batch_size, n_orig }, .f32)) else rs_1d;
+            } else blk_ps: {
+                const ps_1d = stripTags(post_scale.?).reshape(.{n_orig}).convert(.f32);
+                break :blk_ps if (batched) ps_1d.broad(Shape.init(.{ batch_size, n_orig }, .f32)) else ps_1d;
+            };
+            if (spec.granularity == .per_channel and ps_is_channel) {
+                const ps_1d = stripTags(post_scale.?).reshape(.{n_orig}).convert(.f32);
+                ch_vec = ch_vec.mul(ps_1d.broad(ch_vec.shape()));
+            }
+            if (folded_scalar) |fs| {
+                ch_vec = ch_vec.mul(fs.broad(ch_vec.shape()));
+            }
+            const ch_prepared = prepareCompactChannelScale(ch_vec, batch_opt, n_orig, p.n_pad);
+            if (lhs_row_prepared) |lr| {
+                break :blk_c post_scaled.ChannelLhsRowKernel.call(
+                    .{ .lhs = lhs_padded, .rhs = rhs_padded, .lhs_scale = lr, .rhs_scale = ch_prepared },
+                    .{ .out = out_shape },
+                    .{ .cfg = cfg, .extras = .{
+                        .vmem_limit_bytes = p.vmem_limit_bytes,
+                        .input_memory_spaces = &.{ .hbm, .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{.hbm},
+                    } },
+                ).out;
+            }
+            break :blk_c post_scaled.ChannelKernel.call(
+                .{ .lhs = lhs_padded, .rhs = rhs_padded, .rhs_scale = ch_prepared },
+                .{ .out = out_shape },
+                .{ .cfg = cfg, .extras = .{
+                    .vmem_limit_bytes = p.vmem_limit_bytes,
+                    .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
+                    .output_memory_spaces = &.{.hbm},
+                } },
+            ).out;
+        },
+    };
+
+    return finishOutput(out_padded, result, batch_inner, batched, batch_size, m_ax, p.m_pad, m_eff, p.n_pad, n_orig);
+}
+
+fn finishOutput(
+    out_padded: Tensor,
+    result: Shape,
+    batch_inner: bool,
+    batched: bool,
+    batch_size: i64,
+    m_ax: usize,
+    m_pad: i64,
+    m_eff: i64,
+    n_pad: i64,
+    n_orig: i64,
+) Tensor {
     if (batch_inner) {
         var out_2d = out_padded;
-        if (p.m_pad > m_eff) out_2d = out_2d.slice(0, .{ .end = m_eff });
+        if (m_pad > m_eff) out_2d = out_2d.slice(0, .{ .end = m_eff });
         // Restore `[B, M, N]` logical order; callers that transpose back to `[M, B, N]` cancel this to zero-copy.
         const out_3d = out_2d.reshape(.{ m_eff, batch_size, n_orig }).transpose(.{ 1, 0, 2 });
         const shaped = out_3d.reshape(result.withDtype(out_3d.dtype()));
@@ -509,13 +825,37 @@ fn runLocal(
     }
 
     var out_sliced = out_padded;
-    if (p.m_pad > m_eff) out_sliced = out_sliced.slice(m_ax, .{ .end = m_eff });
-    if (p.n_pad > n_orig) out_sliced = out_sliced.slice(if (batched) @as(usize, 2) else 1, .{ .end = n_orig });
+    if (m_pad > m_eff) out_sliced = out_sliced.slice(m_ax, .{ .end = m_eff });
+    if (n_pad > n_orig) out_sliced = out_sliced.slice(if (batched) @as(usize, 2) else 1, .{ .end = n_orig });
     const shaped = out_sliced.reshape(result.withDtype(out_sliced.dtype()));
     return if (out_sliced.dtype() == result.dtype()) shaped else shaped.convert(result.dtype());
 }
 
 // ==================== Scale Preparation ====================
+
+fn decodeToF32(t: Tensor) Tensor {
+    return if (t.dtype() == .u8) t.bitCast(.f8e8m0).convert(.f32) else t.convert(.f32);
+}
+
+fn combinePostScale(post_scale: ?Tensor, extra_scalar: ?Tensor) ?Tensor {
+    const ps = post_scale orelse return extra_scalar;
+    const ex = extra_scalar orelse return ps;
+    return ps.convert(.f32).mul(ex.convert(.f32).asScalar().broad(ps.shape().withDtype(.f32)));
+}
+
+/// Packs `[B?, n_orig]` per-channel F32 scales into compact `[B?, align8(n_pad / 128), 128] f32`.
+fn prepareCompactChannelScale(vec: Tensor, batch_opt: ?i64, n_orig: i64, n_pad: i64) Tensor {
+    const n_rows = @divExact(n_pad, 128);
+    const n_rows_pad = std.mem.alignForward(i64, n_rows, 8);
+    if (batch_opt) |b| {
+        const base = stripTags(vec).reshape(.{ b, n_orig }).convert(.f32);
+        const padded = padHigh(base, 1, n_pad - n_orig).reshape(.{ b, n_rows, 128 });
+        return padHigh(padded, 1, n_rows_pad - n_rows);
+    }
+    const base = stripTags(vec).reshape(.{n_orig}).convert(.f32);
+    const padded = padHigh(base, 0, n_pad - n_orig).reshape(.{ n_rows, 128 });
+    return padHigh(padded, 0, n_rows_pad - n_rows);
+}
 
 fn prepareRhsScale(
     rs: Tensor,
@@ -527,12 +867,33 @@ fn prepareRhsScale(
     rhs_k_major: bool,
 ) Tensor {
     // Convert .f8e8m0 -> .u8 so zero-padding is byte 0x00 (2^-127) and Mosaic receives compact 1B i8 scales.
+    // Keep `.f8e4m3fn` (NVFP4) native (zero upcast to F32).
     const rs_raw = if (rs.dtype() == .f8e8m0) rs.bitCast(.u8) else rs;
     if (rhs_k_major) {
         const k_ax: usize = if (has_batch) 1 else 0;
         const n_ax: usize = if (has_batch) 2 else 1;
-        stdx.debug.assert(p.k_s_pad >= rs_raw.dim(k_ax) and p.n_s_pad >= rs_raw.dim(n_ax), "prepareRhsScale: scale pad ({d}, {d}) smaller than rhs_scale ({d}, {d})", .{ p.k_s_pad, p.n_s_pad, rs_raw.dim(k_ax), rs_raw.dim(n_ax) });
-        return padHigh(padHigh(rs_raw, k_ax, p.k_s_pad - rs_raw.dim(k_ax)), n_ax, p.n_s_pad - rs_raw.dim(n_ax));
+        if (block_n > 1) {
+            stdx.debug.assert(p.k_s_pad >= rs_raw.dim(k_ax) and p.n_s_pad >= rs_raw.dim(n_ax), "prepareRhsScale: scale pad ({d}, {d}) smaller than rhs_scale ({d}, {d})", .{ p.k_s_pad, p.n_s_pad, rs_raw.dim(k_ax), rs_raw.dim(n_ax) });
+            return padHigh(padHigh(rs_raw, k_ax, p.k_s_pad - rs_raw.dim(k_ax)), n_ax, p.n_s_pad - rs_raw.dim(n_ax));
+        }
+        // K-major `block_n == 1` (`mxfp4`, `nvfp4`, K-major `mxfp8`): `[B?, k_s_pad, n_pad]`
+        // (or `[B?, n_in, k_s_pad, n_pad]` when K is tiled across `n_in > 1`).
+        if (p.in_block_size == p.k_pad) {
+            stdx.debug.assert(p.k_s_pad >= rs_raw.dim(k_ax) and p.n_pad >= rs_raw.dim(n_ax), "prepareRhsScale: K-major block_n=1 scale pad ({d}, {d}) smaller than rhs_scale ({d}, {d})", .{ p.k_s_pad, p.n_pad, rs_raw.dim(k_ax), rs_raw.dim(n_ax) });
+            return padHigh(padHigh(rs_raw, k_ax, p.k_s_pad - rs_raw.dim(k_ax)), n_ax, p.n_pad - rs_raw.dim(n_ax));
+        }
+        const k_blocks_pad = @divExact(p.k_pad, block_k);
+        const n_in = @divExact(p.k_pad, p.in_block_size);
+        const steps_k_s = @divExact(p.in_block_size, block_k);
+        const k_fit = if (rs_raw.dim(k_ax) > k_blocks_pad)
+            rs_raw.slice(k_ax, .{ .end = k_blocks_pad })
+        else
+            padHigh(rs_raw, k_ax, k_blocks_pad - rs_raw.dim(k_ax));
+        const padded = padHigh(k_fit, n_ax, p.n_pad - rs_raw.dim(n_ax));
+        if (has_batch) {
+            return padHigh(padded.reshape(.{ batch_size, n_in, steps_k_s, p.n_pad }), 2, p.k_s_pad - steps_k_s);
+        }
+        return padHigh(padded.reshape(.{ n_in, steps_k_s, p.n_pad }), 1, p.k_s_pad - steps_k_s);
     }
     const n_ax: usize = if (has_batch) 1 else 0;
     const k_ax: usize = if (has_batch) 2 else 1;
@@ -680,4 +1041,8 @@ fn stripTags(t: Tensor) Tensor {
     res._shape._tags.resize(t.rank()) catch unreachable;
     @memset(res._shape._tags.slice(), Shape.TagUnknown);
     return res;
+}
+
+test {
+    _ = quant;
 }

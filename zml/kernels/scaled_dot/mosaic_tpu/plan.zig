@@ -3,10 +3,10 @@ const std = @import("std");
 const mtt = @import("dsl/mosaic_tpu/builder");
 const zml = @import("zml/core");
 
-pub const w8a16 = @import("w8a16.zig");
+pub const weight_dequant = @import("weight_dequant.zig");
 
 const Capability = zml.platform.tpu.ComputeCapability;
-const KernelImpl = w8a16.KernelImpl;
+const KernelImpl = weight_dequant.KernelImpl;
 
 /// Whether the W8A16 Mosaic TPU kernel supports `capability`.
 /// The kernel tiles `[256, 256]` MXU chunks, 128-lane scale gathers, and 8-sublane VREG strips.
@@ -76,7 +76,7 @@ pub const Plan = struct {
     vmem_limit_bytes: i64,
 };
 
-fn computeScalePads(
+pub fn computeScalePads(
     capability: Capability,
     n_pad: i64,
     k_pad: i64,
@@ -97,6 +97,13 @@ fn computeScalePads(
         return .{
             .n_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(n_pad, block_n), sublaneTile(capability, rhs_scale_dt)),
             .k_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(k_pad, block_k), lanes),
+        };
+    }
+    if (rhs_k_major) {
+        // K-major block_n == 1 (MXFP4 / NVFP4 / K-major MXFP8): `[k_s_pad, n_pad]` windowed by `(k_s_pad, bn)`.
+        return .{
+            .n_s_pad = n_pad,
+            .k_s_pad = std.mem.alignForwardAnyAlign(i64, @divExact(in_block_size, block_k), sublaneTile(capability, rhs_scale_dt)),
         };
     }
     return .{
@@ -131,6 +138,7 @@ fn estimateVmem(
     lhs_block_k: i64,
     unpadded_m: bool,
     rhs_k_major: bool,
+    packed_fp4: bool,
 ) i64 {
     const lanes: i64 = capability.numLanes();
     const mxu_cols: i64 = capability.mxuColumnSize();
@@ -142,13 +150,19 @@ fn estimateVmem(
 
     const v_lhs = lhs_bufs * vmemBytes(capability, bm, in_block_size, lhs_dt) +
         if (unpadded_m and batch_size == 1 and m_pad == bm and n_in == 1) vmemBytes(capability, bm, in_block_size, .bf16) else 0;
-    const v_rhs = rhs_bufs * (if (rhs_k_major) vmemBytes(capability, in_block_size, bn, .f8e4m3fn) else vmemBytes(capability, bn, in_block_size, .f8e4m3fn));
+    const rhs_k_rows = if (packed_fp4) @divExact(in_block_size, 2) else in_block_size;
+    const rhs_vmem_dt: mtt.DType = if (packed_fp4) .i8 else .f8e4m3fn;
+    const v_rhs = rhs_bufs * (if (rhs_k_major) vmemBytes(capability, rhs_k_rows, bn, rhs_vmem_dt) else vmemBytes(capability, bn, rhs_k_rows, rhs_vmem_dt));
     const v_rscale_raw = if (block_n > 1)
         (if (batch_size > 1) @as(i64, 2) else @as(i64, 1)) * (if (rhs_k_major) vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, rhs_scale_dt) else vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt))
+    else if (rhs_k_major)
+        2 * vmemBytes(capability, sp.k_s_pad, bn, rhs_scale_dt)
     else
         2 * vmemBytes(capability, bn, sp.k_s_pad, rhs_scale_dt);
     const v_rscale_f32 = if (canPredecodeRhsScale(capability, block_n, sp.n_s_pad, sp.k_s_pad, rhs_scale_dt, rhs_k_major))
         (if (rhs_k_major) vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, .f32) else vmemBytes(capability, sp.n_s_pad, sp.k_s_pad, .f32))
+    else if (rhs_k_major and block_n == 1 and block_k == 32)
+        vmemBytes(capability, 32, mxu_cols * n_lane_mult, .f32)
     else
         0;
     const v_lscale = if (lhs_block_k > 0)
@@ -160,9 +174,9 @@ fn estimateVmem(
     const v_vpu = vmemBytes(capability, bm, mxu_cols * n_lane_mult, .f32) +
         2 * vmemBytes(capability, mxu_cols, mxu_cols, .f32) +
         2 * vmemBytes(capability, mxu_cols, mxu_cols, .bf16) +
-        // Per-row (`block_n == 1`, mxfp8) scale unpacking emits `[256, 128]` i32/f32 gathers
+        // N-major per-row (`block_n == 1`, mxfp8) scale unpacking emits `[256, 128]` i32/f32 gathers
         // that spill additional stack VMEM in LLO proportional to the weight tile.
-        if (block_n == 1) 8 * vmemBytes(capability, bn, sp.k_s_pad, .f32) else 0;
+        if (block_n == 1 and !rhs_k_major) 8 * vmemBytes(capability, bn, sp.k_s_pad, .f32) else 0;
 
     return v_lhs + v_rhs + v_rscale_raw + v_rscale_f32 + v_lscale + v_out + v_acc + v_vpu;
 }
@@ -233,6 +247,7 @@ pub fn selectPlan(
     out_dt: mtt.DType,
     lhs_block_k: i64,
     rhs_k_major: bool,
+    packed_fp4: bool,
 ) Plan {
     const mxu_cols: i64 = capability.mxuColumnSize();
     const vmem_limit = vmemLimitBytes(capability);
@@ -309,7 +324,7 @@ pub fn selectPlan(
                 const n_lane_mult: i64 = @min(@as(i64, capability.numMxus()), if (bn >= 2 * mxu_cols) @as(i64, 2) else @as(i64, 1));
                 const impl: KernelImpl = if (supportsDualMxu(capability, n_lane_mult) and bm_vec <= max_dual_bm) .dual_mxu else .tpu_matmul;
                 const sp = computeScalePads(capability, n_pad, k_aligned, in_blk, block_n, block_k, rhs_scale_dt, rhs_k_major);
-                const v_need = estimateVmem(capability, batch_size, m_est, n_pad, k_aligned, bm_vec, bn, in_blk, block_n, block_k, n_lane_mult, lhs_dt, rhs_scale_dt, lhs_scale_dt, out_dt, lhs_block_k, unpadded_m, rhs_k_major);
+                const v_need = estimateVmem(capability, batch_size, m_est, n_pad, k_aligned, bm_vec, bn, in_blk, block_n, block_k, n_lane_mult, lhs_dt, rhs_scale_dt, lhs_scale_dt, out_dt, lhs_block_k, unpadded_m, rhs_k_major, packed_fp4);
                 if (@divCeil(v_need * 5, 4) <= vmem_limit) {
                     return .{
                         .impl = impl,
@@ -345,6 +360,146 @@ pub fn selectPlan(
         .in_block_size = mxu_cols,
         .n_s_pad = fb_sp.n_s_pad,
         .k_s_pad = fb_sp.k_s_pad,
+        .n_lane_mult = 1,
+        .vmem_limit_bytes = vmem_limit,
+    };
+}
+
+fn estimatePostScaledVmem(
+    capability: Capability,
+    batch_size: i64,
+    m_pad: i64,
+    n_pad: i64,
+    k_pad: i64,
+    bm: i64,
+    bn: i64,
+    in_block_size: i64,
+    n_lane_mult: i64,
+    lhs_dt: mtt.DType,
+    rhs_dt: mtt.DType,
+    mxu_dt: mtt.DType,
+    out_dt: mtt.DType,
+    unpadded_m: bool,
+    rhs_k_major: bool,
+    is_per_channel: bool,
+    has_lhs_row_scale: bool,
+) i64 {
+    const mxu_cols: i64 = capability.mxuColumnSize();
+    const n_in = @divExact(k_pad, in_block_size);
+    const lhs_bufs: i64 = if (batch_size == 1 and m_pad == bm and n_in == 1) 1 else 2;
+    const rhs_bufs: i64 = if (batch_size == 1 and n_pad == bn and n_in == 1) 1 else 3;
+    const out_bufs: i64 = if (batch_size == 1 and m_pad == bm and n_pad == bn) 1 else 2;
+
+    const v_lhs = lhs_bufs * vmemBytes(capability, bm, in_block_size, lhs_dt) +
+        if (unpadded_m and batch_size == 1 and m_pad == bm and n_in == 1) vmemBytes(capability, bm, in_block_size, .bf16) else 0;
+    const v_rhs = rhs_bufs * (if (rhs_k_major) vmemBytes(capability, in_block_size, bn, rhs_dt) else vmemBytes(capability, bn, in_block_size, rhs_dt));
+    const v_ch: i64 = if (!is_per_channel)
+        0
+    else if (bn >= 1024 and @mod(@divExact(bn, 128), 8) == 0)
+        2 * vmemBytes(capability, @divExact(bn, 128), 128, .f32)
+    else
+        (if (batch_size > 1) @as(i64, 2) else @as(i64, 1)) * vmemBytes(capability, std.mem.alignForward(i64, @divExact(n_pad, 128), 8), 128, .f32);
+    const v_lr: i64 = if (has_lhs_row_scale)
+        (if (batch_size > 1 or m_pad > bm) @as(i64, 2) else @as(i64, 1)) * vmemBytes(capability, bm, 128, .f32)
+    else
+        0;
+    const v_out = out_bufs * vmemBytes(capability, bm, bn, out_dt);
+    const v_acc = if (n_in > 1) vmemBytes(capability, bm, bn, .f32) else 0;
+    const v_vpu = vmemBytes(capability, bm, mxu_cols * n_lane_mult, .f32) +
+        2 * vmemBytes(capability, mxu_cols, mxu_cols, mxu_dt);
+
+    return v_lhs + v_rhs + v_ch + v_lr + v_out + v_acc + v_vpu;
+}
+
+pub fn selectPostScaledPlan(
+    capability: Capability,
+    batch_size: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+    lhs_dt: mtt.DType,
+    rhs_dt: mtt.DType,
+    out_dt: mtt.DType,
+    rhs_k_major: bool,
+    native_fp8: bool,
+    is_per_channel: bool,
+    has_lhs_row_scale: bool,
+) Plan {
+    const mxu_cols: i64 = capability.mxuColumnSize();
+    const vmem_limit = vmemLimitBytes(capability);
+    const mxu_dt: mtt.DType = if (native_fp8) rhs_dt else .bf16;
+    const min_bm: i64 = @max(
+        sublaneTile(capability, lhs_dt),
+        @max(sublaneTile(capability, mxu_dt), sublaneTile(capability, out_dt)),
+    );
+    const max_dual_bm: i64 = if (capability.numAccumulators()) |acc| @as(i64, acc) * capability.numSublanes() else 0;
+    const unpadded_m = (m < min_bm and lhs_dt == .bf16 and !native_fp8 and !has_lhs_row_scale);
+    const m_aligned = if (unpadded_m) m else std.mem.alignForwardAnyAlign(i64, m, min_bm);
+    const k_aligned = std.mem.alignForwardAnyAlign(i64, k, mxu_cols);
+    const bn_order = pickBnOrder(n, k_aligned, m_aligned, rhs_k_major);
+
+    var bm_cands: [9]i64 = undefined;
+    var bm_count: usize = 0;
+    if (m_aligned <= 1024) {
+        bm_cands[bm_count] = m_aligned;
+        bm_count += 1;
+    }
+    if (!unpadded_m) {
+        for ([_]i64{ 1024, 512, 256, 128, 64, 32, 16, 8 }) |cand| {
+            if (cand >= min_bm and cand < m_aligned) {
+                bm_cands[bm_count] = cand;
+                bm_count += 1;
+            }
+        }
+    }
+
+    var in_blk = k_aligned;
+    while (in_blk >= mxu_cols) : (in_blk -= mxu_cols) {
+        if (@mod(k_aligned, in_blk) != 0) continue;
+
+        for (bm_cands[0..bm_count]) |bm| {
+            const m_pad = std.mem.alignForwardAnyAlign(i64, m, bm);
+            if (m_pad > m_aligned and (m_pad - m) * 4 > m) continue;
+            const bm_vec = std.mem.alignForwardAnyAlign(i64, bm, min_bm);
+            const m_est = if (unpadded_m) bm_vec else m_pad;
+            for (bn_order.items[0..bn_order.len]) |bn| {
+                const n_pad = std.mem.alignForwardAnyAlign(i64, n, bn);
+                if (rhs_k_major and batch_size == 1 and n_pad == bn and in_blk == k_aligned and n_pad * k_aligned >= 4 * MiB and k_aligned >= 2048) continue;
+                if (rhs_k_major and (bn == 256 or n_pad != n) and @mod(n, 256) == 0 and @mod(n, 512) == 256 and n >= 768 and n <= 2048 and in_blk > 1024) continue;
+                const n_lane_mult: i64 = @min(@as(i64, capability.numMxus()), if (bn >= 2 * mxu_cols) @as(i64, 2) else @as(i64, 1));
+                const impl: KernelImpl = if (supportsDualMxu(capability, n_lane_mult) and bm_vec <= max_dual_bm) .dual_mxu else .tpu_matmul;
+                const v_need = estimatePostScaledVmem(capability, batch_size, m_est, n_pad, k_aligned, bm_vec, bn, in_blk, n_lane_mult, lhs_dt, rhs_dt, mxu_dt, out_dt, unpadded_m, rhs_k_major, is_per_channel, has_lhs_row_scale);
+                if (@divCeil(v_need * 5, 4) <= vmem_limit) {
+                    return .{
+                        .impl = impl,
+                        .m_pad = m_pad,
+                        .n_pad = n_pad,
+                        .k_pad = k_aligned,
+                        .bm = bm,
+                        .bn = bn,
+                        .in_block_size = in_blk,
+                        .n_s_pad = 0,
+                        .k_s_pad = 0,
+                        .n_lane_mult = n_lane_mult,
+                        .vmem_limit_bytes = scopedVmemLimit(v_need, vmem_limit),
+                    };
+                }
+            }
+        }
+    }
+
+    const fb_bm = bm_cands[bm_count - 1];
+    const fb_bm_vec = std.mem.alignForwardAnyAlign(i64, fb_bm, min_bm);
+    return .{
+        .impl = if (supportsDualMxu(capability, 1) and fb_bm_vec <= max_dual_bm) .dual_mxu else .tpu_matmul,
+        .m_pad = std.mem.alignForwardAnyAlign(i64, m, fb_bm),
+        .n_pad = std.mem.alignForwardAnyAlign(i64, n, mxu_cols),
+        .k_pad = k_aligned,
+        .bm = fb_bm,
+        .bn = mxu_cols,
+        .in_block_size = mxu_cols,
+        .n_s_pad = 0,
+        .k_s_pad = 0,
         .n_lane_mult = 1,
         .vmem_limit_bytes = vmem_limit,
     };

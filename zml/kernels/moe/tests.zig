@@ -1162,8 +1162,8 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
     // Verify `expertScatterTokens` (`reduce_scatter` along `.t`) matches `expert` (`all_reduce`) bit-for-bit.
     const ScatterCheck = struct {
         fn run(input: Tensor, c: Case) Outputs {
-            const canonical = makeExpertFixture(c);
-            var prepared = prepareForBackend(canonical, .mosaic_tpu, false);
+            const canonical = fixtures.makeExpertFixture(c);
+            var prepared = fixtures.prepareForBackend(canonical, .mosaic_tpu, false);
             for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
                 const w = &projection.weight;
                 w.* = w.bitCast(.i8).withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
@@ -1246,5 +1246,33 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         const b128_exe = try b128.compile(std.testing.allocator, std.testing.io, platform);
         defer b128_exe.deinit();
         try b128.check(std.testing.allocator, std.testing.io, platform, &b128_exe);
+    }
+
+    // Exercise 2-TensorCore sharded pre-transposed native `.f8e4m3fn` NVFP4 (with SMEM `[E]`
+    // `global_scale`, Inkling-2 `2304x1152` `capped_swiglu`, and fused `.swiglu` + `.after_down`).
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, act: zml.moe.Activation, placement: Placement, non_unit: bool }{
+        .{ .tokens = 1, .width = 2304, .intermediate = 1152, .act = .{ .capped_swiglu = .{ .gate_cap = 4.0, .up_cap = 25.0 } }, .placement = .before_down, .non_unit = true },
+        .{ .tokens = 17, .width = 2304, .intermediate = 1152, .act = .{ .capped_swiglu = .{ .gate_cap = 4.0, .up_cap = 25.0 } }, .placement = .before_down, .non_unit = true },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .act = .{ .swiglu = .{ .limit = 7.0 } }, .placement = .after_down, .non_unit = true },
+    }) |v| {
+        const nv: Case = .{
+            .backend = .mosaic_tpu,
+            .scheme = .nvfp4,
+            .non_unit_scales = v.non_unit,
+            .activation = v.act,
+            .placement = v.placement,
+            .tokens = v.tokens,
+            .topk = 2,
+            .experts = 4,
+            .width = v.width,
+            .intermediate = v.intermediate,
+            .transposed_weights = true,
+            .transposed_scales = true,
+            .unrouted = true,
+            .expert_mesh = mesh,
+        };
+        const nv_exe = try nv.compile(std.testing.allocator, std.testing.io, platform);
+        defer nv_exe.deinit();
+        try nv.check(std.testing.allocator, std.testing.io, platform, &nv_exe);
     }
 }

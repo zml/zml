@@ -366,6 +366,7 @@ fn gmmDType(dtype: zml.DataType) mtt.DType {
 const Projection = struct {
     weight: Tensor,
     scales: ?Tensor = null,
+    global_scale: ?Tensor = null,
     block_k: i64 = 1,
     block_n: i64 = 1,
     packed_fp4: bool = false,
@@ -383,7 +384,7 @@ const Projection = struct {
         if (input_k < 256 or @mod(input_k, 128) != 0) return false;
         const s_dt = self.scales.?.dtype();
         return (s_dt == .i8 and self.block_k == 32 and self.block_n == 1) or
-            (self.packed_fp4 and s_dt == .f32 and self.block_k == 16 and self.block_n == 1) or
+            (self.packed_fp4 and (s_dt == .f8e4m3fn or s_dt == .f32) and self.block_k == 16 and self.block_n == 1) or
             (!self.packed_fp4 and s_dt == .f32 and self.block_k == 128 and self.block_n == 128 and
                 @mod(self.weight.dim(.out), 256) == 0);
     }
@@ -433,15 +434,21 @@ const Projection = struct {
         const expected_bk = @divCeil(input_size, block_k);
         const expected_bn = @divCeil(out, block_n);
         const valid_bk = scales.dim(.block_k) == expected_bk or
-            (transposed_scales and scales.dtype() == .i8 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 32)) or
+            (transposed_scales and (scales.dtype() == .i8 or scales.dtype() == .f8e4m3fn) and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 32)) or
             (transposed_scales and is_fp8_b128 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 8));
         const valid_bn = scales.dim(.block_n) == expected_bn or
             (transposed_scales and is_fp8_b128 and scales.dim(.block_n) == std.mem.alignForward(i64, expected_bn, 128));
         stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and valid_bk and valid_bn, "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
+        var global_scale: ?Tensor = null;
         if (q.scheme == .nvfp4) {
-            if (scales.dtype() != .f32) scales = scales.convert(.f32);
-            if (q.global_scale) |global_scale| {
-                scales = scales.mul(global_scale.asMultiplier().broad(scales.shape()));
+            // Keep checkpoint `.f8e4m3fn` scales native (1B vs 4B F32) and apply per-expert
+            // `global_scale` once in the FP32 MXU epilogue via SMEM scalar prefetch.
+            if (q.global_scale) |gs| {
+                const mult = gs.asMultiplier().convert(.f32);
+                global_scale = if (mult.shape().count() == 1)
+                    mult.asScalar().broad(.init(.{ .expert = w.dim(.expert) }, .f32))
+                else
+                    mult.reshape(.{ .expert = w.dim(.expert) });
             }
             if (!transposed_scales) {
                 scales = scales.transpose(.{ .expert, .block_k, .block_n });
@@ -468,7 +475,7 @@ const Projection = struct {
                 }
             }
         }
-        return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
+        return .{ .weight = w, .scales = scales, .global_scale = global_scale, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
     }
 };
 
@@ -564,7 +571,10 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         });
     }
     if (scales) |*s| {
-        if (projection.transposed_scales and s.dtype() == .i8 and projection.block_k == 32 and @mod(s.dim(.block_k), 32) != 0) {
+        if (projection.transposed_scales and
+            ((s.dtype() == .i8 and projection.block_k == 32) or (s.dtype() == .f8e4m3fn and projection.block_k == 16)) and
+            @mod(s.dim(.block_k), 32) != 0)
+        {
             const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), 32);
             s.* = s.pad(0, .{ .block_k = Tensor.Pad{ .high = aligned_bk - s.dim(.block_k) } });
         } else if (projection.transposed_scales and projection.transposed_weights and !projection.packed_fp4 and
@@ -626,6 +636,7 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
             sublanes,
         .fuse_act = fuse_act,
         .has_route_weights = rw_2d != null,
+        .has_global_scale = projection.global_scale != null,
         .weight_rows = weight_rows,
         .swiglu_limit = swiglu.limit,
         .swiglu_bias = swiglu.bias,
@@ -635,11 +646,17 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
 
     const expert_group_sizes = group_sizes.withTags(.{.expert});
     const group_offset = Tensor.zeroes(.init(.{1}, .i32));
+    const gs_smem: ?Tensor = if (projection.global_scale) |gs| gs.convert(.f32).reshape(.{rhs_k_n.dim(.expert)}).bitCast(.i32) else null;
     const out_shape = zml.Shape.init(.{ .token = lhs.dim(.token), .out = aligned_n }, out_dtype);
     const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
     const vmem_bytes: i64 = if (cfg.rhsTileN() > 4 * @as(i64, cap.mxuColumnSize())) @divFloor(vmem_cap * 3, 4) else @divFloor(vmem_cap, 2);
     const out = if (scales) |block_scales|
-        if (rw_2d) |rw|
+        if (gs_smem) |gs|
+            if (rw_2d) |rw|
+                gmm_ep.ScaledWeightedGlobalKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .global_scale = gs, .lhs = x, .rhs = w, .scales = block_scales, .route_weights = rw }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
+            else
+                gmm_ep.ScaledGlobalKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .global_scale = gs, .lhs = x, .rhs = w, .scales = block_scales }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
+        else if (rw_2d) |rw|
             gmm_ep.ScaledWeightedKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales, .route_weights = rw }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
         else
             gmm_ep.ScaledKernel.call(.{ .group_sizes = expert_group_sizes, .group_offset = group_offset, .lhs = x, .rhs = w, .scales = block_scales }, .{ .out = out_shape }, .{ .cfg = cfg, .extras = .{ .vmem_limit_bytes = vmem_bytes } }).out
@@ -677,8 +694,9 @@ fn canFuseMx4Swiglu(cap: Capability, gate_up: Projection, activation: Activation
     if (!gmm_ep.supportsDualMxuMx4(cap)) return false;
     if (quantize_input or hidden_dtype != .bf16) return false;
     if (!gate_up.fastDualMxuBf16(hidden_dtype)) return false;
-    const is_fp8_b128 = !gate_up.packed_fp4 and gate_up.block_k == 128 and gate_up.block_n == 128 and gate_up.scales.?.dtype() == .f32;
-    if (!is_fp8_b128 and gate_up.scales.?.dtype() != .i8) return false;
+    const s_dt = gate_up.scales.?.dtype();
+    const is_fp8_b128 = !gate_up.packed_fp4 and gate_up.block_k == 128 and gate_up.block_n == 128 and s_dt == .f32;
+    if (!is_fp8_b128 and s_dt != .i8 and s_dt != .f8e4m3fn) return false;
     switch (activation) {
         .swiglu => |s| if (s.scale != null) return false,
         else => return false,
@@ -690,7 +708,8 @@ fn canFuseMx4Swiglu(cap: Capability, gate_up: Projection, activation: Activation
     if (@mod(aligned_k, 128) != 0 or aligned_k < 256 or @mod(mid, mxu_cols) != 0 or @mod(tile_m, bf16_tile) != 0) return false;
     if (is_fp8_b128) return true;
     const elem_div: i64 = if (gate_up.packed_fp4) 2 else 1;
-    return 2 * @divExact(aligned_k, elem_div) * (2 * mid) <= fastMx4WeightVmem(cap);
+    const scale_col_bytes = std.mem.alignForward(i64, @divExact(aligned_k, gate_up.block_k), 32);
+    return 2 * (@divExact(aligned_k, elem_div) + scale_col_bytes) * (2 * mid) <= fastMx4WeightVmem(cap);
 }
 
 pub fn fusedExperts(
