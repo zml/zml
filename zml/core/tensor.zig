@@ -483,7 +483,7 @@ pub const Tensor = struct {
         const platform = zml.testing.env();
         const io = std.testing.io;
 
-        const inputs: [6]stdx.Packed(i4) = .{ .pack(-3.0, -2), .pack(-1, 1), .pack(2, 3), .pack(1, 2), .pack(3, 4), .pack(5, -5) };
+        const inputs = [_]i4{ -3, -2, -1, 1, 2, 3, 1, 2, 3, 4, 5, -5 };
         const x_t = Tensor.init(.{ 6, 2 }, .i4);
         const y_t = Tensor.init(.{ 6, 2 }, .i4);
         const z_t = Tensor.init(.{ 6, 2 }, .i4);
@@ -498,7 +498,7 @@ pub const Tensor = struct {
         const exe = try zml.module.compile(std.testing.allocator, std.testing.io, Local.memcopy, .{ x_t, y_t, z_t }, platform, .{});
         defer exe.deinit();
 
-        var x_d = try zml.Buffer.fromBytes(io, platform, x_t.shape(), @ptrCast(&inputs));
+        var x_d = try zml.Buffer.fromBytes(io, platform, x_t.shape(), std.mem.sliceAsBytes(&inputs));
         defer x_d.deinit();
 
         var y_d = try zml.Buffer.uninitialized(io, platform, y_t.shape(), .{});
@@ -1385,9 +1385,9 @@ pub const Tensor = struct {
         const zml = @import("core.zig");
         const platform = zml.testing.env();
         const x_f32 = [_]f32{ 0.0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
-        var x_f4: [x_f32.len / 2]floats.Float4E2M1.Packed = undefined;
-        for (&x_f4, 0..) |*f4_pack, i| {
-            f4_pack.* = .fromF32(x_f32[2 * i], x_f32[2 * i + 1]);
+        var x_f4: [x_f32.len]floats.Float4E2M1 = undefined;
+        for (&x_f4, x_f32) |*dst, v| {
+            dst.* = .fromF32(v);
         }
 
         const x_d: Tensor = .init(.{x_f32.len}, .f32);
@@ -1408,10 +1408,10 @@ pub const Tensor = struct {
         defer x_f4_xla_d.deinit();
         const x_f4_xla = try x_f4_xla_d.toSliceAlloc(std.testing.allocator, std.testing.io);
         defer x_f4_xla.free(std.testing.allocator);
-        const x_f4_items = x_f4_xla.items(floats.Float4E2M1.Packed);
+        const x_f4_items = x_f4_xla.items(floats.Float4E2M1);
 
         errdefer std.log.warn("convert(f32 -> f4e2m1) failed !\ninput f32:\n{d}\nzml.floats computed:\n{d}\nxla computed:\n{d}", .{ stdx.fmt.slice(&x_f32), stdx.fmt.slice(&x_f4), x_f4_xla });
-        try std.testing.expectEqualSlices(floats.Float4E2M1.Packed, &x_f4, x_f4_items);
+        try std.testing.expectEqualSlices(floats.Float4E2M1, &x_f4, x_f4_items);
     }
 
     test "convert f32 -> f8e3m4" {
@@ -1448,8 +1448,7 @@ pub const Tensor = struct {
     test "convert u2 -> u8" {
         const zml = @import("core.zig");
         const platform = zml.testing.env();
-        const x_u2: [2]stdx.Packed(u2) = .{ .pack(0, 1, 2, 3), .pack(3, 2, 1, 0) };
-        comptime std.debug.assert(@sizeOf(@TypeOf(x_u2)) == 2);
+        const x_u2 = [_]u2{ 0, 1, 2, 3, 3, 2, 1, 0 };
         const x_u8: [8]u8 = .{ 0, 1, 2, 3, 3, 2, 1, 0 };
 
         const x_u2_t: Tensor = .init(.{8}, .u2);
@@ -1463,7 +1462,7 @@ pub const Tensor = struct {
         );
         defer exe.deinit();
 
-        var x_d_buffer: zml.Buffer = try .fromBytes(std.testing.io, platform, x_u2_t.shape(), @ptrCast(&x_u2));
+        var x_d_buffer: zml.Buffer = try .fromBytes(std.testing.io, platform, x_u2_t.shape(), std.mem.sliceAsBytes(&x_u2));
         defer x_d_buffer.deinit();
 
         var x_u8_xla_d = try exe.eval(std.testing.allocator, std.testing.io, .{x_d_buffer});
@@ -1478,30 +1477,35 @@ pub const Tensor = struct {
         const floats = @import("floats.zig");
         const zml = @import("core.zig");
         const platform = zml.testing.env();
-        const x_f4_packed = [_]floats.Float4E2M1.Packed{ .fromF32(0, 0.5), .fromF32(1, 1.5), .fromF32(2, 3), .fromF32(4, 6) };
-
-        const x_t: Tensor = .init(.{x_f4_packed.len * 2}, .f4e2m1);
-        const exe = try zml.module.compile(
-            std.testing.allocator,
-            std.testing.io,
-            Tensor.convert,
-            .{ x_t, .f32 },
-            platform,
-            .{},
-        );
-        defer exe.deinit();
-
-        var x_f4_d: zml.Buffer = try .fromBytes(std.testing.io, platform, x_t.shape(), @ptrCast(&x_f4_packed));
-        defer x_f4_d.deinit();
-
-        var x_f32_d = try exe.eval(std.testing.allocator, std.testing.io, .{x_f4_d});
-        defer x_f32_d.deinit();
-        const x_f32_h = try x_f32_d.toSliceAlloc(std.testing.allocator, std.testing.io);
-        defer x_f32_h.free(std.testing.allocator);
-
+        const x_f4 = [_]floats.Float4E2M1{
+            .fromF32(0), .fromF32(0.5), .fromF32(1), .fromF32(1.5),
+            .fromF32(2), .fromF32(3),   .fromF32(4), .fromF32(6),
+        };
         const x_f32_expected = [_]f32{ 0.0, 0.5, 1, 1.5, 2, 3, 4, 6 };
-        errdefer std.log.warn("convert(f4e2m1x2 -> f32) failed !\ninput f4e2m1x2:\n{e}\nexpected:\n{any}\nxla computed:\n{any}", .{ stdx.fmt.slice(&x_f4_packed), x_f32_expected, x_f32_h });
-        try std.testing.expectEqualSlices(f32, &x_f32_expected, x_f32_h.items(f32));
+
+        for ([_]Shape{ .init(.{8}, .f4e2m1), .init(.{ 1, 1, 1, 1, 1, 1, 1, 3 }, .f4e2m1) }) |sh| {
+            const n = sh.count();
+            const exe = try zml.module.compile(
+                std.testing.allocator,
+                std.testing.io,
+                Tensor.convert,
+                .{ Tensor.fromShape(sh), .f32 },
+                platform,
+                .{},
+            );
+            defer exe.deinit();
+
+            var x_f4_d: zml.Buffer = try .fromBytes(std.testing.io, platform, sh, std.mem.sliceAsBytes(x_f4[0..n]));
+            defer x_f4_d.deinit();
+
+            var x_f32_d = try exe.eval(std.testing.allocator, std.testing.io, .{x_f4_d});
+            defer x_f32_d.deinit();
+            const x_f32_h = try x_f32_d.toSliceAlloc(std.testing.allocator, std.testing.io);
+            defer x_f32_h.free(std.testing.allocator);
+
+            errdefer std.log.warn("convert(f4e2m1 -> f32) failed !\ninput f4e2m1:\n{e}\nexpected:\n{any}\nxla computed:\n{any}", .{ stdx.fmt.slice(x_f4[0..n]), x_f32_expected[0..n], x_f32_h });
+            try std.testing.expectEqualSlices(f32, x_f32_expected[0..n], x_f32_h.items(f32));
+        }
     }
 
     /// Returns a Tensor containing the element-wise rounding operation of the input Tensor.

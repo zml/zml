@@ -9,6 +9,7 @@ const platforms = @import("platforms");
 const shardy = @import("mlir/dialects/shardy");
 const stdx = @import("stdx");
 
+const DataType = @import("dtype.zig").DataType;
 const Platform = @import("platform.zig").Platform;
 const PlatformDevice = @import("platform.zig").Device;
 const Shape = @import("shape.zig").Shape;
@@ -2440,6 +2441,104 @@ pub const Placement = struct {
         return res;
     }
 
+    /// A contiguous byte range within a packed row major buffer.
+    pub const ByteSpan = struct {
+        start: usize,
+        len: usize,
+    };
+
+    /// Iterates the contiguous packed byte spans belonging to one device's shard
+    /// in ascending row-major order.
+    pub const ByteSpanIterator = struct {
+        const Axis = struct {
+            dim: usize,
+            coord: usize = 0,
+            byte_stride: usize,
+        };
+
+        outer: stdx.BoundedArray(Axis, Shape.MAX_RANK) = .empty,
+        span_len: usize = 0,
+        current_start: usize = 0,
+        remaining: usize = 0,
+
+        pub fn len(self: ByteSpanIterator) usize {
+            return self.remaining;
+        }
+
+        pub fn next(self: *ByteSpanIterator) ?ByteSpan {
+            if (self.remaining == 0) return null;
+            const span: ByteSpan = .{ .start = self.current_start, .len = self.span_len };
+            self.remaining -= 1;
+            if (self.remaining > 0) {
+                var i = self.outer.len;
+                while (i > 0) {
+                    i -= 1;
+                    const axis = &self.outer.slice()[i];
+                    axis.coord += 1;
+                    self.current_start += axis.byte_stride;
+                    if (axis.coord < axis.dim) break;
+                    axis.coord = 0;
+                    self.current_start -= axis.dim * axis.byte_stride;
+                }
+            }
+            return span;
+        }
+    };
+
+    /// Returns an iterator over the contiguous packed byte spans owned by
+    /// `device_index`. Fails with `error.UnalignedByteAddress` if a sharded sub-byte
+    /// span starts or ends inside a byte.
+    pub fn packedByteSpans(
+        pl: *const Placement,
+        device_index: usize,
+        shape: Shape,
+    ) error{UnalignedByteAddress}!ByteSpanIterator {
+        std.debug.assert(shape.rank() == pl.local_dims.len);
+        const local_count = pl.localShape(shape).count();
+        if (local_count == 0) return .{};
+
+        if (shape.rank() == 0 or local_count == shape.count()) {
+            // A scalar or replicated shard owns the entire packed tensor,
+            // including odd element sub-byte shapes with a padded trailing byte.
+            return .{ .span_len = shape.byteSize(), .current_start = 0, .remaining = 1 };
+        }
+
+        const shard_slices = pl.slices(device_index, shape);
+        const slices_slice = shard_slices.constSlice();
+
+        var contiguous_axis: usize = shape.rank() - 1;
+        while (contiguous_axis > 0 and pl.local_dims.get(contiguous_axis) == shape.dim(contiguous_axis)) {
+            contiguous_axis -= 1;
+        }
+
+        const bit_strides = shape.computeBitStrides();
+        const inner = slices_slice[contiguous_axis];
+        const span_bits = inner.size * bit_strides.get(contiguous_axis);
+        if (@rem(span_bits, 8) != 0) return error.UnalignedByteAddress;
+
+        // Every outer stride and shard offset is an integer multiple of `span_bits`,
+        // so all byte divisions below are exact.
+        var iter: ByteSpanIterator = .{
+            .span_len = @intCast(@divExact(span_bits, 8)),
+            .current_start = @intCast(@divExact(inner.start * bit_strides.get(contiguous_axis), 8)),
+            .remaining = 1,
+        };
+
+        for (slices_slice[0..contiguous_axis], bit_strides.constSlice()[0..contiguous_axis]) |s, stride_bits| {
+            const byte_stride: usize = @intCast(@divExact(stride_bits, 8));
+            iter.current_start += @as(usize, @intCast(s.start)) * byte_stride;
+
+            const dim: usize = @intCast(s.size);
+
+            if (dim > 1) {
+                iter.outer.appendAssumeCapacity(.{ .dim = dim, .byte_stride = byte_stride });
+                iter.remaining *= dim;
+            }
+        }
+
+        return iter;
+    }
+
     /// Validate the contiguous source slice once before iterating over devices.
     /// The returned pointer includes the slice's byte offset.
     pub fn basePtr(pl: *const Placement, slice: Slice) [*]const u8 {
@@ -3321,4 +3420,49 @@ test "GSPMD executes a reduction across a folded logical axis" {
     var output = try exe.eval(allocator, io, .{input_buffer});
     defer output.deinit();
     try std.testing.expectEqual(expected, try output.getValue([4]i32, io));
+}
+
+test "Placement.packedByteSpans iterates packed spans and rejects unaligned splits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const runner: ShardingTest = .init(arena.allocator());
+
+    const physical = try runner.physical(.{2}, .{ .mesh = .torus });
+    const mesh_ = try Mesh.init("packed", &physical, .mesh(.{ .model = .balanced }), .parseBindings(.{ .model = .link_x }));
+
+    for (DataType.sub_byte_types) |dt| {
+        const unaligned: Shape = .withPartitioning(.init(.{ .cols = @as(i64, @intCast(8 / dt.bitSizeOf())) }, dt), &mesh_, .{ .cols = .model });
+        const unaligned_pl: Placement = try .init(&unaligned);
+        try std.testing.expectError(error.UnalignedByteAddress, unaligned_pl.packedByteSpans(0, unaligned));
+    }
+
+    const col_sharded: Shape = .withPartitioning(.init(.{ .rows = 4, .cols = 8 }, .u4), &mesh_, .{ .cols = .model });
+    const col_pl: Placement = try .init(&col_sharded);
+
+    var dev1_spans = try col_pl.packedByteSpans(1, col_sharded);
+    try std.testing.expectEqual(4, dev1_spans.len());
+
+    for ([_]Placement.ByteSpan{
+        .{ .start = 2, .len = 2 },
+        .{ .start = 6, .len = 2 },
+        .{ .start = 10, .len = 2 },
+        .{ .start = 14, .len = 2 },
+    }) |expected| {
+        try std.testing.expectEqual(expected, dev1_spans.next().?);
+    }
+
+    try std.testing.expect(dev1_spans.next() == null);
+
+    const odd_rep: Shape = .withPartitioning(.init(.{ .rows = 3, .cols = 3 }, .u4), &mesh_, .{});
+    const odd_pl: Placement = try .init(&odd_rep);
+    var odd_spans = try odd_pl.packedByteSpans(0, odd_rep);
+    try std.testing.expectEqual(Placement.ByteSpan{ .start = 0, .len = 5 }, odd_spans.next().?);
+    try std.testing.expect(odd_spans.next() == null);
+
+    const empty_shape: Shape = .withPartitioning(.init(.{ .rows = 0, .cols = 8 }, .u4), &mesh_, .{});
+    const empty_pl: Placement = try .init(&empty_shape);
+    var empty_spans = try empty_pl.packedByteSpans(0, empty_shape);
+    try std.testing.expectEqual(0, empty_spans.len());
+    try std.testing.expect(empty_spans.next() == null);
 }
