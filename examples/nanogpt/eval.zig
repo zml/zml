@@ -53,11 +53,9 @@ pub fn main(init: std.process.Init) !void {
     }
     const config_path, const train_path, const val_path, const model_path = args[1..5].*;
 
-    const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(config_path).?, .{});
-    defer dir.close(io);
-    const parsed_config = try model.parseConfig(model.Config, allocator, io, dir);
-    defer parsed_config.deinit();
-    const config = parsed_config.value;
+    const config = try model.parseConfig(allocator, io, config_path);
+    //defer parsed_config.deinit();
+    //const config = parsed_config.value;
 
     var platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
