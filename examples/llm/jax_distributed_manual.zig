@@ -4,12 +4,6 @@
 //! (`--metadata-mib`, `--metadata-broadcasts` times) before prefill, standing in
 //! for page tables or KV metadata. Followers check its checksum.
 //!
-//! Multi-process text generation where process 0 drives the chat and every
-//! other process follows it, like a JAX program does with
-//! `multihost_utils.broadcast_one_to_all`: process 0 reads the prompt, draws
-//! the sampling seed and tokenizes every turn, then hands them to the other
-//! processes with a collective instead of the coordination service.
-//!
 //!   llm_jax_distributed_manual --model=<path> --coordinator=10.0.0.1:8476 --process-index=0 --process-count=2 [--prompt=...]
 //!   llm_jax_distributed_manual --model=<path> --coordinator=10.0.0.1:8476 --process-index=1 --process-count=2
 
@@ -326,20 +320,13 @@ const Dot = struct {
     }
 };
 
-/// Replaces `rows.values` by the `rows.values` of process 0, like JAX's
-/// `multihost_utils.broadcast_one_to_all`: summing the rows of a `{devices, n}`
-/// array where process 0 contributes its values in one row and zeros everywhere
-/// else gives every process the values of process 0. `exe` comes from
-/// `compileBroadcastOneToAll`. Every process must call it in the same order,
-/// since it runs a collective.
-///
-/// JAX shards its rows over a `processes` axis, from a mesh grouping devices by
-/// process, so that each process contributes one row. Here each device holds
-/// one row, which needs no such mesh: row 0, on process 0's first device,
-/// carries the values. `rows` comes from `Rows.init` for the same `exe`, and is reused across calls:
-/// process 0 writes its values to `rows.values` before the call, and every
-/// process finds process 0's values there after it. With `dot`, `exe` comes from
-/// `compileBroadcastWithDot` instead.
+/// Replaces `rows.values` by the `rows.values` of process 0, like
+/// `broadcastOneToAll` in `jax_distributed.zig`. `exe` comes from
+/// `compileBroadcastOneToAll`, or `compileBroadcastWithDot` with `dot`. `rows`
+/// comes from `Rows.init` for the same `exe` and is reused across calls: process
+/// 0 writes its values to `rows.values` before the call, and every process finds
+/// process 0's values there after it. Every process must call it in the same
+/// order, since it runs a collective.
 fn broadcastOneToAll(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, exe: *const zml.Exe, rows: *const Rows, dot: ?*const Dot) !void {
     stdx.debug.assert(rows.shape.dim(.n) == exe.input_shapes[0].dim(.n), "broadcastOneToAll of {d} values got rows of {d}", .{ exe.input_shapes[0].dim(.n), rows.shape.dim(.n) });
 
