@@ -33,7 +33,12 @@ pub const Backend = enum {
 
     pub fn auto(platform: *const zml.Platform) Backend {
         return switch (platform.target) {
-            .cuda => if (cute.isAvailable(platform)) .cute else .triton,
+            .cuda => if (cute.isAvailable(platform))
+                .cute
+            else if (Backend.triton.isAvailable(platform))
+                .triton
+            else
+                .stablehlo,
             .rocm => .triton,
             .oneapi => .triton,
             .tpu => .mosaic_tpu,
@@ -50,7 +55,8 @@ pub const Backend = enum {
             .stablehlo => true,
             .tcl => platform.target == .furiosa,
             .triton => switch (platform.target) {
-                .cuda, .rocm, .oneapi => true,
+                .cuda => zml.platform.cuda.isTritonSupported(platform),
+                .rocm, .oneapi => true,
                 .cpu, .tpu, .neuron, .metal, .furiosa => false,
             },
             .metal => platform.target == .metal,

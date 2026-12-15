@@ -43,12 +43,15 @@ pub const Backend = enum {
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
             .cuda => b: {
-                const s = scheme orelse break :b .triton;
+                const has_triton = Backend.triton.isAvailable(platform);
+                const s = scheme orelse break :b if (has_triton) .triton else .stablehlo;
                 break :b switch (s) {
                     .mxfp4 => if (cute.isAvailable(platform))
                         .cute
+                    else if (has_triton)
+                        .triton
                     else
-                        .triton,
+                        error.UnsupportedQuantization,
                     .nvfp4 => if (cute.isNvfp4Supported(platform))
                         .cute
                     else if (flashinfer_cutlass.isNvfp4Supported(platform))
@@ -57,7 +60,10 @@ pub const Backend = enum {
                         .triton
                     else
                         error.UnsupportedQuantization,
-                    .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
+                    .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => if (has_triton)
+                        .triton
+                    else
+                        error.UnsupportedQuantization,
                 };
             },
             .rocm => b: {
@@ -103,7 +109,8 @@ pub const Backend = enum {
                 else => false,
             },
             .triton => switch (platform.target) {
-                .cuda, .rocm, .oneapi => true,
+                .cuda => zml.platform.cuda.isTritonSupported(platform),
+                .rocm, .oneapi => true,
                 else => false,
             },
             .mosaic_tpu => platform.target == .tpu,
