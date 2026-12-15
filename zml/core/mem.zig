@@ -93,7 +93,10 @@ pub const UninitializedBufferAllocator = struct {
             .dst = .{ .memory = self.memory.pjrt_memory },
         }) catch return null;
 
-        const opaque_ptr: [*]u8 = @ptrCast(pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api) catch unreachable);
+        const opaque_ptr: [*]u8 = @ptrCast(pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api) catch {
+            pjrt_buffer.deinit(pjrt_api);
+            return null;
+        });
         const payload: [*]u8 = @ptrFromInt(Header.payloadAddress(@intFromPtr(opaque_ptr), alignment));
         std.debug.assert(@intFromPtr(payload) + len <= @intFromPtr(opaque_ptr) + total_len);
 
@@ -187,7 +190,8 @@ pub const DmaMapAllocator = struct {
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *const DmaMapAllocator = @ptrCast(@alignCast(ctx));
-        self.platform.pjrt_client.dmaUnmap(self.platform.pjrt_api, @ptrCast(buf[0..buf.len])) catch unreachable;
+        self.platform.pjrt_client.dmaUnmap(self.platform.pjrt_api, buf) catch |err|
+            std.debug.panic("Failed to unmap DMA buffer before freeing it: {s}", .{@errorName(err)});
         self.parent.rawFree(buf, alignment, ret_addr);
     }
 };
