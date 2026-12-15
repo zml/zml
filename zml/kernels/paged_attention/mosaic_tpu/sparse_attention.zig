@@ -962,18 +962,22 @@ fn callDecodeScGather(
         var nxt_idx = if (has_next) idx_pad.slice(.b, .{ .start = nxt_off, .end = nxt_end }) else idx_pad;
         var nxt_q_slice = if (has_next) q_tagged.slice(.b, .{ .start = nxt_off, .end = nxt_end }) else prev_q_slice;
 
-        var gkv = prev_g.gathered_kv;
-        var gmeta = prev_g.run_meta;
-        var fenced: stdx.BoundedArray(*zml.Tensor, 6) = .empty;
-        fenced.appendAssumeCapacity(&gkv);
-        fenced.appendAssumeCapacity(&gmeta);
-        fenced.appendAssumeCapacity(&prev_q_slice);
-        if (w >= 2) fenced.appendAssumeCapacity(&outs[w - 2]);
+        const fenced = zml.ops.optimizationBarrier(.{
+            .gkv = prev_g.gathered_kv,
+            .gmeta = prev_g.run_meta,
+            .prev_q = prev_q_slice,
+            .prev_out = @as(?zml.Tensor, if (w >= 2) outs[w - 2] else null),
+            .nxt_idx = @as(?zml.Tensor, if (has_next) nxt_idx else null),
+            .nxt_q = @as(?zml.Tensor, if (has_next) nxt_q_slice else null),
+        });
+        const gkv = fenced.gkv;
+        const gmeta = fenced.gmeta;
+        prev_q_slice = fenced.prev_q;
+        if (w >= 2) outs[w - 2] = fenced.prev_out.?;
         if (has_next) {
-            fenced.appendAssumeCapacity(&nxt_idx);
-            fenced.appendAssumeCapacity(&nxt_q_slice);
+            nxt_idx = fenced.nxt_idx.?;
+            nxt_q_slice = fenced.nxt_q.?;
         }
-        zml.ops.optimizationBarrier(fenced.constSlice());
 
         outs[w - 1] = launchDecode(
             mlir_ctx,
