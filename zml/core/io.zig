@@ -1426,9 +1426,18 @@ const DirectMemoryWriter = struct {
 
         if (self.interface.end == self.interface.buffer.len) try self.commitWindow();
         const remote = self.remoteBytes();
-        if (remote > 0) {
+        if (remote >= 1 << 20) {
             const n = limit.minInt(remote);
             file_reader.seekBy(@intCast(n)) catch return error.ReadFailed;
+            try self.skipRemoteBytes(n);
+            return n;
+        }
+        if (remote > 0) {
+            // Bench: read through gaps under 1 MiB so the kernel keeps seeing sequential reads.
+            const scratch = self.allocator.alloc(u8, limit.minInt(remote)) catch return error.WriteFailed;
+            defer self.allocator.free(scratch);
+            const n = file_reader.interface.readSliceShort(scratch) catch return error.ReadFailed;
+            if (n == 0) return error.EndOfStream;
             try self.skipRemoteBytes(n);
             return n;
         }
