@@ -1422,7 +1422,7 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
         if (!std.mem.eql(u8, memory.kind_(pjrt_api), "device")) break memory;
     } else return error.MemoryNotFound;
 
-    var pjrt_buffer = try pjrt_client.createViewOfDeviceBuffer(pjrt_api, .{
+    const pjrt_buffer = try pjrt_client.createViewOfDeviceBuffer(pjrt_api, .{
         .device_buffer_ptr = buffer.data,
         .dims = shape.dims(),
         .element_type = pjrtx.bufferTypeFromDtype(shape.dtype()),
