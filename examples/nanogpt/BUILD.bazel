@@ -42,6 +42,24 @@ zig_binary(
 
 zig_binary(
     visibility = ["//visibility:public"],
+    name = "bench",
+    main = "train.zig",
+    srcs = SRCS,
+    args = [
+        "$(location weights/bench/config.json)",
+        "$(location weights/fineweb/fineweb_train_000001.bin)",
+        "$(location weights/bench/bench.init.safetensors)",
+    ],
+    data = [
+        "weights/bench/config.json",
+        "weights/fineweb/fineweb_train_000001.bin",
+        "weights/bench/bench.init.safetensors",
+    ],
+    deps = ["@zml//zml"],
+)
+
+zig_binary(
+    visibility = ["//visibility:public"],
     name = "infer",
     main = "inference.zig",
     srcs = SRCS,
