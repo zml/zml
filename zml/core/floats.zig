@@ -1,4 +1,4 @@
-///! Conversion utilities between different Floating point formats.
+//! Conversion utilities between different Floating point formats.
 const std = @import("std");
 
 fn FloatConversionHelpers(Float: type) type {
@@ -19,15 +19,22 @@ fn FloatConversionHelpers(Float: type) type {
         const exponent_bits: u8 = @typeInfo(@FieldType(Float, "exponent")).int.bits;
         const f32_mantissa_bits: u8 = @typeInfo(@FieldType(Float32, "mantissa")).int.bits;
         const exp_bias: i16 = if (@hasDecl(Float, "exp_bias")) Float.exp_bias else std.math.maxInt(@Int(.unsigned, exponent_bits - 1));
-        const exp_off: u8 = FloatConversionHelpers(Float32).exp_bias - exp_bias;
+        const exp_off: u8 = std.math.floatExponentMax(f32) - exp_bias;
         const Bits = info.@"struct".backing_integer.?;
         const max_bits: Bits = @bitCast(Float.max);
         const zero = FloatHelpers(Float).zero;
         const neg = FloatHelpers(Float).neg;
-        // Like ml_dtypes, formats without NaN convert it to a negative zero,
-        // and formats without infinity overflow to NaN, or to max without NaN.
+        // Like ml_dtypes, formats without NaN use a negative zero in its place
+        // (+NaN converts to -0 and -NaN to +0), and formats without infinity
+        // overflow to NaN, or to max without NaN.
         const nan: Float = if (@hasDecl(Float, "nan")) Float.nan else neg(zero);
         const overflow: Float = if (@hasDecl(Float, "inf")) Float.inf else if (@hasDecl(Float, "nan")) Float.nan else Float.max;
+
+        // The conversions rely on every finite value being a normal f32,
+        // and on f32 subnormals rounding to zero.
+        comptime {
+            std.debug.assert(exp_off > mantissa_bits + 1);
+        }
 
         /// Lossy conversion from f32, similar to @floatCast
         pub fn fromF32(f: f32) Float {
@@ -114,11 +121,10 @@ fn FloatHelpers(Float: type) type {
 
         pub fn neg(x: Float) Float {
             if (negative_zero_is_nan and x.exponent == 0 and x.mantissa == 0) return x;
-            return .{
-                .sign = x.sign ^ 1,
-                .exponent = x.exponent,
-                .mantissa = x.mantissa,
-            };
+            // Flips the sign bit as an integer: with a struct initializer, Zig's x86_64 backend
+            // can leave the padding bits of a 4-bit float set in memory.
+            const Bits = info.@"struct".backing_integer.?;
+            return @bitCast(@as(Bits, @bitCast(x)) ^ (1 << (@bitSizeOf(Bits) - 1)));
         }
 
         pub fn formatNumber(x: Float, writer: *std.Io.Writer, n: std.fmt.Number) std.Io.Writer.Error!void {
@@ -186,7 +192,12 @@ pub const Float64 = packed struct(u64) {
         return @floatCast(@as(f64, @bitCast(x)));
     }
 
-    pub const formatNumber = Helpers.formatNumber;
+    pub fn formatNumber(x: Float64, writer: *std.Io.Writer, n: std.fmt.Number) std.Io.Writer.Error!void {
+        switch (n.mode) {
+            .binary, .octal, .hex => try Helpers.formatNumber(x, writer, n),
+            else => try writer.printFloat(@as(f64, @bitCast(x)), n),
+        }
+    }
 };
 
 pub const Float8E4M3B11FNUZ = packed struct(u8) {
@@ -344,10 +355,9 @@ pub const BFloat16 = packed struct(u16) {
     }
 
     // Specialized versions of to/from F32. Since BFloat16 has the same exponent range than F32,
-    // no overflow/underflow can happen, simplifiying conversion logic.
+    // it's the upper half of the F32, simplifying conversion logic.
     pub fn toF32(self: BFloat16) f32 {
-        // Pad the BF16 with zeros 0
-        return @bitCast([2]u16{ 0, @bitCast(self) });
+        return @bitCast(@as(u32, @as(u16, @bitCast(self))) << 16);
     }
 
     pub fn fromF32(float32: f32) BFloat16 {
@@ -372,10 +382,6 @@ test BFloat16 {
     try std.testing.expectEqual(BFloat16.fromF32(1.0 / 128.0), BFloat16{ .sign = 0, .exponent = 127 - 7, .mantissa = 0 });
     try std.testing.expectEqual(std.mem.toBytes(BFloat16.inf.neg()), [_]u8{ 0x80, 0xff });
     try std.testing.expectEqual(BFloat16.inf, BFloat16.fromF32(std.math.inf(f32)));
-    // Ties round to even, NaNs keep their sign.
-    try std.testing.expectEqual(BFloat16.fromF32(1.0), BFloat16.fromF32(1.0 + 0x1p-8));
-    try std.testing.expectEqual(BFloat16.fromF32(1.0 + 0x1p-6), BFloat16.fromF32(1.0 + 0x3p-8));
-    try std.testing.expectEqual(BFloat16.nan.neg(), BFloat16.fromF32(@bitCast(@as(u32, 0xffff_ffff))));
 
     try testCustomFloat(BFloat16, .{
         .lossless = &[_]f32{ 0, -2, 1.0 / 128.0, -1e64, std.math.inf(f32) },
@@ -548,7 +554,10 @@ test "conversions match ml_dtypes" {
 
         for (expected.decoded, 0..) |f32_bits, bits| {
             const x: Float = @bitCast(@as(Bits, @intCast(bits)));
+            const f: f32 = @bitCast(f32_bits);
             try std.testing.expectEqual(f32_bits, @as(u32, @bitCast(x.toF32())));
+            try std.testing.expectEqual(std.math.isInf(f), isInf(x));
+            if (@hasDecl(Float, "isNan")) try std.testing.expectEqual(std.math.isNan(f), x.isNan());
         }
         for (expected.run_first, expected.run_encoded, 0..) |first, encoded, i| {
             const last = if (i + 1 < expected.run_first.len) expected.run_first[i + 1] - 1 else std.math.maxInt(u32);
@@ -557,20 +566,133 @@ test "conversions match ml_dtypes" {
                 try std.testing.expectEqual(encoded, @as(Bits, @bitCast(x)));
             }
         }
+        // ±0, ±1, ±max, ±inf and ±NaN can sit inside a run. 8, 512 and 81920 are inside overflow runs.
+        for ([_]u32{ 0x00000000, 0x3f800000, 0x7f7fffff, 0x7f800000, 0x7fc00000, 0x80000000, 0xbf800000, 0xff7fffff, 0xff800000, 0xffc00000, 0x41000000, 0x44000000, 0x47a00000 }) |f32_bits| {
+            var i: usize = 0;
+            while (i + 1 < expected.run_first.len and expected.run_first[i + 1] <= f32_bits) i += 1;
+            const x: Float = .fromF32(@bitCast(f32_bits));
+            try std.testing.expectEqual(expected.run_encoded[i], @as(Bits, @bitCast(x)));
+        }
+    }
+
+    for (golden.BFloat16.f32_bits, golden.BFloat16.encoded, golden.BFloat16.decoded) |f32_bits, encoded, decoded| {
+        const x: BFloat16 = .fromF32(@bitCast(f32_bits));
+        try std.testing.expectEqual(encoded, @as(u16, @bitCast(x)));
+        try std.testing.expectEqual(decoded, @as(u32, @bitCast(x.toF32())));
+    }
+    // ml_dtypes decodes bfloat16 by shifting, keeping NaN payloads.
+    for (0..1 << 16) |bits| {
+        const x: BFloat16 = @bitCast(@as(u16, @intCast(bits)));
+        try std.testing.expectEqual(@as(u32, @intCast(bits)) << 16, @as(u32, @bitCast(x.toF32())));
+        try std.testing.expectEqual(std.math.isNan(x.toF32()), x.isNan());
+        try std.testing.expectEqual(std.math.isInf(x.toF32()), isInf(x));
     }
 }
 
+test "constants" {
+    try std.testing.expectEqual(@as(u32, @bitCast(std.math.nan(f32))), @as(u32, @bitCast(Float32.nan)));
+    try std.testing.expectEqual(@as(u64, @bitCast(std.math.nan(f64))), @as(u64, @bitCast(Float64.nan)));
+    try std.testing.expectEqual(std.math.floatMax(f32), @as(f32, @bitCast(Float32.max)));
+    try std.testing.expectEqual(std.math.floatMax(f64), @as(f64, @bitCast(Float64.max)));
+    try std.testing.expectEqual(-std.math.floatMax(f64), @as(f64, @bitCast(Float64.min)));
+    try std.testing.expectEqual(0x7f7f, @as(u16, @bitCast(BFloat16.max)));
+    try std.testing.expectEqual(0x1p127, Float8E8M0.max.toF32());
+    try std.testing.expectEqual(0x1p-127, Float8E8M0.min.toF32());
+    inline for (.{ Float32, Float64, BFloat16, Float8E3M4, Float8E4M3, Float8E5M2 }) |T| {
+        try std.testing.expect(isInf(T.inf) and isInf(T.minus_inf) and !isInf(T.max) and T.nan.isNan());
+        try std.testing.expectEqual(-std.math.inf(f32), T.minus_inf.toF32());
+    }
+    inline for (.{ Float32, BFloat16, Float4E2M1, Float8E3M4, Float8E4M3, Float8E4M3B11FNUZ, Float8E4M3FN, Float8E4M3FNUZ, Float8E5M2, Float8E5M2FNUZ }) |T| {
+        try std.testing.expectEqual(-T.max.toF32(), T.min.toF32());
+    }
+}
+
+test floatCast {
+    const bf16 = struct {
+        fn bits(x: anytype) u16 {
+            return @bitCast(floatCast(BFloat16, x));
+        }
+    }.bits;
+    // Rounding these to f32 first would land on a tie and round to even.
+    try std.testing.expectEqual(0x3f81, bf16(@as(f64, 0x1.0100000000001p0)));
+    try std.testing.expectEqual(0xbf81, bf16(@as(f64, -0x1.02fffffffp0)));
+    try std.testing.expectEqual(0x3f81, bf16(@as(f128, 0x1.01000000000000000000001p0)));
+    try std.testing.expectEqual(0x3f81, bf16(0x1.01000000000000000000001p0));
+    try std.testing.expectEqual(0x4b81, bf16(@as(i64, (1 << 24) + (1 << 16) + 1)));
+    try std.testing.expectEqual(0x7b81, bf16((1 << 120) + (1 << 112) + 1));
+    try std.testing.expectEqual(0xfeff, bf16(@as(i128, -((1 << 127) - (1 << 118) - 1))));
+    var wide: u256 = (1 << 120) + (1 << 112) + 1;
+    _ = &wide;
+    try std.testing.expectEqual(0x7b81, bf16(wide));
+    // The odd f32 next to these is one step away from the nearest one.
+    try std.testing.expectEqual(0x3f81, bf16(@as(f64, 0x1.02fffc0001p0)));
+    try std.testing.expectEqual(0x3f81, bf16(@as(f64, 0x1.010003ffffp0)));
+    // An odd nearest f32, a real tie, overflow, 80-bit floats, NaN sign and identity.
+    try std.testing.expectEqual(0x3f81, bf16(@as(f64, 0x1.0100018p0)));
+    try std.testing.expectEqual(0x3f82, bf16(@as(f64, 0x1.03p0)));
+    try std.testing.expectEqual(0x7f80, bf16(1 << 200));
+    try std.testing.expectEqual(0x0001, bf16(@as(f80, 0x1p-133)));
+    try std.testing.expectEqual(0x0001, comptime bf16(@as(c_longdouble, 0x1p-133)));
+    try std.testing.expectEqual(0x0001, @as(u16, @bitCast(floatCast(f16, @as(f80, 0x1p-24)))));
+    try std.testing.expectEqual(0xffc0, bf16(-std.math.nan(f16)));
+    try std.testing.expectEqual(0x7f81, bf16(@as(BFloat16, @bitCast(@as(u16, 0x7f81)))));
+
+    try std.testing.expectEqual(0x39, @as(u8, @bitCast(floatCast(Float8E4M3FN, @as(f64, 0x1.1000004p0)))));
+    try std.testing.expectEqual(0x39, @as(u8, @bitCast(floatCast(Float8E4M3FN, @as(Float64, @bitCast(@as(f64, 0x1.1000004p0)))))));
+    try std.testing.expectEqual(0x3f800000, @as(u32, @bitCast(floatCast(Float32, @as(f64, 1 + 0x1p-30)))));
+    try std.testing.expectEqual(0x3f800001, @as(u32, @bitCast(floatCast(Float32, @as(f128, 1 + 0x1p-24 + 0x1p-80)))));
+    try std.testing.expectEqual(0x3f800001, @as(u32, @bitCast(floatCast(f32, @as(f128, 1 + 0x1p-24 + 0x1p-80)))));
+    try std.testing.expectEqual(0x3ff0000001000000, @as(u64, @bitCast(floatCast(Float64, @as(f128, 0x1.0000001p0)))));
+    try std.testing.expectEqual(0x1.0000001p0, floatCast(f64, @as(Float64, @bitCast(@as(f64, 0x1.0000001p0)))));
+    try std.testing.expectFmt("0.30000000000000004", "{d}", .{@as(Float64, @bitCast(@as(f64, 0.1) + 0.2))});
+}
+
+/// Converts a float or an integer to the float type `T`, rounding it only once.
 pub fn floatCast(T: type, x: anytype) T {
-    return switch (T) {
-        f64, f32, f16 => switch (@TypeOf(x)) {
-            f64, f32, f16 => @floatCast(x),
-            else => @floatCast(x.toF32()),
-        },
-        else => switch (@TypeOf(x)) {
-            f64, f32, f16 => .fromF32(x),
-            else => .fromF32(x.toF32()),
-        },
+    const X = @TypeOf(x);
+    if (T == X) return x;
+
+    const native = switch (@typeInfo(X)) {
+        .int, .comptime_int => intToF128(x),
+        // f128 holds comptime floats and 80-bit floats exactly.
+        // Zig's 80-bit float narrowing is wrong for subnormal results.
+        .comptime_float => @as(f128, x),
+        .float => |float| if (float.bits == 80) @as(f128, x) else x,
+        else => if (X == Float64) @as(f64, @bitCast(x)) else x.toF32(),
     };
+    return switch (T) {
+        // On x86, LLVM folds the widening above back into the 80-bit float to f16 narrowing.
+        f16 => @floatCast(if (@TypeOf(native) == f128) roundToOddF32(native) else native),
+        f64, f32 => @floatCast(native),
+        Float32 => @bitCast(@as(f32, @floatCast(native))),
+        Float64 => @bitCast(@as(f64, @floatCast(native))),
+        else => .fromF32(roundToOddF32(native)),
+    };
+}
+
+/// Narrows to f32 rounding to odd, so that rounding the result again to a format with
+/// at least two fewer mantissa bits is the same as rounding `x` to that format directly.
+fn roundToOddF32(x: anytype) f32 {
+    const nearest: f32 = @floatCast(x);
+    const bits: u32 = @bitCast(nearest);
+    if (nearest == x or std.math.isNan(x) or bits & 1 == 1) return nearest;
+    // `nearest` is even: the f32 on the other side of `x` is odd.
+    return @bitCast(if (@abs(x) > @abs(nearest)) bits + 1 else bits - 1);
+}
+
+/// Converts an integer to f128, rounding to odd when it has more than 113 significant bits.
+fn intToF128(x: anytype) f128 {
+    const int = if (@TypeOf(x) == comptime_int) @as(std.math.IntFittingRange(x, x), x) else x;
+    const magnitude = @abs(int);
+    const Magnitude = @TypeOf(magnitude);
+    if (@bitSizeOf(Magnitude) <= 113) return @floatFromInt(int);
+
+    // Keep the 113 leading bits, and set the lowest of them if any dropped bit is set.
+    const dropped_bits: std.math.Log2Int(Magnitude) = @intCast((@bitSizeOf(Magnitude) - @clz(magnitude)) -| 113);
+    const kept = magnitude >> dropped_bits;
+    const sticky = @intFromBool(kept << dropped_bits != magnitude);
+    const odd = std.math.ldexp(@as(f128, @floatFromInt(@as(u113, @intCast(kept | sticky)))), dropped_bits);
+    return if (int < 0) -odd else odd;
 }
 
 pub fn isInf(x: anytype) bool {
@@ -602,7 +724,7 @@ fn testCustomFloat(FloatT: type, test_case: TestCase) !void {
 }
 
 fn expectApproxEqRel(FloatT: type, x: FloatT, y: FloatT, tolerance: FloatT) !void {
-    if (!std.math.approxEqRel(f32, x, y, tolerance)) {
+    if (!std.math.approxEqRel(FloatT, x, y, tolerance)) {
         std.log.err("expected ~{d}, got {d}", .{ x, y });
         return error.TestUnexpectedResult;
     }

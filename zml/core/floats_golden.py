@@ -48,6 +48,15 @@ def runs(dtype):
     return first, encode(dtype, first)
 
 
+def bfloat16():
+    """f32 bit patterns around each kind of bfloat16 rounding, their encodings and decoded f32 bits."""
+    high = np.array([0x0000, 0x0001, 0x007F, 0x0080, 0x3F80, 0x3F81, 0x7F7E, 0x7F7F, 0x7F80, 0x7FC0, 0x7FFF], dtype=np.uint32)
+    low = np.array([0x0000, 0x0001, 0x7FFF, 0x8000, 0x8001, 0xFFFF], dtype=np.uint32)
+    f32_bits = ((np.concatenate([high, high | 0x8000]) << 16)[:, None] | low).reshape(-1)
+    encoded = f32_bits.view(np.float32).astype(ml_dtypes.bfloat16)
+    return f32_bits, encoded.view(np.uint16), encoded.astype(np.float32).view(np.uint32)
+
+
 def array(name, zig_type, values, digits, per_row):
     rows = [values[i : i + per_row] for i in range(0, len(values), per_row)]
     body = "".join("        " + " ".join(f"0x{v:0{digits}x}," for v in row) + "\n" for row in rows)
@@ -67,3 +76,12 @@ for name, dtype in TYPES.items():
     print(array("run_first", "u32", first.tolist(), 8, 8), end="")
     print(array("run_encoded", "u8", encoded.tolist(), 2, 16), end="")
     print("};")
+
+
+f32_bits, encoded, decoded = bfloat16()
+print("\npub const BFloat16 = struct {")
+print("    /// f32 bits `f32_bits[i]` convert to `encoded[i]`, which converts back to f32 bits `decoded[i]`.")
+print(array("f32_bits", "u32", f32_bits.tolist(), 8, 8), end="")
+print(array("encoded", "u16", encoded.tolist(), 4, 12), end="")
+print(array("decoded", "u32", decoded.tolist(), 8, 8), end="")
+print("};")

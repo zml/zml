@@ -211,6 +211,8 @@ pub const DataType = enum(u8) {
     }
 
     pub fn zero(dtype: DataType) Value {
+        // Like XLA's LiteralUtil::Zero: f8e8m0 has no zero, its smallest value stands in.
+        if (dtype == .f8e8m0) return .{ .f8e8m0 = .min };
         return .init(dtype, 0);
     }
 
@@ -276,9 +278,9 @@ pub const DataType = enum(u8) {
 
         /// Creates `Data` from a `value`.
         ///
-        /// If the `dtype` and `@TypeOf(value)` are incompatible
-        /// or a cast from `value` to `FieldType(dtype)` would
-        /// be lossy, a panic occurs.
+        /// Custom float dtypes convert like ml_dtypes.
+        /// A panic occurs if the `dtype` and `@TypeOf(value)` are incompatible,
+        /// or if a comptime integer `value` doesn't fit an integer `dtype`.
         pub fn init(dtype_: DataType, value: anytype) Value {
             const T = @TypeOf(value);
             const Ti = @typeInfo(T);
@@ -290,8 +292,7 @@ pub const DataType = enum(u8) {
                     else => @panic("Could not create Value of type bool from value of type " ++ @typeName(T)),
                 },
                 inline .f4e2m1, .f8e3m4, .f8e4m3, .f8e4m3b11fnuz, .f8e4m3fn, .f8e4m3fnuz, .f8e5m2, .f8e5m2fnuz, .f8e8m0, .bf16 => |tag| switch (Ti) {
-                    .comptime_int, .int => @unionInit(Value, @tagName(tag), @FieldType(Value, @tagName(tag)).fromF32(@floatFromInt(value))),
-                    .comptime_float, .float => @unionInit(Value, @tagName(tag), @FieldType(Value, @tagName(tag)).fromF32(@floatCast(value))),
+                    .comptime_int, .int, .comptime_float, .float => @unionInit(Value, @tagName(tag), floats.floatCast(@FieldType(Value, @tagName(tag)), value)),
                     else => @panic("Could not create Value of type bf16 from value of type " ++ @typeName(T)),
                 },
                 inline .f16, .f32, .f64 => |tag| switch (Ti) {
@@ -330,6 +331,13 @@ pub const DataType = enum(u8) {
             try std.testing.expectEqual(20, Value.init(.f16, @as(u8, 20)).f16);
             try std.testing.expectEqual(-20, Value.init(.f16, @as(i8, -20)).f16);
             try std.testing.expectEqual(2000.5, Value.init(.f16, @as(f32, 2000.5)).f16);
+
+            // Rounding these to f32 first would land on a tie and round to even.
+            try std.testing.expectEqual(0x3f81, @as(u16, @bitCast(Value.init(.bf16, @as(f64, 0x1.0100000000001p0)).bf16)));
+            try std.testing.expectEqual(0x3f81, @as(u16, @bitCast(Value.init(.bf16, 0x1.01000000000000000000001p0).bf16)));
+            try std.testing.expectEqual(0x4b81, @as(u16, @bitCast(Value.init(.bf16, @as(i64, (1 << 24) + (1 << 16) + 1)).bf16)));
+
+            try std.testing.expectEqual(0x00, @as(u8, @bitCast(DataType.zero(.f8e8m0).f8e8m0)));
 
             try std.testing.expectEqual(true, Value.init(.bool, true).bool);
 
