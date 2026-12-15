@@ -528,9 +528,14 @@ pub const Tensor = struct {
             .{ start, start + count, self.name, self.shape },
         );
 
+        const prefix = self.shape.setDim(0, start);
+        stdx.debug.assert(prefix.hasWholeBytes(), "Checkpoint slice starts inside a byte: {f}", .{self.shape});
+
         var sliced = self;
-        sliced.offset += @intCast(start * self.shape.computeByteStrides().get(0));
         sliced.shape = self.shape.setDim(0, count);
+        stdx.debug.assert(sliced.shape.hasWholeBytes(), "Checkpoint slice ends inside a byte: {f}", .{sliced.shape});
+        sliced.offset += prefix.byteSize();
+
         return sliced;
     }
 
@@ -669,4 +674,33 @@ fn stringToDtype(safetensor_dtype: []const u8) !DataType {
         log.err("Unsupported safetensor data type: {s}", .{safetensor_dtype});
         return error.UnsupportedDataType;
     };
+}
+
+test "sliceFirstAxis uses packed sub-byte offsets" {
+    for (DataType.sub_byte_types) |dtype| {
+        const items_per_byte: i64 = @intCast(8 / dtype.bitSizeOf());
+
+        const tensor: Tensor = .{
+            .file_uri = "unused.safetensors",
+            .name = "weight",
+            .shape = .init(.{ 4, 8 }, dtype),
+            .offset = 128,
+        };
+
+        const row_bytes: u64 = @intCast(@divExact(8, items_per_byte));
+        const sliced = tensor.sliceFirstAxis(1, 2);
+
+        try std.testing.expectEqual(128 + row_bytes, sliced.offset);
+        try std.testing.expectEqual(2 * row_bytes, sliced.byteSize());
+        try std.testing.expectEqual(dtype, sliced.shape.dtype());
+        try std.testing.expectEqualSlices(i64, &.{ 2, 8 }, sliced.shape.dims());
+        try std.testing.expectEqual(128 + 2 * row_bytes, sliced.sliceFirstAxis(1, 1).offset);
+
+        var vector = tensor;
+        vector.shape = .init(.{16}, dtype);
+        const vector_slice = vector.sliceFirstAxis(items_per_byte, 2 * items_per_byte);
+
+        try std.testing.expectEqual(129, vector_slice.offset);
+        try std.testing.expectEqual(2, vector_slice.byteSize());
+    }
 }

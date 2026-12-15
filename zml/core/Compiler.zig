@@ -663,28 +663,20 @@ fn createBlockArguments(compiler: *Compiler, scope: *Scope, v: anytype) error{ O
         infos: std.MultiArrayList(TensorInfo) = .empty,
 
         fn cb(ctx: *@This(), tensor: *const Tensor) error{ OutOfMemory, OpenShardingAtBoundaries }!void {
-            // Declare the program argument as a packed u8
             const og_shape = tensor._shape;
             if (og_shape.containsPartitionSpec(.open)) {
                 log.err("Executable input {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.current_argument_id, og_shape });
                 return error.OpenShardingAtBoundaries;
             }
-            const packed_shape = og_shape.packedShape();
             const mlir_ctx = ctx.compiler.mlir_ctx;
-            const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, packed_shape);
+            const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, og_shape);
             var location: *const mlir.Location = ctx.compiler.unknown_location;
             if (ctx.compiler.options.store) |store| {
                 if (store.id_to_sources.get(tensor.id)) |sources| {
                     location = location.named(mlir_ctx, sources.tensors[0].name);
                 }
             }
-            var value = ctx.scope.block.addArgument(mlir_type, location);
-
-            // But immediately create the MLIR value corresponding to the fp4 data.
-            // That way the user code only sees a proper fp4 tensor.
-            if (tensor.dtype().bitSizeOf() < 8) {
-                value = unpack(ctx.compiler, ctx.scope, og_shape, value);
-            }
+            const value = ctx.scope.block.addArgument(mlir_type, location);
             const gop = ctx.scope.id_to_argument.getOrPutValue(ctx.scope.arena.allocator(), tensor.id, value) catch @panic("OOM");
             if (gop.found_existing) std.debug.panic("Tensor with id {} has already been used once as an argument", .{tensor.id});
 
@@ -725,18 +717,12 @@ fn collectOutputInfo(compiler: *Compiler, scope: *Scope, v: anytype) error{ OutO
                 log.err("Executable output {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.infos.len, og_shape });
                 return error.OpenShardingAtBoundaries;
             }
-            var value = ctx.scope.id_to_argument.get(output.id) orelse
+            const value = ctx.scope.id_to_argument.get(output.id) orelse
                 output._value orelse
                 @panic("no value found for output tensor");
 
-            if (tensor.dtype().bitSizeOf() < 8) {
-                value = repack(ctx.compiler, ctx.scope, og_shape, value);
-            }
-
             try ctx.infos.append(ctx.compiler.allocator, .{
                 .id = tensor.id,
-                // const packed_shape = og_shape.packedShape();
-                // TODO: clarify why this og_shape and not packedShape()
                 .shape = og_shape,
                 .value = value,
             });
@@ -811,50 +797,6 @@ fn finalizeMlirFunc(compiler: *Compiler, fn_scope: *Scope, input_info: std.Multi
         .input_info = input_info,
         .output_info = output_info,
     };
-}
-
-fn unpack(compiler: *Compiler, scope: *Scope, og_shape: Shape, tensor_value: *const mlir.Value) *const mlir.Value {
-    const true_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape);
-    const elem_per_bytes = @divExact(8, og_shape.dtype().bitSizeOf());
-    const intermediary_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape.splitAxis(-1, .{ -1, elem_per_bytes }));
-
-    const bit_cast_op = stablehlo.bitcast_convert(
-        compiler.mlir_ctx,
-        tensor_value,
-        intermediary_type,
-        .unknown(compiler.mlir_ctx),
-    ).appendTo(scope.block);
-
-    const reshape_op = stablehlo.reshape(
-        compiler.mlir_ctx,
-        bit_cast_op.result(0),
-        true_type,
-        .unknown(compiler.mlir_ctx),
-    ).appendTo(scope.block);
-
-    return reshape_op.result(0);
-}
-
-fn repack(compiler: *Compiler, scope: *Scope, og_shape: Shape, value: *const mlir.Value) *const mlir.Value {
-    const packed_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape.packedShape());
-    const elem_per_bytes = @divExact(8, og_shape.dtype().bitSizeOf());
-    const intermediary_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, og_shape.splitAxis(-1, .{ -1, elem_per_bytes }));
-
-    const reshape_op = stablehlo.reshape(
-        compiler.mlir_ctx,
-        value,
-        intermediary_type,
-        .unknown(compiler.mlir_ctx),
-    ).appendTo(scope.block);
-
-    const bit_cast_op = stablehlo.bitcast_convert(
-        compiler.mlir_ctx,
-        reshape_op.result(0),
-        packed_type,
-        .unknown(compiler.mlir_ctx),
-    ).appendTo(scope.block);
-
-    return bit_cast_op.result(0);
 }
 
 fn validateMeshes(meshes: []const *const Sharding.Mesh) !void {

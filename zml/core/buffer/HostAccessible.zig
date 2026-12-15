@@ -1,6 +1,6 @@
 //! A `Buffer` in `.host_pinned` memory that the host reads and writes in place
 //! through views, which a plain `Buffer` placed there doesn't offer. Views
-//! address elements as PJRT stores them, with sub-byte elements packed in bytes.
+//! address byte addressable elements.
 //! The host may only access the buffer between executions. Host pointers are
 //! read at creation, and by `await` when an execution replaced the handles.
 //! Executions must preserve shape, sharding and layout.
@@ -13,13 +13,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const constants = @import("zml/constants");
 const pjrt = @import("pjrt");
 const stdx = @import("stdx");
-const constants = @import("zml/constants");
 
 const Buffer = @import("../buffer.zig").Buffer;
-const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
 const rowMajorHostLayout = @import("../buffer.zig").rowMajorHostLayout;
+const pjrtx = @import("../pjrtx.zig");
 const Platform = @import("../platform.zig").Platform;
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
@@ -39,9 +39,7 @@ mapping: *Mapping,
 /// KB, and copying them into every view, slice and block made memcpy most of
 /// llmd's decode thread.
 const Mapping = struct {
-    /// The PJRT shape, which packs sub-byte elements in bytes, unlike
-    /// `buffer._shape`. Views address its elements.
-    packed_shape: Shape,
+    shape: Shape,
     shard_shape: Shape,
     layout_metadata: LayoutMetadata,
     allocations: HostPinnedAllocations,
@@ -65,7 +63,7 @@ const Mapping = struct {
         const layout_metadata: LayoutMetadata = .init(shape_, shard_shape, layout);
 
         mapping.* = .{
-            .packed_shape = shape_,
+            .shape = shape_,
             .shard_shape = shard_shape,
             .layout_metadata = layout_metadata,
             .allocations = allocations,
@@ -240,6 +238,7 @@ pub fn init(
     shape_: Shape,
     donation: Buffer.Donation,
 ) !HostAccessible {
+    stdx.debug.assert(!shape_.dtype().isSubByte(), "HostAccessible requires byte-addressable element types, got {f}", .{shape_});
     const can_share_allocations = switch (platform.target) {
         .cpu, .cuda, .rocm => donation == .undonatable,
         else => false,
@@ -250,7 +249,14 @@ pub fn init(
         ._shape = shape_,
         ._shards = .empty,
     };
-    const metadata: PjrtBufferMetadata = .init(platform, shape_);
+    var placed = shape_;
+    if (placed._sharding.mesh == null) placed._sharding.mesh = platform.replicated_mesh;
+    const placement = Sharding.Placement.init(&placed) catch |err| {
+        @branchHint(.cold);
+        std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ shape_, err });
+    };
+    const local_shape = placement.localShape(shape_);
+    const ty = pjrtx.bufferTypeFromDtype(shape_.dtype());
     const devices = platform.physical_mesh.devices_in_canonical_order;
     const api = platform.pjrt_api;
 
@@ -262,8 +268,8 @@ pub fn init(
 
     for (devices, 0..) |device, shard_index| {
         const memory = platform.devices[device.id].memory(.host_pinned).?.pjrt_memory;
-        const origin: Coordinates = .ofShard(&metadata.placement, shard_index, metadata.shape);
-        const shared_region = if (can_share_allocations) allocations.findRegion(origin, metadata.placement.localShape(metadata.shape)) else null;
+        const origin: Coordinates = .ofShard(&placement, shard_index, shape_);
+        const shared_region = if (can_share_allocations) allocations.findRegion(origin, local_shape) else null;
 
         if (shared_region) |region_index| {
             // Devices sharing allocations add no replicas: the region has a single entry.
@@ -275,8 +281,8 @@ pub fn init(
             }
             buffer._shards.appendAssumeCapacity(try platform.pjrt_client.createViewOfDeviceBuffer(api, .{
                 .device_buffer_ptr = try existing.handle.opaqueDeviceMemoryDataPointer(api),
-                .dims = metadata.placement.local_dims.constSlice(),
-                .element_type = metadata.ty,
+                .dims = placement.local_dims.constSlice(),
+                .element_type = ty,
                 .layout = try existing.handle.memoryLayout(api),
                 // The backing host allocation is accessible across devices
                 // (portable pinned memory on CUDA/ROCm). This memory space
@@ -286,14 +292,14 @@ pub fn init(
             }));
         } else {
             const handle = try platform.pjrt_client.createUninitializedBuffer(api, .{
-                .dims = metadata.placement.local_dims.constSlice(),
-                .element_type = metadata.ty,
-                .layout = metadata.layout,
+                .dims = placement.local_dims.constSlice(),
+                .element_type = ty,
+                .layout = null,
                 .dst = .{ .memory = memory },
             });
             buffer._shards.appendAssumeCapacity(handle);
             // The pointer is read once the creation completes, after `await` below.
-            allocations.add(metadata.placement.localShape(metadata.shape), .{
+            allocations.add(local_shape, .{
                 .origin = origin,
                 .ptr = undefined,
                 .shard_index = shard_index,
@@ -304,10 +310,11 @@ pub fn init(
 
     try buffer.await(io);
     try allocations.refreshPointers(api, buffer._shards.constSlice());
+    const layout = try buffer._shards.get(0).memoryLayout(api);
 
     return .{
         .buffer = buffer,
-        .mapping = try .create(allocator, metadata.shape, metadata.placement.localShape(metadata.shape), metadata.layout, allocations),
+        .mapping = try .create(allocator, shape_, local_shape, layout, allocations),
     };
 }
 
@@ -337,15 +344,15 @@ pub fn view(self: *const HostAccessible, comptime T: type) View(T) {
     const mapping = self.mapping;
     std.debug.assert(@sizeOf(T) == mapping.shard_shape.dtype().sizeOf());
     stdx.debug.assert(mapping.allocations.pointersAreCurrent(self.buffer._shards.constSlice()), "await the HostAccessible after execution replaces its handles", .{});
-    return .{ .mapping = mapping, .len = mapping.packed_shape.count() };
+    return .{ .mapping = mapping, .len = mapping.shape.count() };
 }
 
 /// Prints every element, read through a view: the same rules as `view` apply.
 pub fn format(self: *const HostAccessible, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.print("HostAccessible({f}) {{", .{self.mapping.packed_shape});
+    try writer.print("HostAccessible({f}) {{", .{self.mapping.shape});
     switch (self.mapping.shard_shape.dtype()) {
         inline else => |dt| {
-            if (comptime dt.bitSizeOf() < 8) unreachable;
+            if (comptime dt.isSubByte()) unreachable;
             const values = self.view(dt.toZigType());
             var blocks = values.blocks();
             while (blocks.next()) |block| {
@@ -399,7 +406,7 @@ pub fn View(comptime T: type) type {
             if (self.mapping.contiguous) {
                 return .{ .region = self.mapping.allocations.regions.get(0), .byte_offset = (self.start + index) * @sizeOf(T) };
             }
-            const location = self.locate(.unflatten(self.mapping.packed_shape, self.start + index));
+            const location = self.locate(.unflatten(self.mapping.shape, self.start + index));
             return .{ .region = location.region, .byte_offset = self.mapping.layout_metadata.byteOffset(location.offset, location.local) };
         }
 
@@ -570,7 +577,7 @@ pub fn View(comptime T: type) type {
                         .view = v,
                         .offset = if (reverse) v.len else 0,
                         .global = if (v.len == 0 or v.mapping.contiguous) .zero else .unflatten(
-                            v.mapping.packed_shape,
+                            v.mapping.shape,
                             v.start + (if (reverse) v.len - 1 else 0),
                         ),
                     };
@@ -597,7 +604,7 @@ pub fn View(comptime T: type) type {
                     const offset = if (reverse) self.offset - len else self.offset;
                     self.offset = if (reverse) offset else offset + len;
                     if (if (reverse) self.offset != 0 else self.offset != v.len) {
-                        self.global.move(reverse, v.mapping.packed_shape, len);
+                        self.global.move(reverse, v.mapping.shape, len);
                     }
                     return v.blockAt(location.region, offset, len, byte_offset);
                 }
