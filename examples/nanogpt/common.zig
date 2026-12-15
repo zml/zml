@@ -8,6 +8,16 @@ const inference = @import("inference.zig");
 const model = @import("model.zig");
 const optim = @import("optim.zig");
 
+pub fn loadTokens(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]align(1) const u16 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 30));
+    const header = std.mem.bytesAsSlice(i32, bytes[0..@min(bytes.len, 1024)]);
+    if (header.len == 256 and header[0] == 20240520) {
+        const n: usize = @intCast(header[2]);
+        return std.mem.bytesAsSlice(u16, bytes[1024..][0 .. 2 * n]);
+    }
+    return std.mem.bytesAsSlice(u16, bytes);
+}
+
 pub fn loadWeights(
     comptime T: type,
     layer: *const T,

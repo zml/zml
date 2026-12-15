@@ -9,6 +9,15 @@ const model = @import("model.zig");
 
 pub const std_options: std.Options = .{ .log_level = .info };
 
+/// Adapter so testLayer compares logits at every position, not only the last one.
+const GptLogits = struct {
+    gpt: model.Gpt,
+
+    pub fn forward(self: GptLogits, idx: zml.Tensor) zml.Tensor {
+        return self.gpt.logitsAll(idx);
+    }
+};
+
 fn expectCloseRel(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -637,6 +646,10 @@ pub fn main(init: std.process.Init) !void {
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt_weights); // MUST DIE
     log.info("{s:_^64}", .{" forward "});
     try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, opts);
+
+    log.info("{s:_^64}", .{" gpt logits "});
+    try testLayer(arena, io, platform, activations_store.view(), "transformer.wte", "lm_head", GptLogits{ .gpt = gpt }, .{ .gpt = gpt_weights }, &.{}, opts);
+
     if (config.model_type != .gpt2) {
         try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
         log.info("{s:_^64}", .{" cross-entropy-loss "});
