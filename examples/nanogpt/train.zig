@@ -21,15 +21,13 @@ pub fn trainBatch(
     config: model.Config,
     gpt: model.Gpt,
     gpt_weights: zml.Bufferized(model.Gpt),
+    data: []align(1) const u16,
     steps: usize,
 ) !zml.Bufferized(model.Gpt) {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "examples/nanogpt/weights/train.bin", allocator, .limited(64 << 20));
-    defer allocator.free(bytes);
-    const data = std.mem.bytesAsSlice(u16, bytes);
     var prng = std.Random.DefaultPrng.init(1337);
     const rand = prng.random();
 
-    const B = 16;
+    const B: usize = if (config.model_type == .gpt2) 2 else 16;
     const T: usize = @intCast(config.block_size);
     const shape = zml.Shape.init(.{ .b = B, .t = T }, .i64);
 
@@ -102,8 +100,9 @@ pub fn trainBatch(
 
         const loss = try out.loss.getValue(f32, io);
         loss_sum += loss;
-        if ((step + 1) % 100 == 0) {
-            log.info("step {d:>5}  loss {d:.4}", .{ step + 1, loss_sum / 100 });
+        const every: usize = if (steps < 100) 1 else 100;
+        if ((step + 1) % every == 0) {
+            log.info("step {d:>5}  loss {d:.4}", .{ step + 1, loss_sum / @as(f32, @floatFromInt(every)) });
             loss_sum = 0;
         }
 
@@ -123,12 +122,14 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
-    if (args.len != 4) {
-        log.err("Usage: {s} config.json init.safetensors out.ckpt", .{args[0]});
+    if (args.len != 6) {
+        log.err("Usage: {s} config.json train.bin init.safetensors out.safetensors steps", .{args[0]});
         return error.InvalidArguments;
     }
-    const config_path, const init_path, const out_path = args[1..4].*;
+    const config_path, const train_path, const init_path, const out_path, const steps_arg = args[1..6].*;
+    const steps = try std.fmt.parseInt(usize, steps_arg, 10);
     const config = try model.parseConfig(allocator, io, config_path);
+    const data = try common.loadTokens(arena, io, train_path);
 
     var platform: *zml.Platform = try .auto(allocator, io, .{});
     defer platform.deinit(allocator, io);
@@ -152,7 +153,8 @@ pub fn main(init: std.process.Init) !void {
         config,
         gpt,
         weights,
-        5000,
+        data,
+        steps,
     );
     defer allocator.free(trained.transformer.h);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &trained);

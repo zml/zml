@@ -82,7 +82,7 @@ pub fn linearBackward(linear: zml.nn.Linear, x: zml.Tensor, dy: zml.Tensor) Back
     const dy_ = dy.withTags(.{ b, t, out_tag });
 
     const dx = dy_.dot(linear.weight, out_tag); // {b, t, d}
-    const dw = dy_.dot(x_, .{ .b, .t }); // {dout, d}
+    const dw = dy_.dot(x_, .{ .b, .t }).transpose(linear.weight.shape()); // same axis order as the weight
     const db: ?zml.Tensor = if (linear.bias != null) dy_.sum(.b).sum(.t).squeeze(.b).squeeze(.t) else null;
 
     return .{
@@ -121,8 +121,9 @@ pub fn layerNormBackward(ln: zml.nn.LayerNorm, x: zml.Tensor, dy: zml.Tensor) Ba
     // xc = x - mu, dmu = -Σ_d dxc
     const dmu = dxc.sum(.d).scale(-1.0); // {b, t, 1}
     const dx = dxc.add(dmu.broad(x_.shape()).scale(1.0 / D)); // {b, t, d}
+    const db: ?zml.Tensor = if (ln.bias != null) dy_.sum(.b).sum(.t).squeeze(.b).squeeze(.t) else null; // {d}
 
-    return .{ .dx = dx, .grad = .{ .weight = dw, .eps = ln.eps } };
+    return .{ .dx = dx, .grad = .{ .weight = dw, .bias = db, .eps = ln.eps } };
 }
 
 pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backward(model.Attn) {

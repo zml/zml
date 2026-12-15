@@ -13,8 +13,30 @@ zig_binary(
     name = "train",
     main = "train.zig",
     srcs = SRCS,
-    args = ["$(location weights/config.json)", "$(location weights/nanogpt.init.safetensors)"],
-    data = ["weights/config.json", "weights/nanogpt.init.safetensors", "weights/train.bin", "weights/val.bin"],
+    args = [
+        "$(location weights/config.json)",
+        "$(location weights/train.bin)",
+        "$(location weights/nanogpt.init.safetensors)",
+    ],
+    data = ["weights/config.json", "weights/train.bin", "weights/nanogpt.init.safetensors"],
+    deps = ["@zml//zml"],
+)
+
+zig_binary(
+    visibility = ["//visibility:public"],
+    name = "train-gpt2",
+    main = "train.zig",
+    srcs = SRCS,
+    args = [
+        "$(location weights/gpt2-init/config.json)",
+        "$(location weights/fineweb/fineweb_train_000001.bin)",
+        "$(location weights/gpt2-init/model.safetensors)",
+    ],
+    data = [
+        "weights/gpt2-init/config.json",
+        "weights/fineweb/fineweb_train_000001.bin",
+        "weights/gpt2-init/model.safetensors",
+    ],
     deps = ["@zml//zml"],
 )
 
@@ -44,6 +66,26 @@ zig_binary(
         "weights/train.bin",
         "weights/val.bin",
         "weights/nanogpt-trained.safetensors",
+    ],
+    deps = ["@zml//zml"],
+)
+
+zig_binary(
+    visibility = ["//visibility:public"],
+    name = "eval-gpt2",
+    main = "eval.zig",
+    srcs = SRCS,
+    args = [
+        "$(location weights/gpt2/config.json)",
+        "$(location weights/fineweb/fineweb_train_000001.bin)",
+        "$(location weights/fineweb/fineweb_val_000000.bin)",
+        "$(location weights/gpt2/model.safetensors)",
+    ],
+    data = [
+        "weights/gpt2/config.json",
+        "weights/fineweb/fineweb_train_000001.bin",
+        "weights/fineweb/fineweb_val_000000.bin",
+        "weights/gpt2/model.safetensors",
     ],
     deps = ["@zml//zml"],
 )

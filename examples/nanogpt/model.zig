@@ -150,10 +150,7 @@ pub const Gpt = struct {
     transformer: Transformer,
 
     pub fn init(arena: std.mem.Allocator, view: zml.io.TensorStore.View, config: Config) !Gpt {
-        const tview = switch (config.model_type) {
-            .nanogpt => view.withPrefix("transformer"),
-            .gpt2 => view,
-        };
+        const tview = if (view.hasKey("transformer.wte.weight")) view.withPrefix("transformer") else view;
         const transformer: Transformer = try Transformer.init(arena, tview, config);
 
         return .{
