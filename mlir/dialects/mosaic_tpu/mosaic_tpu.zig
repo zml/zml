@@ -7,7 +7,7 @@ const stdx = @import("stdx");
 /// Mosaic IR version stored as `stable_mosaic.version`, matching
 /// `xla/mosaic/dialect/tpu/transforms/serde.h:kVersion`. This is distinct from
 /// the custom-call JSON `serialization_format`, which remains 1.
-pub const SERDE_VERSION: i32 = 18;
+pub const SERDE_VERSION: i32 = 22;
 
 pub fn registerDialect(registry: *mlir.DialectRegistry) void {
     registry.registerDialect("tpu");
