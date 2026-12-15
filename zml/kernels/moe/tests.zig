@@ -1220,14 +1220,18 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         try std.testing.expectEqualSlices(u8, expected.bytes, actual.bytes);
     }
 
-    // Exercise the dual-MXU FP8 block-128 path (including chunked fused SwiGLU `splitSiluRhs`,
-    // fused `.after_down` routing weights, 1-pass 6144-col CombineTokensKernel, and SC combine).
+    // Exercise the dual-MXU FP8 block-128 path (both checkpoint N-major and pre-transposed K-major,
+    // including chunked fused SwiGLU `splitSiluRhs`, 128-K tail, fused `.after_down` routing weights,
+    // 1-pass 6144-col CombineTokensKernel, and SC combine).
     for ([_]struct { tokens: i64, width: i64, intermediate: i64, transposed: bool, placement: Placement, unrouted: bool }{
         .{ .tokens = 1, .width = 512, .intermediate = 256, .transposed = false, .placement = .after_down, .unrouted = false },
+        .{ .tokens = 17, .width = 384, .intermediate = 256, .transposed = false, .placement = .after_down, .unrouted = true },
+        .{ .tokens = 1, .width = 6144, .intermediate = 2048, .transposed = false, .placement = .after_down, .unrouted = false },
+        .{ .tokens = 16, .width = 6144, .intermediate = 2048, .transposed = false, .placement = .after_down, .unrouted = true },
         .{ .tokens = 17, .width = 512, .intermediate = 256, .transposed = true, .placement = .after_down, .unrouted = true },
         .{ .tokens = 1, .width = 6144, .intermediate = 2048, .transposed = true, .placement = .after_down, .unrouted = false },
         .{ .tokens = 16, .width = 6144, .intermediate = 2048, .transposed = true, .placement = .after_down, .unrouted = true },
-        .{ .tokens = 256, .width = 512, .intermediate = 256, .transposed = true, .placement = .after_down, .unrouted = true },
+        .{ .tokens = 256, .width = 512, .intermediate = 256, .transposed = false, .placement = .after_down, .unrouted = true },
     }) |v| {
         const b128: Case = .{
             .backend = .mosaic_tpu,

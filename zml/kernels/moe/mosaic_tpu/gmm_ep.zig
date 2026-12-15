@@ -214,9 +214,10 @@ fn rhsUpIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyo
     const n_id = gridNId(ctx.cfg, indices);
     const k_id = indices[2];
     const num_n = @divExact(ctx.cfg.outSizeN(), ctx.cfg.tile_n);
+    const up_n_id = b.addi(n_id, b.constant(.i32, num_n));
     out[0] = .{ .scalar = metaLoad(b, ctx.meta.group_id, gm_id) };
-    out[1] = .{ .scalar = k_id };
-    out[2] = .{ .scalar = b.addi(n_id, b.constant(.i32, num_n)) };
+    out[1] = .{ .scalar = if (ctx.cfg.transposed_weights) k_id else up_n_id };
+    out[2] = .{ .scalar = if (ctx.cfg.transposed_weights) up_n_id else k_id };
     return out;
 }
 
@@ -429,14 +430,22 @@ pub fn isFp8Block128(cfg: Cfg) bool {
 /// `.f32` scales, 8-aligned `scaleKRows`, 128-aligned `scaleNCols`, 256-aligned `outSizeN()`). Ignores `tile_n`.
 pub fn canUseFastMx4Bf16(cfg: Cfg) bool {
     const supported_rhs = cfg.packed_fp4 or cfg.rhs_dtype == .f8e4m3fn;
-    const supported_scales = (cfg.scale_dtype == .i8 and cfg.block_k == 32 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0 and @mod(cfg.scaleKRows(), 32) == 0) or
-        (cfg.scale_dtype == .f8e4m3fn and cfg.block_k == 16 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0 and @mod(cfg.scaleKRows(), 32) == 0) or
-        (cfg.scale_dtype == .f32 and cfg.block_k == 16 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0) or
-        (isFp8Block128(cfg) and @mod(cfg.size_k, 128) == 0 and @mod(cfg.outSizeN(), 256) == 0 and @mod(cfg.tile_m, 16) == 0 and @mod(cfg.scaleKRows(), 8) == 0 and @mod(cfg.scaleNCols(), 128) == 0);
+    const fp8_b128_ok = isFp8Block128(cfg) and
+        cfg.transposed_weights == cfg.transposed_scales and
+        @mod(cfg.size_k, 128) == 0 and
+        @mod(cfg.outSizeN(), 256) == 0 and
+        @mod(cfg.tile_m, 16) == 0 and
+        if (cfg.transposed_scales)
+            (@mod(cfg.scaleKRows(), 8) == 0 and @mod(cfg.scaleNCols(), 128) == 0)
+        else
+            (@mod(cfg.scaleNCols(), 8) == 0 and @mod(cfg.scaleKRows(), 128) == 0);
+    const supported_scales = (cfg.transposed_weights and cfg.transposed_scales and
+        ((cfg.scale_dtype == .i8 and cfg.block_k == 32 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0 and @mod(cfg.scaleKRows(), 32) == 0) or
+            (cfg.scale_dtype == .f8e4m3fn and cfg.block_k == 16 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0 and @mod(cfg.scaleKRows(), 32) == 0) or
+            (cfg.scale_dtype == .f32 and cfg.block_k == 16 and cfg.block_n == 1 and @mod(cfg.size_k, 128) == 0))) or
+        fp8_b128_ok;
     return supportsDualMxuMx4(cfg.capability) and
         supported_rhs and
-        cfg.transposed_weights and
-        cfg.transposed_scales and
         supported_scales and
         cfg.lhs_dtype == .bf16 and
         cfg.size_k >= 256;
@@ -507,24 +516,40 @@ fn scaledMatmulMx4Bf16Store(
             n_blk: [2]mtt.Value,
             s_f32_scratch: ?mtt.Value,
             fp8_state: [2]quant.loaders.Fp8Block128KMajor.State = .{ .{}, .{} },
+            fp8_n_state: [2]quant.loaders.Fp8Block128NMajor.State = .{ .{}, .{} },
             nvfp4_state: [2]quant.loaders.Nvfp4.State = .{ .{}, .{} },
 
             pub fn load(self: *@This(), builder: *mtt.Builder, lane: usize, k_step: usize) mtt.Value {
                 const c = self.cfg;
                 const k0: i64 = @intCast(k_step * 256);
                 if (isFp8Block128(c)) {
-                    const b128_cfg: quant.loaders.Fp8Block128KMajor.Config = .{
+                    if (c.transposed_weights) {
+                        const b128_cfg: quant.loaders.Fp8Block128KMajor.Config = .{
+                            .size_k = c.size_k,
+                            .scale_n_cols = c.scaleNCols(),
+                            .scale_dtype = c.scale_dtype,
+                            .capability = c.capability,
+                        };
+                        return quant.loaders.Fp8Block128KMajor.loadTile256x256(
+                            builder,
+                            b128_cfg,
+                            .{ .rhs = self.rhs_v[lane], .scales = self.scales_v, .rhs_n0 = self.rhs_n[lane], .n_blk_start = self.n_blk[lane] },
+                            &self.fp8_state[lane],
+                            null,
+                            k_step,
+                            k0,
+                        );
+                    }
+                    const b128_n_cfg: quant.loaders.Fp8Block128NMajor.Config = .{
                         .size_k = c.size_k,
-                        .scale_n_cols = c.scaleNCols(),
                         .scale_dtype = c.scale_dtype,
                         .capability = c.capability,
                     };
-                    return quant.loaders.Fp8Block128KMajor.loadTile256x256(
+                    return quant.loaders.Fp8Block128NMajor.loadTile256x256(
                         builder,
-                        b128_cfg,
+                        b128_n_cfg,
                         .{ .rhs = self.rhs_v[lane], .scales = self.scales_v, .rhs_n0 = self.rhs_n[lane], .n_blk_start = self.n_blk[lane] },
-                        &self.fp8_state[lane],
-                        null,
+                        &self.fp8_n_state[lane],
                         k_step,
                         k0,
                     );
@@ -627,6 +652,7 @@ fn scaledMatmulMx4Bf16Store(
             }
         };
 
+        const transpose_rhs = !cfg.transposed_weights;
         var pass: i64 = 0;
         while (pass < num_dual) : (pass += 1) {
             const n0 = pass * (if (cfg.fuse_act == .silu) @as(i64, 256) else @as(i64, 512));
@@ -642,7 +668,7 @@ fn scaledMatmulMx4Bf16Store(
                 .n_blk = .{ n0_blk, n1_blk },
                 .s_f32_scratch = s_f32_scratch,
             };
-            quant.mxu.stagedDualMxuPass(b, steps_k, cfg.tile_m, 2, false, lhs_loader, &rhs_loader, PassEpilogue{
+            quant.mxu.stagedDualMxuPass(b, steps_k, cfg.tile_m, 2, transpose_rhs, lhs_loader, &rhs_loader, PassEpilogue{
                 .cfg = cfg,
                 .tile_shape = tile_shape,
                 .route_weights_vmem = route_weights_vmem,
@@ -665,7 +691,7 @@ fn scaledMatmulMx4Bf16Store(
                 .n_blk = .{ n0_blk, undefined },
                 .s_f32_scratch = s_f32_scratch,
             };
-            quant.mxu.stagedDualMxuPass(b, steps_k, cfg.tile_m, 1, false, lhs_loader, &rhs_loader, PassEpilogue{
+            quant.mxu.stagedDualMxuPass(b, steps_k, cfg.tile_m, 1, transpose_rhs, lhs_loader, &rhs_loader, PassEpilogue{
                 .cfg = cfg,
                 .tile_shape = tile_shape,
                 .route_weights_vmem = route_weights_vmem,
@@ -1091,7 +1117,10 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
     const rhs_up_spec: pipeline.PipeSpec = .{
         .full_shape = rhs_shape,
         .dtype = cfg.rhs_dtype,
-        .block_shape = &.{ .squeezed, .{ .blocked = @divExact(cfg.size_k, storage_factor) }, .{ .blocked = cfg.tile_n } },
+        .block_shape = if (cfg.transposed_weights)
+            &.{ .squeezed, .{ .blocked = @divExact(cfg.size_k, storage_factor) }, .{ .blocked = cfg.tile_n } }
+        else
+            &.{ .squeezed, .{ .blocked = cfg.tile_n }, .{ .blocked = @divExact(cfg.size_k, storage_factor) } },
         .index_map = rhsUpIndexMap,
         .index_map_ctx = ctx,
         .buffer_count = weight_buf_count,
@@ -1109,7 +1138,10 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         const scale_spec: pipeline.PipeSpec = if (fast_fp8_b128) .{
             .full_shape = scale_shape,
             .dtype = cfg.scale_dtype,
-            .block_shape = &.{ .squeezed, .{ .blocked = cfg.scaleKRows() }, .{ .blocked = cfg.scaleNCols() } },
+            .block_shape = if (cfg.transposed_scales)
+                &.{ .squeezed, .{ .blocked = cfg.scaleKRows() }, .{ .blocked = cfg.scaleNCols() } }
+            else
+                &.{ .squeezed, .{ .blocked = cfg.scaleNCols() }, .{ .blocked = cfg.scaleKRows() } },
             .index_map = if (use_1d_pipeline) indexMap1D(scaleFullExpertIndexMap) else scaleFullExpertIndexMap,
             .index_map_ctx = ctx,
             .buffer_count = weight_buf_count,

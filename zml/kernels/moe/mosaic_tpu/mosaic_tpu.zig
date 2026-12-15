@@ -378,15 +378,16 @@ const Projection = struct {
     }
 
     fn fastDualMxuBf16(self: Projection, dtype: zml.DataType) bool {
-        if (dtype != .bf16 or !self.transposed_weights or !self.transposed_scales) return false;
+        if (dtype != .bf16 or self.transposed_weights != self.transposed_scales) return false;
         if (!self.packed_fp4 and self.weight.dtype() != .f8e4m3fn) return false;
         const input_k = self.weight.dim(.in) * @as(i64, if (self.packed_fp4) 2 else 1);
         if (input_k < 256 or @mod(input_k, 128) != 0) return false;
         const s_dt = self.scales.?.dtype();
+        if (!self.packed_fp4 and s_dt == .f32 and self.block_k == 128 and self.block_n == 128 and
+            @mod(self.weight.dim(.out), 256) == 0) return true;
+        if (!self.transposed_weights) return false;
         return (s_dt == .i8 and self.block_k == 32 and self.block_n == 1) or
-            (self.packed_fp4 and (s_dt == .f8e4m3fn or s_dt == .f32) and self.block_k == 16 and self.block_n == 1) or
-            (!self.packed_fp4 and s_dt == .f32 and self.block_k == 128 and self.block_n == 128 and
-                @mod(self.weight.dim(.out), 256) == 0);
+            (self.packed_fp4 and (s_dt == .f8e4m3fn or s_dt == .f32) and self.block_k == 16 and self.block_n == 1);
     }
 
     fn quantized(linear: nn.Linear, input_size: i64) Projection {
@@ -415,7 +416,7 @@ const Projection = struct {
         }
         const out = w.dim(.out);
         const fast_fp8_b128_shape = is_fp8_b128 and @mod(input_size, 128) == 0 and input_size >= 256 and @mod(out, 256) == 0;
-        if ((q.scheme == .nvfp4 or (is_mxfp8 and @mod(input_size, 128) == 0 and input_size >= 256) or fast_fp8_b128_shape) and !transposed_weights) {
+        if ((q.scheme == .nvfp4 or (is_mxfp8 and @mod(input_size, 128) == 0 and input_size >= 256)) and !transposed_weights) {
             w = w.transpose(.{ .expert, .in, .out });
             transposed_weights = true;
         }
@@ -435,9 +436,9 @@ const Projection = struct {
         const expected_bn = @divCeil(out, block_n);
         const valid_bk = scales.dim(.block_k) == expected_bk or
             (transposed_scales and (scales.dtype() == .i8 or scales.dtype() == .f8e4m3fn) and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 32)) or
-            (transposed_scales and is_fp8_b128 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 8));
+            (is_fp8_b128 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, if (transposed_scales) 8 else 128));
         const valid_bn = scales.dim(.block_n) == expected_bn or
-            (transposed_scales and is_fp8_b128 and scales.dim(.block_n) == std.mem.alignForward(i64, expected_bn, 128));
+            (is_fp8_b128 and scales.dim(.block_n) == std.mem.alignForward(i64, expected_bn, if (transposed_scales) 128 else 8));
         stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and valid_bk and valid_bn, "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
         var global_scale: ?Tensor = null;
         if (q.scheme == .nvfp4) {
@@ -467,11 +468,14 @@ const Projection = struct {
             if (is_mxfp8 and transposed_weights and !transposed_scales and scales.dtype() == .i8) {
                 scales = scales.transpose(.{ .expert, .block_k, .block_n });
                 transposed_scales = true;
-            } else if (fast_fp8_b128_shape and transposed_weights) {
+            } else if (fast_fp8_b128_shape) {
                 if (scales.dtype() != .f32) scales = scales.convert(.f32);
-                if (!transposed_scales) {
-                    scales = scales.transpose(.{ .expert, .block_k, .block_n });
-                    transposed_scales = true;
+                if (transposed_scales != transposed_weights) {
+                    scales = if (transposed_weights)
+                        scales.transpose(.{ .expert, .block_k, .block_n })
+                    else
+                        scales.transpose(.{ .expert, .block_n, .block_k });
+                    transposed_scales = transposed_weights;
                 }
             }
         }
@@ -577,12 +581,12 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         {
             const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), 32);
             s.* = s.pad(0, .{ .block_k = Tensor.Pad{ .high = aligned_bk - s.dim(.block_k) } });
-        } else if (projection.transposed_scales and projection.transposed_weights and !projection.packed_fp4 and
+        } else if (projection.transposed_scales == projection.transposed_weights and !projection.packed_fp4 and
             projection.block_k == 128 and projection.block_n == 128 and s.dtype() == .f32 and
             aligned_k >= 256 and @mod(out_n, 256) == 0 and @mod(tile_m, bf16_sublane) == 0)
         {
-            const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), sublanes);
-            const aligned_bn = std.mem.alignForward(i64, s.dim(.block_n), lanes);
+            const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), if (projection.transposed_scales) sublanes else lanes);
+            const aligned_bn = std.mem.alignForward(i64, s.dim(.block_n), if (projection.transposed_scales) lanes else sublanes);
             if (aligned_bk > s.dim(.block_k) or aligned_bn > s.dim(.block_n)) {
                 s.* = s.pad(0, .{
                     .block_k = Tensor.Pad{ .high = aligned_bk - s.dim(.block_k) },
@@ -630,7 +634,7 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         .acc_dtype = .f32,
         .size_lhs_sublane = if (quantize_input)
             @as(i64, cap.sublaneTiling(.f8e4m3fn))
-        else if (projection.transposed_weights and projection.transposed_scales and (projection.packed_fp4 or projection.weight.dtype() == .f8e4m3fn) and @mod(tile_m, bf16_sublane) == 0)
+        else if (projection.fastDualMxuBf16(lhs.dtype()) and @mod(tile_m, bf16_sublane) == 0)
             bf16_sublane
         else
             sublanes,

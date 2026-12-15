@@ -230,6 +230,77 @@ pub const Fp8Block128KMajor = struct {
     }
 };
 
+/// Fast N-major `fp8_block128` loader (`block_k = 128, block_n = 128`, `.f32` or `.bf16` scales)
+/// for checkpoint `[N, K]` weights and `[align8(N/128), align128(K/128)]` scales.
+/// Caches `[8, 128] f32` scale rows for `(n_blk_start, n_blk_start + 1)` across 64 consecutive
+/// `k_step`s (16,384 K elements), loading from VMEM once per pass and relying on hardware MXU
+/// `.transpose = true` (zero load-time or runtime weight transpose).
+pub const Fp8Block128NMajor = struct {
+    pub const Config = struct {
+        size_k: i64,
+        scale_dtype: mtt.DType = .f32,
+        capability: Capability = .v7x,
+    };
+
+    pub const Stream = struct {
+        rhs: Vmem2D,
+        scales: Vmem2D,
+        rhs_n0: i64,
+        n_blk_start: mtt.Value,
+    };
+
+    pub const State = struct {
+        /// `[8, 128] f32` with row `n_blk_start` in even sublanes (0,2,4,6) and
+        /// `n_blk_start + 1` in odd sublanes (1,3,5,7), covering 128 K-blocks (16,384 K).
+        s_pair_8x128: ?mtt.Value = null,
+    };
+
+    pub fn loadTile256x256(
+        b: *mtt.Builder,
+        cfg: Config,
+        stream: Stream,
+        state: *State,
+        k_step: usize,
+        k0: i64,
+    ) mtt.Value {
+        const k_blk: i64 = @divExact(k0, 128);
+        if (@mod(k_step, 64) == 0 or state.s_pair_8x128 == null) {
+            const c8 = b.constant(.i32, 8);
+            const row_base = b.assumeMultiple(b.muli(b.divui(stream.n_blk_start, c8), c8), 8);
+            const sub_n = b.remui(stream.n_blk_start, c8);
+            const col_base = b.constant(.i32, @divFloor(k_blk, 128) * 128);
+            const raw = stream.scales.sliceLoadDyn(b, row_base, col_base, 8, 128);
+            const s_8x128 = scale.decodeScaleVecToF32(b, raw, &.{ 8, 128 }, cfg.scale_dtype, cfg.capability);
+            const parity = b.andi(b.iota(&.{ 8, 128 }, .i32, &.{0}), b.splat(@as(i32, 1), &.{ 8, 128 }, .i32));
+            const row_idx = b.addi(b.splat(sub_n, &.{ 8, 128 }, .i32), parity);
+            state.s_pair_8x128 = b.dynamicGather(s_8x128, row_idx, &.{0});
+        }
+
+        const k_len = @min(@as(i64, 256), cfg.size_k - k0);
+        const col_off: i32 = @intCast(@mod(k_blk, 128));
+        const w_bf16 = stream.rhs.load(b, stream.rhs_n0, k0, 256, k_len).to(.bf16);
+        const s_pair = state.s_pair_8x128.?;
+        const half0 = b.dynamicGather(s_pair, b.splat(col_off, &.{ 8, 128 }, .i32), &.{1});
+        if (k_len == 128) {
+            const r0_16 = b.broadcastTo(b.vectorExtractStridedSlice(half0, &.{ 0, 0 }, &.{ 1, 128 }, &.{ 1, 1 }), &.{ 16, 128 }).to(.bf16);
+            const r0_32 = b.concatenate(&.{ r0_16, r0_16 }, 0);
+            const r0_64 = b.concatenate(&.{ r0_32, r0_32 }, 0);
+            const r0_128 = b.concatenate(&.{ r0_64, r0_64 }, 0);
+            const r1_16 = b.broadcastTo(b.vectorExtractStridedSlice(half0, &.{ 1, 0 }, &.{ 1, 128 }, &.{ 1, 1 }), &.{ 16, 128 }).to(.bf16);
+            const r1_32 = b.concatenate(&.{ r1_16, r1_16 }, 0);
+            const r1_64 = b.concatenate(&.{ r1_32, r1_32 }, 0);
+            const r1_128 = b.concatenate(&.{ r1_64, r1_64 }, 0);
+            const prod = b.mulf(w_bf16, b.concatenate(&.{ r0_128, r1_128 }, 0));
+            return b.concatenate(&.{ prod, b.zeros(&.{ 256, 128 }, .bf16) }, 1);
+        }
+        const half1 = b.dynamicGather(s_pair, b.splat(col_off + 1, &.{ 8, 128 }, .i32), &.{1});
+        const s_pair_256 = b.concatenate(&.{ half0, half1 }, 1);
+        const row0_128 = scale.broadcastScaleRow128Bf16(b, s_pair_256, 0);
+        const row1_128 = scale.broadcastScaleRow128Bf16(b, s_pair_256, 1);
+        return b.mulf(w_bf16, b.concatenate(&.{ row0_128, row1_128 }, 0));
+    }
+};
+
 /// Cast-only loader for `PostScaledMxu` (per-channel / per-tensor FP8 & INT8 weights):
 /// - `.f8e4m3fn` target MXU (native A8W8): 0 VPU ops, direct `[256, 256]` load.
 /// - `.bf16` target MXU (A16W8): single `arith.extf` (FP8) or `extsi -> sitofp -> to(.bf16)` (INT8).
