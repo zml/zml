@@ -320,6 +320,12 @@ pub extern fn swr_convert_frame(swr_context: *swr.Context, output: *Frame, input
 pub extern fn swr_next_pts(swr_context: *swr.Context, pts: i64) i64;
 
 pub extern fn av_samples_alloc(audio_data: [*]?[*]u8, linesize: ?[*]c_int, nb_channels: c_int, nb_samples: c_int, sample_fmt: SampleFormat, @"align": c_int) c_int;
+pub extern fn av_image_get_buffer_size(pix_fmt: PixelFormat, width: c_int, height: c_int, @"align": c_int) c_int;
+pub extern fn av_image_fill_arrays(dst_data: *[4]?[*]u8, dst_linesize: *[4]c_int, src: ?[*]const u8, pix_fmt: PixelFormat, width: c_int, height: c_int, @"align": c_int) c_int;
+pub extern fn av_image_copy(dst_data: *const [4]?[*]u8, dst_linesizes: *const [4]c_int, src_data: *const [4]?[*]const u8, src_linesizes: *const [4]c_int, pix_fmt: PixelFormat, width: c_int, height: c_int) void;
+pub extern fn av_image_copy_to_buffer(dst: [*]u8, dst_size: c_int, src_data: *const [4]?[*]const u8, src_linesize: *const [4]c_int, pix_fmt: PixelFormat, width: c_int, height: c_int, @"align": c_int) c_int;
+pub extern fn av_samples_get_buffer_size(linesize: ?*c_int, nb_channels: c_int, nb_samples: c_int, sample_fmt: SampleFormat, @"align": c_int) c_int;
+pub extern fn av_samples_copy(dst: [*]const ?[*]u8, src: [*]const ?[*]u8, dst_offset: c_int, src_offset: c_int, nb_samples: c_int, nb_channels: c_int, sample_fmt: SampleFormat) c_int;
 pub extern fn av_samples_fill_arrays(audio_data: [*]?[*]u8, linesize: ?[*]c_int, buf: [*]const u8, nb_channels: c_int, nb_samples: c_int, sample_fmt: SampleFormat, @"align": c_int) c_int;
 
 /// Prefer `Rounding.rescale_rnd`
@@ -3601,6 +3607,23 @@ pub const HWDeviceContext = extern struct {
     user_opaque: ?*anyopaque,
 };
 
+/// What a hardware frame's `Frame.hw_frames_ctx.data` points to.
+pub const HWFramesContext = extern struct {
+    av_class: ?*const Class,
+    device_ref: *BufferRef,
+    device_ctx: *HWDeviceContext,
+    hwctx: ?*anyopaque,
+    free: ?*const fn (*HWFramesContext) callconv(.c) void,
+    user_opaque: ?*anyopaque,
+    pool: ?*anyopaque,
+    initial_pool_size: c_int,
+    format: PixelFormat,
+    sw_format: PixelFormat,
+    width: c_int,
+    height: c_int,
+};
+
+pub extern fn av_hwframe_get_buffer(hwframe_ctx: *BufferRef, frame: *Frame, flags: c_int) c_int;
 pub extern fn av_hwdevice_ctx_create(device_ctx: *?*BufferRef, @"type": HWDeviceType, device: ?[*:0]const u8, opts: ?*anyopaque, flags: c_int) c_int;
 pub extern fn av_buffer_ref(buf: *const BufferRef) ?*BufferRef;
 pub extern fn av_buffer_unref(buf: *?*BufferRef) void;

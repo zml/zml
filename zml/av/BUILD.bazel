@@ -5,8 +5,7 @@ zig_library(
     import_name = "zml/av",
     srcs = [
         "Capabilities.zig",
-        "Decoder.zig",
-        "Encoder.zig",
+        "Hardware.zig",
         "cuda.zig",
         "vaapi.zig",
         "videotoolbox.zig",

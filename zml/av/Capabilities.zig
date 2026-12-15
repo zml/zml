@@ -3,9 +3,7 @@
 const std = @import("std");
 
 const ffmpeg = @import("zml/av/ffmpeg");
-const zml = @import("zml/core");
 
-const av = @import("av.zig");
 const cuda = @import("cuda.zig");
 const vaapi = @import("vaapi.zig");
 const videotoolbox = @import("videotoolbox.zig");
@@ -42,12 +40,8 @@ pub const Codec = enum {
     }
 };
 
-/// What `device` decodes and encodes in hardware, through `av.hardwareDevice`.
-pub fn query(io: std.Io, device: zml.platform.Device) !Capabilities {
-    var maybe_hardware = try av.hardwareDevice(io, device);
-    defer ffmpeg.av_buffer_unref(&maybe_hardware);
-
-    const hardware = maybe_hardware orelse return .none;
+/// What the hardware context `hardware` decodes and encodes; `Hardware.open` fills it.
+pub fn query(hardware: *ffmpeg.BufferRef) Capabilities {
     const context: *const ffmpeg.HWDeviceContext = @ptrCast(@alignCast(hardware.data));
 
     var result = gpuCapabilities(hardware, context);
