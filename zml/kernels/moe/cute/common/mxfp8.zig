@@ -1,11 +1,23 @@
-//! CuTe input quantization kernel in front of the persistent MXFP4 GEMMs:
-//! routed MXFP8 input quantization, or MXFP4 when the GEMMs take FP4 activations.
+//! CuTe MXFP8 quantization in front of the persistent MXFP4 GEMMs of every
+//! architecture: routed input quantization of the activations to E4M3 with
+//! one E8M0 scale per 32 values, and the block scale the up GEMMs' fused
+//! epilogues quantize with.
 const std = @import("std");
 
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
+const V = cute.Value;
 const launchBoundary = @import("launch.zig").launchBoundary;
+
+/// The E8M0 scale of an MX block whose largest magnitude is `maximum`: the
+/// smallest power of two that maps it within 448, the largest E4M3 value. Its
+/// biased `exponent` and the `inverse` multiplier quantizing the block's values.
+pub fn blockScale(b: *B, maximum: V) struct { exponent: V, inverse: V } {
+    const raw_bits = maximum.maximum(1e-4).mul(1.0 / 448.0).bitCast(.i32);
+    const exponent = raw_bits.shrLogical(23).add(raw_bits.bitAnd(0x7fffff).ne(0).to(.i32));
+    return .{ .exponent = exponent, .inverse = b.constant(.i32, 254).sub(exponent).shl(23).bitCast(.f32) };
+}
 
 pub const GroupedQuantConfig = struct {
     tokens: i64,
@@ -29,7 +41,7 @@ pub const WordOrder = enum {
     sm120_mma,
 
     /// The stored index of word `w` of a row.
-    pub fn stored(self: WordOrder, w: cute.Value) cute.Value {
+    pub fn stored(self: WordOrder, w: V) V {
         return switch (self) {
             .natural => w,
             .sm120_mma => w.bitAnd(~@as(i32, 7)).add(w.bitAnd(1).mul(4)).add(w.bitAnd(7).shrLogical(1)),
@@ -42,13 +54,13 @@ pub const WordOrder = enum {
 // kernel drains, and waits on `griddepcontrol` before its first read. A bare
 // kernel is launched by XLA without that attribute.
 const GroupedQuantize = cute.Program(GroupedQuantConfig, .{
-    .name = "mxfp4_cute_grouped_quantize",
+    .name = "mxfp8_cute_grouped_quantize",
     .inputs = &.{ "x", "route_map" },
     .outputs = &.{ "q", "s" },
     .run = groupedQuantizeProgram,
 });
 
-const quantize_kernel_name = "mxfp4_cute_grouped_quantize_kernel";
+const quantize_kernel_name = "mxfp8_cute_grouped_quantize_kernel";
 
 /// Quantize each token once, then scatter it to the physical rows assigned by
 /// the routing. Scale bytes use the 128x4 layout of the block-scaled MMAs.
@@ -103,17 +115,15 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
     b.waitForDependency();
     const token = b.blockIdx().y;
     const word = b.blockIdx().x.mul(128).add(tid);
-    var x: [4]cute.Value = undefined;
+    var x: [4]V = undefined;
     for (&x, 0..) |*value, i| value.* = a.x.get(.{ token, word.mul(4).add(@as(i32, @intCast(i))) }).to(.f32);
 
     var maximum = x[0].abs().maximum(x[1].abs()).maximum(x[2].abs().maximum(x[3].abs()));
     inline for (.{ 1, 2, 4 }) |offset| {
         maximum = maximum.maximum(b.shuffleXor(maximum, offset));
     }
-    const raw_bits = maximum.maximum(1e-4).mul(1.0 / 448.0).bitCast(.i32);
-    const exponent = raw_bits.shrLogical(23).add(raw_bits.bitAnd(0x7fffff).ne(0).to(.i32));
-    const inverse_scale = b.constant(.i32, 254).sub(exponent).shl(23).bitCast(.f32);
-    for (&x) |*value| value.* = value.*.mul(inverse_scale);
+    const scale = blockScale(b, maximum);
+    for (&x) |*value| value.* = value.*.mul(scale.inverse);
     const packed_word = b.packFp8x4(x[0], x[1], x[2], x[3]);
 
     const scale_col = word.div(8);
@@ -131,7 +141,7 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
             .add(row_in_group.rem(32).mul(16))
             .add(row_in_group.div(32).mul(4))
             .add(scale_col.rem(4));
-        a.s.set(.{ scale_row, swizzled_col }, exponent.to(.i8));
+        a.s.set(.{ scale_row, swizzled_col }, scale.exponent.to(.i8));
         leader.close();
         if (scheduled) |*s| s.close();
     }
@@ -140,7 +150,7 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
     b.launchDependents();
 }
 
-test "MXFP4 CuTe input quantization emits for decode and prefill batches" {
+test "MXFP8 CuTe input quantization emits for decode and prefill batches" {
     inline for (.{ @as(i64, 1), 6, 96, 16_384 }, .{ WordOrder.natural, .sm120_mma, .natural, .sm120_mma }) |tokens, order| {
         const quant_ir = try GroupedQuantize.emit(std.testing.allocator, .{
             .tokens = tokens,
