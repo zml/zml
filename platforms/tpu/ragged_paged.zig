@@ -39,6 +39,12 @@ pub const Cfg = struct {
     /// `(row, col)` with `row - sliding_window >= col` is masked out. Mirrors
     /// `kernel.py:391-393` in causal mode.
     sliding_window: ?i64 = null,
+    /// Optional per-(q_token, q_head) attention sink logits `[num_q_tokens, num_q_heads, 128] f32`.
+    has_sink: bool = false,
+    /// Optional relative position bias distance extent (`0` disables relative bias).
+    /// Input layout is `[rel_chunks, num_q_tokens, num_q_heads, 128] f32`.
+    rel_bias_extent: i64 = 0,
+    rel_bias_padded_extent: i64 = 128,
     vmem_limit_bytes: ?i64 = null,
 
     // Derived shape helpers — keeps the body readable.
@@ -106,6 +112,9 @@ pub const Cfg = struct {
     }
     pub fn kvFlatI32Rows(self: Cfg) i64 {
         return @divExact(self.kvFlatRows(), self.kvPackingFactor());
+    }
+    pub fn relBiasChunks(self: Cfg) i64 {
+        return @max(@as(i64, 1), @divExact(self.rel_bias_padded_extent, 128));
     }
 };
 
@@ -335,6 +344,90 @@ fn stridedLoadKv(
     return result;
 }
 
+fn addRelBias(
+    k: *mtt.Builder,
+    cfg: Cfg,
+    a: anytype,
+    qk: mtt.Value,
+    row_offset: mtt.Value,
+    kv_len_start: mtt.Value,
+    q_head_idx: i64,
+) mtt.Value {
+    if (comptime !@hasField(@TypeOf(a), "rel_bias")) return qk;
+    if (cfg.rel_bias_extent <= 0) return qk;
+
+    const flash_q: i64 = cfg.flashQRows();
+    const flash_k: i64 = cfg.flashKRows();
+    const num_q_per_blk: i64 = cfg.numQPerBlk();
+    const num_q_heads_per_kv_head: i64 = cfg.numQHeadsPerKvHead();
+    const c0 = k.constant(.i32, 0);
+    const c1 = k.constant(.i32, 1);
+    const c128 = k.constant(.i32, 128);
+    const zero_128 = k.zeros(&.{ flash_q, 128 }, .i32);
+    const c127_128 = k.splat(@as(i32, 127), &.{ flash_q, 128 }, .i32);
+    const c128_128 = k.splat(@as(i32, 128), &.{ flash_q, 128 }, .i32);
+    const extent_128 = k.splat(@as(i32, @intCast(cfg.rel_bias_extent)), &.{ flash_q, 128 }, .i32);
+    const row_q_128 = k.divFloor(k.iota(&.{ flash_q, 128 }, .i32, &.{0}), @as(i32, @intCast(num_q_heads_per_kv_head)));
+    const row_ids_128 = k.addi(k.broadcastTo(row_offset, &.{ flash_q, 128 }), row_q_128);
+    const lane_iota_128 = k.iota(&.{ flash_q, 128 }, .i32, &.{1});
+
+    const col_blocks: usize = @intCast(@divCeil(flash_k, 128));
+    const parts = k.arena.allocator().alloc(mtt.Value, col_blocks) catch @panic("addRelBias OOM");
+    for (0..col_blocks) |cb_idx| {
+        const cb: i64 = @intCast(cb_idx);
+        const cols_this = @min(@as(i64, 128), flash_k - cb * 128);
+        const col_base = if (cb == 0) kv_len_start else k.addi(kv_len_start, k.constant(.i32, cb * 128));
+        const min_dist = k.subi(row_offset, k.addi(col_base, k.constant(.i32, cols_this - 1)));
+        const max_dist = k.subi(k.addi(row_offset, k.constant(.i32, num_q_per_blk - 1)), col_base);
+        const c_start_raw = k.divsi(k.maxsi(min_dist, c0), c128);
+        const c_end_raw = k.select(
+            k.cmpi(.slt, max_dist, c0),
+            c0,
+            k.addi(k.divsi(max_dist, c128), c1),
+        );
+        const c_end = k.minsi(c_end_raw, k.constant(.i32, cfg.relBiasChunks()));
+        const c_start = k.minsi(c_start_raw, c_end);
+
+        const col_ids_128 = k.addi(k.broadcastTo(col_base, &.{ flash_q, 128 }), lane_iota_128);
+        const dist_128 = k.subi(row_ids_128, col_ids_128);
+
+        var loop = k.openFor(c_start, c_end, c1, .{k.zeros(&.{ flash_q, 128 }, .f32)});
+        {
+            const c = loop.iv;
+            const bias_acc = loop.carried[0];
+            const chunk_base = k.muli(c, c128);
+            const local_idx = k.subi(dist_128, k.broadcastTo(chunk_base, &.{ flash_q, 128 }));
+            const in_chunk = k.andi(
+                k.andi(k.cmpi(.sge, local_idx, zero_128), k.cmpi(.slt, local_idx, c128_128)),
+                k.cmpi(.slt, dist_128, extent_128),
+            );
+            const clipped = k.minsi(k.maxsi(local_idx, zero_128), c127_128);
+            const rel_slice_4d = k.memRefSlice(
+                a.rel_bias,
+                &.{ c, c0, c0, c0 },
+                &.{ 1, num_q_per_blk, cfg.numQHeadsPerBlk(), 128 },
+                &.{},
+            );
+            const rel_slice_3d = k.memRefSqueeze(rel_slice_4d, &.{ num_q_per_blk, cfg.numQHeadsPerBlk(), 128 });
+            const chunk_3d = k.vectorLoadShape(
+                rel_slice_3d,
+                &.{ k.constIndex(0), k.constIndex(q_head_idx), k.constIndex(0) },
+                &.{ num_q_per_blk, num_q_heads_per_kv_head, 128 },
+            );
+            const chunk_2d = k.shapeCast(chunk_3d, &.{ flash_q, 128 });
+            const gathered = k.dynamicGather(chunk_2d, clipped, &.{1});
+            const next_bias = k.select(in_chunk, k.addf(bias_acc, gathered), bias_acc);
+            loop.yield(.{next_bias});
+        }
+        parts[cb_idx] = if (cols_this == 128)
+            loop.results[0]
+        else
+            k.vectorExtractStridedSlice(loop.results[0], &.{ 0, 0 }, &.{ flash_q, cols_this }, &.{ 1, 1 });
+    }
+    const total_bias = if (col_blocks == 1) parts[0] else k.concatenate(parts, 1);
+    return k.addf(qk, total_bias);
+}
+
 /// `flash_attention(q, k, v, ...)` — one online-softmax step over `num_kv_per_blk`
 /// keys.
 fn flashAttention(
@@ -389,6 +482,9 @@ fn flashAttention(
     const store_end = k.minsi(k.subi(q_end, q_len_start), k.constant(.i32, num_q_per_blk));
 
     const row_offset = k.subi(k.addi(k.subi(kv_len, q_len), q_len_start), q_start);
+    if (cfg.rel_bias_extent > 0) {
+        qk = addRelBias(k, cfg, a, qk, row_offset, kv_len_start, q_head_idx);
+    }
     const row_iota = k.iota(&.{ flash_q, flash_k }, .i32, &.{0});
     const row_q = k.divFloor(row_iota, @as(i32, @intCast(num_q_heads_per_kv_head)));
     const row_ids = k.addi(k.broadcastTo(row_offset, &.{ flash_q, flash_k }), row_q);
@@ -442,12 +538,27 @@ fn flashAttention(
         k.vectorLoadShape(a.m_ref, &.{ head_l_ref_idx, k.constIndex(0), k.constIndex(0) }, &.{ 1, flash_q, lm_lane }),
         &.{ flash_q, lm_lane },
     );
-    const m_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), k.splat(@as(f32, -std.math.inf(f32)), &.{ flash_q, lm_lane }, .f32), m_prev_load);
+    const m_init = if (comptime @hasField(@TypeOf(a), "sink"))
+        if (cfg.has_sink) blk: {
+            const sink_3d = k.vectorLoadShape(
+                a.sink,
+                &.{ k.constIndex(0), k.constIndex(q_head_idx), k.constIndex(0) },
+                &.{ num_q_per_blk, num_q_heads_per_kv_head, lm_lane },
+            );
+            break :blk k.shapeCast(sink_3d, &.{ flash_q, lm_lane });
+        } else k.splat(@as(f32, -std.math.inf(f32)), &.{ flash_q, lm_lane }, .f32)
+    else
+        k.splat(@as(f32, -std.math.inf(f32)), &.{ flash_q, lm_lane }, .f32);
+    const l_init = if (cfg.has_sink)
+        k.splat(@as(f32, 1.0), &.{ flash_q, lm_lane }, .f32)
+    else
+        k.zeros(&.{ flash_q, lm_lane }, .f32);
+    const m_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), m_init, m_prev_load);
     const l_prev_load = k.shapeCast(
         k.vectorLoadShape(a.l_ref, &.{ head_l_ref_idx, k.constIndex(0), k.constIndex(0) }, &.{ 1, flash_q, lm_lane }),
         &.{ flash_q, lm_lane },
     );
-    const l_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), k.zeros(&.{ flash_q, lm_lane }, .f32), l_prev_load);
+    const l_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), l_init, l_prev_load);
 
     const m_next = k.maximumf(m_prev, m_curr_bc);
     maskedStoreLM(k, a.m_ref, m_next, head_l_ref_idx, store_start, store_end, num_q_heads_per_kv_head);
@@ -483,13 +594,81 @@ fn flashAttention(
 /// `zml/kernel/mosaic_tpu/mosaic_tpu.zig` opens the builder, calls this `run`, and finalizes the
 /// IR with `b.finishOpts(&.{}, .{ .canonicalize = true })`.
 pub fn run(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
+    return runImpl(b, cfg, false);
+}
+
+/// Variant with extra `.sink` and `.rel_bias` operands for attention sinks and
+/// relative position biases.
+pub fn runWithBias(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
+    return runImpl(b, cfg, true);
+}
+
+fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!void {
     const q_transform: []const mtt.ArgSpec.TransformReturn = &.{
         .{ .program_id = 1 },
         .{ .program_id = 0 },
         .zero,
     };
+    const rel_transform: []const mtt.ArgSpec.TransformReturn = &.{
+        .zero,
+        .{ .program_id = 1 },
+        .{ .program_id = 0 },
+        .zero,
+    };
 
-    const a = try b.declareArgsOpts(.{
+    const a = if (with_bias) try b.declareArgsOpts(.{
+        .heads_blk_idx = .{ .scalar = .i32 },
+        .q_blk_idx = .{ .scalar = .i32 },
+
+        .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .cu_q_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .seq_buf_idx = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .num_seqs = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+
+        .q = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+        .kv_pages = .{ .ref = .{
+            .shape = &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeads(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .memory_space = .any,
+        } },
+        .sink = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), 128 },
+            .dtype = .f32,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+        .rel_bias = .{ .ref = .{
+            .shape = &.{ cfg.relBiasChunks(), cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), 128 },
+            .dtype = .f32,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = rel_transform },
+        } },
+        .o = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .role = .output,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+
+        .kv_bufs = .{ .ref = .{
+            .shape = &.{ 2, cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .role = .scratch,
+        } },
+        .sems = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .l_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .m_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .acc_ref = .{ .ref = .{ .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim }, .dtype = .f32, .role = .scratch } },
+    }, &.{}, .{
+        .dimension_semantics = &.{ .arbitrary, .arbitrary },
+        .iteration_bounds = &.{ cfg.numHeadsBlks(), cfg.numQBlks() },
+        .scalar_prefetch = 5,
+        .scratch_operands = 5,
+        .pallas_window_params = true,
+    }) else try b.declareArgsOpts(.{
         .heads_blk_idx = .{ .scalar = .i32 },
         .q_blk_idx = .{ .scalar = .i32 },
 
