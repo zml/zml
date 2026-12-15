@@ -149,7 +149,7 @@ fn forward(input: Tensor, c: Case) Outputs {
         // Metal quantizes activations only when asked.
         .metal => if (c.quantize_input) .automatic else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
-        .mosaic_tpu => if (c.scheme == .mxfp4 and c.quantize_input) .fp8_per_row else .automatic,
+        .mosaic_tpu => if (c.scheme == .mxfp4 and c.quantize_input) .fp8_per_row else if (c.scheme == .nvfp4) .none else .automatic,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
         else => .automatic,
     };
@@ -1034,7 +1034,8 @@ test "Mosaic TPU quantized expert projections" {
     try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .mxfp4, .f4e2m1));
     try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .fp8_block32, .f8e4m3fn));
     try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .fp8_block32, .f8e4m3fnuz));
-    try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .nvfp4, .u8));
+    try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .nvfp4, .u8));
+    try std.testing.expectEqual(Backend.mosaic_tpu, try Backend.auto(platform, .nvfp4, .f4e2m1));
 
     const pipeline: Pipeline = .{ .platform = platform };
     try std.testing.expectError(error.UnsupportedQuantization, Backend.auto(platform, .fp8_per_channel, .f8e4m3fn));
@@ -1073,6 +1074,20 @@ test "Mosaic TPU quantized expert projections" {
         .activations = &.{.{ .swiglu = .{} }},
         .placements = &.{.before_down},
         .shapes = &.{.{ .tokens = 5, .width = 160, .intermediate = 96, .experts = 4, .topk = 2 }},
+    }, .{ .producers = 1 });
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{
+            .{ .scheme = .nvfp4 },
+            .{ .scheme = .nvfp4, .non_unit_scales = true },
+        },
+        .activations = &.{.{ .capped_swiglu = .{ .gate_cap = 4.0, .up_cap = 25.0 } }},
+        .placements = &.{.before_down},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 2, .width = 256, .intermediate = 128 },
+            .{ .tokens = 17, .topk = 2, .experts = 4, .width = 384, .intermediate = 384, .unrouted = true },
+            .{ .tokens = 1, .topk = 2, .experts = 4, .width = 768, .intermediate = 384 },
+            .{ .tokens = 17, .topk = 2, .experts = 4, .width = 768, .intermediate = 384, .unrouted = true },
+        },
     }, .{ .producers = 1 });
 }
 

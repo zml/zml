@@ -413,48 +413,100 @@ pub fn supportsDualMxuMx4(cap: Capability) bool {
         cap.supportsMatmul(.bf16, .bf16);
 }
 
-/// Whether the scaled kernel runs the dual-MXU W4A16 MXFP4 path (`scaledMatmulMx4Bf16Store`).
-/// It ignores `tile_n`, so the host picks the column tile from it.
+/// Whether the scaled kernel runs the dual-MXU W4A16 FP4 path (`scaledMatmulMx4Bf16Store`).
+/// Supports MXFP4 (`block_k=32`, E8M0 `.i8` scales, `size_k % 256 == 0`) and NVFP4
+/// (`block_k=16`, `.f32` scales, `size_k % 128 == 0`). Ignores `tile_n`.
 pub fn canUseFastMx4Bf16(cfg: Cfg) bool {
+    const supported_scales = (cfg.scale_dtype == .i8 and cfg.block_k == 32 and @mod(cfg.size_k, 256) == 0) or
+        (cfg.scale_dtype == .f32 and cfg.block_k == 16 and @mod(cfg.size_k, 128) == 0);
     return supportsDualMxuMx4(cfg.capability) and
         cfg.packed_fp4 and
         cfg.transposed_weights and
         cfg.transposed_scales and
-        cfg.scale_dtype == .i8 and
+        supported_scales and
         cfg.lhs_dtype == .bf16 and
-        cfg.block_k == 32 and
         cfg.block_n == 1 and
-        @mod(cfg.size_k, 256) == 0;
+        cfg.size_k >= 256;
 }
 
-fn dequantMx4Tile256x128(
+fn dequantMx4TileKx128(
     b: *mtt.Builder,
+    cfg: Cfg,
     rhs_ref: pipeline.RefWindow,
-    s_f32_scratch: mtt.Value,
+    scales_ref: pipeline.RefWindow,
+    s_f32_scratch: ?mtt.Value,
     k0: i64,
+    k_len: i64,
     rhs_n0: i64,
     scratch_n0: i64,
     s_off: i64,
 ) mtt.Value {
-    const w_i8 = loadBlock(b, rhs_ref, @divExact(k0, 2), rhs_n0, 128, 128);
-    const w_bf16 = b.bitCastShape(w_i8, &.{ 256, 128 }, .f4e2m1).to(.bf16);
-    const s_8_f32 = b.vectorLoadShape(s_f32_scratch, &.{ b.constIndex(s_off), b.constIndex(scratch_n0) }, &.{ 8, 128 });
-    const s_256 = b.shapeCast(b.broadcastTo(b.shapeCast(s_8_f32, &.{ 8, 1, 128 }), &.{ 8, 32, 128 }), &.{ 256, 128 }).to(.bf16);
-    return b.mulf(w_bf16, s_256);
+    const w_i8 = loadBlock(b, rhs_ref, @divExact(k0, 2), rhs_n0, @divExact(k_len, 2), 128);
+    const w_bf16 = b.bitCastShape(w_i8, &.{ k_len, 128 }, .f4e2m1).to(.bf16);
+    const k_blocks = @divExact(k_len, cfg.block_k);
+    const s_f32 = if (s_f32_scratch) |scratch|
+        b.vectorLoadShape(scratch, &.{ b.constIndex(s_off), b.constIndex(scratch_n0) }, &.{ k_blocks, 128 })
+    else
+        loadBlock(b, scales_ref, @divExact(k0, cfg.block_k), rhs_n0, k_blocks, 128);
+    const s_bf16 = b.shapeCast(b.broadcastTo(b.shapeCast(s_f32, &.{ k_blocks, 1, 128 }), &.{ k_blocks, cfg.block_k, 128 }), &.{ k_len, 128 }).to(.bf16);
+    return b.mulf(w_bf16, s_bf16);
 }
 
-fn dequantMx4Tile256x256(
+fn dequantMx4TileKx256(
     b: *mtt.Builder,
+    cfg: Cfg,
     rhs_ref: pipeline.RefWindow,
-    s_f32_scratch: mtt.Value,
+    scales_ref: pipeline.RefWindow,
+    s_f32_scratch: ?mtt.Value,
     k0: i64,
+    k_len: i64,
     rhs_n0: i64,
     scratch_n0: i64,
     s_off: i64,
 ) mtt.Value {
-    const left = dequantMx4Tile256x128(b, rhs_ref, s_f32_scratch, k0, rhs_n0, scratch_n0, s_off);
-    const right = dequantMx4Tile256x128(b, rhs_ref, s_f32_scratch, k0, rhs_n0 + 128, scratch_n0 + 128, s_off);
+    const left = dequantMx4TileKx128(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k0, k_len, rhs_n0, scratch_n0, s_off);
+    const right = dequantMx4TileKx128(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k0, k_len, rhs_n0 + 128, scratch_n0 + 128, s_off);
     return b.concatenate(&.{ left, right }, 1);
+}
+
+fn dequantMx4Tile256x256Padded(
+    b: *mtt.Builder,
+    cfg: Cfg,
+    rhs_ref: pipeline.RefWindow,
+    scales_ref: pipeline.RefWindow,
+    s_f32_scratch: ?mtt.Value,
+    k0: i64,
+    rhs_n0: i64,
+    scratch_n0: i64,
+    s_off: i64,
+) mtt.Value {
+    const k_len = @min(@as(i64, 256), cfg.size_k - k0);
+    const tile = dequantMx4TileKx256(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k0, k_len, rhs_n0, scratch_n0, s_off);
+    if (k_len == 256) return tile;
+    return b.concatenate(&.{ tile, b.zeros(&.{ 256 - k_len, 256 }, .bf16) }, 0);
+}
+
+fn loadLhsTile256Padded(b: *mtt.Builder, cfg: Cfg, lhs_ref_2d: mtt.Value, k0: i64) mtt.Value {
+    const k_len = @min(@as(i64, 256), cfg.size_k - k0);
+    const tile = b.vectorLoadShape(lhs_ref_2d, &.{ b.constIndex(0), b.constIndex(k0) }, &.{ cfg.tile_m, k_len });
+    if (k_len == 256) return tile;
+    return b.concatenate(&.{ tile, b.zeros(&.{ cfg.tile_m, 256 - k_len }, .bf16) }, 1);
+}
+
+fn refreshScaleScratchF32256(
+    b: *mtt.Builder,
+    scales_ref: pipeline.RefWindow,
+    s_f32_scratch: mtt.Value,
+    k_blk: i64,
+    s_rows: i64,
+    rhs_n0: i64,
+    dst_n0: i64,
+) void {
+    inline for ([2]i64{ 0, 128 }) |off| {
+        const s_i8 = loadBlock(b, scales_ref, k_blk, rhs_n0 + off, s_rows, 128);
+        const s_f32 = b.bitCast(s_i8, .f8e8m0).to(.f32);
+        b.vectorStoreAt(s_f32_scratch, s_f32, &.{ b.constIndex(0), b.constIndex(dst_n0 + off) });
+    }
 }
 
 fn refreshScaleScratchF32Pair(
@@ -466,17 +518,8 @@ fn refreshScaleScratchF32Pair(
     rhs_n0: i64,
     rhs_n1: i64,
 ) void {
-    const cols = [4]struct { src: i64, dst: i64 }{
-        .{ .src = rhs_n0, .dst = 0 },
-        .{ .src = rhs_n0 + 128, .dst = 128 },
-        .{ .src = rhs_n1, .dst = 256 },
-        .{ .src = rhs_n1 + 128, .dst = 384 },
-    };
-    inline for (cols) |c| {
-        const s_i8 = loadBlock(b, scales_ref, k_blk, c.src, s_rows, 128);
-        const s_f32 = b.bitCast(s_i8, .f8e8m0).to(.f32);
-        b.vectorStoreAt(s_f32_scratch, s_f32, &.{ b.constIndex(0), b.constIndex(c.dst) });
-    }
+    refreshScaleScratchF32256(b, scales_ref, s_f32_scratch, k_blk, s_rows, rhs_n0, 0);
+    refreshScaleScratchF32256(b, scales_ref, s_f32_scratch, k_blk, s_rows, rhs_n1, 256);
 }
 
 /// Loads `[tile_m, 256] f32` per-row routing weights starting at `m_start` from VMEM `[weight_rows, 128] f32`.
@@ -522,53 +565,60 @@ fn scaledMatmulMx4Bf16Store(
     out_ref_2d: mtt.Value,
 ) void {
     const n = cfg.tile_n;
-    const scale_cols = @divExact(cfg.size_k, 32);
+    const is_i8_scales = cfg.scale_dtype == .i8;
+    const scale_cols = @divExact(cfg.size_k, cfg.block_k);
+    const steps_k: usize = @intCast(@divCeil(cfg.size_k, 256));
+    const has_k_tail = @mod(cfg.size_k, 256) == 128;
 
     // Each dual-MXU pass fills two [tile_m, 256] accumulators: the gate and up halves for fused
-    // SwiGLU, otherwise two adjacent column blocks.
+    // SwiGLU, otherwise two adjacent column blocks (plus a single-MXU 256-col tail if n % 512 == 256).
     const max_acc_m: i64 = @as(i64, cfg.capability.numAccumulators().?) * cfg.sublanes();
-    const pass_width: ?i64 = switch (cfg.fuse_act) {
-        .silu => 256,
-        .none => if (@mod(n, 512) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m) 512 else null,
+    const use_staged_mxu = switch (cfg.fuse_act) {
+        .silu => true,
+        .none => @mod(n, 256) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m,
     };
-    if (pass_width) |width| {
+    if (use_staged_mxu) {
         if (cfg.fuse_act == .silu) stdx.debug.assert(@mod(n, 256) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m, "Fused SwiGLU needs tile_n % 256 == 0 and tile_m % 16 == 0 within accumulator capacity {}, got {} and {}", .{ max_acc_m, n, cfg.tile_m });
-        const num_passes = @divExact(n, width);
-        const steps_k: usize = @intCast(@divExact(cfg.size_k, 256));
-        const s_f32_scratch = b.memRefAlloca(&.{ 32, 512 }, .f32, .vmem);
+        const num_dual: i64 = if (cfg.fuse_act == .silu) @divExact(n, 256) else @divFloor(n, 512);
+        const has_n_tail = cfg.fuse_act == .none and @mod(n, 512) == 256;
+        const s_f32_scratch: ?mtt.Value = if (is_i8_scales) b.memRefAlloca(&.{ 32, 512 }, .f32, .vmem) else null;
         const tile_shape: []const i64 = &.{ cfg.tile_m, 256 };
 
         var pass: i64 = 0;
-        while (pass < num_passes) : (pass += 1) {
-            const n0 = pass * width;
+        while (pass < num_dual) : (pass += 1) {
+            const n0 = pass * (if (cfg.fuse_act == .silu) @as(i64, 256) else @as(i64, 512));
             const n1 = if (cfg.fuse_act == .silu) n + n0 else n0 + 256;
             const region = b.openRegion();
             {
                 const acc0 = b.allocAcc(.{ cfg.tile_m, 256 }, .f32, 0);
                 const acc1 = b.allocAcc(.{ cfg.tile_m, 256 }, .f32, 1);
 
-                refreshScaleScratchF32Pair(b, scales_ref, s_f32_scratch, 0, @min(@as(i64, 32), scale_cols), n0, n1);
-                const rhs0_first = dequantMx4Tile256x256(b, rhs_ref, s_f32_scratch, 0, n0, 0, 0);
+                if (s_f32_scratch) |scratch| {
+                    refreshScaleScratchF32Pair(b, scales_ref, scratch, 0, @min(@as(i64, 32), scale_cols), n0, n1);
+                }
+                const rhs0_first = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, 0, n0, 0, 0);
                 b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = false });
-                const rhs1_first = dequantMx4Tile256x256(b, rhs_ref, s_f32_scratch, 0, n1, 256, 0);
+                const rhs1_first = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, 0, n1, 256, 0);
                 b.matmulPushRhs(rhs1_first, 1, .{ .staging_register = 0, .transpose = false });
 
                 for (0..steps_k) |k_step| {
                     const k0: i64 = @intCast(k_step * 256);
                     const reg_cur: i32 = @intCast(k_step % 2);
-                    const lhs_k = b.vectorLoadShape(lhs_ref_2d, &.{ b.constIndex(0), b.constIndex(k0) }, &.{ cfg.tile_m, 256 });
+                    const lhs_k = loadLhsTile256Padded(b, cfg, lhs_ref_2d, k0);
 
                     if (k_step + 1 < steps_k) {
                         const k_next: i64 = @intCast((k_step + 1) * 256);
-                        const k_blk_next = @divExact(k_next, 32);
+                        const k_blk_next = @divExact(k_next, cfg.block_k);
                         const s_off_next = @mod(k_blk_next, 32);
-                        if (s_off_next == 0) {
-                            refreshScaleScratchF32Pair(b, scales_ref, s_f32_scratch, k_blk_next, @min(@as(i64, 32), scale_cols - k_blk_next), n0, n1);
+                        if (s_f32_scratch) |scratch| {
+                            if (s_off_next == 0) {
+                                refreshScaleScratchF32Pair(b, scales_ref, scratch, k_blk_next, @min(@as(i64, 32), scale_cols - k_blk_next), n0, n1);
+                            }
                         }
                         const reg_next: i32 = @intCast((k_step + 1) % 2);
-                        const rhs0_next = dequantMx4Tile256x256(b, rhs_ref, s_f32_scratch, k_next, n0, 0, s_off_next);
+                        const rhs0_next = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k_next, n0, 0, s_off_next);
                         b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = false });
-                        const rhs1_next = dequantMx4Tile256x256(b, rhs_ref, s_f32_scratch, k_next, n1, 256, s_off_next);
+                        const rhs1_next = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k_next, n1, 256, s_off_next);
                         b.matmulPushRhs(rhs1_next, 1, .{ .staging_register = reg_next, .transpose = false });
                     }
 
@@ -608,25 +658,73 @@ fn scaledMatmulMx4Bf16Store(
             }
             b.closeRegion(region);
         }
+
+        if (has_n_tail) {
+            const n0 = num_dual * 512;
+            const region = b.openRegion();
+            {
+                const acc0 = b.allocAcc(.{ cfg.tile_m, 256 }, .f32, 0);
+                if (s_f32_scratch) |scratch| {
+                    refreshScaleScratchF32256(b, scales_ref, scratch, 0, @min(@as(i64, 32), scale_cols), n0, 0);
+                }
+                const rhs0_first = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, 0, n0, 0, 0);
+                b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = false });
+
+                for (0..steps_k) |k_step| {
+                    const k0: i64 = @intCast(k_step * 256);
+                    const reg_cur: i32 = @intCast(k_step % 2);
+                    const lhs_k = loadLhsTile256Padded(b, cfg, lhs_ref_2d, k0);
+
+                    if (k_step + 1 < steps_k) {
+                        const k_next: i64 = @intCast((k_step + 1) * 256);
+                        const k_blk_next = @divExact(k_next, cfg.block_k);
+                        const s_off_next = @mod(k_blk_next, 32);
+                        if (s_f32_scratch) |scratch| {
+                            if (s_off_next == 0) {
+                                refreshScaleScratchF32256(b, scales_ref, scratch, k_blk_next, @min(@as(i64, 32), scale_cols - k_blk_next), n0, 0);
+                            }
+                        }
+                        const reg_next: i32 = @intCast((k_step + 1) % 2);
+                        const rhs0_next = dequantMx4Tile256x256Padded(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k_next, n0, 0, s_off_next);
+                        b.matmulPushRhs(rhs0_next, 0, .{ .staging_register = reg_next, .transpose = false });
+                    }
+
+                    b.matmulAccLhs(acc0, lhs_k, .{ .load_staged_rhs = reg_cur });
+                }
+
+                const res0 = b.matmulPop(acc0);
+                const out0 = if (cfg.out_dtype == .f32) res0 else res0.to(cfg.out_dtype);
+                b.vectorStoreAt(out_ref_2d, out0, &.{ b.constIndex(0), b.constIndex(n0) });
+            }
+            b.closeRegion(region);
+        }
         return;
     }
 
-    const s_f32_scratch = b.memRefAlloca(&.{ 32, 128 }, .f32, .vmem);
+    const s_f32_scratch: ?mtt.Value = if (is_i8_scales) b.memRefAlloca(&.{ 32, 128 }, .f32, .vmem) else null;
     var n0: i64 = 0;
     while (n0 < n) : (n0 += 128) {
         var acc0 = b.zeros(&.{ cfg.tile_m, 128 }, .f32);
         var k0: i64 = 0;
-        while (k0 < cfg.size_k) : (k0 += 256) {
-            const k_blk = @divExact(k0, 32);
+        while (k0 + 256 <= cfg.size_k) : (k0 += 256) {
+            const k_blk = @divExact(k0, cfg.block_k);
             const s_off = @mod(k_blk, 32);
-            if (s_off == 0) {
-                const s_rows = @min(@as(i64, 32), scale_cols - k_blk);
-                const s_i8 = loadBlock(b, scales_ref, k_blk, n0, s_rows, 128);
-                b.vectorStoreAt(s_f32_scratch, b.bitCast(s_i8, .f8e8m0).to(.f32), &.{ b.constIndex(0), b.constIndex(0) });
+            if (s_f32_scratch) |scratch| {
+                if (s_off == 0) {
+                    const s_rows = @min(@as(i64, 32), scale_cols - k_blk);
+                    const s_i8 = loadBlock(b, scales_ref, k_blk, n0, s_rows, 128);
+                    b.vectorStoreAt(scratch, b.bitCast(s_i8, .f8e8m0).to(.f32), &.{ b.constIndex(0), b.constIndex(0) });
+                }
             }
             const lhs_k = b.vectorLoadShape(lhs_ref_2d, &.{ b.constIndex(0), b.constIndex(k0) }, &.{ cfg.tile_m, 256 });
-            const rhs0 = dequantMx4Tile256x128(b, rhs_ref, s_f32_scratch, k0, n0, 0, s_off);
+            const rhs0 = dequantMx4TileKx128(b, cfg, rhs_ref, scales_ref, s_f32_scratch, k0, 256, n0, 0, s_off);
             acc0 = matmulNN(b, lhs_k, rhs0, acc0);
+        }
+        if (has_k_tail) {
+            const k_tail = cfg.size_k - 128;
+            const lhs_tail = b.vectorLoadShape(lhs_ref_2d, &.{ b.constIndex(0), b.constIndex(k_tail) }, &.{ cfg.tile_m, 128 });
+            const rhs0_tail = dequantMx4TileKx128(b, cfg, rhs_ref, scales_ref, null, k_tail, 128, n0, 0, 0);
+            acc0 = matmulNN(b, lhs_tail, rhs0_tail, acc0);
         }
         const out0 = if (cfg.out_dtype == .f32) acc0 else acc0.to(cfg.out_dtype);
         b.vectorStoreAt(out_ref_2d, out0, &.{ b.constIndex(0), b.constIndex(n0) });
@@ -897,9 +995,15 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .bf16, .f16 => 2,
         else => 4,
     };
+    const scale_elem_bytes: i64 = switch (cfg.scale_dtype) {
+        .i8, .f8e4m3fn => 1,
+        .bf16, .f16 => 2,
+        else => 4,
+    };
     const rhs_tile_bytes = @divExact(cfg.size_k, storage_factor) * cfg.rhsTileN() * rhs_elem_bytes;
+    const scale_tile_bytes: i64 = if (scaled) @divExact(cfg.size_k, cfg.block_k) * @divExact(cfg.rhsTileN(), cfg.block_n) * scale_elem_bytes else 0;
     const weight_vmem_cap: i64 = @divFloor(@as(i64, @intCast(cfg.capability.vmemCapacityBytes())) * 9, 16);
-    const weight_buf_count: usize = if (scaled and 3 * rhs_tile_bytes > weight_vmem_cap) 2 else 3;
+    const weight_buf_count: usize = if (scaled and 3 * (rhs_tile_bytes + scale_tile_bytes) > weight_vmem_cap) 2 else 3;
 
     const use_1d_pipeline = @divCeil(cfg.alignedN(), cfg.tile_n) == 1 and @divCeil(cfg.size_k, cfg.tile_k) == 1 and cfg.size_m > cfg.tile_m;
     const lhs_spec: pipeline.PipeSpec = .{

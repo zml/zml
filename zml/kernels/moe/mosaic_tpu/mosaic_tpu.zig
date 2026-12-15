@@ -376,17 +376,24 @@ const Projection = struct {
         return self.packed_fp4 and (dtype == .bf16 or dtype == .f8e4m3fn) and self.scales.?.dtype() == .i8;
     }
 
+    fn fastDualMxuBf16(self: Projection, dtype: zml.DataType) bool {
+        if (!self.packed_fp4 or dtype != .bf16 or !self.transposed_weights or !self.transposed_scales) return false;
+        const s_dt = self.scales.?.dtype();
+        return (s_dt == .i8 and self.block_k == 32) or (s_dt == .f32 and self.block_k == 16);
+    }
+
     fn quantized(linear: nn.Linear, input_size: i64) Projection {
         const q = linear.quantization.?;
-        stdx.debug.assert(!q.swizzled_scales and q.global_scale == null and q.input_scale == null, "Mosaic quantized experts require plain block scales", .{});
+        stdx.debug.assert(!q.swizzled_scales and (q.scheme == .nvfp4 or (q.global_scale == null and q.input_scale == null)), "Mosaic quantized experts require plain block scales", .{});
         const block_k: i64 = switch (q.scheme) {
+            .nvfp4 => 16,
             .mxfp4, .mxfp8, .fp8_block32 => 32,
             .fp8_block128 => 128,
             else => stdx.debug.panic("Unsupported Mosaic expert scheme {}", .{q.scheme}),
         };
         stdx.debug.assert(q.scheme == .fp8_block128 or @mod(input_size, block_k) == 0, "Mosaic {} experts require K divisible by {}, got {}", .{ q.scheme, block_k, input_size });
-        const is_fp4 = q.scheme == .mxfp4;
-        const transposed_weights = is_fp4 and linear.weight.dtype() == .i8 and
+        const is_fp4 = q.scheme == .mxfp4 or q.scheme == .nvfp4;
+        var transposed_weights = is_fp4 and linear.weight.dtype() == .i8 and
             linear.tag != zml.Shape.TagUnknown and linear.weight.shape().tag(1) == linear.tag;
         var w = if (transposed_weights)
             linear.weight.withTags(.{ .expert, .in, .out })
@@ -397,26 +404,41 @@ const Projection = struct {
         } else if (is_fp4 and w.dtype() == .u8) {
             w = w.bitCast(.i8);
         }
+        if (q.scheme == .nvfp4 and !transposed_weights) {
+            w = w.transpose(.{ .expert, .in, .out });
+            transposed_weights = true;
+        }
         stdx.debug.assert(if (is_fp4) w.dtype() == .i8 else w.dtype() == .f8e4m3fn, "Invalid {} expert weight type {}", .{ q.scheme, w.dtype() });
         stdx.debug.assert(w.dim(.in) == @divExact(input_size, @as(i64, if (is_fp4) 2 else 1)), "Invalid contracting dimension for {} expert weights {}", .{ q.scheme, w.shape() });
         const out = w.dim(.out);
-        const mx = q.scheme == .mxfp4 or q.scheme == .mxfp8;
+        const mx = q.scheme == .mxfp4 or q.scheme == .mxfp8 or q.scheme == .nvfp4;
         const block_n = if (mx) 1 else block_k;
-        const transposed_scales = is_fp4 and q.scales.dtype() == .i8 and
+        var transposed_scales = is_fp4 and (q.scales.dtype() == .i8 or q.scheme == .nvfp4) and
             linear.tag != zml.Shape.TagUnknown and q.scales.shape().tag(1) == linear.tag;
         var scales = if (transposed_scales)
             q.scales.withTags(.{ .expert, .block_k, .block_n })
         else
             q.scales.withTags(.{ .expert, .block_n, .block_k });
         stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and scales.dim(.block_k) == @divCeil(input_size, block_k) and scales.dim(.block_n) == @divCeil(out, block_n), "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
-        switch (scales.dtype()) {
-            .f8e8m0 => scales = scales.bitCast(.i8),
-            .i8, .u8 => {
-                stdx.debug.assert(mx, "Byte scales require MX expert weights, got {}", .{q.scheme});
-                scales = scales.bitCast(.i8);
-            },
-            .f32, .bf16, .f16 => {},
-            else => stdx.debug.panic("Unsupported {} expert scale type {}", .{ q.scheme, scales.dtype() }),
+        if (q.scheme == .nvfp4) {
+            if (scales.dtype() != .f32) scales = scales.convert(.f32);
+            if (q.global_scale) |global_scale| {
+                scales = scales.mul(global_scale.asMultiplier().broad(scales.shape()));
+            }
+            if (!transposed_scales) {
+                scales = scales.transpose(.{ .expert, .block_k, .block_n });
+                transposed_scales = true;
+            }
+        } else {
+            switch (scales.dtype()) {
+                .f8e8m0 => scales = scales.bitCast(.i8),
+                .i8, .u8 => {
+                    stdx.debug.assert(mx, "Byte scales require MX expert weights, got {}", .{q.scheme});
+                    scales = scales.bitCast(.i8);
+                },
+                .f32, .bf16, .f16 => {},
+                else => stdx.debug.panic("Unsupported {} expert scale type {}", .{ q.scheme, scales.dtype() }),
+            }
         }
         return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
     }
@@ -434,15 +456,20 @@ fn scaledColumnTile(cfg: gmm_ep.Cfg) i64 {
     const lanes: i64 = cap.numLanes();
     const mxu_cols: i64 = cap.mxuColumnSize();
     const dual_cols = 2 * mxu_cols;
-    // Packed FP4 bytes per weight column.
+    // Packed FP4 weight + scale bytes per output column.
     const column_bytes = @divExact(cfg.size_k, 2);
+    const scale_col_bytes: i64 = if (cfg.block_k != 0)
+        @divExact(cfg.size_k, cfg.block_k) * @as(i64, if (cfg.scale_dtype == .f32) 4 else 1)
+    else
+        0;
+    const total_col_bytes = column_bytes + scale_col_bytes;
     const fast_weight_vmem = fastMx4WeightVmem(cap);
     if (gmm_ep.canUseFastMx4Bf16(cfg)) {
         if (cfg.fuse_act == .silu) return @divExact(n, 2);
-        if (@mod(n, dual_cols) == 0 and 2 * column_bytes * n <= fast_weight_vmem) return n;
+        if (@mod(n, mxu_cols) == 0 and 2 * total_col_bytes * n <= fast_weight_vmem) return n;
         for ([_]i64{ 5, 4, 3, 2, 1 }) |mult| {
             const width = mult * dual_cols;
-            if (@mod(n, width) == 0 and 2 * column_bytes * width <= fast_weight_vmem) return width;
+            if (@mod(n, width) == 0 and 2 * total_col_bytes * width <= fast_weight_vmem) return width;
         }
     } else if (cfg.packed_fp4 and cfg.scale_dtype == .i8 and (cfg.lhs_dtype == .bf16 or cfg.lhs_dtype == .f8e4m3fn)) {
         // Leave at least half the default VMEM budget (16 MiB on 64 MiB VMEM) for activations, scales, and accumulators.
@@ -658,10 +685,10 @@ pub fn fusedExperts(
 
     const group_sizes = histogramCounts(flat_ids_sort, local_route_mask, gate_up.weight.dim(.expert));
     const activation_dtype: zml.DataType = if (quantize_input) .f8e4m3fn else hidden.dtype();
-    const fast_dual_mxu = gmm_ep.supportsDualMxuMx4(cap) and !quantize_input and gate_up.transposed_weights and gate_up.transposed_scales and down.transposed_weights and down.transposed_scales;
+    const fast_dual_mxu = gmm_ep.supportsDualMxuMx4(cap) and !quantize_input and gate_up.fastDualMxuBf16(activation_dtype) and down.fastDualMxuBf16(activation_dtype);
     const lanes: i64 = cap.numLanes();
     const sublanes: i64 = cap.numSublanes();
-    const tile_m: i64 = if (gate_up.nativeMx4(activation_dtype) and down.nativeMx4(activation_dtype))
+    const tile_m: i64 = if (fast_dual_mxu or (gate_up.nativeMx4(activation_dtype) and down.nativeMx4(activation_dtype)))
         nativeMx4RowTile(cap, tokens * ids.dim(.topk), routing.global_num_experts, gate_up.weight.dim(.expert), quantize_input, fast_dual_mxu)
     else if (quantize_input)
         @as(i64, cap.sublaneTiling(.f8e4m3fn))

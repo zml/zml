@@ -76,7 +76,7 @@ pub const Backend = enum {
                 const cap = zml.platform.tpu.computeCapability(platform);
                 const quantized_backend: Backend = if (mosaic_tpu.supportsQuantized(cap)) .mosaic_tpu else .stablehlo;
                 break :b switch (s) {
-                    .mxfp4 => if (dtype == .f4e2m1 or nn.isPackedFp4(s, dtype)) quantized_backend else error.UnsupportedQuantization,
+                    .mxfp4, .nvfp4 => if (dtype == .f4e2m1 or nn.isPackedFp4(s, dtype)) quantized_backend else error.UnsupportedQuantization,
                     .mxfp8, .fp8_block32, .fp8_block128 => if (dtype == .f8e4m3fn) quantized_backend else error.UnsupportedQuantization,
                     else => error.UnsupportedQuantization,
                 };
