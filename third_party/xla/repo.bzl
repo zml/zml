@@ -4,7 +4,7 @@ def repo():
     git_repository(
         name = "xla",
         remote = "https://github.com/openxla/xla.git",
-        commit = "fc31477d352ed8edc223648524382f9b10a7699b",
+        commit = "36fab40a235b64ffacd4006956fd07992417c7ed",
         patches = [
             "//third_party/xla:cuda-root-path-local-defines.patch",
         ],

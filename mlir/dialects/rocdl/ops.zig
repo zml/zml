@@ -2136,6 +2136,18 @@ pub fn cvt_sr_fp8_f32(
     });
 }
 
+/// `rocdl.dispatch.index`. Read the hardware dispatch index
+pub fn dispatch_index(
+    ctx: *mlir.Context,
+    res_type: *const mlir.Type,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "rocdl.dispatch.index", .{
+        .results = .{ .flat = &.{res_type} },
+        .location = location,
+    });
+}
+
 /// `rocdl.dot4.f32.bf8.bf8`.
 pub fn dot4_f32_bf8_bf8(
     ctx: *mlir.Context,
