@@ -1237,10 +1237,6 @@ const DispatchSpans = struct {
 //
 // `byte_cursor` is the global tensor position. Shard writer `interface.end` is
 // local to the current shard DMA buffer.
-//
-// Only devices owned by this process get a shard writer. Windows stop where
-// bytes owned only by remote devices start, and those bytes are skipped:
-// `sendFile` seeks past them in the file, `drain` drops them from its input.
 const DirectMemoryWriter = struct {
     allocator: std.mem.Allocator,
     shard_writers: []DirectShardWriter,
@@ -1279,7 +1275,6 @@ const DirectMemoryWriter = struct {
         if (placed_shape._sharding.mesh == null) placed_shape._sharding.mesh = platform.replicated_mesh;
         const placement = try Sharding.Placement.init(&placed_shape);
 
-        // Shard writer `i` feeds local shard `i`, i.e. `platform.local_devices[i]`.
         var shard_writers = try allocator.alloc(DirectShardWriter, platform.local_devices.len);
         errdefer allocator.free(shard_writers);
 
@@ -1582,7 +1577,6 @@ const DirectMemoryWriter = struct {
             return;
         }
 
-        // Bytes no local device owns get no window: they are skipped.
         const next_span = self.dispatch_spans.spans[self.span_index];
         if (next_span.writer_len == 0) {
             self.active_writer_index = null;

@@ -524,8 +524,7 @@ pub fn compileInternal(
 
     // Mesh replication is encoded in shardings within one SPMD executable.
     const num_global_devices = compiler.meshes[0].numDevices();
-    // XLA calls each device's share of the SPMD program a partition; unrelated
-    // to the device partitions `PhysicalMesh.auto` joins with `.network`.
+    // XLA calls each device's share of the SPMD program a partition.
     const num_partitions = num_global_devices;
     const num_replicas = 1;
 
