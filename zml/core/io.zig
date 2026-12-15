@@ -349,6 +349,7 @@ pub const Loader = struct {
     dma_allocators: []const mem.DmaAllocator,
     dma_chunk_size: usize,
     pinned_buffer_pools: []mem.DynamicBufferPool,
+    host_staging_pool: HostStagingPool,
     group: stdx.Io.LimitedGroup,
     bytes_loaded: std.atomic.Value(usize) = .init(0),
     delivered: std.AutoHashMapUnmanaged(Tensor.Id, void) = .empty,
@@ -387,11 +388,13 @@ pub const Loader = struct {
             .dma_allocators = dma_allocators,
             .dma_chunk_size = opts.dma_chunk_size,
             .pinned_buffer_pools = buffer_pools,
+            .host_staging_pool = .init(platform.pjrt_api, opts.parallelism),
             .group = .init(opts.parallelism),
         };
     }
 
     pub fn deinit(self: *Loader) void {
+        self.host_staging_pool.deinit(self.allocator);
         self.delivered.deinit(self.allocator);
         for (self.pinned_buffer_pools, self.dma_allocators) |*pool, *dma_allocator| pool.deinit(dma_allocator.allocator());
         self.allocator.free(self.pinned_buffer_pools);
@@ -399,7 +402,29 @@ pub const Loader = struct {
     }
 
     pub fn await(self: *Loader, io: std.Io) std.Io.Cancelable!void {
-        return self.group.await(io);
+        try self.group.await(io);
+        self.host_staging_pool.awaitAll(io);
+    }
+
+    pub fn openWriter(
+        self: *Loader,
+        io: std.Io,
+        shape: Shape,
+        buffer: *Buffer,
+        memory: Memory.Kind,
+    ) !MemoryWriter {
+        return MemoryWriter.initWithStagingPool(
+            self.allocator,
+            io,
+            self.platform,
+            self.pinned_buffer_pools,
+            self.dma_allocators,
+            self.dma_chunk_size,
+            &self.host_staging_pool,
+            shape,
+            buffer,
+            memory,
+        );
     }
 
     pub const LoadOpts = struct {
@@ -496,44 +521,211 @@ pub const Loader = struct {
     fn loadSingleInner(
         self: *Loader,
         io: std.Io,
-        source: *safetensors.Tensor,
+        source: *const safetensors.Tensor,
         shape: Shape,
         buffer: *Buffer,
         memory: Memory.Kind,
         opts: LoadOpts,
     ) !void {
-        var reader = try source.reader(io, &.{}, .{});
-        defer reader.deinit();
+        const sources = [_]*const safetensors.Tensor{source};
+        try self.loadConcatenated(io, &sources, shape, buffer, memory, opts);
+    }
 
-        var writer = try MemoryWriter.init(
-            self.allocator,
-            io,
-            self.platform,
-            self.pinned_buffer_pools,
-            self.dma_allocators,
-            self.dma_chunk_size,
-            shape,
-            buffer,
-            memory,
-        );
+    /// Streams one or more checkpoint slices, concatenated in order, into `buffer` with `shape`.
+    /// On `.buffered` backends, reads large single tensors in parallel axis-0 slices and reads
+    /// multi-source concatenations in parallel directly into the pooled host staging buffer.
+    pub fn loadConcatenated(
+        self: *Loader,
+        io: std.Io,
+        sources: []const *const safetensors.Tensor,
+        shape: Shape,
+        buffer: *Buffer,
+        memory: Memory.Kind,
+        opts: LoadOpts,
+    ) !void {
+        var result: Buffer = undefined;
+        var writer = try self.openWriter(io, shape, &result, memory);
         defer writer.deinit(self.allocator);
+        // Direct writers allocate the destination at init; buffered writers do so at flush.
+        errdefer if (writer == .direct) result.deinit();
 
         const scale = 1024;
+        var node = if (opts.progress) |progress|
+            progress.start(if (sources.len > 0) sources[0].name else "tensor", shape.byteSize() / scale)
+        else
+            null;
+        defer if (node) |*n| n.end();
+        if (node) |*n| writer.setProgress(n);
+        defer if (node != null) writer.setProgress(null);
 
-        if (opts.progress) |progress| {
-            var node = progress.start(reader.tensor.name, reader.tensor.shape.byteSize() / scale);
-            defer node.end();
-            writer.setProgress(&node);
-            defer writer.setProgress(null);
-            var progress_writer: ProgressWriter = .init(writer.interface(), &node, .{ .scale = scale });
-            const total = try reader.interface.streamRemaining(&progress_writer.interface);
-            try progress_writer.interface.flush();
-            _ = self.bytes_loaded.fetchAdd(total, .monotonic);
-        } else {
-            const total = try reader.interface.streamRemaining(writer.interface());
-            try writer.interface().flush();
-            _ = self.bytes_loaded.fetchAdd(total, .monotonic);
+        if (writer == .buffered) {
+            const dst = writer.buffered.interface.buffer;
+            if (sources.len == 1) {
+                const source = sources[0];
+                const total_bytes = source.shape.byteSize();
+                if (total_bytes == dst.len and total_bytes >= 16 * 1024 * 1024 and
+                    source.shape.rank() >= 1 and source.shape.dim(0) >= 8 and
+                    source.shape.setDim(0, 1).hasWholeBytes())
+                {
+                    try readSingleParallel(io, source.*, dst);
+                    writer.buffered.interface.end = dst.len;
+                    _ = self.bytes_loaded.fetchAdd(dst.len, .monotonic);
+                    if (node) |*n| n.setCompletedItems(dst.len / scale);
+                    try writer.interface().flush();
+                    buffer.* = result;
+                    return;
+                }
+            } else if (sources.len > 1) {
+                var total_bytes: usize = 0;
+                var all_whole = true;
+                for (sources) |source| {
+                    if (!source.shape.hasWholeBytes()) {
+                        all_whole = false;
+                        break;
+                    }
+                    total_bytes += source.shape.byteSize();
+                }
+                if (all_whole and total_bytes == dst.len and (total_bytes >= 1 * 1024 * 1024 or sources.len >= 8)) {
+                    try readMultiParallel(io, sources, dst);
+                    writer.buffered.interface.end = dst.len;
+                    _ = self.bytes_loaded.fetchAdd(dst.len, .monotonic);
+                    if (node) |*n| n.setCompletedItems(dst.len / scale);
+                    try writer.interface().flush();
+                    buffer.* = result;
+                    return;
+                }
+            }
         }
+
+        var progress_writer: ProgressWriter = undefined;
+        const active_writer: *std.Io.Writer = if (node) |*n| blk: {
+            progress_writer = .init(writer.interface(), n, .{ .scale = scale });
+            break :blk &progress_writer.interface;
+        } else writer.interface();
+        defer if (node != null) {
+            _ = progress_writer.pre();
+        };
+
+        var total: usize = 0;
+        for (sources) |source| {
+            var reader = try source.reader(io, &.{}, .{});
+            defer reader.deinit();
+
+            const streamed = try reader.interface.streamRemaining(active_writer);
+            if (streamed != source.shape.byteSize()) return error.TruncatedTensor;
+            _ = self.bytes_loaded.fetchAdd(streamed, .monotonic);
+            total += streamed;
+        }
+
+        if (total != shape.byteSize()) return error.InvalidConcatenatedSize;
+        try active_writer.flush();
+        buffer.* = result;
+    }
+
+    fn readSingleParallel(io: std.Io, source: safetensors.Tensor, dst: []u8) !void {
+        const outer_dim = source.shape.dim(0);
+        const slice_stride = source.shape.setDim(0, 1).byteSize();
+        const num_workers: usize = @min(@as(usize, @intCast(outer_dim)), 32);
+        const chunk: i64 = @divCeil(outer_dim, @as(i64, @intCast(num_workers)));
+
+        const Worker = struct {
+            fn run(
+                w_io: std.Io,
+                w_source: safetensors.Tensor,
+                w_dst: []u8,
+                w_stride: usize,
+                start: i64,
+                count: i64,
+                failed: *std.atomic.Value(bool),
+            ) void {
+                if (failed.load(.monotonic)) return;
+                const sub = w_source.sliceFirstAxis(start, count);
+                var reader = sub.reader(w_io, &.{}, .{}) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                defer reader.deinit();
+
+                const off: usize = @intCast(start * @as(i64, @intCast(w_stride)));
+                const sz: usize = @intCast(count * @as(i64, @intCast(w_stride)));
+                var fixed_w: std.Io.Writer = .fixed(w_dst[off..][0..sz]);
+                const streamed = reader.interface.streamRemaining(&fixed_w) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                if (streamed != sz) failed.store(true, .release);
+            }
+        };
+
+        var failed: std.atomic.Value(bool) = .init(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        for (0..num_workers) |w_idx| {
+            const start = @as(i64, @intCast(w_idx)) * chunk;
+            if (start >= outer_dim) break;
+            const count = @min(chunk, outer_dim - start);
+            group.async(io, Worker.run, .{ io, source, dst, slice_stride, start, count, &failed });
+        }
+        try group.await(io);
+        if (failed.load(.acquire)) return error.TruncatedTensor;
+    }
+
+    fn readMultiParallel(io: std.Io, sources: []const *const safetensors.Tensor, dst: []u8) !void {
+        const num_workers = @min(sources.len, 32);
+        const chunk = @divCeil(sources.len, num_workers);
+
+        const Worker = struct {
+            fn run(
+                w_io: std.Io,
+                w_sources: []const *const safetensors.Tensor,
+                w_dst: []u8,
+                failed: *std.atomic.Value(bool),
+            ) void {
+                var off: usize = 0;
+                for (w_sources) |src| {
+                    if (failed.load(.monotonic)) return;
+                    const sz = src.shape.byteSize();
+                    var reader = src.reader(w_io, &.{}, .{}) catch {
+                        failed.store(true, .release);
+                        return;
+                    };
+                    defer reader.deinit();
+
+                    var fixed_w: std.Io.Writer = .fixed(w_dst[off..][0..sz]);
+                    const streamed = reader.interface.streamRemaining(&fixed_w) catch {
+                        failed.store(true, .release);
+                        return;
+                    };
+                    if (streamed != sz) {
+                        failed.store(true, .release);
+                        return;
+                    }
+                    off += sz;
+                }
+            }
+        };
+
+        var failed: std.atomic.Value(bool) = .init(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+
+        var byte_offset: usize = 0;
+        for (0..num_workers) |w_idx| {
+            const start_i = w_idx * chunk;
+            if (start_i >= sources.len) break;
+            const end_i = @min(start_i + chunk, sources.len);
+            var chunk_bytes: usize = 0;
+            for (sources[start_i..end_i]) |src| chunk_bytes += src.shape.byteSize();
+            group.async(io, Worker.run, .{
+                io,
+                sources[start_i..end_i],
+                dst[byte_offset..][0..chunk_bytes],
+                &failed,
+            });
+            byte_offset += chunk_bytes;
+        }
+        try group.await(io);
+        if (failed.load(.acquire)) return error.TruncatedTensor;
     }
 
     pub fn loadExecute(
@@ -704,6 +896,174 @@ pub const ProgressWriter = struct {
     }
 };
 
+/// Reusable host staging pool for `BufferedMemoryWriter` (used by `Loader` on backends like TPU
+/// that upload via `Buffer.from`). Reuses allocations across tensors to avoid repeated OS
+/// page-faults, and retains PJRT `done_with_host_buffer` events so disk reads for tensor N+1
+/// overlap with device H2D tiling/DMA for tensor N.
+pub const HostStagingPool = struct {
+    const large_threshold_bytes: usize = 64 * 1024 * 1024;
+    const max_large_slots: usize = 2;
+    const max_small_slots_cap: usize = 8;
+    const slot_alignment: std.mem.Alignment = .@"64";
+
+    pub const Slot = struct {
+        bytes: []align(64) u8 = &.{},
+        host_events: Buffer.HostEvents = .empty,
+        large: bool,
+        in_use: bool = false,
+        release_seq: u64 = 0,
+    };
+
+    const Bucket = struct {
+        max_slots: usize,
+        condition: std.Io.Condition = .init,
+        slots: std.ArrayList(*Slot) = .empty,
+        in_flight: usize = 0,
+    };
+
+    pjrt_api: *const pjrt.Api,
+    mutex: std.Io.Mutex = .init,
+    small: Bucket,
+    large: Bucket,
+    next_release_seq: u64 = 1,
+
+    pub fn init(pjrt_api: *const pjrt.Api, parallelism: usize) HostStagingPool {
+        return .{
+            .pjrt_api = pjrt_api,
+            .small = .{ .max_slots = @max(@as(usize, 1), @min(parallelism, max_small_slots_cap)) },
+            .large = .{ .max_slots = max_large_slots },
+        };
+    }
+
+    pub fn deinit(self: *HostStagingPool, allocator: std.mem.Allocator) void {
+        inline for (.{ &self.small, &self.large }) |bucket| {
+            for (bucket.slots.items) |slot| {
+                for (slot.host_events.constSlice()) |ev| {
+                    ev.awaitRaw(self.pjrt_api) catch {};
+                    ev.deinit(self.pjrt_api);
+                }
+                slot.host_events = .empty;
+                if (slot.bytes.len > 0) allocator.free(slot.bytes);
+                allocator.destroy(slot);
+            }
+            bucket.slots.deinit(allocator);
+        }
+    }
+
+    pub fn awaitAll(self: *HostStagingPool, io: std.Io) void {
+        inline for (.{ &self.small, &self.large }) |bucket| {
+            for (bucket.slots.items) |slot| {
+                self.awaitSlotEvents(io, slot) catch |err| {
+                    log.err("Failed awaiting host staging transfer event: {}", .{err});
+                };
+            }
+        }
+    }
+
+    pub fn acquire(self: *HostStagingPool, allocator: std.mem.Allocator, io: std.Io, needed_bytes: usize) !*Slot {
+        const is_large = needed_bytes > large_threshold_bytes;
+        const bucket = if (is_large) &self.large else &self.small;
+
+        const slot: *Slot = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+
+            while (bucket.in_flight >= bucket.max_slots) {
+                try bucket.condition.wait(io, &self.mutex);
+            }
+
+            // 1. Prefer an idle slot whose previous H2D host events have already finished.
+            var ready_fit: ?*Slot = null;
+            var ready_largest: ?*Slot = null;
+            for (bucket.slots.items) |s| {
+                if (s.in_use) continue;
+                if (!self.allEventsReady(s.host_events)) continue;
+                if (s.bytes.len >= needed_bytes) {
+                    if (ready_fit == null or s.bytes.len < ready_fit.?.bytes.len) ready_fit = s;
+                } else {
+                    if (ready_largest == null or s.bytes.len > ready_largest.?.bytes.len) ready_largest = s;
+                }
+            }
+            if (ready_fit orelse ready_largest) |chosen| {
+                chosen.in_use = true;
+                bucket.in_flight += 1;
+                break :blk chosen;
+            }
+
+            // 2. Grow up to max_slots so disk reads overlap with in-flight H2D transfers.
+            if (bucket.slots.items.len < bucket.max_slots) {
+                const fresh = try allocator.create(Slot);
+                errdefer allocator.destroy(fresh);
+                fresh.* = .{ .large = is_large, .in_use = true };
+                try bucket.slots.append(allocator, fresh);
+                bucket.in_flight += 1;
+                break :blk fresh;
+            }
+
+            // 3. Reuse the oldest-submitted idle slot (preferring one that already fits).
+            var oldest_fit: ?*Slot = null;
+            var oldest_any: ?*Slot = null;
+            for (bucket.slots.items) |s| {
+                if (s.in_use) continue;
+                if (s.bytes.len >= needed_bytes) {
+                    if (oldest_fit == null or s.release_seq < oldest_fit.?.release_seq) oldest_fit = s;
+                }
+                if (oldest_any == null or s.release_seq < oldest_any.?.release_seq) oldest_any = s;
+            }
+            const chosen = oldest_fit orelse oldest_any orelse unreachable;
+            chosen.in_use = true;
+            bucket.in_flight += 1;
+            break :blk chosen;
+        };
+
+        errdefer self.release(io, slot, .empty);
+        try self.awaitSlotEvents(io, slot);
+
+        if (slot.bytes.len < needed_bytes) {
+            const new_bytes = try allocator.alignedAlloc(u8, slot_alignment, needed_bytes);
+            if (slot.bytes.len > 0) allocator.free(slot.bytes);
+            slot.bytes = new_bytes;
+        }
+        return slot;
+    }
+
+    pub fn release(self: *HostStagingPool, io: std.Io, slot: *Slot, host_events: Buffer.HostEvents) void {
+        const bucket = if (slot.large) &self.large else &self.small;
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        std.debug.assert(slot.in_use);
+        std.debug.assert(slot.host_events.len == 0);
+        slot.host_events = host_events;
+        slot.release_seq = self.next_release_seq;
+        self.next_release_seq += 1;
+        slot.in_use = false;
+        bucket.in_flight -= 1;
+        bucket.condition.signal(io);
+    }
+
+    fn allEventsReady(self: *const HostStagingPool, events: Buffer.HostEvents) bool {
+        for (events.constSlice()) |ev| {
+            if (!ev.isReady(self.pjrt_api)) return false;
+        }
+        return true;
+    }
+
+    fn awaitSlotEvents(self: *const HostStagingPool, io: std.Io, slot: *Slot) pjrt.ApiError!void {
+        const events = slot.host_events;
+        slot.host_events = .empty;
+        var first_err: ?pjrt.ApiError = null;
+        for (events.constSlice()) |ev| {
+            defer ev.deinit(self.pjrt_api);
+            ev.await(self.pjrt_api, io) catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        }
+        if (first_err) |err| return err;
+    }
+};
+
 pub const MemoryWriter = union(enum) {
     direct: DirectMemoryWriter,
     buffered: BufferedMemoryWriter,
@@ -719,12 +1079,29 @@ pub const MemoryWriter = union(enum) {
         buffer: *Buffer,
         memory: Memory.Kind,
     ) !MemoryWriter {
+        return initWithStagingPool(allocator, io, platform, pools, dma_allocators, dma_chunk_size, null, shape, buffer, memory);
+    }
+
+    pub fn initWithStagingPool(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        platform: *const Platform,
+        pools: []mem.DynamicBufferPool,
+        dma_allocators: []const mem.DmaAllocator,
+        dma_chunk_size: usize,
+        host_staging_pool: ?*HostStagingPool,
+        shape: Shape,
+        buffer: *Buffer,
+        memory: Memory.Kind,
+    ) !MemoryWriter {
         return switch (platform.target) {
             .cuda, .rocm, .oneapi, .furiosa => .{
                 .direct = try .init(allocator, io, platform, pools, dma_allocators, dma_chunk_size, shape, buffer, memory),
             },
             .tpu, .neuron, .cpu, .metal => if (memory == .host_pinned)
                 std.debug.panic("Host pinned memory is not supported on {}", .{platform.target})
+            else if (host_staging_pool) |pool|
+                .{ .buffered = try .initPooled(allocator, io, platform, pool, shape, buffer) }
             else
                 .{ .buffered = try .init(allocator, io, platform, shape, buffer) },
         };
@@ -757,6 +1134,9 @@ pub const BufferedMemoryWriter = struct {
     platform: *const Platform,
     slice: Slice,
     buffer: *Buffer,
+    pool: ?*HostStagingPool = null,
+    slot: ?*HostStagingPool.Slot = null,
+    flushed: bool = false,
     interface: std.Io.Writer,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer) !BufferedMemoryWriter {
@@ -778,22 +1158,75 @@ pub const BufferedMemoryWriter = struct {
         };
     }
 
+    pub fn initPooled(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        platform: *const Platform,
+        pool: *HostStagingPool,
+        shape: Shape,
+        buffer: *Buffer,
+    ) !BufferedMemoryWriter {
+        const slot = try pool.acquire(allocator, io, shape.hostByteSize());
+        const slice: Slice = .init(shape, slot.bytes[0..shape.hostByteSize()]);
+
+        return .{
+            .io = io,
+            .platform = platform,
+            .slice = slice,
+            .buffer = buffer,
+            .pool = pool,
+            .slot = slot,
+            .interface = .{
+                .buffer = slice.data()[0..shape.byteSize()],
+                .vtable = &.{
+                    .drain = std.Io.Writer.fixedDrain,
+                    .flush = flush,
+                    .rebase = std.Io.Writer.failingRebase,
+                },
+            },
+        };
+    }
+
     pub fn deinit(self: *BufferedMemoryWriter, allocator: std.mem.Allocator) void {
-        self.slice.free(allocator);
+        if (self.pool) |pool| {
+            if (self.slot) |slot| {
+                pool.release(self.io, slot, .empty);
+                self.slot = null;
+            }
+        } else {
+            self.slice.free(allocator);
+        }
     }
 
     pub fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *BufferedMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (self.flushed) return;
 
         self.slice.unpackInPlace();
 
-        self.buffer.* = Buffer.from(
-            self.io,
-            self.platform,
-            self.slice.shape,
-            self.slice.constData(),
-            .{ .wait = true },
-        ) catch return std.Io.Writer.Error.WriteFailed;
+        if (self.pool) |pool| {
+            const slot = self.slot orelse return std.Io.Writer.Error.WriteFailed;
+            var host_events: Buffer.HostEvents = .empty;
+            self.buffer.* = Buffer.from(
+                self.io,
+                self.platform,
+                self.slice.shape,
+                self.slice.constData(),
+                .{ .wait = false, .host_events = &host_events },
+            ) catch return std.Io.Writer.Error.WriteFailed;
+            self.slot = null;
+            self.flushed = true;
+            pool.release(self.io, slot, host_events);
+        } else {
+            self.buffer.* = Buffer.from(
+                self.io,
+                self.platform,
+                self.slice.shape,
+                self.slice.constData(),
+                .{ .wait = true },
+            ) catch return std.Io.Writer.Error.WriteFailed;
+            self.flushed = true;
+        }
     }
 };
 
@@ -1782,5 +2215,179 @@ test "BufferedMemoryWriter: packed sub-byte tensors" {
             defer restored.free(allocator);
             try std.testing.expectEqualSlices(u8, expected.constData(), restored.constData());
         }
+    }
+}
+
+test "HostStagingPool: reuses slots, separates buckets, and bounds concurrency" {
+    const zml = @import("core.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    var pool: HostStagingPool = .init(platform.pjrt_api, 2);
+    defer pool.deinit(allocator);
+
+    // Same-bucket slot reuse (best-fit, zero extra allocations).
+    const s1 = try pool.acquire(allocator, io, 4096);
+    const s2 = try pool.acquire(allocator, io, 1024);
+    try std.testing.expect(s1 != s2);
+    pool.release(io, s1, .empty);
+    pool.release(io, s2, .empty);
+
+    const fit_small = try pool.acquire(allocator, io, 512);
+    try std.testing.expectEqual(s2, fit_small);
+    const fit_larger = try pool.acquire(allocator, io, 2048);
+    try std.testing.expectEqual(s1, fit_larger);
+    pool.release(io, fit_small, .empty);
+    pool.release(io, fit_larger, .empty);
+    try std.testing.expectEqual(@as(usize, 2), pool.small.slots.items.len);
+
+    // Concurrency bound under contention.
+    const Worker = struct {
+        fn run(p: *HostStagingPool, id: u8, in_use: *std.atomic.Value(usize), failed: *std.atomic.Value(bool)) void {
+            for (0..64) |_| {
+                const slot = p.acquire(std.testing.allocator, std.testing.io, 1024) catch {
+                    failed.store(true, .monotonic);
+                    return;
+                };
+                defer p.release(std.testing.io, slot, .empty);
+
+                if (in_use.fetchAdd(1, .monotonic) >= p.small.max_slots) failed.store(true, .monotonic);
+                defer _ = in_use.fetchSub(1, .monotonic);
+
+                @memset(slot.bytes[0..1024], id);
+                std.Thread.yield() catch {};
+                for (slot.bytes[0..1024]) |byte| {
+                    if (byte != id) failed.store(true, .monotonic);
+                }
+            }
+        }
+    };
+
+    var in_use: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (0..6) |id| group.async(io, Worker.run, .{ &pool, @as(u8, @intCast(id)), &in_use, &failed });
+    try group.await(io);
+
+    try std.testing.expect(!failed.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.small.in_flight);
+    try std.testing.expect(pool.small.slots.items.len <= pool.small.max_slots);
+}
+
+test "BufferedMemoryWriter: pooled reuse with sharded and sub-byte tensors" {
+    const zml = @import("core.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const tp = zml.testing.tpMesh();
+    const dev_count: i64 = @intCast(platform.devices.len);
+
+    var pool: HostStagingPool = .init(platform.pjrt_api, 2);
+    defer pool.deinit(allocator);
+
+    const shapes = [_]Shape{
+        Shape.init(.{ .rows = 8, .cols = 16 * dev_count }, .bf16).withPartitioning(tp, .{ .cols = .model }),
+        Shape.init(.{ .rows = 4, .cols = 8 * dev_count }, .f4e2m1).withPartitioning(tp, .{ .cols = .model }),
+        Shape.init(.{ .rows = 16, .cols = 16 * dev_count }, .f32).withPartitioning(tp, .{ .rows = .model }),
+    };
+
+    var buffers: [shapes.len]Buffer = undefined;
+    var expected_slices: [shapes.len]Slice = undefined;
+    var loaded: usize = 0;
+    defer for (0..loaded) |i| {
+        buffers[i].deinit();
+        expected_slices[i].free(allocator);
+    };
+
+    for (shapes, 0..) |shape, idx| {
+        const packed_bytes = try allocator.alloc(u8, shape.byteSize());
+        defer allocator.free(packed_bytes);
+        for (packed_bytes, 0..) |*byte, i| byte.* = @truncate(i * 17 + idx * 31 + 5);
+
+        expected_slices[idx] = try Slice.alloc(allocator, shape);
+        errdefer expected_slices[idx].free(allocator);
+        @memcpy(expected_slices[idx].data()[0..packed_bytes.len], packed_bytes);
+        expected_slices[idx].unpackInPlace();
+
+        var writer: BufferedMemoryWriter = try .initPooled(allocator, io, platform, &pool, shape, &buffers[idx]);
+        defer writer.deinit(allocator);
+
+        var reader: std.Io.Reader = .fixed(packed_bytes);
+        try std.testing.expectEqual(packed_bytes.len, try reader.streamRemaining(&writer.interface));
+        try writer.interface.flush();
+        loaded += 1;
+    }
+
+    pool.awaitAll(io);
+
+    for (0..loaded) |i| {
+        const restored = try buffers[i].toSliceAlloc(allocator, io);
+        defer restored.free(allocator);
+        try std.testing.expectEqualSlices(u8, expected_slices[i].constData(), restored.constData());
+    }
+}
+
+test "Loader.loadConcatenated: multi-source parallel assembly" {
+    const zml = @import("core.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const tp = zml.testing.tpMesh();
+    const dev_count: i64 = @intCast(platform.devices.len);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const num_sources: usize = 16;
+    const rows_per_source: usize = 2;
+    const cols: usize = @intCast(8 * dev_count);
+    const elem_count = num_sources * rows_per_source * cols;
+    const host_vals = try allocator.alloc(i32, elem_count);
+    defer allocator.free(host_vals);
+    for (host_vals, 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 7;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "concat", .data = std.mem.sliceAsBytes(host_vals) });
+    const path = try tmp.dir.realPathFileAlloc(io, "concat", allocator);
+    defer allocator.free(path);
+
+    const src_shape: Shape = .init(.{ @as(i64, @intCast(rows_per_source)), @as(i64, @intCast(cols)) }, .i32);
+    const dst_shape = Shape.init(.{ .expert = @as(i64, @intCast(num_sources)), .rows = @as(i64, @intCast(rows_per_source)), .cols = @as(i64, @intCast(cols)) }, .i32)
+        .withPartitioning(tp, .{ .cols = .model });
+
+    var sources: [num_sources]safetensors.Tensor = undefined;
+    var source_ptrs: [num_sources]*const safetensors.Tensor = undefined;
+    // Assemble in reversed order to verify non-linear source ordering.
+    for (0..num_sources) |i| {
+        const src_idx = num_sources - 1 - i;
+        sources[i] = .{
+            .name = "chunk",
+            .file_uri = path,
+            .shape = src_shape,
+            .offset = src_idx * src_shape.byteSize(),
+        };
+        source_ptrs[i] = &sources[i];
+    }
+
+    var loader: Loader = try .init(allocator, platform, .{ .parallelism = 4, .dma_chunks = 2, .dma_chunk_size = 4096 });
+    defer loader.deinit();
+
+    var buffer: Buffer = undefined;
+    try loader.loadConcatenated(io, &source_ptrs, dst_shape, &buffer, .default, .{});
+    defer buffer.deinit();
+    try loader.await(io);
+
+    const restored = try buffer.toSliceAlloc(allocator, io);
+    defer restored.free(allocator);
+    const got = restored.constItems(i32);
+    const chunk_elems = rows_per_source * cols;
+    for (0..num_sources) |i| {
+        const src_idx = num_sources - 1 - i;
+        try std.testing.expectEqualSlices(
+            i32,
+            host_vals[src_idx * chunk_elems ..][0..chunk_elems],
+            got[i * chunk_elems ..][0..chunk_elems],
+        );
     }
 }

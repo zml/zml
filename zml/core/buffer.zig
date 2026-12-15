@@ -73,7 +73,16 @@ pub const Buffer = struct {
         }
     };
 
-    pub const FromOptions = struct { wait: bool = true, memory: Memory.Kind = .default };
+    pub const HostEvents = stdx.BoundedArray(*pjrt.Event, MAX_NUM_SHARDS);
+
+    pub const FromOptions = struct {
+        wait: bool = true,
+        memory: Memory.Kind = .default,
+        /// When non-null, receives the `done_with_host_buffer` events instead of destroying them.
+        /// The caller owns the returned events and must await and deinit them before mutating or
+        /// freeing `data_`.
+        host_events: ?*HostEvents = null,
+    };
 
     /// Frees the accelerator memory.
     /// Depending on the platform, the memory is typically not released to the OS
@@ -137,40 +146,106 @@ pub const Buffer = struct {
         opts: FromOptions,
     ) !Buffer {
         var pjrt_shards: Shards = .empty;
+        var local_events: HostEvents = .empty;
         const placement = placementOrPanic(platform, shape_);
         const byte_strides = shape_.computeByteStrides();
         const ty = pjrtx.bufferTypeFromDtype(shape_.dtype());
+        const devices = platform.physical_mesh.devices_in_canonical_order;
+        const strides: ?[]const i64 = if (shape_.count() == 0) null else byte_strides.constSlice();
 
-        errdefer for (pjrt_shards.slice()) |shard| {
-            shard.deinit(platform.pjrt_api);
-        };
+        if (opts.host_events) |events| events.* = .empty;
+
+        errdefer {
+            for (local_events.slice()) |ev| {
+                ev.awaitRaw(platform.pjrt_api) catch {};
+                ev.deinit(platform.pjrt_api);
+            }
+            for (pjrt_shards.slice()) |shard| {
+                shard.deinit(platform.pjrt_api);
+            }
+        }
 
         stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
         stdx.debug.assert(data_.len == shape_.hostByteSize(), "Expected data length {}, got {}", .{ shape_.hostByteSize(), data_.len });
         const base_ptr = data_.ptr;
 
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
-            const args: pjrt.Client.BufferFromHostBufferArgs = .{
-                // Change for each device
-                .data = placement.shardPtr(device_index, base_ptr),
-                .dst = .{ .memory = memory.pjrt_memory },
-                // Constant across devices
-                .layout = null,
-                .dims = placement.local_dims.constSlice(),
-                .buffer_type = ty,
-                .byte_strides = if (shape_.count() == 0) null else byte_strides.constSlice(),
-                .host_buffer_semantics = .ImmutableUntilTransferCompletes,
-            };
+        const Upload = struct {
+            const Result = pjrt.ApiError!struct { *pjrt.Buffer, ?*pjrt.Event };
 
-            const pjrt_buffer, const event = try platform.pjrt_client.bufferFromHostBuffer(platform.pjrt_api, args);
-            if (event) |ev| ev.deinit(platform.pjrt_api);
+            fn shard(
+                p: *const Platform,
+                mem_kind: Memory.Kind,
+                dev_id: usize,
+                dev_idx: usize,
+                pl: *const Sharding.Placement,
+                b_ptr: [*]const u8,
+                b_ty: pjrt.BufferType,
+                byte_strides_: ?[]const i64,
+            ) Result {
+                const memory = p.devices[dev_id].memory(mem_kind).?;
+                return p.pjrt_client.bufferFromHostBuffer(p.pjrt_api, .{
+                    .data = pl.shardPtr(dev_idx, b_ptr),
+                    .dst = .{ .memory = memory.pjrt_memory },
+                    .layout = null,
+                    .dims = pl.local_dims.constSlice(),
+                    .buffer_type = b_ty,
+                    .byte_strides = byte_strides_,
+                    .host_buffer_semantics = .ImmutableUntilTransferCompletes,
+                });
+            }
+        };
 
-            pjrt_shards.appendAssumeCapacity(pjrt_buffer);
+        if (platform.target == .tpu and devices.len > 1 and shape_.hostByteSize() >= 4 * 1024 * 1024) {
+            var futures: [MAX_NUM_SHARDS]std.Io.Future(Upload.Result) = undefined;
+            for (devices, 0..) |device, device_index| {
+                futures[device_index] = io.async(Upload.shard, .{
+                    platform,
+                    opts.memory,
+                    device.id,
+                    device_index,
+                    &placement,
+                    base_ptr,
+                    ty,
+                    strides,
+                });
+            }
+
+            var first_err: ?pjrt.ApiError = null;
+            for (0..devices.len) |i| {
+                if (futures[i].await(io)) |res| {
+                    const pjrt_buffer, const event = res;
+                    pjrt_shards.appendAssumeCapacity(pjrt_buffer);
+                    if (event) |ev| local_events.appendAssumeCapacity(ev);
+                } else |err| {
+                    if (first_err == null) first_err = err;
+                }
+            }
+            if (first_err) |err| return err;
+        } else {
+            for (devices, 0..) |device, device_index| {
+                const pjrt_buffer, const event = try Upload.shard(
+                    platform,
+                    opts.memory,
+                    device.id,
+                    device_index,
+                    &placement,
+                    base_ptr,
+                    ty,
+                    strides,
+                );
+                pjrt_shards.appendAssumeCapacity(pjrt_buffer);
+                if (event) |ev| local_events.appendAssumeCapacity(ev);
+            }
         }
 
         if (opts.wait) {
             try awaitShards(pjrt_shards.constSlice(), platform, io);
+        }
+
+        if (opts.host_events) |events| {
+            events.* = local_events;
+        } else {
+            for (local_events.slice()) |ev| ev.deinit(platform.pjrt_api);
         }
 
         return .{ ._platform = platform, ._shape = shape_, ._shards = pjrt_shards };
