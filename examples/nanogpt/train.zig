@@ -23,11 +23,12 @@ pub fn trainBatch(
     gpt_weights: zml.Bufferized(model.Gpt),
     data: []align(1) const u16,
     steps: usize,
+    batch_size: usize,
 ) !zml.Bufferized(model.Gpt) {
     var prng = std.Random.DefaultPrng.init(1337);
     const rand = prng.random();
 
-    const B: usize = if (config.model_type == .gpt2) 2 else 16;
+    const B = batch_size;
     const T: usize = @intCast(config.block_size);
     const shape = zml.Shape.init(.{ .b = B, .t = T }, .i64);
 
@@ -79,7 +80,11 @@ pub fn trainBatch(
     var loss_sum: f32 = 0;
     var opt = opt0;
 
+    const warmup = 10;
+    var t0: std.Io.Timestamp = .now(io, .awake);
+
     for (0..steps) |step| {
+        if (step == warmup) t0 = .now(io, .awake);
         var batch = try optim.getBatch(allocator, io, platform, rand, data, B, T);
         defer batch.x.deinit();
         defer batch.y.deinit();
@@ -106,6 +111,13 @@ pub fn trainBatch(
             loss_sum = 0;
         }
 
+        if (steps > warmup) {
+            const dt_s = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / std.time.ns_per_s;
+            const timed: f64 = @floatFromInt(steps - warmup);
+            const tokens: f64 = @floatFromInt(B * T);
+            log.info("time per iteration: {d:.1}ms, {d:.0} tok/s", .{ dt_s / timed * 1000, tokens * timed / dt_s });
+        }
+
         out.loss.deinit();
     }
 
@@ -122,12 +134,13 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
-    if (args.len != 6) {
-        log.err("Usage: {s} config.json train.bin init.safetensors out.safetensors steps", .{args[0]});
+    if (args.len != 7) {
+        log.err("Usage: {s} config.json train.bin init.safetensors out.safetensors steps batch_size", .{args[0]});
         return error.InvalidArguments;
     }
-    const config_path, const train_path, const init_path, const out_path, const steps_arg = args[1..6].*;
+    const config_path, const train_path, const init_path, const out_path, const steps_arg, const b_arg = args[1..7].*;
     const steps = try std.fmt.parseInt(usize, steps_arg, 10);
+    const batch_size = try std.fmt.parseInt(usize, b_arg, 10);
     const config = try model.parseConfig(allocator, io, config_path);
     const data = try common.loadTokens(arena, io, train_path);
 
@@ -155,6 +168,7 @@ pub fn main(init: std.process.Init) !void {
         weights,
         data,
         steps,
+        batch_size,
     );
     defer allocator.free(trained.transformer.h);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &trained);
