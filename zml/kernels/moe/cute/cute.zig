@@ -51,8 +51,7 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
 
 pub fn isMxfp4Supported(platform: *const zml.Platform) bool {
     return switch (arch(platform) orelse return false) {
-        .sm10x => true,
-        .sm120 => false,
+        .sm10x, .sm120 => true,
     };
 }
 
@@ -91,17 +90,21 @@ pub fn fusedExperts(
 
     const format: Format = switch (gq.scheme) {
         .mxfp4 => blk: {
-            if (currentArch() != .sm10x) stdx.debug.panic("cute MXFP4 backend requires the tensor-memory GEMMs of SM100", .{});
             // Weight storage for mxfp4 in HF is expressed as u8 or i8
             stdx.debug.assert(gate_up.weight.dtype() == .u8 or gate_up.weight.dtype() == .i8, "cute expects gate_up weight dtype to be u8 or i8, got {}", .{gate_up.weight.dtype()});
             stdx.debug.assert(down.weight.dtype() == .u8 or down.weight.dtype() == .i8, "cute expects down weight dtype to be u8 or i8, got {}", .{down.weight.dtype()});
             // Check the boundary quantizer and CuTe GEMM tile constraints.
-            stdx.debug.assert(options.activation == .swiglu, "cute MXFP4 backend only accepts swiglu activation, got {}", .{options.activation});
-            sm10x.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2);
-            // The SwiGLU clamp is a kernel parameter, but the routing weight is
-            // multiplied in the up epilogue, before the down projection: applying it
-            // after would have to move into the down epilogue or the reduction.
-            stdx.debug.assert(options.routing_weight_placement == .before_down, "cute MXFP4 backend only supports routing_weight_placement = .before_down, got {}", .{options.routing_weight_placement});
+            switch (currentArch()) {
+                .sm10x => {
+                    stdx.debug.assert(options.activation == .swiglu, "cute MXFP4 backend only accepts swiglu activation, got {}", .{options.activation});
+                    sm10x.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2);
+                    // The SwiGLU clamp is a kernel parameter, but the routing weight is
+                    // multiplied in the up epilogue, before the down projection: applying it
+                    // after would have to move into the down epilogue or the reduction.
+                    stdx.debug.assert(options.routing_weight_placement == .before_down, "cute MXFP4 backend only supports routing_weight_placement = .before_down, got {}", .{options.routing_weight_placement});
+                },
+                .sm120 => sm120.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2),
+            }
             break :blk .mxfp4;
         },
         .nvfp4 => blk: {
@@ -138,15 +141,24 @@ pub fn fusedExperts(
     const routing_weights = routing.weights.convert(.f32).reshape(.{ tokens, topk });
 
     return switch (format) {
-        .mxfp4 => sm10x.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, options.activation.swiglu.limit, .{
-            .x = input.reshape(.{ tokens, hidden }),
-            .routing_weights = routing_weights,
-            .w1 = gate_up.weight,
-            .s1 = gq.scales,
-            .w2 = down.weight,
-            .s2 = dq.scales,
-            .ids = ids,
-        }, null),
+        .mxfp4 => mxfp4: {
+            const a: common.Mxfp4Inputs = .{
+                .x = input.reshape(.{ tokens, hidden }),
+                .routing_weights = routing_weights,
+                .w1 = gate_up.weight,
+                .s1 = gq.scales,
+                .w2 = down.weight,
+                .s2 = dq.scales,
+                .ids = ids,
+            };
+            break :mxfp4 switch (currentArch()) {
+                .sm10x => sm10x.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, options.activation.swiglu.limit, a, null),
+                .sm120 => sm120.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, a, .{
+                    .activation = options.activation,
+                    .routing_weight_placement = options.routing_weight_placement,
+                }),
+            };
+        },
         .nvfp4 => |f| nvfp4: {
             const a: common.Nvfp4Inputs = .{
                 .x = input.reshape(.{ tokens, hidden }),

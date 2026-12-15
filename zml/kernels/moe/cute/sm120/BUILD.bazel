@@ -4,6 +4,7 @@ filegroup(
     name = "sm120",
     srcs = [
         "moe.zig",
+        "persistent_mxfp4.zig",
         "persistent_nvfp4.zig",
     ],
 )

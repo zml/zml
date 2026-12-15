@@ -1,11 +1,11 @@
-//! CuTe input quantization kernel in front of the persistent MXFP4 GEMMs of
-//! `persistent_mxfp4.zig`: routed MXFP8 input quantization.
+//! CuTe input quantization kernel in front of the persistent MXFP4 GEMMs:
+//! routed MXFP8 input quantization, or MXFP4 when the GEMMs take FP4 activations.
 const std = @import("std");
 
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
-const launchBoundary = @import("../common/launch.zig").launchBoundary;
+const launchBoundary = @import("launch.zig").launchBoundary;
 
 pub const GroupedQuantConfig = struct {
     tokens: i64,
@@ -16,6 +16,25 @@ pub const GroupedQuantConfig = struct {
     capacity: i64,
     /// Route `r` goes to row `r * group_size`; `route_map` is not read.
     direct: bool = false,
+    /// The order of the 32-bit words of four values in each 32-value block.
+    word_order: WordOrder = .natural,
+};
+
+/// How each 32-value block of an MXFP8 row stores its eight words of four values.
+pub const WordOrder = enum {
+    /// Word `w` holds values `4 w .. 4 w + 3`.
+    natural,
+    /// The K order of the SM120 MMA fragments (see `sm120/persistent_mxfp4.zig`):
+    /// word `4 h + t` holds values `8 t + 4 h .. 8 t + 4 h + 3`.
+    sm120_mma,
+
+    /// The stored index of word `w` of a row.
+    pub fn stored(self: WordOrder, w: cute.Value) cute.Value {
+        return switch (self) {
+            .natural => w,
+            .sm120_mma => w.bitAnd(~@as(i32, 7)).add(w.bitAnd(1).mul(4)).add(w.bitAnd(7).shrLogical(1)),
+        };
+    }
 };
 
 // A program rather than a bare kernel so its launch carries the
@@ -32,8 +51,7 @@ const GroupedQuantize = cute.Program(GroupedQuantConfig, .{
 const quantize_kernel_name = "mxfp4_cute_grouped_quantize_kernel";
 
 /// Quantize each token once, then scatter it to the physical rows assigned by
-/// the routing. Scale bytes use the 128x4 layout consumed by the SM100
-/// block-scaled MMA scale-factor tensor map.
+/// the routing. Scale bytes use the 128x4 layout of the block-scaled MMAs.
 pub fn groupedQuantize(x: zml.Tensor, route_map: zml.Tensor, cfg: GroupedQuantConfig) struct { q: zml.Tensor, s: zml.Tensor } {
     std.debug.assert(cfg.group_size == 8 or cfg.group_size == 16 or cfg.group_size == 32 or cfg.group_size == 64 or cfg.group_size == 128);
     const result = GroupedQuantize.call(
@@ -75,7 +93,6 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
     const a = try b.declareArgs(.{
         .x = .{ .tensor = .{ .dtype = .bf16, .shape = &.{ cfg.tokens, cfg.hidden } } },
         .route_map = .{ .tensor = .{ .dtype = .i32, .shape = &.{cfg.tokens * cfg.topk} } },
-        // Four FP8 values per word.
         .q = .{ .tensor = .{ .dtype = .i32, .shape = &.{ cfg.capacity * cfg.group_size, @divExact(cfg.hidden, 4) } } },
         .s = .{ .tensor = .{ .dtype = .i8, .shape = &.{ cfg.capacity, @divExact(cfg.hidden, 32) * 128 } } },
     });
@@ -96,7 +113,8 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
     const raw_bits = maximum.maximum(1e-4).mul(1.0 / 448.0).bitCast(.i32);
     const exponent = raw_bits.shrLogical(23).add(raw_bits.bitAnd(0x7fffff).ne(0).to(.i32));
     const inverse_scale = b.constant(.i32, 254).sub(exponent).shl(23).bitCast(.f32);
-    const packed_word = b.packFp8x4(x[0].mul(inverse_scale), x[1].mul(inverse_scale), x[2].mul(inverse_scale), x[3].mul(inverse_scale));
+    for (&x) |*value| value.* = value.*.mul(inverse_scale);
+    const packed_word = b.packFp8x4(x[0], x[1], x[2], x[3]);
 
     const scale_col = word.div(8);
     for (0..@intCast(cfg.topk)) |slot| {
@@ -104,7 +122,7 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
         const row = if (cfg.direct) route.mul(cfg.group_size) else a.route_map.get(.{route});
         // Routes of other expert-parallel ranks are not scheduled.
         var scheduled = if (cfg.direct) null else b.openIf(row.ge(0));
-        a.q.set(.{ row, word }, packed_word);
+        a.q.set(.{ row, cfg.word_order.stored(word) }, packed_word);
 
         var leader = b.openIf(tid.rem(8).eq(0));
         const scale_row = row.div(cfg.group_size);
@@ -123,13 +141,14 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
 }
 
 test "MXFP4 CuTe input quantization emits for decode and prefill batches" {
-    inline for (.{ @as(i64, 1), 6, 96, 16_384 }) |tokens| {
+    inline for (.{ @as(i64, 1), 6, 96, 16_384 }, .{ WordOrder.natural, .sm120_mma, .natural, .sm120_mma }) |tokens, order| {
         const quant_ir = try GroupedQuantize.emit(std.testing.allocator, .{
             .tokens = tokens,
             .hidden = 5120,
             .topk = 6,
             .group_size = 16,
             .capacity = @divTrunc(tokens * 6 + 15, 16) + 191,
+            .word_order = order,
         });
         defer std.testing.allocator.free(quant_ir);
         try std.testing.expect(std.mem.indexOf(u8, quant_ir, "griddepcontrol.launch_dependents;") != null);

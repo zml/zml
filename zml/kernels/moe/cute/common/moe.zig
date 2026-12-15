@@ -12,6 +12,7 @@ const stdx = @import("stdx");
 const triton_kernels = @import("zml/kernels/moe/triton").kernels;
 const zml = @import("zml/core");
 
+pub const mxfp8 = @import("mxfp8.zig");
 pub const nvfp4 = @import("nvfp4.zig");
 pub const reduce = @import("reduce.zig");
 
@@ -120,6 +121,24 @@ pub fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zm
 
     return .{ .groups = capacity, .route_map = s.perm, .route_inverse = s.map, .schedule = s.sched };
 }
+
+pub const Mxfp4Inputs = struct {
+    /// `[tokens, hidden]` BF16.
+    x: zml.Tensor,
+    /// `[tokens, topk]` FP32.
+    routing_weights: zml.Tensor,
+    /// `[experts, 2 * intermediate, hidden / 2]` packed FP4, gate/up rows interleaved by 8.
+    w1: zml.Tensor,
+    /// `[experts, hidden / 128, 2 * intermediate]` i32 words of four E8M0 scales,
+    /// in MN-major 128x4 atoms, with rows interleaved like `w1`.
+    s1: zml.Tensor,
+    /// `[experts, hidden, intermediate / 2]` packed FP4.
+    w2: zml.Tensor,
+    /// `[experts, intermediate / 128, hidden]` i32 words in MN-major 128x4 atoms.
+    s2: zml.Tensor,
+    /// `[tokens, topk]` local expert ids, -1 for routes of other ranks.
+    ids: zml.Tensor,
+};
 
 pub const Nvfp4Inputs = struct {
     /// `[tokens, hidden]` BF16.
@@ -324,6 +343,7 @@ fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermed
 }
 
 test {
+    _ = mxfp8;
     _ = nvfp4;
     _ = reduce;
 }

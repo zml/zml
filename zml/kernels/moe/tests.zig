@@ -655,6 +655,26 @@ test "specialized CuTe MXFP4 compatibility matrix" {
         .placements = &.{.before_down},
         .shapes = &specialized_shapes_cute,
     }, .{});
+
+    // The SM120 GEMMs take every activation and routing-weight placement, and
+    // every tile width from 8 to 128.
+    if (zml.moe.cute.arch(platform) != .sm120) return;
+    const swiglu: Activation = .{ .swiglu = .{} };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{ swiglu, .{ .swiglu = .{ .limit = 0.25 } }, .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } }, .geglu_tanh },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{swiglu},
+        .shapes = &.{
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 100, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
+        },
+    }, .{});
 }
 
 // One shape sweeps the options, one option set sweeps the shapes: each option is
