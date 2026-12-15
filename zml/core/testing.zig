@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const stdx = @import("stdx");
 const meta = @import("zml/meta");
+const stdx = @import("stdx");
 
 const Platform = @import("platform.zig").Platform;
 const Sharding = @import("Sharding.zig");
@@ -455,17 +455,18 @@ pub fn testLayer(
     defer exe_results.deinit(allocator);
 
     var args_buffers = try zml.mem.bufferize(arena.allocator(), ArgsT, &args);
+    defer meta.visit(struct {
+        fn cb(_: void, b: *zml.Buffer) void {
+            b.deinit();
+        }
+    }.cb, {}, &args_buffers);
+
     {
         var loader: zml.io.Loader = try .init(allocator, platform, .default);
         defer loader.deinit();
         try loader.load(io, ArgsT, &args, &args_buffers, activation_store.store, .{});
         try loader.await(io);
     }
-    defer meta.visit(struct {
-        fn cb(_: void, b: *zml.Buffer) void {
-            b.deinit();
-        }
-    }.cb, {}, &args_buffers);
 
     exe_args.set(.{ layer_weights, args_buffers });
 
