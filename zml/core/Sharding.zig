@@ -903,7 +903,6 @@ pub const PhysicalMesh = struct {
         switch (node) {
             .leaf => return,
             .branch => |b| {
-                // Leaf coords and the axis order hold at most `MAX_MESH_RANK` axes.
                 if (depth == MAX_MESH_RANK) return error.UnsupportedMeshRank;
                 if (b.children.len == 0) return error.InvalidPhysicalMesh;
 
@@ -1096,7 +1095,6 @@ pub const PhysicalMesh = struct {
         }
     }
 
-    /// CoordsTopology builds a mesh from device coordinates.
     const CoordsTopology = struct {
         const CoordLayout = struct {
             rank: usize,
@@ -1426,7 +1424,6 @@ pub const PhysicalMesh = struct {
             });
         }
 
-        // Map NeuronCore ids back to PJRT device ids for the leaves.
         const device_ids = try allocator.alloc(u32, topology.placements.len);
         defer allocator.free(device_ids);
         for (topology.placements, device_ids) |placement, *device_id| {
