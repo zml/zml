@@ -27,10 +27,8 @@ const models = [_]Model{
 const token_counts = [_]i64{ 1, 16, 64, 256, 1024, 4096, 8192, 16384 };
 const default_token_counts = [_]i64{ 1, 64, 1024, 8192 };
 
-/// CuTe against the FlashInfer CUTLASS backend it replaces by default; Triton
-/// with `--backend=triton` or `--backend=all`.
-const backends = [_]zml.moe.Backend{ .cute, .triton, .flashinfer_cutlass };
-const default_backends = [_]zml.moe.Backend{ .cute, .flashinfer_cutlass };
+/// CuTe against Triton, the NVFP4 backend of the GPUs without CuTe kernels.
+const backends = [_]zml.moe.Backend{ .cute, .triton };
 
 /// The fields `fixtures.makeExpertFixture` reads, for one NVFP4 layer.
 const Problem = struct {
@@ -136,13 +134,12 @@ fn isSupported(backend: zml.moe.Backend, platform: *const zml.Platform) bool {
     return switch (backend) {
         .cute => zml.moe.cute.isNvfp4Supported(platform),
         .triton => zml.moe.triton.isNvfp4Supported(platform),
-        .flashinfer_cutlass => zml.moe.flashinfer_cutlass.isNvfp4Supported(platform),
         else => false,
     };
 }
 
 const Args = struct {
-    backends: []const zml.moe.Backend = &default_backends,
+    backends: []const zml.moe.Backend = &backends,
     model: ?[]const u8 = null,
     token_counts: []const i64 = &default_token_counts,
     /// One token count, in place of `token_counts`.
@@ -274,7 +271,7 @@ fn parseArgs(init: std.process.Init) !Args {
             result.samples = try std.fmt.parseInt(usize, arg["--samples=".len..], 10);
             if (result.samples == 0) return error.InvalidSamples;
         } else if (std.mem.eql(u8, arg, "--help")) {
-            std.debug.print("moe benchmark [--backend=cute|triton|flashinfer_cutlass|all] [--model=qwen3_5_35b_a3b|deepseek_v4_1] [--tokens=N|all] [--warmup=5] [--samples=31]\n", .{});
+            std.debug.print("moe benchmark [--backend=cute|triton|all] [--model=qwen3_5_35b_a3b|deepseek_v4_1] [--tokens=N|all] [--warmup=5] [--samples=31]\n", .{});
             std.process.exit(0);
         } else return error.UnknownArgument;
     }

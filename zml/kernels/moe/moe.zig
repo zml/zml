@@ -12,7 +12,6 @@ pub const Activation = @import("zml/kernels/moe/api").Activation;
 pub const ActivationKind = @import("zml/kernels/moe/api").ActivationKind;
 pub const cute = @import("zml/kernels/moe/cute");
 pub const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
-pub const flashinfer_cutlass = @import("zml/kernels/moe/flashinfer_cutlass");
 pub const fly = @import("zml/kernels/moe/fly");
 pub const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 pub const metal = @import("zml/kernels/moe/metal");
@@ -33,7 +32,6 @@ test {
 pub const Backend = enum {
     stablehlo,
     cute,
-    flashinfer_cutlass,
     triton,
     fly,
     mosaic_tpu,
@@ -51,8 +49,6 @@ pub const Backend = enum {
                         .triton,
                     .nvfp4 => if (cute.isNvfp4Supported(platform))
                         .cute
-                    else if (flashinfer_cutlass.isNvfp4Supported(platform))
-                        .flashinfer_cutlass
                     else if (triton.isNvfp4Supported(platform))
                         .triton
                     else
@@ -97,7 +93,6 @@ pub const Backend = enum {
         return switch (backend) {
             .stablehlo => true,
             .cute => cute.isAvailable(platform),
-            .flashinfer_cutlass => flashinfer_cutlass.isAvailable(platform),
             .fly => switch (platform.target) {
                 .rocm => zml.platform.rocm.computeCapability(platform) == .gfx942,
                 else => false,
@@ -119,10 +114,6 @@ pub const Backend = enum {
             .cute => if (scheme) |s| switch (s) {
                 .mxfp4 => .{ .gate_up = .row_interleaved_8, .packing = .mxfp4_interleaved8 },
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
-                else => error.UnsupportedQuantization,
-            } else error.UnsupportedQuantization,
-            .flashinfer_cutlass => if (scheme) |s| switch (s) {
-                .nvfp4 => .{ .gate_up = .concatenated, .packing = .flashinfer_nvfp4 },
                 else => error.UnsupportedQuantization,
             } else error.UnsupportedQuantization,
             .mosaic_tpu, .metal, .tcl => .{ .gate_up = .concatenated, .packing = .plain },
@@ -249,7 +240,6 @@ pub fn forwardMoe(
             const output = switch (args.backend) {
                 .stablehlo => stablehlo.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .cute => cute.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
-                .flashinfer_cutlass => flashinfer_cutlass.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .triton => triton.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .fly => fly.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .mosaic_tpu => mosaic_tpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),

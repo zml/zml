@@ -11,7 +11,6 @@ zig_library(
         "//zml/core",
         "//zml/kernels/moe/api",
         "//zml/kernels/moe/cute",
-        "//zml/kernels/moe/flashinfer_cutlass",
         "//zml/kernels/moe/fly",
         "//zml/kernels/moe/metal",
         "//zml/kernels/moe/mosaic_tpu",

@@ -14,7 +14,7 @@ pub const Options = struct {
     /// scale for per-tensor FP8 when provided. Also emulate quantized NVFP4 and MXFP8
     /// activations on Metal. Triton and Fly NVFP4 experts always quantize their activations.
     quantize_input: bool,
-    /// Where routing weights are applied; FlashInfer, Mosaic and TCL require after_down.
+    /// Where routing weights are applied; Mosaic and TCL require after_down.
     routing_weight_placement: RoutingWeightPlacement,
     /// Norms computed inside the MoE; none by default.
     normalize: Normalize = .{},
@@ -212,8 +212,6 @@ pub const ExpertsLayout = struct {
         plain,
         /// Block scales swizzled to the 128x4 tensor-core layout (rows tiled by 4x32, columns by 4).
         swizzled_scales,
-        /// Weights, block scales and global scales in the FlashInfer CUTLASS NVFP4 layout.
-        flashinfer_nvfp4,
         /// MXFP4 gate/up rows interleaved by 8. E8M0 scales use 512-byte
         /// 128x4 atoms in MN-major order `[expert, k/128, rows/128, 512]`,
         /// represented as `[expert, k/128, rows]` i32 words of four scales.
