@@ -529,10 +529,20 @@ pub const Loader = struct {
         // The loader drives the reads: in multi-process jobs, ranges owned only
         // by remote devices are discarded from the reader (a seek for files)
         // instead of streamed into the writer.
+        // Bench: read through remote gaps under 1 MiB so the kernel keeps seeing sequential reads.
+        const gap_limit = 1 << 20;
+        var scratch: []u8 = &.{};
+        defer self.allocator.free(scratch);
         var total: usize = 0;
         while (try writer.nextRun()) |run| switch (run) {
             .remote => |len| {
-                try reader.interface.discardAll(len);
+                if (len < gap_limit) {
+                    if (scratch.len == 0) scratch = try self.allocator.alloc(u8, gap_limit);
+                    var gap: std.Io.Writer = .fixed(scratch[0..len]);
+                    try reader.interface.streamExact(&gap, len);
+                } else {
+                    try reader.interface.discardAll(len);
+                }
                 try writer.skipRemote(len);
             },
             .local => |len| {
