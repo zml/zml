@@ -570,7 +570,7 @@ test "per-route RMS norm" {
         break :b mesh;
     };
 
-    for ([_]zml.moe.Backend{ .stablehlo, .triton }) |backend| {
+    for ([_]zml.moe.Backend{ .stablehlo, .triton, .mosaic_tpu }) |backend| {
         // Formats that run the general Triton GEMMs.
         try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
             .formats = &.{ .{}, .{ .scheme = .mxfp8 } },
@@ -617,6 +617,31 @@ test "per-route RMS norm" {
             .activations = &.{.relu2},
             .norms = norms[2..3],
             .shapes = &(shapes ++ [_]FixtureShape{ fused_shapes[0], fused_shapes[2] }),
+        }, .{ .expert_mesh = mesh });
+    }
+
+    if (platform.target == .tpu and zml.moe.Backend.mosaic_tpu.isAvailable(platform)) {
+        const tpu_shapes = [_]FixtureShape{
+            .{ .tokens = 1, .topk = 3, .unrouted = true },
+            .{ .width = 512, .intermediate = 256, .tokens = 17, .topk = 8 },
+        };
+        try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &activations,
+            .norms = &norms,
+            .shapes = &(shapes ++ tpu_shapes),
+        }, .{});
+        try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.relu2},
+            .norms = &.{eps_free},
+            .shapes = &.{ shapes[1], tpu_shapes[0] },
+        }, .{});
+        if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.relu2},
+            .norms = norms[2..3],
+            .shapes = &(shapes ++ tpu_shapes),
         }, .{ .expert_mesh = mesh });
     }
 }
