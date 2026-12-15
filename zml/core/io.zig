@@ -1019,11 +1019,11 @@ const DispatchSpans = struct {
     };
 
     const PlacementSpan = struct {
-        /// Null for a remote device. Remote devices are kept so the merged spans
-        /// still cover the whole tensor; the null entries are skipped when merging.
-        /// Skipping them here instead would need the merge to fill the gaps they
-        /// leave with writer-less spans, and would lose the coverage check outside
-        /// single-process jobs.
+        /// Null for a remote device. Remote devices keep their entry so the
+        /// placement spans tile the whole tensor in every job: the merge turns
+        /// remote-only ranges into writer-less spans without computing gaps, and
+        /// its contiguity check (`error.NonContiguousShardPlacement`) still sees
+        /// every byte in multi-process jobs. The null entries get no writer.
         writer_index: ?usize,
         start: usize,
         len: usize,
