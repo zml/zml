@@ -19,6 +19,19 @@ pub fn link(dir: sysfs.Dir, comptime which: enum { current, max }) Link {
     };
 }
 
+/// The slot of a PCI function's address, e.g. `0000:00:03` for `0000:00:03.1`.
+pub fn slot(address: []const u8) ?[]const u8 {
+    const prefix, _ = std.mem.cutScalarLast(u8, address, '.') orelse return null;
+    return prefix;
+}
+
+/// The device's IOMMU group, which names its `/dev/vfio/<group>` under vfio-pci.
+pub fn iommuGroup(dir: sysfs.Dir) ?u32 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const group = dir.readLink("iommu_group", &buffer) catch return null;
+    return std.fmt.parseInt(u32, std.Io.Dir.path.basename(group), 10) catch null;
+}
+
 pub fn generation(speed: []const u8) ?u64 {
     const transfers = std.fmt.parseFloat(f32, std.mem.sliceTo(speed, ' ')) catch return null;
     if (!(transfers > 0 and transfers < 100)) return null;

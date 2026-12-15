@@ -1,12 +1,15 @@
 const std = @import("std");
+
 const c = @import("c");
+const max_devices: usize = c.TPUINFO_MAX_DEVICES;
 const smi = @import("zml-smi");
 
 const Tpu = @This();
 
 platform: smi.Platform,
 io: std.Io,
-devices_per_chip: u32,
+/// The chip behind each `/dev/vfio/<group>`, one per PCI function.
+vfio: std.AutoHashMapUnmanaged(u32, usize),
 
 const vtable: smi.Platform.VTable = .{ .poll = poll, .processes = processes };
 
@@ -19,7 +22,7 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
     defer pci.close();
 
     var found: ?Chip = null;
-    var count: u32 = 0;
+    var functions: std.ArrayList(Function) = .empty;
     var it = pci.iterate();
 
     while (try it.next(io)) |entry| {
@@ -28,17 +31,27 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
         if ((dir.int(u16, "vendor") catch 0) != google) continue;
         const device = dir.int(u16, "device") catch continue;
         found = chipOf(device, dir.int(u16, "subsystem_device") catch null) orelse continue;
-        count += 1;
+
+        // A chip is a PCI slot: TPU7x exposes each of its chiplets as a function of that slot.
+        const slot = smi.pci.slot(entry.name) orelse continue;
+        try functions.append(arena, .{ .slot = try arena.dupe(u8, slot), .group = smi.pci.iommuGroup(dir) });
     }
     const chip = found orelse return error.TpuUnavailable;
 
-    const devices = try arena.alloc(smi.Device, count * chip.devices_per_chip);
+    const slots = try chipSlots(arena, functions.items, chip.slots);
+    var vfio: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    for (functions.items) |function| {
+        try vfio.put(arena, function.group orelse continue, slots.getIndex(function.slot).?);
+    }
+
+    // One device per chip: libtpu reports metrics per chip and cannot tell TPU7x's chiplets apart.
+    const devices = try arena.alloc(smi.Device, slots.count());
     @memset(devices, .{ .name = chip.name, .info = .{ .tpu = .{} } });
 
     return .{
         .platform = .{ .devices = devices, .vtable = &vtable },
         .io = io,
-        .devices_per_chip = chip.devices_per_chip,
+        .vfio = vfio,
     };
 }
 
@@ -55,19 +68,58 @@ fn poll(_: *smi.Platform, _: std.mem.Allocator, samples: []smi.Sample) void {
 fn processes(platform: *smi.Platform, _: std.mem.Allocator, samples: []const smi.Sample, out: *smi.ProcessList) smi.ProcessList.Error!void {
     const self: *Tpu = @alignCast(@fieldParentPtr("platform", platform));
 
-    var holders: smi.procfs.FdHolders = .init(self.io, &.{ "/dev/accel", "/dev/vfio/" });
+    var holders: smi.procfs.FdHolders = .init(self.io, &.{"/dev/"});
     defer holders.deinit();
 
     while (holders.next()) |holder| {
-        try addHolder(out, samples, self.devices_per_chip, holder.pid, holder.rest);
+        if (std.mem.cutPrefix(u8, holder.rest, "vfio/")) |node| {
+            const group = std.fmt.parseInt(u32, node, 10) catch continue;
+            if (self.vfio.get(group)) |chip| try addHolder(out, samples, holder.pid, chip);
+        } else if (std.mem.cutPrefix(u8, holder.rest, "accel")) |node| {
+            // `/dev/accel<N>` is chip N (tpu_info/device.py chip_path).
+            try addHolder(out, samples, holder.pid, std.fmt.parseInt(usize, node, 10) catch continue);
+        }
     }
 }
 
+/// A TPU PCI function and its IOMMU group, which names its `/dev/vfio/<group>`.
+const Function = struct { slot: []const u8, group: ?u32 };
+
+/// Returns the host's chip slots in libtpu's chip order. A host with exactly the chip's `known`
+/// slots uses that order. Otherwise chips follow their IOMMU groups, i.e. `/dev/vfio/<N>` is chip N
+/// (tpu_info/device.py chip_path).
+fn chipSlots(arena: std.mem.Allocator, functions: []Function, known: []const []const u8) !std.StringArrayHashMapUnmanaged(void) {
+    std.mem.sort(Function, functions, {}, struct {
+        fn lessThan(_: void, a: Function, b: Function) bool {
+            return (a.group orelse std.math.maxInt(u32)) < (b.group orelse std.math.maxInt(u32));
+        }
+    }.lessThan);
+
+    var slots: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (functions) |function| try slots.put(arena, function.slot, {});
+
+    const matches = slots.count() == known.len and for (known) |slot| {
+        if (!slots.contains(slot)) break false;
+    } else true;
+    if (!matches) return slots;
+
+    slots.clearRetainingCapacity();
+    for (known) |slot| try slots.put(arena, slot, {});
+    return slots;
+}
+
 const address = "localhost:8431";
-const max_devices: usize = c.TPUINFO_MAX_DEVICES;
 const google = 0x1ae0;
 
-const Chip = struct { device: u16, subsystem: ?u16 = null, name: []const u8, devices_per_chip: u32 };
+const Chip = struct {
+    device: u16,
+    subsystem: ?u16 = null,
+    name: []const u8,
+    devices_per_chip: u32,
+    /// A full host's slots in libtpu's chip order, when it follows neither PCI addresses nor IOMMU
+    /// groups.
+    slots: []const []const u8 = &.{},
+};
 
 /// From tpu_info/device.py in cloud-accelerator-diagnostics (c94f463).
 const chips = [_]Chip{
@@ -77,7 +129,9 @@ const chips = [_]Chip{
     .{ .device = 0x0063, .name = "TPU v5e", .devices_per_chip = 1 },
     .{ .device = 0x0062, .name = "TPU v5p", .devices_per_chip = 1 },
     .{ .device = 0x006f, .name = "TPU v6e", .devices_per_chip = 1 },
-    .{ .device = 0x0076, .name = "TPU7x", .devices_per_chip = 2 },
+    // libtpu numbers a tpu7x-8 host's chips by their position in its 2x2 topology, as its logs and
+    // per-process metric ports show.
+    .{ .device = 0x0076, .name = "TPU7x", .devices_per_chip = 2, .slots = &.{ "0000:00:03", "0000:c0:02", "0000:00:04", "0000:c0:00" } },
 };
 
 fn chipOf(device: u16, subsystem: ?u16) ?Chip {
@@ -118,25 +172,20 @@ fn byId(comptime T: type, ids: []const c_longlong, values: []const T) [max_devic
     return out;
 }
 
-fn addHolder(out: *smi.ProcessList, samples: []const smi.Sample, devices_per_chip: u32, pid: u32, node: []const u8) !void {
-    const chip = std.fmt.parseInt(u16, node, 10) catch return;
+fn addHolder(out: *smi.ProcessList, samples: []const smi.Sample, pid: u32, device: usize) !void {
+    if (device >= samples.len) return;
 
-    for (0..devices_per_chip) |core| {
-        const device = @as(usize, chip) * devices_per_chip + core;
-        if (device >= samples.len) return;
-
-        for (out.rows.items) |row| {
-            if (row.pid == pid and row.device_idx == device) break;
-        } else {
-            const tpu = samples[device].tpu;
-            try out.append(.{
-                .pid = pid,
-                .device_idx = @intCast(device),
-                .dev_util_percent = if (tpu.util_percent) |percent| std.math.cast(u16, percent) else null,
-                .dev_mem_kib = if (tpu.mem_used_bytes) |bytes| bytes / 1024 else null,
-            });
-        }
+    for (out.rows.items) |row| {
+        if (row.pid == pid and row.device_idx == device) return;
     }
+
+    const tpu = samples[device].tpu;
+    try out.append(.{
+        .pid = pid,
+        .device_idx = @intCast(device),
+        .dev_util_percent = if (tpu.util_percent) |percent| std.math.cast(u16, percent) else null,
+        .dev_mem_kib = if (tpu.mem_used_bytes) |bytes| bytes / 1024 else null,
+    });
 }
 
 test chipOf {
