@@ -1079,8 +1079,7 @@ pub const CreateOptions = struct {
     };
 
     /// `distributed` sets `node_id` and `num_nodes`, read by XLA's GPU PJRT
-    /// client (CUDA and ROCm), which runs collectives across processes
-    /// through NCCL/RCCL.
+    /// client (CUDA and ROCm).
     fn toNamedValues(self: CreateOptions, target: Target, out: []pjrt.NamedValue) []pjrt.NamedValue {
         var values = std.ArrayList(pjrt.NamedValue).fromOwnedSlice(out);
         values.shrinkRetainingCapacity(0);
