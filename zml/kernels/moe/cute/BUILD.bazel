@@ -3,7 +3,9 @@ load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library", "zig_test")
 zig_library(
     name = "cute",
     srcs = [
+        "//zml/kernels/moe/cute/common",
         "//zml/kernels/moe/cute/sm10x",
+        "//zml/kernels/moe/cute/sm120",
     ],
     import_name = "zml/kernels/moe/cute",
     main = "cute.zig",

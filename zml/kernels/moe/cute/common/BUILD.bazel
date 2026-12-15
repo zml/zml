@@ -1,0 +1,11 @@
+package(default_visibility = ["//zml/kernels/moe/cute:__pkg__"])
+
+filegroup(
+    name = "common",
+    srcs = [
+        "launch.zig",
+        "moe.zig",
+        "nvfp4.zig",
+        "reduce.zig",
+    ],
+)

@@ -5,7 +5,7 @@ const std = @import("std");
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
-const launchBoundary = @import("common.zig").launchBoundary;
+const launchBoundary = @import("launch.zig").launchBoundary;
 
 pub const Config = struct {
     tokens: i64,
