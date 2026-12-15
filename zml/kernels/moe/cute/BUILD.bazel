@@ -1,4 +1,4 @@
-load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library", "zig_test")
 
 zig_library(
     name = "cute",
@@ -23,4 +23,20 @@ zig_library(
 zig_test(
     name = "test",
     deps = [":cute"],
+)
+
+zig_binary(
+    name = "benchmark",
+    main = "benchmark.zig",
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//platforms:cuda.enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//zml",
+        "//zml/kernels/moe:fixtures",
+        "//zml/kernels/moe/api",
+    ],
 )
