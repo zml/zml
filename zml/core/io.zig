@@ -9,6 +9,7 @@ pub const VFS = @import("vfs");
 const Buffer = @import("buffer.zig").Buffer;
 const Bufferized = @import("core.zig").Bufferized;
 const CreateOptions = @import("platform.zig").CreateOptions;
+const DataType = @import("dtype.zig").DataType;
 const Exe = @import("exe.zig").Exe;
 const mem = @import("mem.zig");
 const Memory = @import("platform.zig").Memory;
@@ -754,18 +755,20 @@ pub const MemoryWriter = union(enum) {
 pub const BufferedMemoryWriter = struct {
     io: std.Io,
     platform: *const Platform,
-    shape: Shape,
+    slice: Slice,
     buffer: *Buffer,
     interface: std.Io.Writer,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform, shape: Shape, buffer: *Buffer) !BufferedMemoryWriter {
+        const slice: Slice = try .alloc(allocator, shape);
+
         return .{
             .io = io,
             .platform = platform,
-            .shape = shape,
+            .slice = slice,
             .buffer = buffer,
             .interface = .{
-                .buffer = try allocator.alloc(u8, shape.byteSize()),
+                .buffer = slice.data()[0..shape.byteSize()],
                 .vtable = &.{
                     .drain = std.Io.Writer.fixedDrain,
                     .flush = flush,
@@ -776,19 +779,19 @@ pub const BufferedMemoryWriter = struct {
     }
 
     pub fn deinit(self: *BufferedMemoryWriter, allocator: std.mem.Allocator) void {
-        if (self.interface.buffer.len > 0) {
-            allocator.free(self.interface.buffer);
-        }
+        self.slice.free(allocator);
     }
 
     pub fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *BufferedMemoryWriter = @alignCast(@fieldParentPtr("interface", w));
 
+        self.slice.unpackInPlace();
+
         self.buffer.* = Buffer.from(
             self.io,
             self.platform,
-            self.shape,
-            @ptrCast(self.interface.buffer),
+            self.slice.shape,
+            self.slice.constData(),
             .{ .wait = true },
         ) catch return std.Io.Writer.Error.WriteFailed;
     }
@@ -1012,25 +1015,28 @@ const DispatchSpans = struct {
     spans: []DispatchSpan,
     mirror_writers: []usize,
 
-    fn init(allocator: std.mem.Allocator, shape: Shape) !DispatchSpans {
-        const placement = try Sharding.Placement.init(&shape);
+    fn init(allocator: std.mem.Allocator, placement: Placement, shape: Shape) !DispatchSpans {
         const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
 
-        var placement_span_count: usize = 0;
-        for (0..ordered_devices.len) |device_index| {
-            placement_span_count += placementSpanCount(shape, placement.slices(device_index, shape).constSlice());
-        }
-
-        var placement_spans: std.ArrayList(PlacementSpan) = try .initCapacity(allocator, placement_span_count);
+        var placement_spans: std.ArrayList(PlacementSpan) = .empty;
         defer placement_spans.deinit(allocator);
 
-        const byte_strides = shape.computeByteStrides();
-
-        for (0..ordered_devices.len) |writer_index| {
-            appendShardPlacementSpans(&placement_spans, shape, placement.slices(writer_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
+        if (ordered_devices.len > 0) {
+            const first = try placement.packedByteSpans(0, shape);
+            try placement_spans.ensureTotalCapacityPrecise(allocator, ordered_devices.len * first.len());
         }
 
-        std.debug.assert(placement_spans.items.len == placement_span_count);
+        for (0..ordered_devices.len) |writer_index| {
+            var iter = try placement.packedByteSpans(writer_index, shape);
+            while (iter.next()) |span| {
+                placement_spans.appendAssumeCapacity(.{
+                    .writer_index = writer_index,
+                    .start = span.start,
+                    .len = span.len,
+                    .order = placement_spans.items.len,
+                });
+            }
+        }
 
         var spans: std.ArrayList(DispatchSpan) = try .initCapacity(allocator, placement_spans.items.len);
         errdefer spans.deinit(allocator);
@@ -1101,77 +1107,6 @@ const DispatchSpans = struct {
 
         if (cursor != total_bytes) return error.NonContiguousShardPlacement;
     }
-
-    fn appendPlacementSpan(placement_spans: *std.ArrayList(PlacementSpan), writer_index: usize, start: usize, len: usize) void {
-        placement_spans.appendAssumeCapacity(.{
-            .writer_index = writer_index,
-            .start = start,
-            .len = len,
-            .order = placement_spans.items.len,
-        });
-    }
-
-    fn appendShardPlacementSpans(
-        placement_spans: *std.ArrayList(PlacementSpan),
-        shape: Shape,
-        slices: []const Placement.Slice1d,
-        byte_strides: []const i64,
-        writer_index: usize,
-    ) void {
-        if (shape.rank() == 0) {
-            appendPlacementSpan(placement_spans, writer_index, 0, shape.byteSize());
-            return;
-        }
-
-        appendShardAxisPlacementSpans(placement_spans, slices, byte_strides, writer_index, 0, contiguousSliceAxis(shape, slices), 0);
-    }
-
-    fn appendShardAxisPlacementSpans(
-        placement_spans: *std.ArrayList(PlacementSpan),
-        slices: []const Placement.Slice1d,
-        byte_strides: []const i64,
-        writer_index: usize,
-        axis: usize,
-        contiguous_axis: usize,
-        base_start: i64,
-    ) void {
-        const slice = slices[axis];
-        if (slice.size == 0) return;
-
-        if (axis == contiguous_axis) {
-            const span_start: usize = @intCast(base_start + slice.start * byte_strides[axis]);
-            const span_len: usize = @intCast(slice.size * byte_strides[axis]);
-            appendPlacementSpan(placement_spans, writer_index, span_start, span_len);
-            return;
-        }
-
-        var i: i64 = 0;
-        while (i < slice.size) : (i += 1) {
-            const child_start = base_start + (slice.start + i) * byte_strides[axis];
-            appendShardAxisPlacementSpans(placement_spans, slices, byte_strides, writer_index, axis + 1, contiguous_axis, child_start);
-        }
-    }
-
-    fn placementSpanCount(shape: Shape, slices: []const Placement.Slice1d) usize {
-        if (shape.rank() == 0) return 1;
-
-        const contiguous_axis = contiguousSliceAxis(shape, slices);
-        var count: usize = 1;
-        for (slices[0..contiguous_axis]) |slice| {
-            count *= @intCast(slice.size);
-        }
-        return count;
-    }
-
-    fn contiguousSliceAxis(shape: Shape, slices: []const Placement.Slice1d) usize {
-        var axis = shape.rank() - 1;
-        while (axis > 0) {
-            const slice = slices[axis];
-            if (slice.start != 0 or slice.size != shape.dim(axis)) break;
-            axis -= 1;
-        }
-        return axis;
-    }
 };
 
 // Direct load writer state machine.
@@ -1232,9 +1167,8 @@ pub const DirectMemoryWriter = struct {
     ) !DirectMemoryWriter {
         var placed_shape = shape;
         if (placed_shape._sharding.mesh == null) placed_shape._sharding.mesh = platform.replicated_mesh;
-        const placement = try Sharding.Placement.init(&placed_shape);
-        const mesh = placement.mesh().?;
-        const ordered_devices = mesh.devicesInCanonicalOrder();
+        const placement = try Placement.init(&placed_shape);
+        const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
         var shard_writers = try allocator.alloc(DirectShardWriter, ordered_devices.len);
         errdefer allocator.free(shard_writers);
 
@@ -1246,7 +1180,7 @@ pub const DirectMemoryWriter = struct {
         var initialized: usize = 0;
         errdefer for (shard_writers[0..initialized]) |*writer| writer.deinit();
 
-        const shard_shape = placement.localShape(placed_shape);
+        const shard_shape = placement.localShape(shape);
         const shape_spec: pjrt.ShapeSpec = .init(shard_shape.dims(), pjrtx.bufferTypeFromDtype(shard_shape.dtype()));
         for (ordered_devices, shard_writers) |device, *writer| {
             const transfer_manager = try platform.pjrt_client.createBuffersForAsyncHostToDevice(pjrt_api, .{
@@ -1254,6 +1188,9 @@ pub const DirectMemoryWriter = struct {
                 .memory = platform.devices[device.id].memory(memory).?.pjrt_memory,
             });
             errdefer transfer_manager.deinit(pjrt_api);
+
+            const pjrt_buffer_size = try transfer_manager.bufferSize(pjrt_api, 0);
+            if (pjrt_buffer_size != shard_shape.byteSize()) return error.IncompatibleDeviceBufferSize;
 
             pjrt_buffers.appendAssumeCapacity(try transfer_manager.retrieveBuffer(pjrt_api, 0));
 
@@ -1267,7 +1204,7 @@ pub const DirectMemoryWriter = struct {
             initialized += 1;
         }
 
-        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape);
+        const dispatch_spans: DispatchSpans = try .init(allocator, placement, placed_shape);
         errdefer dispatch_spans.deinit(allocator);
 
         const first_span = dispatch_spans.spans[0];
@@ -1573,11 +1510,21 @@ const DirectMemoryWriterDeviceTest = struct {
         pool_chunk_size: usize,
         memory: Memory.Kind,
     ) !void {
-        const slice = try Slice.alloc(self.allocator, shape);
-        defer slice.free(self.allocator);
+        const expected_slice = try Slice.alloc(self.allocator, shape);
+        defer expected_slice.free(self.allocator);
 
-        for (slice.items(f32), 0..) |*e, i| {
-            e.* = @as(f32, @floatFromInt(i));
+        const packed_bytes = try self.allocator.alloc(u8, shape.byteSize());
+        defer self.allocator.free(packed_bytes);
+
+        if (shape.dtype() == .f32) {
+            for (expected_slice.items(f32), 0..) |*e, i| {
+                e.* = @as(f32, @floatFromInt(i));
+            }
+            @memcpy(packed_bytes, expected_slice.constData());
+        } else {
+            for (packed_bytes, 0..) |*byte, i| byte.* = @truncate(i * 13 + 7);
+            @memcpy(expected_slice.data()[0..packed_bytes.len], packed_bytes);
+            expected_slice.unpackInPlace();
         }
 
         const pool_count = platform.devices.len;
@@ -1613,18 +1560,18 @@ const DirectMemoryWriterDeviceTest = struct {
 
         switch (write_mode) {
             .stream_remaining => {
-                var reader: std.Io.Reader = .fixed(slice.constData());
+                var reader: std.Io.Reader = .fixed(packed_bytes);
                 const streamed = try reader.streamRemaining(&writer.interface);
-                try std.testing.expectEqual(slice.constData().len, streamed);
+                try std.testing.expectEqual(packed_bytes.len, streamed);
             },
             .writable_slice_greedy => {
                 var offset: usize = 0;
-                while (offset < slice.constData().len) {
+                while (offset < packed_bytes.len) {
                     const min_len = @max(@as(usize, 1), writable_slice_min_len);
                     const dest = try writer.interface.writableSliceGreedy(min_len);
-                    const to_write = @min(dest.len, slice.constData().len - offset);
+                    const to_write = @min(dest.len, packed_bytes.len - offset);
                     if (to_write == 0) return std.Io.Writer.Error.WriteFailed;
-                    @memcpy(dest[0..to_write], slice.constData()[offset..][0..to_write]);
+                    @memcpy(dest[0..to_write], packed_bytes[offset..][0..to_write]);
                     writer.interface.advance(to_write);
                     offset += to_write;
                 }
@@ -1636,7 +1583,7 @@ const DirectMemoryWriterDeviceTest = struct {
 
         var written_slice = try written_buffer.toSliceAlloc(self.allocator, self.io);
         defer written_slice.free(self.allocator);
-        try std.testing.expectEqualSlices(u8, slice.constData(), written_slice.constData());
+        try std.testing.expectEqualSlices(u8, expected_slice.constData(), written_slice.constData());
     }
 };
 
@@ -1781,4 +1728,59 @@ test "MemoryWriter can produce a host pinned buffer" {
         .strategy = .parseBindings(.{ .model = .link_x }),
         .memory = .host_pinned,
     }, .{ .batch = .replicated, .model = .model });
+}
+
+test "DirectMemoryWriter: packed sub-byte tensors" {
+    const zml = @import("core.zig");
+
+    const case: DirectMemoryWriterDeviceTest = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+
+    const platform = zml.testing.env();
+    if (platform.target == .tpu or platform.target == .neuron) return error.SkipZigTest;
+    const tp = zml.testing.tpMesh();
+    const dev_count: i64 = @intCast(platform.devices.len);
+
+    for (DataType.sub_byte_types) |dtype| {
+        const shape = Shape.init(.{ .rows = 4, .cols = 8 * dev_count }, dtype).withPartitioning(tp, .{ .cols = .model });
+        try case.runDirectMemoryWriter(platform, shape, .stream_remaining, 1, 4, 8, .default);
+    }
+}
+
+test "BufferedMemoryWriter: packed sub-byte tensors" {
+    const zml = @import("core.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const tp = zml.testing.tpMesh();
+    const dev_count: i64 = @intCast(platform.devices.len);
+
+    for (DataType.sub_byte_types) |dtype| {
+        for ([_]Shape{
+            .init(.{ .rows = 3, .cols = 3 }, dtype),
+            Shape.init(.{ .rows = 4, .cols = 8 * dev_count }, dtype).withPartitioning(tp, .{ .cols = .model }),
+        }) |shape| {
+            const packed_bytes = try allocator.alloc(u8, shape.byteSize());
+            defer allocator.free(packed_bytes);
+
+            for (packed_bytes, 0..) |*byte, i| byte.* = @truncate(i * 29 + 3);
+
+            const expected = try Slice.alloc(allocator, shape);
+            defer expected.free(allocator);
+            @memcpy(expected.data()[0..packed_bytes.len], packed_bytes);
+            expected.unpackInPlace();
+
+            var buffer: Buffer = undefined;
+            var writer: BufferedMemoryWriter = try .init(allocator, io, platform, shape, &buffer);
+            defer writer.deinit(allocator);
+
+            var reader: std.Io.Reader = .fixed(packed_bytes);
+            try std.testing.expectEqual(packed_bytes.len, try reader.streamRemaining(&writer.interface));
+            try writer.interface.flush();
+            defer buffer.deinit();
+
+            const restored = try buffer.toSliceAlloc(allocator, io);
+            defer restored.free(allocator);
+            try std.testing.expectEqualSlices(u8, expected.constData(), restored.constData());
+        }
+    }
 }

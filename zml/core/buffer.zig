@@ -3,7 +3,6 @@ const std = @import("std");
 const constants = @import("zml/constants");
 const meta = @import("zml/meta");
 const pjrt = @import("pjrt");
-const platforms = @import("platforms");
 const stdx = @import("stdx");
 
 const DataType = @import("dtype.zig").DataType;
@@ -14,10 +13,6 @@ const Platform = @import("platform.zig").Platform;
 const Shape = @import("shape.zig").Shape;
 const Sharding = @import("Sharding.zig");
 const Slice = @import("slice.zig").Slice;
-const Target = @import("platform.zig").Target;
-const testing = @import("testing.zig");
-
-const log = std.log.scoped(.zml);
 
 test {
     std.testing.refAllDecls(Buffer);
@@ -142,26 +137,16 @@ pub const Buffer = struct {
         opts: FromOptions,
     ) !Buffer {
         var pjrt_shards: Shards = .empty;
-        var packed_shape = shape_.packedShape();
-        if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
-        const byte_strides = packed_shape.computeByteStrides();
-        const placement = Sharding.Placement.initWithByteStrides(&packed_shape, byte_strides.constSlice()) catch |err| {
-            @branchHint(.cold);
-            std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ packed_shape, err });
-        };
-        const ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype());
-        const layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype());
+        const placement = placementOrPanic(platform, shape_);
+        const byte_strides = shape_.computeByteStrides();
+        const ty = pjrtx.bufferTypeFromDtype(shape_.dtype());
 
         errdefer for (pjrt_shards.slice()) |shard| {
             shard.deinit(platform.pjrt_api);
         };
 
         stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-        const byte_size: usize = if (packed_shape.rank() == 0)
-            packed_shape.dtype().sizeOf()
-        else
-            @intCast(packed_shape.dim(0) * byte_strides.get(0));
-        stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
+        stdx.debug.assert(data_.len == shape_.hostByteSize(), "Expected data length {}, got {}", .{ shape_.hostByteSize(), data_.len });
         const base_ptr = data_.ptr;
 
         for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
@@ -171,10 +156,10 @@ pub const Buffer = struct {
                 .data = placement.shardPtr(device_index, base_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
-                .layout = layout,
+                .layout = null,
                 .dims = placement.local_dims.constSlice(),
                 .buffer_type = ty,
-                .byte_strides = byte_strides.constSlice(),
+                .byte_strides = if (shape_.count() == 0) null else byte_strides.constSlice(),
                 .host_buffer_semantics = .ImmutableUntilTransferCompletes,
             };
 
@@ -243,7 +228,8 @@ pub const Buffer = struct {
             ._shape = shape_,
             ._shards = .empty,
         };
-        const metadata: PjrtBufferMetadata = .init(platform, shape_);
+        const placement = placementOrPanic(platform, shape_);
+        const ty = pjrtx.bufferTypeFromDtype(shape_.dtype());
         errdefer for (buffer._shards.slice()) |shard| {
             shard.deinit(platform.pjrt_api);
         };
@@ -256,9 +242,9 @@ pub const Buffer = struct {
                 // Change for each device
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
-                .layout = metadata.layout,
-                .dims = metadata.placement.local_dims.constSlice(),
-                .element_type = metadata.ty,
+                .layout = null,
+                .dims = placement.local_dims.constSlice(),
+                .element_type = ty,
             };
 
             const shard_buffer = try platform.pjrt_client.createUninitializedBuffer(platform.pjrt_api, args);
@@ -282,7 +268,7 @@ pub const Buffer = struct {
 
     /// Fetches the content of the given buffer into a stack variable of the given type.
     pub fn getValue(self: Buffer, T: type, io: std.Io) !T {
-        stdx.debug.assert(self._shape.byteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._shape.byteSize(), @typeName(T), @sizeOf(T) });
+        stdx.debug.assert(self._shape.hostByteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._shape.hostByteSize(), @typeName(T), @sizeOf(T) });
         var res: T = undefined;
 
         try self.toSlice(io, .init(self.shape(), std.mem.asBytes(&res)));
@@ -296,21 +282,21 @@ pub const Buffer = struct {
 
         const placement = placementOrPanic(self._platform, self._shape);
         const local_shape = placement.localShape(self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        if (local_shape.count() == 0) return;
+
+        for (self._shards.constSlice(), 0..) |shard, shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
             const sub_slice = placement.shardSlice(shard_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
-            const shard = self._shards.get(shard_index);
             const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
-            const size_bytes = local_shape.byteSize();
-            const destination = sub_slice.data()[0..size_bytes];
-            const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, destination, host_layout);
 
-            if (maybe_event) |event| {
+            if (try shard.toHostBuffer(self._platform.pjrt_api, sub_slice.data(), host_layout)) |event| {
                 defer event.deinit(self._platform.pjrt_api);
                 try event.await(self._platform.pjrt_api, io);
             }
+
+            pjrtx.signExtendSubByteInts(local_shape.dtype(), sub_slice.data());
         }
     }
 
@@ -322,24 +308,35 @@ pub const Buffer = struct {
 
         const placement = placementOrPanic(self._platform, self._shape);
         const local_shape = placement.localShape(self._shape);
+        if (local_shape.count() == 0) return slice;
 
-        var shard_slice = try Slice.alloc(allocator, local_shape);
-        defer shard_slice.free(allocator);
-
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            const sub_slice = placement.shardSlice(shard_index, slice);
-            const shard = self._shards.get(shard_index);
-            const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
-            const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout);
-            if (maybe_event) |event| {
-                defer event.deinit(self._platform.pjrt_api);
-                try event.await(self._platform.pjrt_api, io);
+        if (placement.shardSlice(0, slice).isContiguous()) {
+            for (self._shards.constSlice(), 0..) |shard, shard_index| {
+                const sub_slice = placement.shardSlice(shard_index, slice);
+                const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
+                if (try shard.toHostBuffer(self._platform.pjrt_api, sub_slice.data(), host_layout)) |event| {
+                    defer event.deinit(self._platform.pjrt_api);
+                    try event.await(self._platform.pjrt_api, io);
+                }
             }
+        } else {
+            const shard_slice: Slice = try .alloc(allocator, local_shape);
+            defer shard_slice.free(allocator);
 
-            // TODO: why is this using Slice.copy while `toSlice` errors out ?
-            // TODO: why is this writing in a copy rather than directly in place.
-            sub_slice.copy(shard_slice.constData());
+            for (self._shards.constSlice(), 0..) |shard, shard_index| {
+                const sub_slice = placement.shardSlice(shard_index, slice);
+                const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
+
+                if (try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout)) |event| {
+                    defer event.deinit(self._platform.pjrt_api);
+                    try event.await(self._platform.pjrt_api, io);
+                }
+
+                sub_slice.copy(shard_slice.constData());
+            }
         }
+
+        pjrtx.signExtendSubByteInts(local_shape.dtype(), slice.data());
 
         return slice;
     }
@@ -381,77 +378,6 @@ pub const Buffer = struct {
     }
 };
 
-test "device round-trip" {
-    const zml = @import("core.zig");
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    const platform = zml.testing.env();
-    const tp = zml.testing.tpMesh();
-
-    const x: [8][8]u32 = .{
-        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-        .{ 8, 9, 10, 11, 12, 13, 14, 15 },
-        .{ 16, 17, 18, 19, 20, 21, 22, 23 },
-        .{ 24, 25, 26, 27, 28, 29, 30, 31 },
-        .{ 32, 33, 34, 35, 36, 37, 38, 39 },
-        .{ 40, 41, 42, 43, 44, 45, 46, 47 },
-        .{ 48, 49, 50, 51, 52, 53, 54, 55 },
-        .{ 56, 57, 58, 59, 60, 61, 62, 63 },
-    };
-
-    const x_h: zml.Slice = .init(.withPartitioning(
-        .init(.{ .b = 8, .d = 8 }, .u32),
-        tp,
-        .{ .b = .model },
-    ), std.mem.asBytes(&x));
-    // no free: x_h is stack allocated
-    const x_d: zml.Buffer = try .fromSlice(io, platform, x_h);
-    try std.testing.expectEqual(platform.devices.len, x_d.numShards());
-
-    {
-        const x_h_reborn: zml.Slice = try x_d.toSliceAlloc(allocator, io);
-        defer x_h_reborn.free(allocator);
-
-        errdefer std.log.err(" - reference: {d}\n- actual: {d}", .{ x_h, x_h_reborn });
-        try zml.testing.expectClose(io, x_h, x_h_reborn, .exact_match);
-    }
-
-    {
-        var x_2: @TypeOf(x) = undefined;
-        const x_h_reborn: zml.Slice = .init(x_h.shape, std.mem.asBytes(&x_2));
-        // no free: x_h_reborn is stack allocated
-        try x_d.toSlice(io, x_h_reborn);
-
-        errdefer std.log.err(" - reference: {d}\n- actual: {d}", .{ x_h, x_h_reborn });
-        try zml.testing.expectClose(io, x_h, x_h_reborn, .exact_match);
-    }
-}
-
-pub const PjrtBufferMetadata = struct {
-    shape: Shape,
-    ty: pjrt.BufferType,
-    placement: Sharding.Placement,
-    layout: pjrt.MemoryLayout,
-
-    /// Inline because the layout may point to stack memory, as with
-    /// `Platform.defaultMemoryLayout`. Outside `Buffer` so that
-    /// `Buffer.HostAccessible` can use it without it being part of the API:
-    /// zml.zig only exports `Buffer` from this file.
-    pub inline fn init(platform: *const Platform, shape_: Shape) PjrtBufferMetadata {
-
-        // Shards use the PJRT shape, which packs sub-byte elements.
-        const packed_shape = shape_.packedShape();
-        const placement = placementOrPanic(platform, packed_shape);
-
-        return .{
-            .shape = packed_shape,
-            .ty = pjrtx.bufferTypeFromDtype(packed_shape.dtype()),
-            .placement = placement,
-            .layout = platform.defaultMemoryLayout(placement.local_dims.constSlice(), packed_shape.dtype()),
-        };
-    }
-};
-
 /// Returns an untiled row-major host layout when a 2D+ shard is not already row-major,
 /// or null to use PJRT's default copy.
 pub fn rowMajorHostLayout(
@@ -474,7 +400,11 @@ pub fn rowMajorHostLayout(
 
     if (is_row_major) return null;
 
-    return .tiled(.{ .minor_to_major = row_major, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
+    return .tiled(.{
+        .minor_to_major = row_major,
+        .tile_dims = &.{},
+        .tile_dims_sizes = &.{},
+    });
 }
 
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
@@ -484,4 +414,65 @@ fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement 
         @branchHint(.cold);
         std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ shape, err });
     };
+}
+
+test "device round-trip" {
+    const zml = @import("core.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const platform = zml.testing.env();
+    const tp = zml.testing.tpMesh();
+
+    inline for (&[_]DataType{.u32} ++ DataType.sub_byte_types) |dtype| {
+        const T = dtype.toZigType();
+
+        const base: Shape = .init(.{ .b = 8, .d = 8 }, dtype);
+        const x_h: Slice = try .alloc(allocator, base);
+        defer x_h.free(allocator);
+
+        for (x_h.items(T), 0..) |*v, i| v.* = switch (comptime dtype) {
+            .u32 => @intCast(i),
+            else => @bitCast(@as(@Int(.unsigned, dtype.bitSizeOf()), @truncate(i))),
+        };
+
+        var row_sharded = x_h;
+        row_sharded.shape = base.withPartitioning(tp, .{ .b = .model });
+
+        var x_d: zml.Buffer = try .fromSlice(io, platform, row_sharded);
+        defer x_d.deinit();
+
+        try std.testing.expectEqual(platform.devices.len, x_d.numShards());
+
+        const x_h_reborn = try x_d.toSliceAlloc(allocator, io);
+        defer x_h_reborn.free(allocator);
+
+        try zml.testing.expectClose(io, row_sharded, x_h_reborn, .exact_match);
+
+        const x_h_dst = try Slice.alloc(allocator, row_sharded.shape);
+        defer x_h_dst.free(allocator);
+
+        try x_d.toSlice(io, x_h_dst);
+        try zml.testing.expectClose(io, row_sharded, x_h_dst, .exact_match);
+
+        var col_sharded = x_h;
+        col_sharded.shape = base.withPartitioning(tp, .{ .d = .model });
+
+        var col_d: zml.Buffer = try .fromSlice(io, platform, col_sharded);
+        defer col_d.deinit();
+
+        const col_reborn = try col_d.toSliceAlloc(allocator, io);
+        defer col_reborn.free(allocator);
+
+        try zml.testing.expectClose(io, col_sharded, col_reborn, .exact_match);
+
+        if (platform.target != .metal and platform.target != .tpu) {
+            var view = try x_d.createView();
+            defer view.deinit();
+
+            const view_out = try view.toSliceAlloc(allocator, io);
+            defer view_out.free(allocator);
+
+            try zml.testing.expectClose(io, row_sharded, view_out, .exact_match);
+        }
+    }
 }

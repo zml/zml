@@ -104,11 +104,15 @@ pub fn expectClose(io: std.Io, left_: anytype, right_: anytype, opts: CompareOpt
                 .f16,
                 .f32,
                 .f64,
+                .f4e2m1,
+                .f8e3m4,
+                .f8e4m3,
                 .f8e4m3b11fnuz,
                 .f8e4m3fn,
                 .f8e4m3fnuz,
                 .f8e5m2,
                 .f8e5m2fnuz,
+                .f8e8m0,
                 => |rt| {
                     const R = rt.toZigType();
                     const report: CompareOpts.Report = try .compareSlices(true, allocator, L, R, left, right, opts);
