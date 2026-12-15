@@ -5,22 +5,32 @@ const zml = @import("zml");
 
 const inference = @import("inference.zig");
 
+// Choose wether to store weights as ZML format (NanoGPT, {out, in}) or HF (full GPT-2, {in, out})
+fn linearWeight(view: zml.io.TensorStore.View, name: []const u8, config: Config, comptime in: anytype, comptime out: anytype) zml.Tensor {
+    return switch (config.model_type) {
+        .nanogpt => view.createReplicatedTensor(name, .{ out, in }),
+        .gpt2 => view.createReplicatedTensor(name, .{ in, out }),
+    };
+}
+
 pub const Mlp = struct {
     c_fc: zml.nn.Linear,
     c_proj: zml.nn.Linear,
+    gelu_tanh: bool,
 
     pub fn init(view: zml.io.TensorStore.View, config: Config) Mlp {
         return .{
             .c_fc = .init(
-                view.createReplicatedTensor("c_fc.weight", .{ .dout, .d }),
+                linearWeight(view, "c_fc.weight", config, .d, .dout),
                 if (config.bias) view.createReplicatedTensor("c_fc.bias", .{.dout}) else null,
                 .d,
             ),
             .c_proj = .init(
-                view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
+                linearWeight(view, "c_proj.weight", config, .dout, .d),
                 if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
                 .dout,
             ),
+            .gelu_tanh = config.model_type == .gpt2,
         };
     }
 
@@ -28,7 +38,7 @@ pub const Mlp = struct {
         // x ──c_fc──> h ──gelu──> g ──c_proj──> y
         const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
         const fc = self.c_fc.forward(x, x.dtype());
-        const output = geluExact(fc);
+        const output = if (self.gelu_tanh) fc.gelu() else geluExact(fc);
         //const output = fc.gelu();
         // Omit dropout as it doesn't exist in ZML
         return self.c_proj.forward(output, output.dtype());
@@ -44,12 +54,12 @@ pub const Attn = struct {
     pub fn init(view: zml.io.TensorStore.View, config: Config) Attn {
         return .{
             .c_attn = .init(
-                view.createReplicatedTensor("c_attn.weight", .{ .dout, .d }),
+                linearWeight(view, "c_attn.weight", config, .d, .dout),
                 if (config.bias) view.createReplicatedTensor("c_attn.bias", .{.dout}) else null,
                 .d,
             ),
             .c_proj = .init(
-                view.createReplicatedTensor("c_proj.weight", .{ .d, .dout }),
+                linearWeight(view, "c_proj.weight", config, .dout, .d),
                 if (config.bias) view.createReplicatedTensor("c_proj.bias", .{.d}) else null,
                 .dout,
             ),
@@ -140,7 +150,11 @@ pub const Gpt = struct {
     transformer: Transformer,
 
     pub fn init(arena: std.mem.Allocator, view: zml.io.TensorStore.View, config: Config) !Gpt {
-        const transformer: Transformer = try Transformer.init(arena, view.withPrefix("transformer"), config);
+        const tview = switch (config.model_type) {
+            .nanogpt => view.withPrefix("transformer"),
+            .gpt2 => view,
+        };
+        const transformer: Transformer = try Transformer.init(arena, tview, config);
 
         return .{
             .config = config,

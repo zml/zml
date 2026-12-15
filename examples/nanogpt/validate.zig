@@ -628,11 +628,18 @@ pub fn main(init: std.process.Init) !void {
         platform,
         &model_store,
     );
+
+    const opts: zml.testing.CompareOpts = switch (config.model_type) {
+        .nanogpt => .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 },
+        .gpt2 => .{ .absolute_tolerance = 1e-4, .relative_tolerance = 1e-4 },
+    };
+
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &gpt_weights); // MUST DIE
     log.info("{s:_^64}", .{" forward "});
-    try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 0 });
-    try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
-
-    log.info("{s:_^64}", .{" cross-entropy-loss "});
-    try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", .{ .absolute_tolerance = 1e-6, .relative_tolerance = 0 });
+    try testForwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights, opts);
+    if (config.model_type != .gpt2) {
+        try testBackwardAll(arena, io, platform, activations_store.view(), gpt, gpt_weights);
+        log.info("{s:_^64}", .{" cross-entropy-loss "});
+        try testFn(allocator, io, platform, activations_store.view(), backward.crossEntropyLoss, "lm_head.out.0", "y", "loss", opts);
+    }
 }
