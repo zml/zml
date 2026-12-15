@@ -93,6 +93,10 @@ pub const mosaic_tpu = struct {
         cfg: ragged_paged.Cfg,
     ) zml.Tensor {
         const mlir_ctx = zml.Compiler.current().mlir_ctx;
+        const page_indices = if (cfg.page_indices_in_hbm and cfg.pageTableStride() > cfg.pages_per_seq)
+            block_table.pad(0, .{ .p = zml.Tensor.Pad{ .high = cfg.pageTableStride() - cfg.pages_per_seq } })
+        else
+            block_table;
         if (sink != null or rel_bias != null) {
             const q_tokens = cfg.num_q_tokens;
             const q_heads = cfg.num_q_heads;
@@ -119,10 +123,10 @@ pub const mosaic_tpu = struct {
             const out = ragged_attention.KernelWithBias.call(
                 .{
                     .kv_lens = seq_lens,
-                    .page_indices = block_table,
                     .cu_q_lens = query_start_len,
                     .seq_buf_idx = .zeroes(.init(.{2}, .i32)),
                     .num_seqs = num_seqs,
+                    .page_indices = page_indices,
                     .q = q,
                     .kv_pages = kv_pages,
                     .sink = sink_t,
@@ -147,10 +151,10 @@ pub const mosaic_tpu = struct {
         const out = ragged_attention.Kernel.call(
             .{
                 .kv_lens = seq_lens,
-                .page_indices = block_table,
                 .cu_q_lens = query_start_len,
                 .seq_buf_idx = .zeroes(.init(.{2}, .i32)),
                 .num_seqs = num_seqs,
+                .page_indices = page_indices,
                 .q = q,
                 .kv_pages = kv_pages,
             },
@@ -233,6 +237,57 @@ pub const mosaic_tpu = struct {
         };
     }
 
+    fn chooseQueriesPerBlock(
+        q_token_count: i64,
+        num_q_heads: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+        rel_bias_chunks: i64,
+        has_rel_bias: bool,
+        is_prefill: bool,
+    ) i64 {
+        // In single-token decode each sequence has 1 query token: keeping Q blocks at 1 avoids
+        // computing flashAttention across all `batch_size` query rows for every sequence.
+        if (!is_prefill) return 1;
+        const hg = @divExact(num_q_heads, num_kv_heads);
+        const target_flash_q: i64 = if (!has_rel_bias and head_dim <= 512 and num_kv_heads <= 4) 256 else 128;
+        var max_q = @max(@as(i64, 1), @divFloor(target_flash_q, hg));
+        // Cap acc_ref (`max_q * num_q_heads * head_dim * 4`) and rel_bias window to 2 MiB each.
+        const acc_row_bytes = num_q_heads * head_dim * 4;
+        if (acc_row_bytes > 0) max_q = @min(max_q, @max(@as(i64, 1), @divFloor(2 * 1024 * 1024, acc_row_bytes)));
+        if (has_rel_bias) {
+            const rel_row_bytes = rel_bias_chunks * num_q_heads * 128 * 4;
+            if (rel_row_bytes > 0) max_q = @min(max_q, @max(@as(i64, 1), @divFloor(2 * 1024 * 1024, rel_row_bytes)));
+        }
+        var q = @min(q_token_count, max_q);
+        while (q > 1 and @mod(q_token_count, q) != 0) q -= 1;
+        return q;
+    }
+
+    fn chooseKvPagesPerBlock(
+        min_pages: i64,
+        pages_per_seq: i64,
+        page_size: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+        kv_dtype: zml.DataType,
+        is_prefill: bool,
+    ) i64 {
+        const target_kv: i64 = if (is_prefill) 128 else 64;
+        const elem_bytes: i64 = switch (kv_dtype) {
+            .f32 => 4,
+            .bf16, .f16 => 2,
+            else => 1,
+        };
+        const page_bytes = 2 * page_size * (2 * num_kv_heads) * head_dim * elem_bytes; // double-buffered kv_bufs
+        const max_pages_vmem = @max(min_pages, @divFloor(4 * 1024 * 1024, @max(@as(i64, 1), page_bytes)));
+        var pages = min_pages;
+        while (pages * 2 * page_size <= target_kv and pages * 2 <= pages_per_seq and pages * 2 <= max_pages_vmem) {
+            pages *= 2;
+        }
+        return pages;
+    }
+
     fn buildCfg(prepared_inputs: PreparedInputs, parameters: Parameters, opts: AttentionOptions) ragged_paged.Cfg {
         const q_shape = prepared_inputs.q.shape();
         const kv_pages_shape = prepared_inputs.kv_pages.shape();
@@ -249,23 +304,35 @@ pub const mosaic_tpu = struct {
         stdx.debug.assert(@mod(kv_pages_shape.dim(.hkv), 2) == 0, "Expected fused KV pages .hkv dimension to be even, got {}", .{kv_pages_shape.dim(.hkv)});
         const num_kv_heads = std.math.divExact(i64, kv_pages_shape.dim(.hkv), 2) catch
             stdx.debug.panic("Expected fused KV pages .hkv dimension to be even, got {}", .{kv_pages_shape.dim(.hkv)});
-        const num_queries_per_block = @max(@as(i64, 1), @min(q_token_count, max_num_seqs));
         const logical_head_dim: f64 = @floatFromInt(parameters.opts.head_dim);
 
         const sliding_window: ?i64 = if (opts.mask.slidingWindow()) |window| @intCast(window) else null;
         const rel_bias_extent: i64 = if (opts.rel_bias) |bias| bias.dim(.distance) else 0;
         const rel_bias_padded_extent: i64 = if (rel_bias_extent > 0) @divCeil(rel_bias_extent, 128) * 128 else 128;
+        const rel_bias_chunks = @max(@as(i64, 1), @divExact(rel_bias_padded_extent, 128));
+        const head_dim = q_shape.dim(.hd);
+        const page_size = kv_pages_shape.dim(.k_chunk);
+        const pages_per_seq: i64 = @intCast(parameters.opts.max_num_pages);
+        const is_prefill = parameters.opts.is_prefill;
+        const num_queries_per_block = chooseQueriesPerBlock(q_token_count, num_q_heads, num_kv_heads, head_dim, rel_bias_chunks, rel_bias_extent > 0, is_prefill);
+        const num_kv_pages_per_block = chooseKvPagesPerBlock(@intCast(parameters.opts.pages_per_compute_block), pages_per_seq, page_size, num_kv_heads, head_dim, kv_pages_shape.dtype(), is_prefill);
+        // Keep page_indices in HBM when the full [max_num_seqs, pages_per_seq] i32 table exceeds
+        // 256 KiB (TPU SMEM is 1 MiB total), DMA'ing one sequence row at a time into SMEM scratch.
+        const page_indices_in_hbm = max_num_seqs * pages_per_seq * 4 > 256 * 1024;
+        const pages_per_seq_pad: i64 = if (page_indices_in_hbm) std.mem.alignForward(i64, pages_per_seq, 128) else pages_per_seq;
 
         return .{
             .num_q_tokens = q_token_count,
             .num_q_heads = num_q_heads,
             .num_kv_heads = num_kv_heads,
-            .head_dim = q_shape.dim(.hd),
+            .head_dim = head_dim,
             .total_num_pages = kv_pages_shape.dim(.page),
-            .page_size = kv_pages_shape.dim(.k_chunk),
+            .page_size = page_size,
             .max_num_seqs = max_num_seqs,
-            .pages_per_seq = @intCast(parameters.opts.max_num_pages),
-            .num_kv_pages_per_block = @intCast(parameters.opts.pages_per_compute_block),
+            .pages_per_seq = pages_per_seq,
+            .page_indices_in_hbm = page_indices_in_hbm,
+            .pages_per_seq_pad = pages_per_seq_pad,
+            .num_kv_pages_per_block = num_kv_pages_per_block,
             .num_queries_per_block = num_queries_per_block,
             .q_dtype = cfgDtype(q_shape.dtype()),
             .kv_dtype = cfgDtype(kv_pages_shape.dtype()),
@@ -877,4 +944,209 @@ test "mosaic_tpu ragged paged attention with sink and relative bias matches F32 
     try expectTpuBiasAttentionParity(platform, 16, 2, 1, 3, 128, 16, 80, 1024, null, true);
     // Per-head sink + non-128-multiple rel_extent (200) + page_size=128 + multi-KV-head (hkv=2, hg=3).
     try expectTpuBiasAttentionParity(platform, 8, 2, 2, 3, 128, 128, 4, 200, 192, false);
+}
+
+fn expectTpuRaggedAttentionParity(
+    platform: *const zml.Platform,
+    comptime num_q_tokens: usize,
+    comptime batch_size: usize,
+    comptime num_kv_heads: usize,
+    comptime hg: usize,
+    comptime head_dim: usize,
+    comptime page_size: usize,
+    comptime pages_per_seq: usize,
+    comptime sliding_window: ?u32,
+    comptime is_prefill: bool,
+) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const mesh = platform.replicated_mesh;
+    const BF16 = zml.floats.BFloat16;
+    const num_heads = num_kv_heads * hg;
+    const total_pages: usize = @min(batch_size * pages_per_seq + 1, 512);
+    const sm_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim))));
+
+    const Inputs = struct {
+        q: zml.Tensor,
+        kv_pages: zml.Tensor,
+        seq_lens: zml.Tensor,
+        block_table: zml.Tensor,
+        query_start_len: zml.Tensor,
+    };
+
+    const Fn = struct {
+        fn forward(in: Inputs) zml.Tensor {
+            const params: mosaic_tpu.Parameters = .{
+                .opts = .{
+                    .is_prefill = is_prefill,
+                    .batch_size = batch_size,
+                    .max_num_pages = pages_per_seq,
+                    .max_seqlen_k = pages_per_seq * page_size,
+                    .max_token_count = num_q_tokens,
+                    .num_heads = num_heads,
+                    .num_kv_heads = num_kv_heads,
+                    .head_dim = head_dim,
+                },
+                .block_table = in.block_table,
+                .seq_lens = in.seq_lens,
+                .query_start_len = in.query_start_len,
+            };
+            return mosaic_tpu.pagedAttention(params, in.q, in.kv_pages, .{
+                .mask = .{ .standard = .{ .causal = true, .sliding_window = sliding_window } },
+                .scale = sm_scale,
+            });
+        }
+    };
+
+    const cache_hd = mosaic_tpu.alignedKernelHeadDim(head_dim);
+    const shapes: Inputs = .{
+        .q = .fromShape(.init(.{ .b = num_q_tokens, .hkv = num_kv_heads, .hg = hg, .hd = head_dim }, .bf16)),
+        .kv_pages = .fromShape(.init(.{ .page = total_pages, .k_chunk = page_size, .hkv = 2 * num_kv_heads, .hd = cache_hd }, .bf16)),
+        .seq_lens = .fromShape(.init(.{ .b = batch_size }, .i32)),
+        .block_table = .fromShape(.init(.{ .b = batch_size, .p = pages_per_seq }, .i32)),
+        .query_start_len = .fromShape(.init(.{ .b = batch_size + 1 }, .i32)),
+    };
+
+    var exe = try platform.compileFn(allocator, io, Fn.forward, .{shapes}, .{ .meshes = &.{mesh}, .program_name = "tpu_ragged_attn_parity" });
+    defer exe.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Slices = struct {
+        q: zml.Slice,
+        kv_pages: zml.Slice,
+        seq_lens: zml.Slice,
+        block_table: zml.Slice,
+        query_start_len: zml.Slice,
+    };
+    var data: Slices = undefined;
+    inline for (comptime std.meta.fieldNames(Inputs)) |field| @field(data, field) = try zml.Slice.alloc(arena, @field(shapes, field).shape());
+
+    var rng = std.Random.DefaultPrng.init(7777 + num_q_tokens * 19 + head_dim * 7 + pages_per_seq);
+    const rand = rng.random();
+
+    const q_items = data.q.items(BF16);
+    for (q_items) |*v| v.* = .fromF32((rand.float(f32) - 0.5) * 1.2);
+
+    const kv_items = data.kv_pages.items(BF16);
+    for (0..total_pages) |p| {
+        for (0..page_size) |t| {
+            for (0..2 * num_kv_heads) |ch| {
+                for (0..cache_hd) |d| {
+                    const idx = ((p * page_size + t) * (2 * num_kv_heads) + ch) * cache_hd + d;
+                    kv_items[idx] = if (p == 0 or d >= head_dim)
+                        .fromF32(std.math.nan(f32))
+                    else
+                        .fromF32((rand.float(f32) - 0.5) * 1.2);
+                }
+            }
+        }
+    }
+
+    const bt_items = data.block_table.items(i32);
+    for (0..batch_size) |s| {
+        for (0..pages_per_seq) |p| {
+            bt_items[s * pages_per_seq + p] = @intCast(1 + ((s * 37 + p * 7) % (total_pages - 1)));
+        }
+    }
+
+    const sl_items = data.seq_lens.items(i32);
+    const qsl_items = data.query_start_len.items(i32);
+    const max_kv: usize = @min(pages_per_seq * page_size, 320);
+    var active_q: usize = 0;
+    qsl_items[0] = 0;
+    for (0..batch_size) |s| {
+        const rem_q = num_q_tokens - active_q;
+        const q_cnt: usize = if (s + 1 == batch_size) rem_q else if (is_prefill) @max(@as(usize, 1), rem_q / (batch_size - s)) else @min(@as(usize, 1), rem_q);
+        active_q += q_cnt;
+        qsl_items[s + 1] = @intCast(active_q);
+        sl_items[s] = if (q_cnt == 0) 0 else @intCast(@min(max_kv, @max(q_cnt, q_cnt + page_size * 3 + (s % 5) * 19)));
+    }
+
+    var bufs: zml.Bufferized(Inputs) = undefined;
+    const fields = comptime std.meta.fieldNames(Inputs);
+    inline for (fields, 0..) |field, i| {
+        errdefer inline for (fields[0..i]) |uploaded| @field(bufs, uploaded).deinit();
+        @field(bufs, field) = try .fromSlice(io, platform, @field(data, field));
+    }
+    defer zml.Buffer.deinitAll(Inputs, &bufs);
+
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    var out_buf: zml.Buffer = undefined;
+    runner.run(io, .{bufs}, .{&out_buf}, .{ .wait = true });
+    defer out_buf.deinit();
+
+    const actual_slice = try out_buf.toSliceAlloc(arena, io);
+    const actual_items = actual_slice.constItems(BF16);
+
+    var cur_s: usize = 0;
+    for (0..num_q_tokens) |qi| {
+        while (cur_s < batch_size and qi >= @as(usize, @intCast(qsl_items[cur_s + 1]))) cur_s += 1;
+        const q_start: usize = @intCast(qsl_items[cur_s]);
+        const q_end: usize = @intCast(qsl_items[cur_s + 1]);
+        const q_len = q_end - q_start;
+        const kv_len: usize = @intCast(sl_items[cur_s]);
+        const row_pos: i64 = @as(i64, @intCast(kv_len - q_len)) + @as(i64, @intCast(qi - q_start));
+
+        for (0..num_kv_heads) |hkv| {
+            for (0..hg) |g| {
+                var max_s: f32 = -std.math.inf(f32);
+                const scores = try arena.alloc(f32, kv_len);
+                for (0..kv_len) |col| {
+                    const col_i: i64 = @intCast(col);
+                    const masked = (col_i > row_pos) or (if (sliding_window) |sw| (row_pos - @as(i64, sw) >= col_i) else false);
+                    if (masked) {
+                        scores[col] = -std.math.inf(f32);
+                        continue;
+                    }
+                    const phys_p: usize = @intCast(bt_items[cur_s * pages_per_seq + col / page_size]);
+                    const in_p = col % page_size;
+                    const k_off = ((phys_p * page_size + in_p) * (2 * num_kv_heads) + 2 * hkv) * cache_hd;
+                    const q_off = ((qi * num_kv_heads + hkv) * hg + g) * head_dim;
+                    var dot: f32 = 0;
+                    for (0..head_dim) |d| dot += q_items[q_off + d].toF32() * kv_items[k_off + d].toF32();
+                    const s_val = dot * sm_scale;
+                    scores[col] = s_val;
+                    if (s_val > max_s) max_s = s_val;
+                }
+                var sum_e: f32 = 0;
+                var exp_out: [head_dim]f32 = @splat(0);
+                for (0..kv_len) |col| {
+                    if (std.math.isNegativeInf(scores[col])) continue;
+                    const w = @exp(scores[col] - max_s);
+                    sum_e += w;
+                    const phys_p: usize = @intCast(bt_items[cur_s * pages_per_seq + col / page_size]);
+                    const in_p = col % page_size;
+                    const v_off = ((phys_p * page_size + in_p) * (2 * num_kv_heads) + 2 * hkv + 1) * cache_hd;
+                    for (0..head_dim) |d| exp_out[d] += w * kv_items[v_off + d].toF32();
+                }
+                for (0..head_dim) |d| exp_out[d] /= sum_e;
+
+                const out_off = ((qi * num_kv_heads + hkv) * hg + g) * head_dim;
+                for (0..head_dim) |d| {
+                    const got = actual_items[out_off + d].toF32();
+                    try std.testing.expect(!std.math.isNan(got));
+                    try std.testing.expectApproxEqAbs(exp_out[d], got, 2.5e-2);
+                }
+            }
+        }
+    }
+}
+
+test "mosaic_tpu ragged paged attention Gemma4 shapes, sliding skip, and HBM page_indices" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+
+    // Gemma 4 sliding prefill (head_dim=256, stride=1, sliding_window=128, multi-page KV block, Q block=128).
+    try expectTpuRaggedAttentionParity(platform, 256, 1, 1, 2, 256, 16, 32, 128, true);
+    // Gemma 4 full prefill (head_dim=512, stride=1, causal block skip, Q block=128).
+    try expectTpuRaggedAttentionParity(platform, 256, 2, 1, 2, 512, 16, 32, null, true);
+    // Multi-KV-head head_dim=256 (stride > 1 chunked stridedLoadShape).
+    try expectTpuRaggedAttentionParity(platform, 64, 2, 2, 2, 256, 16, 24, 96, true);
+    // Large block_table (> 256 KiB -> page_indices_in_hbm = true, 64x2048 i32 = 512 KiB) decode + prefill.
+    try expectTpuRaggedAttentionParity(platform, 64, 64, 1, 2, 512, 16, 2048, null, false);
+    try expectTpuRaggedAttentionParity(platform, 128, 64, 1, 2, 256, 16, 2048, 128, true);
 }

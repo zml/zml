@@ -4037,12 +4037,15 @@ pub const Tensor = struct {
                 .indices = flat_res.indices.reshape(out_shape.withDtype(.i32)),
             };
         }
-        // For large vocabulary/candidate axes, split into chunks so XLA sorts small contiguous
-        // windows and merges `chunks * k` candidates instead of running a single huge full sort.
-        if (self.dtype().isFloat() and self.rank() < Shape.MAX_RANK and axis_dim >= 4096 and k_i64 <= 128 and axis_dim <= std.math.maxInt(i32)) {
-            const chunks: i64 = if (axis_dim >= 16384) 64 else 16;
+        // For large vocabulary/candidate axes, split into <=512-element chunks so every sort
+        // stays inside TPU VPU bitonic-sort range (avoiding XLA's slow >2048 TopK fallback),
+        // then recursively reduce the `chunks * k` candidates.
+        if (self.dtype().isFloat() and self.rank() < Shape.MAX_RANK and axis_dim >= 1024 and k_i64 <= 128 and axis_dim <= std.math.maxInt(i32)) {
+            const target_chunk: i64 = @max(@as(i64, 512), k_i64 * 4);
+            const min_chunks: u64 = @intCast(@max(@as(i64, 2), @divCeil(axis_dim, target_chunk)));
+            const chunks: i64 = @intCast(std.math.ceilPowerOfTwo(u64, min_chunks) catch min_chunks);
             const chunk_len = @divCeil(axis_dim, chunks);
-            if (chunk_len > k_i64 and chunks * chunk_len <= std.math.maxInt(i32)) {
+            if (chunk_len > k_i64 and chunks * k_i64 < axis_dim and chunks * chunk_len <= std.math.maxInt(i32)) {
                 const padded_dim = chunks * chunk_len;
                 const fill_val = if (opts.descending) self.dtype().minValue() else self.dtype().maxValue();
                 const padded = if (padded_dim > axis_dim) blk: {
@@ -4069,23 +4072,76 @@ pub const Tensor = struct {
                 const merged_shape = self._shape.setDim(a, chunks * k_i64);
                 const cand_vals = local_sorted.values.reshape(merged_shape);
                 const cand_idxs = global_indices.reshape(merged_shape.withDtype(.i32));
-
-                const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
-                const final_sorted = ops.sort(.{ cand_vals, cand_idxs }, a, struct {
-                    fn call(values: ops.SortArgs, _: ops.SortArgs, direction_: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
-                        return values.left.cmp(direction_, values.right);
-                    }
-                }.call, .{direction}, true);
-                return .{
-                    .values = final_sorted[0].slice(a, .{ .end = k_i64 }),
-                    .indices = final_sorted[1].slice(a, .{ .end = k_i64 }),
-                };
+                return tpuTopKPairs(cand_vals, cand_idxs, a, k, opts);
             }
         }
         var sorted = self.sort(a, .{ .descending = opts.descending });
         sorted.values = sorted.values.slice(a, .{ .end = k });
         sorted.indices = sorted.indices.slice(a, .{ .end = k });
         return sorted;
+    }
+
+    fn tpuTopKPairs(vals: Tensor, idxs: Tensor, a: u4, k: u32, opts: TopKOpts) SortRes {
+        const axis_dim = vals.dim(a);
+        const k_i64: i64 = @intCast(k);
+        const direction: stablehlo.ComparisonDirectionAttr.Direction = if (opts.descending) .GT else .LT;
+        if (vals.rank() < Shape.MAX_RANK and axis_dim >= 1024 and k_i64 <= 128) {
+            const target_chunk: i64 = @max(@as(i64, 512), k_i64 * 4);
+            const min_chunks: u64 = @intCast(@max(@as(i64, 2), @divCeil(axis_dim, target_chunk)));
+            const chunks: i64 = @intCast(std.math.ceilPowerOfTwo(u64, min_chunks) catch min_chunks);
+            const chunk_len = @divCeil(axis_dim, chunks);
+            if (chunk_len > k_i64 and chunks * k_i64 < axis_dim) {
+                const padded_dim = chunks * chunk_len;
+                const fill_val = if (opts.descending) vals.dtype().minValue() else vals.dtype().maxValue();
+                const padded_vals, const padded_idxs = if (padded_dim > axis_dim) blk: {
+                    var pad_shape = vals._shape;
+                    pad_shape._dims.set(a, padded_dim - axis_dim);
+                    break :blk .{
+                        Tensor.concatenate(&.{ vals, Tensor.constant(fill_val).broad(pad_shape) }, a),
+                        Tensor.concatenate(&.{ idxs, Tensor.constant(idxs.dtype().zero()).broad(pad_shape.withDtype(idxs.dtype())) }, a),
+                    };
+                } else .{ vals, idxs };
+
+                var split_shape = padded_vals._shape.insert(a, .{chunks});
+                split_shape._dims.set(a + 1, chunk_len);
+                const elem_axis: u4 = a + 1;
+                const sort_vals, const sort_idxs, const sort_axis: u4 = if (a == vals.rank() - 1 and chunks < 8) blk: {
+                    const flat_rows = @divExact(@as(i64, @intCast(padded_vals.count())), chunk_len);
+                    break :blk .{
+                        padded_vals.reshape(Shape.init(.{ flat_rows, chunk_len }, vals.dtype())),
+                        padded_idxs.reshape(Shape.init(.{ flat_rows, chunk_len }, idxs.dtype())),
+                        1,
+                    };
+                } else .{
+                    padded_vals.reshape(split_shape),
+                    padded_idxs.reshape(split_shape.withDtype(idxs.dtype())),
+                    elem_axis,
+                };
+                const local = ops.sort(.{ sort_vals, sort_idxs }, sort_axis, struct {
+                    fn call(v: ops.SortArgs, _: ops.SortArgs, dir: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
+                        return v.left.cmp(dir, v.right);
+                    }
+                }.call, .{direction}, true);
+
+                const merged_shape = vals._shape.setDim(a, chunks * k_i64);
+                return tpuTopKPairs(
+                    local[0].slice(sort_axis, .{ .end = k_i64 }).reshape(merged_shape),
+                    local[1].slice(sort_axis, .{ .end = k_i64 }).reshape(merged_shape.withDtype(idxs.dtype())),
+                    a,
+                    k,
+                    opts,
+                );
+            }
+        }
+        const final_sorted = ops.sort(.{ vals, idxs }, a, struct {
+            fn call(v: ops.SortArgs, _: ops.SortArgs, dir: stablehlo.ComparisonDirectionAttr.Direction) Tensor {
+                return v.left.cmp(dir, v.right);
+            }
+        }.call, .{direction}, true);
+        return .{
+            .values = final_sorted[0].slice(a, .{ .end = k_i64 }),
+            .indices = final_sorted[1].slice(a, .{ .end = k_i64 }),
+        };
     }
 
     pub const MaxPoolRes = ArgMaxRes;

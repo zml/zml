@@ -158,13 +158,15 @@ fn forward(input: Tensor, c: Case) Outputs {
     if (c.transposed_weights) {
         for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
             const w = &projection.weight;
-            w.* = w.bitCast(.i8).withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
+            const typed = if (w.dtype() == .u8) w.bitCast(.i8) else w.*;
+            w.* = typed.withTags(.{ Shape.toTag(.expert), w.shape().tag(1), projection.tag }).transpose(.{ 0, 2, 1 });
         }
     }
     if (c.transposed_scales) {
         for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
             const scales = &projection.quantization.?.scales;
-            scales.* = scales.bitCast(.i8).withTags(.{ Shape.toTag(.expert), Shape.toTag(.scale_output), projection.tag }).transpose(.{ 0, 2, 1 });
+            const typed = if (scales.dtype() == .u8 or scales.dtype() == .f8e8m0) scales.bitCast(.i8) else scales.*;
+            scales.* = typed.withTags(.{ Shape.toTag(.expert), Shape.toTag(.scale_output), projection.tag }).transpose(.{ 0, 2, 1 });
         }
     }
 
@@ -1079,6 +1081,7 @@ test "Mosaic TPU quantized expert projections" {
         .formats = &.{
             .{ .scheme = .nvfp4 },
             .{ .scheme = .nvfp4, .non_unit_scales = true },
+            .{ .scheme = .mxfp8 },
         },
         .activations = &.{.{ .capped_swiglu = .{ .gate_cap = 4.0, .up_cap = 25.0 } }},
         .placements = &.{.before_down},
@@ -1087,6 +1090,7 @@ test "Mosaic TPU quantized expert projections" {
             .{ .tokens = 17, .topk = 2, .experts = 4, .width = 384, .intermediate = 384, .unrouted = true },
             .{ .tokens = 1, .topk = 2, .experts = 4, .width = 768, .intermediate = 384 },
             .{ .tokens = 17, .topk = 2, .experts = 4, .width = 768, .intermediate = 384, .unrouted = true },
+            .{ .tokens = 17, .topk = 2, .experts = 4, .width = 2304, .intermediate = 1152, .unrouted = true },
         },
     }, .{ .producers = 1 });
 }
@@ -1214,5 +1218,33 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         const expected = try out.expected.toSliceAlloc(std.testing.allocator, std.testing.io);
         defer expected.free(std.testing.allocator);
         try std.testing.expectEqualSlices(u8, expected.bytes, actual.bytes);
+    }
+
+    // Exercise the dual-MXU FP8 block-128 path (including chunked fused SwiGLU `splitSiluRhs`,
+    // fused `.after_down` routing weights, 1-pass 6144-col CombineTokensKernel, and SC combine).
+    for ([_]struct { tokens: i64, width: i64, intermediate: i64, transposed: bool, placement: Placement, unrouted: bool }{
+        .{ .tokens = 1, .width = 512, .intermediate = 256, .transposed = false, .placement = .after_down, .unrouted = false },
+        .{ .tokens = 17, .width = 512, .intermediate = 256, .transposed = true, .placement = .after_down, .unrouted = true },
+        .{ .tokens = 1, .width = 6144, .intermediate = 2048, .transposed = true, .placement = .after_down, .unrouted = false },
+        .{ .tokens = 16, .width = 6144, .intermediate = 2048, .transposed = true, .placement = .after_down, .unrouted = true },
+        .{ .tokens = 256, .width = 512, .intermediate = 256, .transposed = true, .placement = .after_down, .unrouted = true },
+    }) |v| {
+        const b128: Case = .{
+            .backend = .mosaic_tpu,
+            .scheme = .fp8_block128,
+            .placement = v.placement,
+            .tokens = v.tokens,
+            .topk = 2,
+            .experts = 4,
+            .width = v.width,
+            .intermediate = v.intermediate,
+            .transposed_weights = v.transposed,
+            .transposed_scales = v.transposed,
+            .unrouted = v.unrouted,
+            .expert_mesh = mesh,
+        };
+        const b128_exe = try b128.compile(std.testing.allocator, std.testing.io, platform);
+        defer b128_exe.deinit();
+        try b128.check(std.testing.allocator, std.testing.io, platform, &b128_exe);
     }
 }

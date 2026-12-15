@@ -377,9 +377,15 @@ const Projection = struct {
     }
 
     fn fastDualMxuBf16(self: Projection, dtype: zml.DataType) bool {
-        if (!self.packed_fp4 or dtype != .bf16 or !self.transposed_weights or !self.transposed_scales) return false;
+        if (dtype != .bf16 or !self.transposed_weights or !self.transposed_scales) return false;
+        if (!self.packed_fp4 and self.weight.dtype() != .f8e4m3fn) return false;
+        const input_k = self.weight.dim(.in) * @as(i64, if (self.packed_fp4) 2 else 1);
+        if (input_k < 256 or @mod(input_k, 128) != 0) return false;
         const s_dt = self.scales.?.dtype();
-        return (s_dt == .i8 and self.block_k == 32) or (s_dt == .f32 and self.block_k == 16);
+        return (s_dt == .i8 and self.block_k == 32 and self.block_n == 1) or
+            (self.packed_fp4 and s_dt == .f32 and self.block_k == 16 and self.block_n == 1) or
+            (!self.packed_fp4 and s_dt == .f32 and self.block_k == 128 and self.block_n == 128 and
+                @mod(self.weight.dim(.out), 256) == 0);
     }
 
     fn quantized(linear: nn.Linear, input_size: i64) Projection {
@@ -393,7 +399,9 @@ const Projection = struct {
         };
         stdx.debug.assert(q.scheme == .fp8_block128 or @mod(input_size, block_k) == 0, "Mosaic {} experts require K divisible by {}, got {}", .{ q.scheme, block_k, input_size });
         const is_fp4 = q.scheme == .mxfp4 or q.scheme == .nvfp4;
-        var transposed_weights = is_fp4 and linear.weight.dtype() == .i8 and
+        const is_mxfp8 = q.scheme == .mxfp8;
+        const is_fp8_b128 = q.scheme == .fp8_block128;
+        var transposed_weights = ((is_fp4 and linear.weight.dtype() == .i8) or ((is_mxfp8 or is_fp8_b128) and linear.weight.dtype() == .f8e4m3fn)) and
             linear.tag != zml.Shape.TagUnknown and linear.weight.shape().tag(1) == linear.tag;
         var w = if (transposed_weights)
             linear.weight.withTags(.{ .expert, .in, .out })
@@ -404,22 +412,32 @@ const Projection = struct {
         } else if (is_fp4 and w.dtype() == .u8) {
             w = w.bitCast(.i8);
         }
-        if (q.scheme == .nvfp4 and !transposed_weights) {
+        const out = w.dim(.out);
+        const fast_fp8_b128_shape = is_fp8_b128 and @mod(input_size, 128) == 0 and input_size >= 256 and @mod(out, 256) == 0;
+        if ((q.scheme == .nvfp4 or (is_mxfp8 and @mod(input_size, 128) == 0 and input_size >= 256) or fast_fp8_b128_shape) and !transposed_weights) {
             w = w.transpose(.{ .expert, .in, .out });
             transposed_weights = true;
         }
         stdx.debug.assert(if (is_fp4) w.dtype() == .i8 else w.dtype() == .f8e4m3fn, "Invalid {} expert weight type {}", .{ q.scheme, w.dtype() });
         stdx.debug.assert(w.dim(.in) == @divExact(input_size, @as(i64, if (is_fp4) 2 else 1)), "Invalid contracting dimension for {} expert weights {}", .{ q.scheme, w.shape() });
-        const out = w.dim(.out);
-        const mx = q.scheme == .mxfp4 or q.scheme == .mxfp8 or q.scheme == .nvfp4;
+        const mx = q.scheme == .mxfp4 or is_mxfp8 or q.scheme == .nvfp4;
         const block_n = if (mx) 1 else block_k;
-        var transposed_scales = is_fp4 and (q.scales.dtype() == .i8 or q.scheme == .nvfp4) and
+        var transposed_scales = ((is_fp4 and (q.scales.dtype() == .i8 or q.scheme == .nvfp4)) or
+            (is_mxfp8 and q.scales.dtype() == .i8) or
+            (is_fp8_b128 and (q.scales.dtype() == .f32 or q.scales.dtype() == .bf16))) and
             linear.tag != zml.Shape.TagUnknown and q.scales.shape().tag(1) == linear.tag;
         var scales = if (transposed_scales)
             q.scales.withTags(.{ .expert, .block_k, .block_n })
         else
             q.scales.withTags(.{ .expert, .block_n, .block_k });
-        stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and scales.dim(.block_k) == @divCeil(input_size, block_k) and scales.dim(.block_n) == @divCeil(out, block_n), "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
+        const expected_bk = @divCeil(input_size, block_k);
+        const expected_bn = @divCeil(out, block_n);
+        const valid_bk = scales.dim(.block_k) == expected_bk or
+            (transposed_scales and scales.dtype() == .i8 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 32)) or
+            (transposed_scales and is_fp8_b128 and scales.dim(.block_k) == std.mem.alignForward(i64, expected_bk, 8));
+        const valid_bn = scales.dim(.block_n) == expected_bn or
+            (transposed_scales and is_fp8_b128 and scales.dim(.block_n) == std.mem.alignForward(i64, expected_bn, 128));
+        stdx.debug.assert(scales.dim(.expert) == w.dim(.expert) and valid_bk and valid_bn, "Invalid {} expert scales {} for weights {}", .{ q.scheme, scales.shape(), w.shape() });
         if (q.scheme == .nvfp4) {
             if (scales.dtype() != .f32) scales = scales.convert(.f32);
             if (q.global_scale) |global_scale| {
@@ -439,6 +457,16 @@ const Projection = struct {
                 .f32, .bf16, .f16 => {},
                 else => stdx.debug.panic("Unsupported {} expert scale type {}", .{ q.scheme, scales.dtype() }),
             }
+            if (is_mxfp8 and transposed_weights and !transposed_scales and scales.dtype() == .i8) {
+                scales = scales.transpose(.{ .expert, .block_k, .block_n });
+                transposed_scales = true;
+            } else if (fast_fp8_b128_shape and transposed_weights) {
+                if (scales.dtype() != .f32) scales = scales.convert(.f32);
+                if (!transposed_scales) {
+                    scales = scales.transpose(.{ .expert, .block_k, .block_n });
+                    transposed_scales = true;
+                }
+            }
         }
         return .{ .weight = w, .scales = scales, .block_k = block_k, .block_n = block_n, .packed_fp4 = is_fp4, .transposed_weights = transposed_weights, .transposed_scales = transposed_scales };
     }
@@ -456,16 +484,32 @@ fn scaledColumnTile(cfg: gmm_ep.Cfg) i64 {
     const lanes: i64 = cap.numLanes();
     const mxu_cols: i64 = cap.mxuColumnSize();
     const dual_cols = 2 * mxu_cols;
-    // Packed FP4 weight + scale bytes per output column.
-    const column_bytes = @divExact(cfg.size_k, 2);
+    // Weight + scale bytes per output column.
+    const column_bytes = if (cfg.packed_fp4) @divExact(cfg.size_k, 2) else cfg.size_k;
     const scale_col_bytes: i64 = if (cfg.block_k != 0)
-        @divExact(cfg.size_k, cfg.block_k) * @as(i64, if (cfg.scale_dtype == .f32) 4 else 1)
+        @divCeil(cfg.scaleKRows() * @as(i64, if (cfg.scale_dtype == .f32) 4 else 1), cfg.block_n)
     else
         0;
     const total_col_bytes = column_bytes + scale_col_bytes;
     const fast_weight_vmem = fastMx4WeightVmem(cap);
     if (gmm_ep.canUseFastMx4Bf16(cfg)) {
-        if (cfg.fuse_act == .silu) return @divExact(n, 2);
+        if (cfg.fuse_act == .silu) {
+            const mid = @divExact(n, 2);
+            if (!gmm_ep.isFp8Block128(cfg)) return mid;
+            if (3 * total_col_bytes * n <= fast_weight_vmem) return mid;
+            for ([_]i64{ 4, 3, 2, 1 }) |mult| {
+                const width = mult * mxu_cols;
+                if (width <= mid and @mod(mid, width) == 0 and 3 * total_col_bytes * (2 * width) <= fast_weight_vmem) return width;
+            }
+            return mxu_cols;
+        }
+        if (gmm_ep.isFp8Block128(cfg)) {
+            if (@mod(n, mxu_cols) == 0 and 3 * total_col_bytes * n <= fast_weight_vmem) return n;
+            for ([_]i64{ 5, 4, 3, 2, 1 }) |mult| {
+                const width = mult * dual_cols;
+                if (@mod(n, width) == 0 and 3 * total_col_bytes * width <= fast_weight_vmem) return width;
+            }
+        }
         if (@mod(n, mxu_cols) == 0 and 2 * total_col_bytes * n <= fast_weight_vmem) return n;
         for ([_]i64{ 5, 4, 3, 2, 1 }) |mult| {
             const width = mult * dual_cols;
@@ -515,9 +559,27 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         const packed_width: i64 = if (projection.packed_fp4) 2 else 1;
         w = w.pad(0, .{ .in = Tensor.Pad{ .high = @divExact(aligned_k - k, packed_width) }, .out = Tensor.Pad{ .high = rhs_aligned_n - n } });
         scales = scales.?.pad(0, .{
-            .block_k = Tensor.Pad{ .high = @divExact(aligned_k, projection.block_k) - scales.?.dim(.block_k) },
+            .block_k = Tensor.Pad{ .high = @max(@as(i64, 0), @divExact(aligned_k, projection.block_k) - scales.?.dim(.block_k)) },
             .block_n = Tensor.Pad{ .high = @divExact(rhs_aligned_n, projection.block_n) - scales.?.dim(.block_n) },
         });
+    }
+    if (scales) |*s| {
+        if (projection.transposed_scales and s.dtype() == .i8 and projection.block_k == 32 and @mod(s.dim(.block_k), 32) != 0) {
+            const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), 32);
+            s.* = s.pad(0, .{ .block_k = Tensor.Pad{ .high = aligned_bk - s.dim(.block_k) } });
+        } else if (projection.transposed_scales and projection.transposed_weights and !projection.packed_fp4 and
+            projection.block_k == 128 and projection.block_n == 128 and s.dtype() == .f32 and
+            aligned_k >= 256 and @mod(out_n, 256) == 0 and @mod(tile_m, bf16_sublane) == 0)
+        {
+            const aligned_bk = std.mem.alignForward(i64, s.dim(.block_k), sublanes);
+            const aligned_bn = std.mem.alignForward(i64, s.dim(.block_n), lanes);
+            if (aligned_bk > s.dim(.block_k) or aligned_bn > s.dim(.block_n)) {
+                s.* = s.pad(0, .{
+                    .block_k = Tensor.Pad{ .high = aligned_bk - s.dim(.block_k) },
+                    .block_n = Tensor.Pad{ .high = aligned_bn - s.dim(.block_n) },
+                });
+            }
+        }
     }
 
     const row_scale = if (quantize_input) blk: {
@@ -548,6 +610,8 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         .rhs_dtype = if (projection.scales != null) zml.kernel.mosaic_tpu.from(rhs_k_n.dtype()) else gmmDType(rhs_k_n.dtype()),
         .block_k = if (projection.scales != null) projection.block_k else 0,
         .block_n = projection.block_n,
+        .scale_k_rows = if (scales) |block_scales| block_scales.dim(.block_k) else 0,
+        .scale_n_cols = if (scales) |block_scales| block_scales.dim(.block_n) else 0,
         .scale_dtype = if (scales) |block_scales| zml.kernel.mosaic_tpu.from(block_scales.dtype()) else .f32,
         .packed_fp4 = projection.packed_fp4,
         .transposed_weights = projection.transposed_weights,
@@ -556,7 +620,7 @@ fn groupedProjection(cap: Capability, input: Tensor, projection: Projection, gro
         .acc_dtype = .f32,
         .size_lhs_sublane = if (quantize_input)
             @as(i64, cap.sublaneTiling(.f8e4m3fn))
-        else if (projection.transposed_weights and projection.transposed_scales and projection.packed_fp4 and @mod(tile_m, bf16_sublane) == 0)
+        else if (projection.transposed_weights and projection.transposed_scales and (projection.packed_fp4 or projection.weight.dtype() == .f8e4m3fn) and @mod(tile_m, bf16_sublane) == 0)
             bf16_sublane
         else
             sublanes,
@@ -612,7 +676,9 @@ fn nativeMx4RowTile(cap: Capability, routes: i64, experts: i64, local_experts: i
 fn canFuseMx4Swiglu(cap: Capability, gate_up: Projection, activation: Activation, hidden_dtype: zml.DataType, k: i64, mid: i64, tile_m: i64, quantize_input: bool) bool {
     if (!gmm_ep.supportsDualMxuMx4(cap)) return false;
     if (quantize_input or hidden_dtype != .bf16) return false;
-    if (!gate_up.nativeMx4(hidden_dtype) or !gate_up.transposed_weights or !gate_up.transposed_scales) return false;
+    if (!gate_up.fastDualMxuBf16(hidden_dtype)) return false;
+    const is_fp8_b128 = !gate_up.packed_fp4 and gate_up.block_k == 128 and gate_up.block_n == 128 and gate_up.scales.?.dtype() == .f32;
+    if (!is_fp8_b128 and gate_up.scales.?.dtype() != .i8) return false;
     switch (activation) {
         .swiglu => |s| if (s.scale != null) return false,
         else => return false,
@@ -621,8 +687,10 @@ fn canFuseMx4Swiglu(cap: Capability, gate_up: Projection, activation: Activation
     const mxu_cols: i64 = cap.mxuColumnSize();
     const bf16_tile: i64 = cap.sublaneTiling(.bf16);
     const aligned_k = @divCeil(k, lanes) * lanes;
-    if (@mod(aligned_k, mxu_cols) != 0 or @mod(mid, mxu_cols) != 0 or @mod(tile_m, bf16_tile) != 0) return false;
-    return 2 * @divExact(aligned_k, 2) * (2 * mid) <= fastMx4WeightVmem(cap);
+    if (@mod(aligned_k, 128) != 0 or aligned_k < 256 or @mod(mid, mxu_cols) != 0 or @mod(tile_m, bf16_tile) != 0) return false;
+    if (is_fp8_b128) return true;
+    const elem_div: i64 = if (gate_up.packed_fp4) 2 else 1;
+    return 2 * @divExact(aligned_k, elem_div) * (2 * mid) <= fastMx4WeightVmem(cap);
 }
 
 pub fn fusedExperts(
@@ -714,15 +782,20 @@ pub fn fusedExperts(
         (opts.routing_weight_placement == .before_down or act_preserves_zero);
     const fuse_swiglu = fuse_aligned_intermediate and canFuseMx4Swiglu(cap, gate_up, opts.activation, hidden.dtype(), hidden.dim(.in), mid, tile_m, quantize_input);
     const has_per_route_norm = opts.normalize.per_route_after_down != null;
-    const fast_bf16_down_out = !has_per_route_norm and (fast_dual_mxu or down.scales == null) and hidden.dtype() == .bf16 and down_.bias == null and
-        (opts.routing_weight_placement == .before_down or down.scales == null);
     const down_out_dim = down.weight.dim(.out);
+    const fuse_down_route_weights = fuse_aligned_intermediate and fast_dual_mxu and !has_per_route_norm and
+        hidden.dtype() == .bf16 and down_.bias == null and
+        opts.routing_weight_placement == .after_down and
+        @mod(down_out_dim, @as(i64, cap.mxuColumnSize())) == 0 and
+        tile_m <= 128 and @mod(128, tile_m) == 0;
+    const fast_bf16_down_out = !has_per_route_norm and (fast_dual_mxu or down.scales == null) and hidden.dtype() == .bf16 and down_.bias == null and
+        (opts.routing_weight_placement == .before_down or down.scales == null or fuse_down_route_weights);
     const use_sc_combine_kernel = gmm_ep.supportsSparseCoreActiveRows(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
         tokens >= 256 and @mod(down_out_dim, 128) == 0 and @mod(tile_m, 16) == 0;
     const use_combine_kernel = !use_sc_combine_kernel and gmm_ep.supportsCombineTokens(cap) and fuse_aligned_intermediate and fast_bf16_down_out and
-        tokens > 1 and tokens <= 1024 and @mod(down_out_dim, 2 * @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
+        tokens > 1 and tokens <= 1024 and @mod(down_out_dim, @as(i64, cap.mxuColumnSize())) == 0 and @mod(tile_m, @as(i64, cap.sublaneTiling(.bf16))) == 0;
     const need_aligned_weights = fuse_aligned_intermediate and
-        (opts.routing_weight_placement == .before_down or (fast_bf16_down_out and tokens > 1));
+        (opts.routing_weight_placement == .before_down or fuse_down_route_weights or (fast_bf16_down_out and tokens > 1));
 
     const aligned_hidden = alignHiddenByGroup(
         cap,
@@ -779,14 +852,14 @@ pub fn fusedExperts(
             }
         }
         if (!fuse_swiglu) {
-            if (down.scales != null) activated = activated.convert(hidden.dtype());
+            if (down.scales != null or down_.bias == null) activated = activated.convert(hidden.dtype());
             if (quantize_input) activated = activated.optimizationBarrier();
         }
         const down_out_dtype = if (fast_bf16_down_out or (has_per_route_norm and fast_dual_mxu and hidden.dtype() == .bf16 and down_.bias == null) or (down.scales == null and down_.bias == null)) hidden.dtype() else zml.DataType.f32;
-        var down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, null, tile_m, quantize_input);
+        var down_aligned = groupedProjection(cap, activated, down, aligned_hidden.group_sizes, down_out_dtype, .none, .{}, if (fuse_down_route_weights) aligned_weights else null, tile_m, quantize_input);
         // Rows without a down bias can apply routing weights and combine straight from the aligned layout.
         if (down_.bias == null and tokens > 1 and (opts.routing_weight_placement == .before_down or fast_bf16_down_out)) {
-            if (opts.routing_weight_placement == .after_down) {
+            if (opts.routing_weight_placement == .after_down and !fuse_down_route_weights) {
                 down_aligned = down_aligned.mul(aligned_weights.?.convert(down_aligned.dtype()).broad(down_aligned.shape()));
             }
             if (use_sc_combine_kernel) return combineActiveRowsSc(down_aligned, sorted_route, aligned_hidden.positions, aligned_hidden.route_pos, tokens, ids.dim(.topk));
@@ -861,7 +934,7 @@ pub fn fusedExperts(
             .mul(router_weights_sorted.convert(.f32).broad(xf.shape()))
             .mask(local_route_mask_sorted.broad(xf.shape().withDtype(.bool)), 0);
     } else blk: {
-        if (opts.routing_weight_placement == .after_down) down_out = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
+        if (opts.routing_weight_placement == .after_down and !fuse_down_route_weights) down_out = down_out.mul(router_weights_sorted.convert(down_out.dtype()).broad(down_out.shape()));
         // Mask after the bias and routing weight so an invalid route always contributes zero.
         break :blk down_out.mask(local_route_mask_sorted.broad(down_out.shape().withDtype(.bool)), 0).convert(hidden.dtype());
     };
@@ -985,14 +1058,17 @@ fn combineAlignedRows(cap: Capability, rows: Tensor, group_sizes: Tensor, padded
     else
         padded_token_ids;
     const tokens_pad = @divCeil(tokens, bf16_tile) * bf16_tile;
-    const tile_n: i64 = if (tokens_pad <= 256 and @mod(size_n, 5120) == 0)
-        5120
+    const mxu_cols: i64 = cap.mxuColumnSize();
+    const tile_n: i64 = if (tokens_pad <= 256 and size_n <= 6144 and @mod(size_n, mxu_cols) == 0)
+        size_n
     else if (tokens_pad <= 512 and @mod(size_n, 2560) == 0)
         2560
     else if (@mod(size_n, 1024) == 0)
         1024
+    else if (@mod(size_n, 512) == 0)
+        512
     else
-        512;
+        mxu_cols;
     const vmem_cap: i64 = @intCast(cap.vmemCapacityBytes());
     const combined = gmm_ep.CombineTokensKernel.call(.{
         .group_sizes = group_sizes.withTags(.{.expert}),

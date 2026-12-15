@@ -222,6 +222,10 @@ const DequantHoist = struct {
     load_rows: i64,
 };
 
+fn isKMajorBlock128Fast(cfg: Cfg) bool {
+    return cfg.rhs_k_major and cfg.block_k == 128 and (cfg.nIn() == 1 or @mod(@divExact(cfg.in_block_size, 128), 8) == 0);
+}
+
 fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
     const load_rows: i64 = if (cfg.block_n == 1) cfg.capability.mxuColumnSize() else cfg.sublaneTile(cfg.rhs_scale_dtype);
     const effective_rows: i64 = if (cfg.block_n > 1) @min(load_rows, cfg.capability.numSublanes()) else load_rows;
@@ -233,7 +237,7 @@ fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
         null;
     const row_idx_256: ?mtt.Value = switch (row_block) {
         1, 32 => null,
-        128 => b.shrsi(b.iota(&.{ 256, 256 }, .i32, &.{0}), b.splat(@as(i32, 7), &.{ 256, 256 }, .i32)),
+        128 => if (isKMajorBlock128Fast(cfg)) null else b.shrsi(b.iota(&.{ 256, 256 }, .i32, &.{0}), b.splat(@as(i32, 7), &.{ 256, 256 }, .i32)),
         else => unreachable,
     };
     return .{
@@ -241,6 +245,14 @@ fn initDequantHoist(b: *mtt.Builder, cfg: Cfg) DequantHoist {
         .row_idx_256 = row_idx_256,
         .load_rows = load_rows,
     };
+}
+
+fn broadcastScaleRow128Bf16(b: *mtt.Builder, s_256_f32: mtt.Value, row: i64) mtt.Value {
+    const row_r = b.vectorExtractStridedSlice(s_256_f32, &.{ row, 0 }, &.{ 1, 256 }, &.{ 1, 1 });
+    const row_16 = b.broadcastTo(row_r, &.{ 16, 256 }).to(.bf16);
+    const row_32 = b.concatenate(&.{ row_16, row_16 }, 0);
+    const row_64 = b.concatenate(&.{ row_32, row_32 }, 0);
+    return b.concatenate(&.{ row_64, row_64 }, 0);
 }
 
 /// Loads & dequantizes one `[256_k, 256_n]` RHS tile from K-major `rhs_ref` + `[k_s_pad, n_s_pad]` `rhs_s_ref`.
@@ -255,8 +267,23 @@ fn dequantRhsTileBf16KMajor(
     k_tile_idx: mtt.Value,
     k_step: usize,
     hoist: DequantHoist,
+    scale_cache: ?*?mtt.Value,
 ) mtt.Value {
     const rhs_fp8 = b.vectorLoadShape(rhs_ref, &.{ b.constIndex(k_off), b.constIndex(n_off_local) }, &.{ 256, 256 });
+    const b128_fast = isKMajorBlock128Fast(cfg);
+    if (b128_fast) {
+        if (scale_cache) |slot| {
+            if (@mod(k_step, 4) != 0 and slot.* != null) {
+                const r0: i64 = @mod(@as(i64, @intCast(k_step)) * 2, 8);
+                const s_256_f32 = slot.*.?;
+                const scale_256 = b.concatenate(&.{
+                    broadcastScaleRow128Bf16(b, s_256_f32, r0),
+                    broadcastScaleRow128Bf16(b, s_256_f32, r0 + 1),
+                }, 0);
+                return b.mulf(b.arithExtf(rhs_fp8, .bf16), scale_256);
+            }
+        }
+    }
     const k_s_per_step: i64 = @divExact(256, cfg.block_k);
     const load_rows = hoist.load_rows;
     const c0_idx = b.constIndex(0);
@@ -314,6 +341,16 @@ fn dequantRhsTileBf16KMajor(
     const effective_rows: i64 = @min(load_rows, 8);
     const s_256_f32 = expandScaleCols128To256(b, s_128_f32, effective_rows, col_off_in_128, cfg.block_n, hoist.grp_32);
 
+    if (b128_fast) {
+        if (scale_cache) |slot| slot.* = s_256_f32;
+        const r0: i64 = @mod(@as(i64, @intCast(k_step)) * 2, 8);
+        const scale_256 = b.concatenate(&.{
+            broadcastScaleRow128Bf16(b, s_256_f32, r0),
+            broadcastScaleRow128Bf16(b, s_256_f32, r0 + 1),
+        }, 0);
+        return b.mulf(b.arithExtf(rhs_fp8, .bf16), scale_256);
+    }
+
     if (row_off_in_vec == null and cfg.block_k == 32) {
         var chunks: [8]mtt.Value = undefined;
         for (0..8) |r| {
@@ -349,7 +386,7 @@ fn dequantRhsTileBf16(
     mxfp8_cached_s128: ?*?mtt.Value,
 ) mtt.Value {
     if (cfg.rhs_k_major) {
-        return dequantRhsTileBf16KMajor(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist);
+        return dequantRhsTileBf16KMajor(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, k_off, k_tile_idx, k_step, hoist, mxfp8_cached_s128);
     }
     const rhs_fp8 = b.vectorLoadShape(rhs_ref, &.{ b.constIndex(n_off_local), b.constIndex(k_off) }, &.{ 256, 256 });
     const k_s_per_step: i64 = @divExact(256, cfg.block_k); // 8 for bk=32, 2 for bk=128
@@ -545,7 +582,7 @@ fn computeTileFullK(
         var acc = b.zeros(&.{ rows, compute_tile_n }, .f32);
         var mxfp8_cache0: ?mtt.Value = null;
         var mxfp8_cache1: ?mtt.Value = null;
-        const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
+        const cache_s128 = isKMajorBlock128Fast(cfg) or (!cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1)));
         for (0..steps_k) |k_step| {
             const k_off: i64 = @intCast(k_step * 256);
             const lhs_k = loadLhsTileBf16(b, cfg, lhs_ref, lhs_s_ref, k_step, k_off, rows);
@@ -570,7 +607,7 @@ fn computeTileFullK(
         const acc1 = if (tile_n_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
         var mxfp8_cache0: ?mtt.Value = null;
         var mxfp8_cache1: ?mtt.Value = null;
-        const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
+        const cache_s128 = isKMajorBlock128Fast(cfg) or (!cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1)));
 
         const rhs0_first = dequantRhsTileBf16(b, cfg, rhs_ref, rhs_s_ref, n_tile_idx, n_off_local, 0, k_tile_idx, 0, hoist, if (cache_s128) &mxfp8_cache0 else null);
         b.matmulPushRhs(rhs0_first, 0, .{ .staging_register = 0, .transpose = transpose_rhs });
@@ -637,7 +674,7 @@ fn computeAllStepsDualMxuDirect(
     const hoist = initDequantHoist(b, cfg);
     const transpose_rhs = !cfg.rhs_k_major;
     const c0 = b.constIndex(0);
-    const cache_s128 = !cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1));
+    const cache_s128 = isKMajorBlock128Fast(cfg) or (!cfg.rhs_k_major and (cfg.block_n == 1 or (cfg.block_n == 32 and hoist.load_rows == 8 and cfg.nIn() == 1)));
 
     const region = b.openRegion();
     {

@@ -13,6 +13,11 @@ pub const Cfg = struct {
     page_size: i64,
     max_num_seqs: i64,
     pages_per_seq: i64,
+    /// When true, `page_indices` stays in HBM (padded to `pageTableStride()` along dim 1) and
+    /// each sequence's page table row is DMA'd into a single-sequence SMEM scratch buffer on
+    /// sequence transitions. Prevents SMEM overflow at large `max_num_seqs * pages_per_seq`.
+    page_indices_in_hbm: bool = false,
+    pages_per_seq_pad: i64 = 0,
 
     // Block-level tuning knobs.
     num_kv_pages_per_block: i64,
@@ -116,6 +121,9 @@ pub const Cfg = struct {
     pub fn relBiasChunks(self: Cfg) i64 {
         return @max(@as(i64, 1), @divExact(self.rel_bias_padded_extent, 128));
     }
+    pub fn pageTableStride(self: Cfg) i64 {
+        return if (self.pages_per_seq_pad != 0) self.pages_per_seq_pad else self.pages_per_seq;
+    }
 };
 
 fn maskedStoreLM(
@@ -157,7 +165,7 @@ fn maskedStoreAcc(
 }
 
 /// `MultiPageAsyncCopyDescriptor.__init__` — `tpu.memref_slice → squeeze
-/// → enqueue_dma` chain that Pallas emits for one async page-copy.
+/// → enqueue_dma` chain for one multi-page async KV block copy.
 fn createKvAsyncCopyDescriptors(
     k: *mtt.Builder,
     cfg: Cfg,
@@ -167,6 +175,7 @@ fn createKvAsyncCopyDescriptors(
     kv_blk_idx: mtt.Value, // i32 — the block-relative page index
     buf_idx: mtt.Value, // i32
 ) void {
+    const c0 = k.constant(.i32, 0);
     const start_kv_page_idx = k.muli(kv_blk_idx, k.constant(.i32, cfg.num_kv_pages_per_block));
     const kv_at_seq = k.scalarLoad(a.kv_lens, &.{k.toIndex(seq_idx)});
     const end_kv_page_idx = k.minsi(
@@ -174,22 +183,53 @@ fn createKvAsyncCopyDescriptors(
         k.constant(.i32, cfg.pages_per_seq),
     );
     const heads_start = k.muli(heads_blk_idx, k.constant(.i32, cfg.numCombinedKvHeadsPerBlk()));
-
-    const within = k.cmpi(.slt, start_kv_page_idx, end_kv_page_idx);
-    const page_idx_safe = k.select(within, start_kv_page_idx, k.constant(.i32, 0));
-    const page_table = k.scalarLoad(a.page_indices, &.{ k.toIndex(seq_idx), k.toIndex(page_idx_safe) });
-
-    const src0 = k.memRefSlice(a.kv_pages, &.{ k.constant(.i32, 0), k.constant(.i32, 0), heads_start, k.constant(.i32, 0) }, &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const src1 = k.memRefSlice(src0, &.{ page_table, k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0) }, &.{ 1, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const src = k.memRefSqueeze(src1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-
-    const dst0 = k.memRefSlice(a.kv_bufs, &.{ buf_idx, k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0) }, &.{ 1, cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const dst1 = k.memRefSqueeze(dst0, &.{ cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-    const dst = k.memRefSqueeze(dst1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-
     const sem = k.semAt(a.sems, &.{buf_idx});
 
-    k.enqueueDma(src, dst, sem, .{});
+    if (comptime @hasField(@TypeOf(a), "seq_pages_smem")) {
+        const prev_seq = k.scalarLoad(a.loaded_seq_smem, &.{k.constIndex(0)});
+        var need_load = k.openIf(k.cmpi(.ne, seq_idx, prev_seq));
+        {
+            const p_sem = k.semAt(a.page_sem, &.{c0});
+            const stride = cfg.pageTableStride();
+            const p_src = k.memRefAt(a.page_indices, &.{ seq_idx, c0 }, &.{stride}, &.{});
+            const p_dst = k.memRefAt(a.seq_pages_smem, &.{c0}, &.{stride}, &.{});
+            k.enqueueDma(p_src, p_dst, p_sem, .{});
+            k.waitDma2(p_sem, p_src, p_dst, .{});
+            k.scalarStore(a.loaded_seq_smem, seq_idx, &.{k.constIndex(0)});
+            need_load.close();
+        }
+    }
+
+    const pages_per_blk: usize = @intCast(cfg.num_kv_pages_per_block);
+    for (0..pages_per_blk) |pu| {
+        const p_c = k.constant(.i32, @as(i64, @intCast(pu)));
+        const page_idx = if (pu == 0) start_kv_page_idx else k.addi(start_kv_page_idx, p_c);
+        const within = k.cmpi(.slt, page_idx, end_kv_page_idx);
+        if (pu == 0) {
+            const page_idx_safe = k.select(within, page_idx, c0);
+            const page_table = if (comptime @hasField(@TypeOf(a), "seq_pages_smem"))
+                k.scalarLoad(a.seq_pages_smem, &.{k.toIndex(page_idx_safe)})
+            else
+                k.scalarLoad(a.page_indices, &.{ k.toIndex(seq_idx), k.toIndex(page_idx_safe) });
+            const src0 = k.memRefSlice(a.kv_pages, &.{ c0, c0, heads_start, c0 }, &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+            const src = k.memRefAt(src0, &.{ page_table, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+            const dst = k.memRefAt(a.kv_bufs, &.{ buf_idx, p_c, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+            k.enqueueDma(src, dst, sem, .{});
+        } else {
+            var if_w = k.openIf(within);
+            {
+                const page_table = if (comptime @hasField(@TypeOf(a), "seq_pages_smem"))
+                    k.scalarLoad(a.seq_pages_smem, &.{k.toIndex(page_idx)})
+                else
+                    k.scalarLoad(a.page_indices, &.{ k.toIndex(seq_idx), k.toIndex(page_idx) });
+                const src0 = k.memRefSlice(a.kv_pages, &.{ c0, c0, heads_start, c0 }, &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+                const src = k.memRefAt(src0, &.{ page_table, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+                const dst = k.memRefAt(a.kv_bufs, &.{ buf_idx, p_c, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+                k.enqueueDma(src, dst, sem, .{});
+                if_w.close();
+            }
+        }
+    }
 }
 
 fn waitKvDma(
@@ -201,6 +241,7 @@ fn waitKvDma(
     kv_blk_idx: mtt.Value,
     buf_idx: mtt.Value,
 ) void {
+    const c0 = k.constant(.i32, 0);
     const start_kv_page_idx = k.muli(kv_blk_idx, k.constant(.i32, cfg.num_kv_pages_per_block));
     const kv_at_seq = k.scalarLoad(a.kv_lens, &.{k.toIndex(seq_idx)});
     const end_kv_page_idx = k.minsi(
@@ -208,21 +249,25 @@ fn waitKvDma(
         k.constant(.i32, cfg.pages_per_seq),
     );
     const heads_start = k.muli(heads_blk_idx, k.constant(.i32, cfg.numCombinedKvHeadsPerBlk()));
-    const within = k.cmpi(.slt, start_kv_page_idx, end_kv_page_idx);
-    const page_idx_safe = k.select(within, start_kv_page_idx, k.constant(.i32, 0));
-    const page_table = k.scalarLoad(a.page_indices, &.{ k.toIndex(seq_idx), k.toIndex(page_idx_safe) });
-
-    const src0 = k.memRefSlice(a.kv_pages, &.{ k.constant(.i32, 0), k.constant(.i32, 0), heads_start, k.constant(.i32, 0) }, &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const src1 = k.memRefSlice(src0, &.{ page_table, k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0) }, &.{ 1, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const src = k.memRefSqueeze(src1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-
-    const dst0 = k.memRefSlice(a.kv_bufs, &.{ buf_idx, k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0), k.constant(.i32, 0) }, &.{ 1, cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
-    const dst1 = k.memRefSqueeze(dst0, &.{ cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-    const dst = k.memRefSqueeze(dst1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
-
     const sem = k.semAt(a.sems, &.{buf_idx});
+    const src0 = k.memRefSlice(a.kv_pages, &.{ c0, c0, heads_start, c0 }, &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+    const src = k.memRefAt(src0, &.{ c0, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
 
-    k.waitDma2(sem, src, dst, .{});
+    const pages_per_blk: usize = @intCast(cfg.num_kv_pages_per_block);
+    for (0..pages_per_blk) |pu| {
+        const p_c = k.constant(.i32, @as(i64, @intCast(pu)));
+        const dst = k.memRefAt(a.kv_bufs, &.{ buf_idx, p_c, c0, c0, c0 }, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim }, &.{});
+        if (pu == 0) {
+            k.waitDma2(sem, src, dst, .{});
+        } else {
+            const page_idx = k.addi(start_kv_page_idx, p_c);
+            var if_w = k.openIf(k.cmpi(.slt, page_idx, end_kv_page_idx));
+            {
+                k.waitDma2(sem, src, dst, .{});
+                if_w.close();
+            }
+        }
+    }
 }
 
 const KvPair = struct { k: mtt.Value, v: mtt.Value };
@@ -235,15 +280,17 @@ const KvPair = struct { k: mtt.Value, v: mtt.Value };
 fn loadStridedOrStack(
     k: *mtt.Builder,
     ref: mtt.Value,
+    total_rows: i64,
     start_row: i64,
     stride: i32,
     out_rows: i64,
     out_last_dim: i64,
 ) mtt.Value {
+    _ = total_rows;
+    if (stride == 1) {
+        return k.vectorLoadShape(ref, &.{ k.constIndex(start_row), k.constIndex(0) }, &.{ out_rows, out_last_dim });
+    }
     if (out_last_dim <= 128) {
-        if (stride == 1) {
-            return k.vectorLoadShape(ref, &.{ k.constIndex(start_row), k.constIndex(0) }, &.{ out_rows, out_last_dim });
-        }
         return k.stridedLoadShape(ref, &.{ k.constIndex(start_row), k.constIndex(0) }, &.{ stride, 1 }, &.{ out_rows, out_last_dim });
     }
     const rows_count: usize = @intCast(out_rows);
@@ -293,8 +340,8 @@ fn stridedLoadKv(
     const flat = k.memRefReshape(dst1, &.{ cfg.kvFlatRows(), cfg.head_dim });
 
     if (packing == 1) {
-        const k_v = loadStridedOrStack(k, flat, start, step, cfg.flashKRows(), cfg.head_dim);
-        const v_v = loadStridedOrStack(k, flat, start + 1, step, cfg.flashKRows(), cfg.head_dim);
+        const k_v = loadStridedOrStack(k, flat, cfg.kvFlatRows(), start, step, cfg.flashKRows(), cfg.head_dim);
+        const v_v = loadStridedOrStack(k, flat, cfg.kvFlatRows(), start + 1, step, cfg.flashKRows(), cfg.head_dim);
         const result = k.arena.allocator().alloc(KvPair, 1) catch @panic("stridedLoadKv OOM");
         result[0] = .{ .k = k_v, .v = v_v };
         return result;
@@ -306,7 +353,7 @@ fn stridedLoadKv(
     const ref_i32 = k.memRefBitcastShape(flat, &.{ cfg.kvFlatI32Rows(), cfg.head_dim }, .i32);
     const b_stride: i32 = @intCast(@divExact(cfg.numCombinedKvHeadsPerBlk(), packing));
     const b_start: i64 = @divExact(start, packing);
-    const b = loadStridedOrStack(k, ref_i32, b_start, b_stride, cfg.flashKRows(), cfg.head_dim);
+    const b = loadStridedOrStack(k, ref_i32, cfg.kvFlatI32Rows(), b_start, b_stride, cfg.flashKRows(), cfg.head_dim);
 
     const splat_shape = &[_]i64{ cfg.flashKRows(), cfg.head_dim };
 
@@ -446,6 +493,7 @@ fn flashAttention(
     kv_head_idx: i64,
     q_head_idx: i64,
     kv_blk_idx: mtt.Value,
+    is_first_kv_blk: mtt.Value,
     kv_len: mtt.Value,
     q_start: mtt.Value,
     q_end: mtt.Value,
@@ -553,12 +601,12 @@ fn flashAttention(
         k.splat(@as(f32, 1.0), &.{ flash_q, lm_lane }, .f32)
     else
         k.zeros(&.{ flash_q, lm_lane }, .f32);
-    const m_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), m_init, m_prev_load);
+    const m_prev = k.select(is_first_kv_blk, m_init, m_prev_load);
     const l_prev_load = k.shapeCast(
         k.vectorLoadShape(a.l_ref, &.{ head_l_ref_idx, k.constIndex(0), k.constIndex(0) }, &.{ 1, flash_q, lm_lane }),
         &.{ flash_q, lm_lane },
     );
-    const l_prev = k.select(k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)), l_init, l_prev_load);
+    const l_prev = k.select(is_first_kv_blk, l_init, l_prev_load);
 
     const m_next = k.maximumf(m_prev, m_curr_bc);
     maskedStoreLM(k, a.m_ref, m_next, head_l_ref_idx, store_start, store_end, num_q_heads_per_kv_head);
@@ -577,7 +625,7 @@ fn flashAttention(
     const q_head_idx_idx = k.constIndex(q_head_idx);
     const o_curr_3d = k.vectorLoadShape(a.acc_ref, &.{ k.constIndex(0), q_head_idx_idx, k.constIndex(0) }, &.{ num_q_per_blk, num_q_heads_per_kv_head, head_dim });
     const o_curr_pre = k.select(
-        k.cmpi(.eq, kv_blk_idx, k.constant(.i32, 0)),
+        is_first_kv_blk,
         k.zeros(&.{ num_q_per_blk, num_q_heads_per_kv_head, head_dim }, .f32),
         o_curr_3d,
     );
@@ -603,7 +651,58 @@ pub fn runWithBias(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
     return runImpl(b, cfg, true);
 }
 
+const KvBlockRange = struct { start: mtt.Value, end: mtt.Value };
+
+/// Active `[start, end)` KV block range for `seq_idx` within query block `[q_blk_start, q_blk_end)`.
+/// Skips causal-future blocks and pre-sliding-window blocks while guaranteeing at least one block
+/// whenever `kv_len > 0` so every prefetched DMA is matched by a wait.
+fn kvBlockRange(
+    k: *mtt.Builder,
+    cfg: Cfg,
+    a: anytype,
+    seq_idx: mtt.Value,
+    q_blk_start: mtt.Value,
+    q_blk_end: mtt.Value,
+) KvBlockRange {
+    const c0 = k.constant(.i32, 0);
+    const c1 = k.constant(.i32, 1);
+    const kv_per_blk = k.constant(.i32, cfg.numKvPerBlk());
+    const kv_len = k.scalarLoad(a.kv_lens, &.{k.toIndex(seq_idx)});
+    const full_end = k.divsi(k.addi(kv_len, k.constant(.i32, cfg.numKvPerBlk() - 1)), kv_per_blk);
+    if (!cfg.is_causal and cfg.sliding_window == null) {
+        return .{ .start = c0, .end = full_end };
+    }
+    const q_start = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(seq_idx)});
+    const q_end = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(k.addi(seq_idx, c1))});
+    const q_len = k.subi(q_end, q_start);
+    const overlap_start = k.maxsi(q_start, q_blk_start);
+    const overlap_end = k.minsi(q_end, q_blk_end);
+    const q_base = k.subi(kv_len, q_len);
+    const min_row_id = k.addi(q_base, k.subi(overlap_start, q_start));
+    const max_row_id = k.addi(q_base, k.subi(k.subi(overlap_end, c1), q_start));
+    const eff_end_tok = if (cfg.is_causal)
+        k.minsi(kv_len, k.maxsi(c0, k.addi(max_row_id, c1)))
+    else
+        kv_len;
+    const eff_end_raw = k.divsi(k.addi(eff_end_tok, k.constant(.i32, cfg.numKvPerBlk() - 1)), kv_per_blk);
+    const has_kv = k.cmpi(.sgt, kv_len, c0);
+    const blk_end = k.select(has_kv, k.maxsi(c1, eff_end_raw), c0);
+    const blk_start = if (cfg.sliding_window) |sw| blk: {
+        const eff_start_tok = k.maxsi(c0, k.addi(k.subi(min_row_id, k.constant(.i32, sw)), c1));
+        const raw_start = k.divsi(eff_start_tok, kv_per_blk);
+        break :blk k.select(has_kv, k.minsi(raw_start, k.subi(blk_end, c1)), c0);
+    } else c0;
+    return .{ .start = blk_start, .end = blk_end };
+}
+
 fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!void {
+    if (cfg.page_indices_in_hbm) {
+        return runBody(b, cfg, with_bias, true);
+    }
+    return runBody(b, cfg, with_bias, false);
+}
+
+fn runBody(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool, comptime hbm_page_indices: bool) mtt.FinishError!void {
     const q_transform: []const mtt.ArgSpec.TransformReturn = &.{
         .{ .program_id = 1 },
         .{ .program_id = 0 },
@@ -615,16 +714,72 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
         .{ .program_id = 0 },
         .zero,
     };
+    const page_stride = cfg.pageTableStride();
 
-    const a = if (with_bias) try b.declareArgsOpts(.{
+    const a = if (with_bias and hbm_page_indices) try b.declareArgsOpts(.{
         .heads_blk_idx = .{ .scalar = .i32 },
         .q_blk_idx = .{ .scalar = .i32 },
 
         .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .cu_q_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .seq_buf_idx = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .num_seqs = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+
+        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, page_stride }, .dtype = .i32, .memory_space = .any } },
+        .q = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+        .kv_pages = .{ .ref = .{
+            .shape = &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeads(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .memory_space = .any,
+        } },
+        .sink = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), 128 },
+            .dtype = .f32,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+        .rel_bias = .{ .ref = .{
+            .shape = &.{ cfg.relBiasChunks(), cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), 128 },
+            .dtype = .f32,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = rel_transform },
+        } },
+        .o = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .role = .output,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+
+        .kv_bufs = .{ .ref = .{
+            .shape = &.{ 2, cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .role = .scratch,
+        } },
+        .sems = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .l_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .m_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .acc_ref = .{ .ref = .{ .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim }, .dtype = .f32, .role = .scratch } },
+        .seq_pages_smem = .{ .ref = .{ .shape = &.{page_stride}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .loaded_seq_smem = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .page_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+    }, &.{}, .{
+        .dimension_semantics = &.{ .arbitrary, .arbitrary },
+        .iteration_bounds = &.{ cfg.numHeadsBlks(), cfg.numQBlks() },
+        .scalar_prefetch = 4,
+        .scratch_operands = 8,
+        .pallas_window_params = true,
+    }) else if (with_bias) try b.declareArgsOpts(.{
+        .heads_blk_idx = .{ .scalar = .i32 },
+        .q_blk_idx = .{ .scalar = .i32 },
+
+        .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .cu_q_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .seq_buf_idx = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .num_seqs = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
 
         .q = .{ .ref = .{
             .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
@@ -668,15 +823,60 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
         .scalar_prefetch = 5,
         .scratch_operands = 5,
         .pallas_window_params = true,
+    }) else if (hbm_page_indices) try b.declareArgsOpts(.{
+        .heads_blk_idx = .{ .scalar = .i32 },
+        .q_blk_idx = .{ .scalar = .i32 },
+
+        .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .cu_q_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .seq_buf_idx = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .num_seqs = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+
+        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, page_stride }, .dtype = .i32, .memory_space = .any } },
+        .q = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+        .kv_pages = .{ .ref = .{
+            .shape = &.{ cfg.total_num_pages, cfg.page_size, cfg.numCombinedKvHeads(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .memory_space = .any,
+        } },
+        .o = .{ .ref = .{
+            .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.q_dtype,
+            .role = .output,
+            .window = mtt.ArgSpec.WindowSpec{ .transform_returns = q_transform },
+        } },
+
+        .kv_bufs = .{ .ref = .{
+            .shape = &.{ 2, cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim },
+            .dtype = cfg.kv_dtype,
+            .role = .scratch,
+        } },
+        .sems = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+        .l_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .m_ref = .{ .ref = .{ .shape = &.{ cfg.numKvHeadsPerBlk(), cfg.flashQRows(), 128 }, .dtype = .f32, .role = .scratch } },
+        .acc_ref = .{ .ref = .{ .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim }, .dtype = .f32, .role = .scratch } },
+        .seq_pages_smem = .{ .ref = .{ .shape = &.{page_stride}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .loaded_seq_smem = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .page_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
+    }, &.{}, .{
+        .dimension_semantics = &.{ .arbitrary, .arbitrary },
+        .iteration_bounds = &.{ cfg.numHeadsBlks(), cfg.numQBlks() },
+        .scalar_prefetch = 4,
+        .scratch_operands = 8,
+        .pallas_window_params = true,
     }) else try b.declareArgsOpts(.{
         .heads_blk_idx = .{ .scalar = .i32 },
         .q_blk_idx = .{ .scalar = .i32 },
 
         .kv_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .cu_q_lens = .{ .ref = .{ .shape = &.{cfg.max_num_seqs + 1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .seq_buf_idx = .{ .ref = .{ .shape = &.{2}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .num_seqs = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .page_indices = .{ .ref = .{ .shape = &.{ cfg.max_num_seqs, cfg.pages_per_seq }, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
 
         .q = .{ .ref = .{
             .shape = &.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim },
@@ -716,18 +916,27 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
 
     const k = b;
 
+    const c0 = k.constant(.i32, 0);
+    const c1 = k.constant(.i32, 1);
+    const num_q_per_blk_c = k.constant(.i32, cfg.numQPerBlk());
     const num_seqs = k.scalarLoad(a.num_seqs, &.{k.constIndex(0)});
     const init_seq_idx = k.scalarLoad(a.seq_buf_idx, &.{k.constIndex(0)});
     const init_buf_idx = k.scalarLoad(a.seq_buf_idx, &.{k.constIndex(1)});
-    const q_len_start = k.muli(a.q_blk_idx, k.constant(.i32, cfg.numQPerBlk()));
-    const q_len_end = k.addi(q_len_start, k.constant(.i32, cfg.numQPerBlk()));
+    const q_len_start = k.muli(a.q_blk_idx, num_q_per_blk_c);
+    const q_len_end = k.addi(q_len_start, num_q_per_blk_c);
 
-    var i = k.openIf(k.cmpi(.eq, k.addi(a.heads_blk_idx, a.q_blk_idx), k.constant(.i32, 0)));
+    var i = k.openIf(k.cmpi(.eq, k.addi(a.heads_blk_idx, a.q_blk_idx), c0));
     {
+        if (comptime hbm_page_indices) {
+            k.scalarStore(a.loaded_seq_smem, k.constant(.i32, -1), &.{k.constIndex(0)});
+        }
         const first_seq_idx = nextNonemptyKvSequence(k, cfg, a, init_seq_idx, num_seqs);
         var nonempty = k.openIf(k.cmpi(.slt, first_seq_idx, num_seqs));
         {
-            createKvAsyncCopyDescriptors(k, cfg, a, a.heads_blk_idx, first_seq_idx, k.constant(.i32, 0), init_buf_idx);
+            const first_q_start = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(first_seq_idx)});
+            const first_qb_start = k.muli(k.divsi(first_q_start, num_q_per_blk_c), num_q_per_blk_c);
+            const first_range = kvBlockRange(k, cfg, a, first_seq_idx, first_qb_start, k.addi(first_qb_start, num_q_per_blk_c));
+            createKvAsyncCopyDescriptors(k, cfg, a, a.heads_blk_idx, first_seq_idx, first_range.start, init_buf_idx);
             nonempty.close();
         }
         i.close();
@@ -736,7 +945,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
     // Empty rows skip flashAttention, so their accumulator must already be zero.
     k.vectorStoreAt(a.acc_ref, k.zeros(&.{ cfg.numQPerBlk(), cfg.numQHeadsPerBlk(), cfg.head_dim }, .f32), &.{ k.constIndex(0), k.constIndex(0), k.constIndex(0) });
 
-    var q_loop = k.openWhile(.{ k.constant(.i32, 0), init_seq_idx, init_buf_idx }, .{ .i32, .i32, .i32 });
+    var q_loop = k.openWhile(.{ c0, init_seq_idx, init_buf_idx }, .{ .i32, .i32, .i32 });
     {
         const done = q_loop.before_carried[0];
         const cur_seq_idx = q_loop.before_carried[1];
@@ -746,7 +955,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
             k.cmpi(.slt, q_len_start, cu_at_num_seqs),
             k.cmpi(.slt, cur_seq_idx, num_seqs),
         );
-        const cond = k.andi(k.cmpi(.eq, done, k.constant(.i32, 0)), should_run);
+        const cond = k.andi(k.cmpi(.eq, done, c0), should_run);
         q_loop.yieldBefore(cond, .{ done, cur_seq_idx, cur_buf_idx });
     }
     {
@@ -755,30 +964,30 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
         const cur_buf_idx = q_loop.after_carried[2];
 
         const q_start = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(cur_seq_idx)});
-        const q_end = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(k.addi(cur_seq_idx, k.constant(.i32, 1)))});
+        const q_end = k.scalarLoad(a.cu_q_lens, &.{k.toIndex(k.addi(cur_seq_idx, c1))});
         const q_len = k.subi(q_end, q_start);
         const kv_len = k.scalarLoad(a.kv_lens, &.{k.toIndex(cur_seq_idx)});
+        const kv_range = kvBlockRange(k, cfg, a, cur_seq_idx, q_len_start, q_len_end);
 
-        var kv_loop = k.openWhile(.{ k.constant(.i32, 0), cur_buf_idx }, .{ .i32, .i32 });
+        var kv_loop = k.openWhile(.{ kv_range.start, cur_buf_idx }, .{ .i32, .i32 });
         {
             const kv_blk = kv_loop.before_carried[0];
             const buf = kv_loop.before_carried[1];
-            const cond = k.cmpi(.slt, k.muli(kv_blk, k.constant(.i32, cfg.numKvPerBlk())), kv_len);
+            const cond = k.cmpi(.slt, kv_blk, kv_range.end);
             kv_loop.yieldBefore(cond, .{ kv_blk, buf });
         }
         {
             const kv_blk = kv_loop.after_carried[0];
             const cur_buf = kv_loop.after_carried[1];
 
-            const next_kv_blk_raw = k.addi(kv_blk, k.constant(.i32, 1));
-            const is_last_kv = k.cmpi(.sge, k.muli(next_kv_blk_raw, k.constant(.i32, cfg.numKvPerBlk())), kv_len);
-            const next_kv_blk = k.select(is_last_kv, k.constant(.i32, 0), next_kv_blk_raw);
+            const next_kv_blk_raw = k.addi(kv_blk, c1);
+            const is_last_kv = k.cmpi(.sge, next_kv_blk_raw, kv_range.end);
             const cur_seq_end = k.cmpi(.sle, q_end, q_len_end);
             const next_nonempty_seq = blk: {
                 // Only sequence transitions need to scan for empty KV rows.
                 var next_seq = k.openIfElse(k.andi(is_last_kv, cur_seq_end), .{.i32});
                 {
-                    const start_seq_idx = k.addi(cur_seq_idx, k.constant(.i32, 1));
+                    const start_seq_idx = k.addi(cur_seq_idx, c1);
                     next_seq.yieldThen(.{nextNonemptyKvSequence(k, cfg, a, start_seq_idx, num_seqs)});
                 }
                 {
@@ -787,18 +996,40 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
                 break :blk next_seq.results[0];
             };
             const is_last_seq = k.cmpi(.eq, next_nonempty_seq, num_seqs);
-            const next_seq_idx = k.select(is_last_seq, k.constant(.i32, 0), next_nonempty_seq);
-            const next_heads_blk_idx = k.select(is_last_seq, k.addi(a.heads_blk_idx, k.constant(.i32, 1)), a.heads_blk_idx);
-            const next_buf = k.extui(k.cmpi(.eq, cur_buf, k.constant(.i32, 0)), .i32);
+            const next_seq_idx = k.select(is_last_seq, c0, next_nonempty_seq);
+            const next_heads_blk_idx = k.select(is_last_seq, k.addi(a.heads_blk_idx, c1), a.heads_blk_idx);
+            const next_buf = k.extui(k.cmpi(.eq, cur_buf, c0), .i32);
 
             var ii = k.openIf(k.cmpi(.slt, next_heads_blk_idx, k.constant(.i32, cfg.numHeadsBlks())));
             {
+                const next_kv_blk = blk: {
+                    if (cfg.sliding_window == null) break :blk k.select(is_last_kv, c0, next_kv_blk_raw);
+                    var next_blk_if = k.openIfElse(is_last_kv, .{.i32});
+                    {
+                        const next_qb_start = k.select(
+                            is_last_seq,
+                            c0,
+                            k.select(
+                                cur_seq_end,
+                                k.muli(k.divsi(k.scalarLoad(a.cu_q_lens, &.{k.toIndex(next_seq_idx)}), num_q_per_blk_c), num_q_per_blk_c),
+                                q_len_end,
+                            ),
+                        );
+                        const next_range = kvBlockRange(k, cfg, a, next_seq_idx, next_qb_start, k.addi(next_qb_start, num_q_per_blk_c));
+                        next_blk_if.yieldThen(.{next_range.start});
+                    }
+                    {
+                        next_blk_if.yieldElse(.{next_kv_blk_raw});
+                    }
+                    break :blk next_blk_if.results[0];
+                };
                 createKvAsyncCopyDescriptors(k, cfg, a, next_heads_blk_idx, next_seq_idx, next_kv_blk, next_buf);
                 ii.close();
             }
 
             waitKvDma(k, cfg, a, a.heads_blk_idx, cur_seq_idx, kv_blk, cur_buf);
 
+            const is_first_kv_blk = k.cmpi(.eq, kv_blk, kv_range.start);
             // for kv_head_chunk_idx in range(0, num_kv_heads_per_blk, kv_load_step) — unrolled at IR-emit time.
             const num_kv_heads_per_blk: usize = @intCast(cfg.numKvHeadsPerBlk());
             const kv_load_step: usize = @intCast(cfg.kvLoadStep());
@@ -833,22 +1064,22 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime with_bias: bool) mtt.FinishError!
                         q_block = q_block.to(.f32);
                     }
                     const q_2d = k.shapeCast(q_block, &.{ cfg.flashQRows(), cfg.head_dim });
-                    flashAttention(k, cfg, a, q_2d, kv_k_val, kv_v_val, k_input_dtype, v_input_dtype, kv_head_idx, q_head_idx, kv_blk, kv_len, q_start, q_end, q_len, q_len_start);
+                    flashAttention(k, cfg, a, q_2d, kv_k_val, kv_v_val, k_input_dtype, v_input_dtype, kv_head_idx, q_head_idx, kv_blk, is_first_kv_blk, kv_len, q_start, q_end, q_len, q_len_start);
                 }
             }
 
-            kv_loop.yieldAfter(.{ k.addi(kv_blk, k.constant(.i32, 1)), next_buf });
+            kv_loop.yieldAfter(.{ next_kv_blk_raw, next_buf });
         }
         const next_buf_idx = kv_loop.results[1];
 
-        const next_seq_idx_outer = k.select(k.cmpi(.sle, q_end, q_len_end), k.addi(cur_seq_idx, k.constant(.i32, 1)), cur_seq_idx);
-        const next_done = k.select(k.cmpi(.slt, q_end, q_len_end), done, k.constant(.i32, 1));
+        const next_seq_idx_outer = k.select(k.cmpi(.sle, q_end, q_len_end), k.addi(cur_seq_idx, c1), cur_seq_idx);
+        const next_done = k.select(k.cmpi(.slt, q_end, q_len_end), done, c1);
         q_loop.yieldAfter(.{ next_done, next_seq_idx_outer, next_buf_idx });
     }
     const seq_idx_out = q_loop.results[1];
     const buf_idx_out = q_loop.results[2];
 
-    k.scalarStore(a.seq_buf_idx, k.select(k.cmpi(.slt, seq_idx_out, num_seqs), seq_idx_out, k.constant(.i32, 0)), &.{k.constIndex(0)});
+    k.scalarStore(a.seq_buf_idx, k.select(k.cmpi(.slt, seq_idx_out, num_seqs), seq_idx_out, c0), &.{k.constIndex(0)});
     k.scalarStore(a.seq_buf_idx, buf_idx_out, &.{k.constIndex(1)});
 
     k.vectorStoreAt(a.o, k.refLoad(a.acc_ref).to(cfg.q_dtype), &.{ k.constIndex(0), k.constIndex(0), k.constIndex(0) });

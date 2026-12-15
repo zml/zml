@@ -143,9 +143,10 @@ fn isSupportedScaleDtype(dt: DataType) bool {
 fn matchBlockK(k_dim: i64, scale_k: i64, rhs_k_major: bool, scale_dt: DataType) i64 {
     if (scale_k == @divCeil(k_dim, 32)) return 32;
     if (scale_k == @divCeil(k_dim, 128)) return 128;
-    if (rhs_k_major and (scale_dt == .u8 or scale_dt == .f8e8m0)) {
-        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 32), 32)) return 32;
-        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 128), 32)) return 128;
+    if (rhs_k_major and (scale_dt == .u8 or scale_dt == .f8e8m0 or scale_dt == .f32)) {
+        const k_align: i64 = if (scale_dt == .f32) 8 else 32;
+        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 32), k_align)) return 32;
+        if (scale_k == std.mem.alignForward(i64, @divCeil(k_dim, 128), k_align)) return 128;
     }
     stdx.debug.panic("scaled_dot: TPU W8A16 requires block_k of 32 or 128, got k={} with scale_k={}", .{ k_dim, scale_k });
 }
@@ -168,7 +169,7 @@ fn classify(lhs: Tensor, rhs: Tensor, lhs_scale: ?Tensor, rhs_scale: Tensor, lay
     const padded_n_s = std.mem.alignForward(i64, expected_n_s, 128);
     const block_n: i64 = if (rs_n == n_dim)
         1
-    else if (rs_n == expected_n_s or (k_major and (rhs_scale.dtype() == .u8 or rhs_scale.dtype() == .f8e8m0) and rs_n == padded_n_s))
+    else if (rs_n == expected_n_s or (k_major and (rhs_scale.dtype() == .u8 or rhs_scale.dtype() == .f8e8m0 or rhs_scale.dtype() == .f32) and rs_n == padded_n_s))
         block_k
     else
         stdx.debug.panic("scaled_dot: unsupported TPU W8A16 rhs_scale N dim {} for N={} (block_k={})", .{ rs_n, n_dim, block_k });

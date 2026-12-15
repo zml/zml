@@ -270,10 +270,34 @@ pub fn sdyManualAxesAttr(
         }
     }
 
+    // Emit manual axes in canonical mesh order so Shardy merges adjacent sub-axes
+    // cleanly when unifying meshes (e.g. dp=<data=4, model=2> onto <all=2, __replica_0=4>).
     const axes = try allocator.alloc(*const mlir.StringAttribute, axis_names.items.len);
-    for (axis_names.items, 0..) |axis_name, i| {
-        axes[i] = mlir.StringAttribute.init(ctx, axis_name);
+    var out_idx: usize = 0;
+    for (mesh.logical.axes.slice()) |ax| {
+        const name = std.mem.span(ax);
+        for (axis_names.items) |collected| {
+            if (std.mem.eql(u8, collected, name)) {
+                axes[out_idx] = mlir.StringAttribute.init(ctx, name);
+                out_idx += 1;
+                break;
+            }
+        }
     }
+    for (axis_names.items) |collected| {
+        var in_logical = false;
+        for (mesh.logical.axes.slice()) |ax| {
+            if (std.mem.eql(u8, collected, std.mem.span(ax))) {
+                in_logical = true;
+                break;
+            }
+        }
+        if (!in_logical) {
+            axes[out_idx] = mlir.StringAttribute.init(ctx, collected);
+            out_idx += 1;
+        }
+    }
+    std.debug.assert(out_idx == axis_names.items.len);
 
     return .get(ctx, axes);
 }
@@ -3516,4 +3540,36 @@ test "suggest preserves canonical physical axis order for multi-axis TPU binding
     defer text.deinit();
     try text.writer.print("{f}", .{mesh_.sdyMeshAttr(ctx)});
     try std.testing.expectEqualStrings("#sdy.mesh<[\"model\"=8]>", text.written());
+}
+
+test "sdyManualAxesAttr emits axes in canonical mesh order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const runner: ShardingTest = .init(allocator);
+
+    const tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+    const sizes = [_]usize{ 2, 2, 1, 2 };
+    var next_id: u32 = 0;
+    const root = try runner.buildNode(&tags, &sizes, 0, &next_id, .{ .mesh = .grid });
+    const physical = try PhysicalMesh.fromTree(allocator, .tpu, root);
+
+    const logical = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 4, 2 });
+    const dp = try Mesh.init("dp", &physical, logical, .suggest(logical, &physical));
+
+    const registry: *mlir.DialectRegistry = try .init();
+    defer registry.deinit();
+    shardy.registerDialect(registry);
+    const ctx: *mlir.Context = try .init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+
+    // Input shards `.data` and replicates `.model`: manual_axes must still follow mesh order
+    // (`"data"`, `"model"`) rather than replicated-first (`"model"`, `"data"`).
+    const sharded = Shape.init(.{ .b = 16, .d = 128 }, .bf16).withPartitioning(&dp, .{ .b = .data, .d = .replicated });
+    const manual_axes = try sdyManualAxesAttr(allocator, ctx, &.{sharded}, &.{sharded}, &dp);
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try text.writer.print("{f}", .{manual_axes.attribute()});
+    try std.testing.expectEqualStrings("#sdy<manual_axes{\"data\", \"model\"}>", text.written());
 }
