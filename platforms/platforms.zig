@@ -71,13 +71,14 @@ pub const Capabilities = union(Platform) {
     tpu: tpu.Capabilities,
     neuron: void,
     oneapi: oneapi.Capabilities,
-    metal: void,
+    metal: metal.Capabilities,
     furiosa: void,
 
     pub const Cuda = cuda.Capabilities;
     pub const Rocm = rocm.Capabilities;
     pub const OneApi = oneapi.Capabilities;
     pub const Tpu = tpu.Capabilities;
+    pub const Metal = metal.Capabilities;
 
     pub fn eql(self: Capabilities, other: Capabilities) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
