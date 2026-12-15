@@ -2016,25 +2016,11 @@ pub const Tensor = struct {
     /// [0, 1, 0, 1, 0, 0, 1, 1].cumulativeSum(0) -> [0, 1, 1, 2, 2, 2, 3, 4]
     /// The last value contains the sum of all element in the array.
     pub fn cumulativeSum(self: Tensor, axis_: anytype) Tensor {
-        const rk = self.rank();
-        const a = self.axis(axis_);
-
-        var window_dimensions = constants.ones_i64;
-        window_dimensions[a] = self.dim(a);
-        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
-        padding[a] = .{ self.dim(a) - 1, 0 };
-
         const result = ops.reduceWindow(
             1,
             .{self},
             .{.scalar(0, self.dtype())},
-            .{
-                .base_dilations = constants.ones_i64[0..rk],
-                .window_dilations = constants.ones_i64[0..rk],
-                .window_strides = constants.ones_i64[0..rk],
-                .window_dimensions = window_dimensions[0..rk],
-                .padding = padding[0..rk],
-            },
+            .cumulative(self.shape(), axis_),
             struct {
                 fn add(values: ops.ReduceArgs) [1]Tensor {
                     return .{.add(values.left, values.right)};
@@ -2081,30 +2067,15 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing the cumulative maximum of elements over the given axis.
     /// Output shape is the same as input shape.
-    /// [-2, 1, 0, 4, 0, 3, 5, 1].cumulativeSum(0) -> [-2, 1, 1, 4, 4, 4, 5, 5]
+    /// [-2, 1, 0, 4, 0, 3, 5, 1].cumulativeMax(0) -> [-2, 1, 1, 4, 4, 4, 5, 5]
     /// The last value contains the max of all element in the array.
-    /// TODO(antoineprv): Refactor as this and the test share too much with cumulativeSum.
     pub fn cumulativeMax(self: Tensor, axis_: anytype) Tensor {
-        const rk = self.rank();
-        const a = self.axis(axis_);
-
-        var window_dimensions = constants.ones_i64;
-        window_dimensions[a] = self.dim(a);
-        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
-        padding[a] = .{ self.dim(a) - 1, 0 };
-
         const dt = self.dtype();
         const result = ops.reduceWindow(
             1,
             .{self},
             .{.constant(dt.minValue())},
-            .{
-                .base_dilations = constants.ones_i64[0..rk],
-                .window_dilations = constants.ones_i64[0..rk],
-                .window_strides = constants.ones_i64[0..rk],
-                .window_dimensions = window_dimensions[0..rk],
-                .padding = padding[0..rk],
-            },
+            .cumulative(self.shape(), axis_),
             struct {
                 fn max(values: ops.ReduceArgs) [1]Tensor {
                     return .{.maximum(values.left, values.right)};
