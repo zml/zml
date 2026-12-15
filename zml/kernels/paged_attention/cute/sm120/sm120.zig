@@ -59,11 +59,13 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: z
         .cfg = c,
         .grid = .{ @intCast(c.batch * c.queryTiles()), @intCast(c.kv_heads), @intCast(c.splits) },
         .block = .{ 128, 1, 1 },
+        .zeroed_outputs = &.{0},
     }).out;
     const result = if (c.splits > 1) kernel.Merge.call(.{ .partials = out, .starts = parameters.query_start_len, .sink = sink }, .{ .out = q_.shape() }, .{
         .cfg = c,
         .grid = .{ @intCast(c.tokens), @intCast(c.kv_heads * c.group), 1 },
         .block = .{ 128, 1, 1 },
+        .zeroed_outputs = &.{0},
     }).out else out;
     return result.transpose(q.shape());
 }

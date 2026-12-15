@@ -19,6 +19,7 @@ const RCP_LN2: f32 = 1.4426950408889634;
 
 pub const KernelUnifiedAttention2dPtr = struct {
     pub const Config = struct {
+        query_capacity: i64,
         q_dtype: DType,
         kv_dtype: DType,
         k_strides: [3]i64,
@@ -469,6 +470,34 @@ fn kernelUnifiedAttention2d(
     const kv_head_idx = k.programId(.x);
     const q_block_global_idx = k.programId(.y);
 
+    const offs_m = k.arange(0, BLOCK_M, .i32);
+    const offs_d = k.arange(0, HEAD_SIZE_PADDED, .i32);
+    const dim_mask: Value = if (HEAD_SIZE_PADDED != HEAD_SIZE)
+        offs_d.lt(@as(i32, @intCast(HEAD_SIZE)))
+    else
+        k.full(&.{HEAD_SIZE_PADDED}, 1, .i1);
+    const query_offset_1 = kv_head_idx.mul(@as(i32, @intCast(NUM_QUERIES_PER_KV)))
+        .add(offs_m.rem(@as(i32, @intCast(NUM_QUERIES_PER_KV))));
+    const query_mask_1 = query_offset_1.lt(@as(i32, @intCast(NUM_QUERY_HEADS)));
+
+    // Give each program a disjoint capacity tile for zeroing. The attention
+    // work below uses sequence-relative tiles and only stores live tokens.
+    const active_tokens = k.load(query_start_len_ptr.addPtr(num_seqs));
+    const first_token = q_block_global_idx.mul(@as(i32, @intCast(BLOCK_Q)));
+    var clear_tail = k.openIf(first_token.add(BLOCK_Q).gt(active_tokens).bitAnd(first_token.lt(config.query_capacity)));
+    {
+        const token = first_token.add(offs_m.div(@as(i32, @intCast(NUM_QUERIES_PER_KV))));
+        const row_mask = queryPositionMask(token, k.constant(.i32, config.query_capacity), offs_m, BLOCK_Q * NUM_QUERIES_PER_KV)
+            .bitAnd(token.ge(active_tokens)).bitAnd(query_mask_1);
+        const offset = token.expandDims(1).mul(output_stride_0)
+            .add(query_offset_1.expandDims(1).mul(output_stride_1))
+            .add(offs_d.expandDims(0));
+        k.storeOpts(output_ptr.addPtr(offset), k.zeros(&.{ BLOCK_M, HEAD_SIZE_PADDED }, config.o_dtype), .{
+            .mask = k.mask2d(row_mask, dim_mask, BLOCK_M, HEAD_SIZE_PADDED),
+        });
+        clear_tail.close();
+    }
+
     const qk_scale = scale.mul(RCP_LN2);
 
     const seq_idx = findSeqIdx(k, query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, true);
@@ -487,8 +516,6 @@ fn kernelUnifiedAttention2d(
     const out_of_range = q_block_local_idx.mul(@as(i32, @intCast(BLOCK_Q))).ge(cur_batch_query_len);
     k.returnIf(out_of_range);
 
-    const offs_m = k.arange(0, BLOCK_M, .i32);
-    const offs_d = k.arange(0, HEAD_SIZE_PADDED, .i32);
     const offs_t = k.arange(0, TILE_SIZE, .i32);
 
     // query_pos = q_block_local_idx * BLOCK_Q + offs_m // NUM_QUERIES_PER_KV
@@ -496,19 +523,12 @@ fn kernelUnifiedAttention2d(
     const query_pos = q_local_bq.add(offs_m.div(@as(i32, @intCast(NUM_QUERIES_PER_KV))));
 
     const query_offset_0 = cur_batch_in_all_start_index.add(query_pos);
-    const query_offset_1 = kv_head_idx.mul(@as(i32, @intCast(NUM_QUERIES_PER_KV)))
-        .add(offs_m.rem(@as(i32, @intCast(NUM_QUERIES_PER_KV))));
 
     const qo0_2d = k.expandDims(query_offset_0, 1).mul(query_stride_0);
     const qo1_2d = k.expandDims(query_offset_1, 1).mul(query_stride_1);
     const query_offset = qo0_2d.add(qo1_2d).add(k.expandDims(offs_d, 0));
 
-    const dim_mask: Value = if (HEAD_SIZE_PADDED != HEAD_SIZE)
-        offs_d.lt(@as(i32, @intCast(HEAD_SIZE)))
-    else
-        k.full(&.{HEAD_SIZE_PADDED}, 1, .i1);
     const query_mask_0 = queryPositionMask(query_pos, cur_batch_query_len, offs_m, BLOCK_Q * NUM_QUERIES_PER_KV);
-    const query_mask_1 = query_offset_1.lt(@as(i32, @intCast(NUM_QUERY_HEADS)));
 
     // Q : (BLOCK_M, HEAD_SIZE_PADDED)
     const q_mask_ab = k.mask2d(query_mask_0, dim_mask, BLOCK_M, HEAD_SIZE_PADDED);
