@@ -1108,7 +1108,6 @@ const DispatchSpans = struct {
             while (j < placement_spans.len) : (j += 1) {
                 const candidate = placement_spans[j];
                 if (candidate.start != span.start or candidate.len != span.len) break;
-                // Remote devices have no writer here.
                 try writers.append(allocator, candidate.writer_index orelse continue);
             }
 
@@ -1443,7 +1442,6 @@ const DirectMemoryWriter = struct {
         return span.end - self.byte_cursor;
     }
 
-    // Moves `byte_cursor` past `n` bytes that no local device owns.
     fn skipRemoteBytes(self: *DirectMemoryWriter, n: usize) std.Io.Writer.Error!void {
         std.debug.assert(n <= self.remoteBytes());
         const chunk = @divFloor(self.byte_cursor, self.dma_chunk_size);

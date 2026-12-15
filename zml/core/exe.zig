@@ -105,7 +105,6 @@ pub const Exe = struct {
         /// Number of buffer lists: one per local device PJRT executes on.
         pjrt_device_count: usize,
 
-        /// `buffers_per_device` arguments or results for each of `pjrt_device_count` devices.
         pub fn init(allocator: std.mem.Allocator, buffers_per_device: usize, pjrt_device_count: usize) !FlatBuffers {
             const raw_buffers = try allocator.alloc(*pjrt.Buffer, pjrt_device_count * buffers_per_device);
             errdefer allocator.free(raw_buffers);
