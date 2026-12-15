@@ -230,8 +230,7 @@ pub const GlobalDevice = struct {
     }
 };
 
-/// A device owned by this process (PJRT: addressable). `Platform.local_devices`
-/// holds them in canonical order: shard `i` of a `Buffer` lives on `local_devices[i]`.
+/// A device owned by this process (PJRT: addressable), in `Platform.local_devices`.
 pub const LocalDevice = struct {
     /// Points into `Platform.global_devices`.
     global: *const GlobalDevice,
