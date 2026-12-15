@@ -7,6 +7,8 @@ const common = @import("common.zig");
 const model = @import("model.zig");
 const optim = @import("optim.zig");
 
+const B = 16;
+
 /// Mean loss over n random batches of data
 fn estimateLoss(
     allocator: std.mem.Allocator,
@@ -16,6 +18,7 @@ fn estimateLoss(
     weights: zml.Bufferized(model.Gpt),
     data: []align(1) const u16,
     n: usize,
+    t: usize,
 ) !f32 {
     var args = try exe.args(allocator);
     defer args.deinit(allocator);
@@ -25,7 +28,7 @@ fn estimateLoss(
     var prng = std.Random.DefaultPrng.init(42);
     var sum: f32 = 0;
     for (0..n) |_| {
-        var batch = try optim.getBatch(allocator, io, platform, prng.random(), data, B, T);
+        var batch = try optim.getBatch(allocator, io, platform, prng.random(), data, B, t);
         defer batch.x.deinit();
         defer batch.y.deinit();
         args.set(.{ weights, batch.x, batch.y });
@@ -36,9 +39,6 @@ fn estimateLoss(
     }
     return sum / @as(f32, @floatFromInt(n));
 }
-
-const B = 16;
-const T = 256;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -70,17 +70,16 @@ pub fn main(init: std.process.Init) !void {
     var weights = try common.loadWeights(model.Gpt, &gpt, arena, io, platform, &store);
     defer zml.Buffer.freeDeviceMemoryButKeepHostMetadataMemory(model.Gpt, &weights);
 
-    const train_bytes = try std.Io.Dir.cwd().readFileAlloc(io, train_path, allocator, .limited(64 << 20));
-    defer allocator.free(train_bytes);
-    const val_bytes = try std.Io.Dir.cwd().readFileAlloc(io, val_path, allocator, .limited(64 << 20));
-    defer allocator.free(val_bytes);
+    const train_data = try common.loadTokens(arena, io, train_path);
+    const val_data = try common.loadTokens(arena, io, val_path);
+    const T: usize = @intCast(config.block_size);
 
     const shape = zml.Shape.init(.{ .b = B, .t = T }, .i64);
     const exe = try platform.compileFn(allocator, io, optim.evalLoss, .{ gpt, zml.Tensor.fromShape(shape), zml.Tensor.fromShape(shape) }, .{ .meshes = &.{} });
     defer exe.deinit();
 
     const n = 50;
-    const train_loss = try estimateLoss(allocator, io, platform, exe, weights, std.mem.bytesAsSlice(u16, train_bytes), n);
-    const val_loss = try estimateLoss(allocator, io, platform, exe, weights, std.mem.bytesAsSlice(u16, val_bytes), n);
+    const train_loss = try estimateLoss(allocator, io, platform, exe, weights, train_data, n, T);
+    const val_loss = try estimateLoss(allocator, io, platform, exe, weights, val_data, n, T);
     log.info("{s}  train loss {d:.4}  val loss {d:.4}", .{ std.fs.path.basename(model_path), train_loss, val_loss });
 }
