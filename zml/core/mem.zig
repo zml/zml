@@ -190,8 +190,7 @@ pub const DmaMapAllocator = struct {
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *const DmaMapAllocator = @ptrCast(@alignCast(ctx));
-        self.platform.pjrt_client.dmaUnmap(self.platform.pjrt_api, buf) catch |err|
-            std.debug.panic("Failed to unmap DMA buffer before freeing it: {s}", .{@errorName(err)});
+        self.platform.pjrt_client.dmaUnmap(self.platform.pjrt_api, buf) catch {};
         self.parent.rawFree(buf, alignment, ret_addr);
     }
 };

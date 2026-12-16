@@ -53,8 +53,8 @@ pub const Buffer = struct {
         _platform: *const Platform,
         _pjrt_buffer: *pjrt.Buffer,
 
-        pub fn devicePtr(self: *const Shard) pjrt.ApiError!*anyopaque {
-            return self._pjrt_buffer.opaqueDeviceMemoryDataPointer(self._platform.pjrt_api);
+        pub fn devicePtr(self: *const Shard) *anyopaque {
+            return self._pjrt_buffer.opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
         }
     };
 
@@ -352,8 +352,8 @@ pub const Buffer = struct {
         return placement.localShape(self._shape).byteSize() * self._shards.len;
     }
 
-    pub fn opaqueDevicePtr(self: Buffer, device_id: usize) pjrt.ApiError!*anyopaque {
-        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api);
+    pub fn opaqueDevicePtr(self: Buffer, device_id: usize) *anyopaque {
+        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
     }
 
     /// Creates a view of the given buffer

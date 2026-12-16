@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const meta = @import("zml/meta");
 const stdx = @import("stdx");
 
+const freeDeviceMemoryButKeepHostMetadataMemory = @import("buffer.zig").freeDeviceMemoryButKeepHostMetadataMemory;
 const Platform = @import("platform.zig").Platform;
 const Sharding = @import("Sharding.zig");
 const Slice = @import("slice.zig").Slice;
@@ -455,11 +456,7 @@ pub fn testLayer(
     defer exe_results.deinit(allocator);
 
     var args_buffers = try zml.mem.bufferize(arena.allocator(), ArgsT, &args);
-    defer meta.visit(struct {
-        fn cb(_: void, b: *zml.Buffer) void {
-            b.deinit();
-        }
-    }.cb, {}, &args_buffers);
+    defer freeDeviceMemoryButKeepHostMetadataMemory(&args_buffers);
 
     {
         var loader: zml.io.Loader = try .init(allocator, platform, .default);

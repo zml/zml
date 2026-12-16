@@ -341,7 +341,7 @@ pub const Tensor = struct {
         var x_h = try zml.Buffer.fromBytesOpts(io, platform, x_t.shape(), @ptrCast(&inputs), .{ .memory = .host_pinned });
         defer x_h.deinit();
 
-        const x_h_ptr: [*]f32 = @ptrCast(@alignCast(try x_h.opaqueDevicePtr(0)));
+        const x_h_ptr: [*]f32 = @ptrCast(@alignCast(x_h.opaqueDevicePtr(0)));
         try std.testing.expectEqualSlices(f32, &inputs, x_h_ptr[0..8]);
 
         var x_d = try exe.eval(std.testing.allocator, io, .{x_h});
@@ -509,7 +509,7 @@ pub const Tensor = struct {
 
         var y_memory: [Platform.MAX_NUM_DEVICES]*anyopaque = undefined;
         for (0..y_d.numShards()) |dev| {
-            y_memory[dev] = try y_d.opaqueDevicePtr(dev);
+            y_memory[dev] = y_d.opaqueDevicePtr(dev);
         }
 
         var runner = try exe.runner(std.testing.allocator);
@@ -523,7 +523,7 @@ pub const Tensor = struct {
 
             var output_memory: [Platform.MAX_NUM_DEVICES]*anyopaque = undefined;
             for (0..y_d.numShards()) |dev| {
-                output_memory[dev] = try y_d.opaqueDevicePtr(dev);
+                output_memory[dev] = y_d.opaqueDevicePtr(dev);
             }
 
             // Check that the replacement y_d reuses the donated device memory.
@@ -531,7 +531,7 @@ pub const Tensor = struct {
 
             // Check that z_d and z2_d DO NOT POINT to the same addresses
             for (0..z2_d.numShards()) |dev| {
-                try std.testing.expect(try z2_d.opaqueDevicePtr(dev) != try z_d.opaqueDevicePtr(dev));
+                try std.testing.expect(z2_d.opaqueDevicePtr(dev) != z_d.opaqueDevicePtr(dev));
             }
         }
     }
