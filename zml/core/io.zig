@@ -477,10 +477,9 @@ pub const Loader = struct {
         };
         stdx.debug.assert(!sources.transformed and sources.tensors.len == 1, "Tensor {} is transformed or has {} sources; `load` only streams single-source tensors", .{ tensor.id, sources.tensors.len });
 
-        self.loadSingleInner(io, sources.tensors[0], tensor.shape(), buffer, sources.memory, opts) catch |e| {
-            log.err("Errors are not handled in `defaultCallback`, got {}", .{e});
-            unreachable;
-        };
+        const source = sources.tensors[0];
+        self.loadSingleInner(io, source, tensor.shape(), buffer, sources.memory, opts) catch |err|
+            std.debug.panic("Failed to load tensor {s}: {s}", .{ source.name, @errorName(err) });
     }
 
     fn loadSingle(self: *Loader, io: std.Io, source: *safetensors.Tensor, shape: Shape, buffer: *Buffer, loaded: *bool, opts: LoadOpts) void {

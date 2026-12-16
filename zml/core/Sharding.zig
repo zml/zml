@@ -236,40 +236,41 @@ pub fn sdyManualAxesAttr(
     defer axis_names.deinit(allocator);
 
     const Collect = struct {
-        fn appendUnique(list: *std.ArrayList([]const u8), allocator_: std.mem.Allocator, axis_name: []const u8) void {
+        fn appendUnique(list: *std.ArrayList([]const u8), allocator_: std.mem.Allocator, axis_name: []const u8) error{OutOfMemory}!void {
             for (list.items) |existing| {
                 if (std.mem.eql(u8, existing, axis_name)) return;
             }
-            list.append(allocator_, axis_name) catch unreachable;
+            try list.append(allocator_, axis_name);
         }
     };
 
     for (in_shapes) |shape| {
         const attr = try mesh.sdyShardingAttrForShape(allocator, ctx, shape);
         for (0..attr.numReplicatedAxes()) |i| {
-            Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
+            try Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
         }
         for (0..attr.numDimensions()) |i| {
             const dim = attr.dimension(i);
             for (0..dim.numAxes()) |j| {
-                Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
+                try Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
             }
         }
     }
     for (out_shapes) |shape| {
         const attr = try mesh.sdyShardingAttrForShape(allocator, ctx, shape);
         for (0..attr.numReplicatedAxes()) |i| {
-            Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
+            try Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
         }
         for (0..attr.numDimensions()) |i| {
             const dim = attr.dimension(i);
             for (0..dim.numAxes()) |j| {
-                Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
+                try Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
             }
         }
     }
 
     const axes = try allocator.alloc(*const mlir.StringAttribute, axis_names.items.len);
+    defer allocator.free(axes);
     for (axis_names.items, 0..) |axis_name, i| {
         axes[i] = mlir.StringAttribute.init(ctx, axis_name);
     }
