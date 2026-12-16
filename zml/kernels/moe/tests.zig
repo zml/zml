@@ -659,6 +659,27 @@ test "specialized CuTe MXFP4 compatibility matrix" {
     // The SM120 GEMMs take every activation and routing-weight placement, and
     // every tile width from 8 to 128.
     if (zml.moe.cute.arch(platform) != .sm120) return;
+    const rms: NormCase = .{ .scale = .per_expert, .eps = 1e-12 };
+    var relu2: Matrix = .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{.relu2},
+        .norms = &.{ null, rms },
+        .shapes = &.{
+            .{ .width = 2048, .intermediate = 768, .tokens = 1, .topk = 2 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 4, .unrouted = true },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
+        },
+    };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, relu2, .{});
+    // Per-expert RMS scales must follow the local expert IDs on each shard.
+    const mesh = zml.testing.tpMesh();
+    const shards = mesh.numPartitionsForLogicalAxis(.model);
+    if (shards > 1 and @rem((FixtureShape{}).experts, shards) == 0) {
+        relu2.norms = &.{rms};
+        try pipeline.run(std.testing.io, std.testing.allocator, .cute, relu2, .{ .expert_mesh = mesh });
+    }
+
     const swiglu: Activation = .{ .swiglu = .{} };
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
         .formats = &.{.{ .scheme = .mxfp4 }},

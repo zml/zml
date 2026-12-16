@@ -22,6 +22,7 @@ pub const nvfp4_persistent = @import("persistent_nvfp4.zig");
 
 pub fn validateOptions(opts: ApiOptions) void {
     switch (opts.activation) {
+        .relu2 => {},
         .swiglu => |swiglu| {
             stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
             stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
@@ -29,7 +30,7 @@ pub fn validateOptions(opts: ApiOptions) void {
         },
         .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
         .geglu_tanh => stdx.debug.assert(!opts.quantize_input and opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
-        else => stdx.debug.panic("cute SM120 backend only accepts swiglu, capped swiglu and geglu_tanh activations, got {}", .{opts.activation}),
+        else => stdx.debug.panic("cute SM120 backend only accepts relu2, swiglu, capped swiglu and geglu_tanh activations, got {}", .{opts.activation}),
     }
 }
 
@@ -41,8 +42,7 @@ pub fn validateMxfp4Shapes(hidden: i64, intermediate: i64) void {
 }
 
 pub const Mxfp4Options = struct {
-    /// The gated activation between the projections: swiglu (optionally
-    /// clamped), capped swiglu or geglu_tanh.
+    normalize: ?struct { norm: api.Norm, routing: api.LocalRouting } = null,
     activation: api.Activation,
     routing_weight_placement: api.RoutingWeightPlacement,
     /// GEMM tile N; null selects it from the batch size.
@@ -64,7 +64,8 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
 
     const up_cfg: Gemm.Config = .{
         .experts = experts,
-        .m = 2 * intermediate,
+        // Depends if the activation is gated or not (i.e, gate and up (widthDivisor() output 2) or only up (widthDivisor() output 1))
+        .m = opts.activation.widthDivisor() * intermediate,
         .n = n,
         .k = hidden,
         .groups = routing.groups,
@@ -78,8 +79,8 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
     down_cfg.m = hidden;
     down_cfg.k = intermediate;
     down_cfg.activation = null;
-    down_cfg.scale_rows = opts.routing_weight_placement == .after_down;
-    Gemm.validate(up_cfg, .{ .projection = "up", .m = "2 * intermediate", .k = "hidden" });
+    down_cfg.scale_rows = opts.normalize == null and opts.routing_weight_placement == .after_down;
+    Gemm.validate(up_cfg, .{ .projection = "up", .m = "up projection width", .k = "hidden" });
     Gemm.validate(down_cfg, .{ .projection = "down", .m = "hidden", .k = "intermediate" });
 
     const q1 = mxfp8.groupedQuantize(a.x, route_map, .{
@@ -105,6 +106,10 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
         .weight_scale = a.s2,
         .input_scale = q2.s,
     }, routing.route_inverse, weights);
+    if (opts.normalize) |normalization| {
+        const rows = down.reshape(.{ .t = tokens, .topk = topk, .d = hidden });
+        return api.sumNormalizedRoutes(rows, normalization.routing, normalization.norm);
+    }
     return reduce.topk(down, route_map, .{
         .tokens = tokens,
         .hidden = hidden,

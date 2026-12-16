@@ -15,14 +15,13 @@ const Model = struct {
     intermediate: i64,
     experts: i64,
     topk: i64,
+    activation: Activation,
 };
 
 const models = [_]Model{
-    .{ .name = "qwen3_5_35b_a3b", .hidden = 2048, .intermediate = 512, .experts = 256, .topk = 8 },
-    .{ .name = "deepseek_v4_1", .hidden = 5120, .intermediate = 2304, .experts = 384, .topk = 6 },
-    // Ergo's experts are relu2, which is not gated: timed here with a gated SwiGLU of the same
-    // intermediate size, which reads 3 / 2 of its weights.
-    .{ .name = "ergo", .hidden = 8192, .intermediate = 4096, .experts = 256, .topk = 8 },
+    .{ .name = "qwen3_5_35b_a3b", .activation = .{ .swiglu = .{} }, .hidden = 2048, .intermediate = 512, .experts = 256, .topk = 8 },
+    .{ .name = "deepseek_v4_1", .activation = .{ .swiglu = .{} }, .hidden = 5120, .intermediate = 2304, .experts = 384, .topk = 6 },
+    .{ .name = "ergo", .activation = .relu2, .hidden = 8192, .intermediate = 4096, .experts = 256, .topk = 8 },
 };
 
 /// Decode batches, then prefill chunks: a decode, a small batch and two prefill
@@ -40,7 +39,7 @@ const Problem = struct {
     experts: i64,
     topk: i64,
     tokens: i64 = 1,
-    activation: Activation = .{ .swiglu = .{} },
+    activation: Activation,
     activation_dtype: zml.DataType = .bf16,
     scheme: ?zml.Quantization.Scheme = .nvfp4,
     bias: bool = false,
@@ -48,7 +47,7 @@ const Problem = struct {
     bf16_scales: bool = false,
 
     fn of(model: Model, tokens: i64, scheme: zml.Quantization.Scheme) Problem {
-        return .{ .width = model.hidden, .intermediate = model.intermediate, .experts = model.experts, .topk = model.topk, .tokens = tokens, .scheme = scheme };
+        return .{ .activation = model.activation, .width = model.hidden, .intermediate = model.intermediate, .experts = model.experts, .topk = model.topk, .tokens = tokens, .scheme = scheme };
     }
 };
 
@@ -137,7 +136,15 @@ fn moe(routes: Routes, weights: Weights, p: Problem, backend: zml.moe.Backend, m
     return zml.moe.forwardMoe(routes.x, routes.ids, routes.weights, prepared.gate_up, prepared.down, backend, mesh, .{
         .in_specs = .{ .input = .replicated, .ids = .replicated, .weights = .replicated, .gate_up = .replicated, .down = .replicated },
         .out_specs = .replicated,
-    }, .{ .activation = p.activation, .quantize_input = false, .routing_weight_placement = .after_down });
+    }, .{
+        .activation = p.activation,
+        .quantize_input = false,
+        .routing_weight_placement = .after_down,
+        .normalize = if (p.activation == .relu2) .{ .per_route_after_down = .{ .rms = .{
+            .eps = 1e-12,
+            .scale = fixtures.generateDeterministicTensor(.init(.{ .expert = p.experts, .d = p.width }, .f32), 5, 64).addConstant(0.375),
+        } } } else .{},
+    });
 }
 
 fn isSupported(backend: zml.moe.Backend, scheme: zml.Quantization.Scheme, platform: *const zml.Platform) bool {
@@ -175,7 +182,7 @@ pub fn main(init: std.process.Init) !void {
     const cc = zml.platform.cuda.computeCapability(platform) orelse return error.UnknownComputeCapability;
     const mesh = platform.replicated_mesh;
 
-    std.debug.print("MOE scheme={s} activation=swiglu cc={d}.{d}\n{f}\n", .{ @tagName(args.scheme), cc.major, cc.minor, platform.fmtVerbose() });
+    std.debug.print("MOE scheme={s} cc={d}.{d}\n{f}\n", .{ @tagName(args.scheme), cc.major, cc.minor, platform.fmtVerbose() });
     std.debug.print("timing=synchronized_invocation_us (one MoE layer: routing, quantization, both GEMMs, reduction; excludes compile and upload)\n", .{});
 
     var selected: usize = 0;
@@ -183,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
     for (models) |model| {
         if (args.model) |name| if (!std.mem.eql(u8, name, model.name)) continue;
         for (args.backends) |backend| {
-            if (!isSupported(backend, args.scheme, platform)) {
+            if (!isSupported(backend, args.scheme, platform) or (model.activation == .relu2 and (args.scheme != .mxfp4 or (backend == .cute and zml.moe.cute.arch(platform) != .sm120)))) {
                 std.debug.print("SKIP model={s} backend={s} reason=unsupported_on_cc{d}.{d}\n", .{ model.name, @tagName(backend), cc.major, cc.minor });
                 continue;
             }
@@ -232,19 +239,20 @@ fn benchmarkBackend(a: std.mem.Allocator, io: std.Io, platform: *const zml.Platf
         std.mem.sort(f64, samples, {}, std.sort.asc(f64));
         const median = samples[samples.len / 2];
 
-        // Both GEMMs: 2 FLOPs per multiply-add, gate_up is 2 * intermediate wide.
+        // One down projection and either one or two input projections.
+        const projections: f64 = @floatFromInt(1 + p.activation.widthDivisor());
         const routes_count: f64 = @floatFromInt(tokens * model.topk);
         const hi: f64 = @floatFromInt(model.hidden * model.intermediate);
-        const tflops = 6 * routes_count * hi / (median * 1e6);
+        const tflops = 2 * projections * routes_count * hi / (median * 1e6);
         // FP4 weights plus one scale byte per block (16 values for NVFP4, 32 for MXFP4), for each expert any route reaches.
         const active: f64 = @floatFromInt(@min(model.experts, tokens * model.topk));
         const block: f64 = if (args.scheme == .mxfp4) 32 else 16;
-        const weight_gbps = active * 3 * hi * (0.5 + 1.0 / block) / (median * 1e3);
+        const weight_gbps = active * projections * hi * (0.5 + 1.0 / block) / (median * 1e3);
 
-        std.debug.print("RESULT model={s} tokens={d} hidden={d} intermediate={d} experts={d} topk={d} backend={s} cc={d}.{d} compile_ms={d:.1} n={d} median_us={d:.2} p10_us={d:.2} p90_us={d:.2} tflops={d:.2} weight_gbps={d:.1} scheme={s}\n", .{
+        std.debug.print("RESULT model={s} tokens={d} hidden={d} intermediate={d} experts={d} topk={d} backend={s} cc={d}.{d} compile_ms={d:.1} n={d} median_us={d:.2} p10_us={d:.2} p90_us={d:.2} tflops={d:.2} weight_gbps={d:.1} scheme={s} activation={s}\n", .{
             model.name,                tokens,                              model.hidden, model.intermediate, model.experts,         model.topk,
             @tagName(backend),         cc.major,                            cc.minor,     compile_us / 1000,  samples.len,           median,
-            samples[samples.len / 10], samples[(samples.len - 1) * 9 / 10], tflops,       weight_gbps,        @tagName(args.scheme),
+            samples[samples.len / 10], samples[(samples.len - 1) * 9 / 10], tflops,       weight_gbps,        @tagName(args.scheme), @tagName(p.activation),
         });
     }
 }

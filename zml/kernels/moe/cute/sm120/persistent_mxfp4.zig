@@ -67,7 +67,7 @@ const mma_ptx = "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8
 /// What the consumer warps do with each finished 128xN accumulator tile;
 /// `buildProgram` picks it from `Config.activation`.
 const Epilogue = enum {
-    /// Up projection: the gated activation of the gate/up rows interleaved by
+    /// Up projection: squared ReLU on plain rows or a gated activation on rows interleaved by
     /// 8 (optionally clamped or soft-capped), the routing weight when it
     /// precedes the down projection, then MXFP8 quantization (E8M0 scale per
     /// 32 activations) into the down GEMM's input and 128x4 scale layouts.
@@ -109,8 +109,8 @@ const Plan = struct {
 
     fn of(cfg: Config, epilogue: Epilogue) Plan {
         const chunks = @divExact(cfg.k, k_chunk);
-        // BF16 `[n][64]` activations or BF16 `[n][128]` rows.
-        const epi_bytes = cfg.n * @as(i64, if (epilogue == .quantized) 128 else 256);
+        // Gated activations combine two rows. ReLU² and down keep all 128.
+        const epi_bytes = cfg.n * @as(i64, if (epilogue == .quantized) @divExact(256, cfg.activation.?.widthDivisor()) else 256);
         const per_stage: i64 = if (@rem(chunks, 2) == 0 and stagesOf(cfg.n, epi_bytes, 2) >= 2) 2 else 1;
         const a_row = per_stage * a_chunk_bytes;
         const b = 128 * a_row;
@@ -182,12 +182,11 @@ pub const Inputs = struct {
 };
 
 /// Up projection with the activation + MXFP8 epilogue: the routed E4M3 rows
-/// `[groups * n, m / 2]` and their 128x4 E8M0 scales `[groups, m / 64 * 128]`, ready
-/// for the down GEMM. `routing_weights` is `[routes]` FP32.
+/// and their 128x4 E8M0 scales, ready for the down GEMM. `routing_weights` is `[routes]` FP32.
 pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_weights: zml.Tensor) struct { q: zml.Tensor, s: zml.Tensor } {
     stdx.debug.assert(cfg.activation != null, "cute SM120 MXFP4 up GEMM fuses an activation, got none", .{});
     validate(cfg, .{ .projection = "up" });
-    const activations = @divExact(cfg.m, 2);
+    const activations = @divExact(cfg.m, cfg.activation.?.widthDivisor());
     const result = UpQuantized.call(.{
         .weight = a.weight,
         .schedule = a.schedule,
@@ -469,7 +468,10 @@ fn buildDevice(b: *B, cfg: Config, plan: Plan, comptime n: usize, comptime epilo
             const epi = base.add(plan.epi);
             switch (epilogue) {
                 .rows => common.storeRows(b, cfg, n, a.out, a.routing(), tile, epi, groups_of_8, acc, null, row, t, tid),
-                .quantized => storeActivations(b, cfg, n, a, tile, epi, groups_of_8, acc, row, t, tid),
+                .quantized => switch (cfg.activation.?.widthDivisor()) {
+                    inline 1, 2 => |divisor| storeActivations(b, cfg, n, 128 / divisor, a, tile, epi, groups_of_8, acc, row, t, tid),
+                    else => unreachable,
+                },
             }
             active.yieldThen(.{ chunks.results[0], chunks.results[1] });
         }
@@ -512,38 +514,43 @@ fn chunkMmas(b: *B, plan: Plan, comptime ng: usize, stage: V, c: i64, lanes: Lan
     return result;
 }
 
-/// Up epilogue: the activated tile as BF16 `[n][64]` in shared memory, then
+/// Up epilogue: the activated tile as BF16 `[n][width]` in shared memory, then
 /// eight threads per 32-value block quantize it into the down GEMM's operands.
 /// Gate/up rows interleave by 8: a lane's rows `g` and `g + 8` are the gate and
 /// the up projection of activation `8 warp + g`.
-fn storeActivations(b: *B, cfg: Config, comptime n: usize, a: Operands, tile: Tile, epi: V, groups_of_8: V, acc: [n / 2]V, row: V, t: V, tid: V) void {
-    const activation = row.div(16).mul(8).add(row.rem(8));
+fn storeActivations(b: *B, cfg: Config, comptime n: usize, comptime width: usize, a: Operands, tile: Tile, epi: V, groups_of_8: V, acc: [n / 2]V, row: V, t: V, tid: V) void {
     const weights: ?common.RouteWeights(n) = if (cfg.scale_rows) common.routeWeights(b, cfg, n, a.routing(), tile, tid.rem(32)) else null;
     inline for (0..n / 8) |j| {
         var live = b.openIf(groups_of_8.gt(j));
         inline for (0..2) |h| {
-            // The reference rounds the projections to BF16.
-            const gate = acc[4 * j + h].to(.bf16).to(.f32);
-            const up = acc[4 * j + 2 + h].to(.bf16).to(.f32);
-            var result = common.activate(b, cfg.activation.?, gate, up);
-            if (weights) |w| result = result.mul(common.columnWeight(b, n, w, t, j, h));
-            // The MXFP8 quantizer reads BF16 activations.
             const column = t.mul(2).add(8 * j + h);
-            b.storeHalf(epi.add(column.mul(64).add(activation).mul(2)), .shared, b.f32ToBf16Bits(result));
+            // ReLU² keeps both eight-row halves independently. Gated
+            // activations combine them into one half-width tile.
+            inline for (0..width / 64) |half| {
+                const x = acc[4 * j + 2 * half + h].to(.bf16).to(.f32);
+                const activation = if (width == 128) row.add(8 * half) else row.div(16).mul(8).add(row.rem(8));
+                var result = if (width == 128) relu2: {
+                    const positive = x.maximum(0.0);
+                    break :relu2 positive.mul(positive);
+                } else common.activate(b, cfg.activation.?, x, acc[4 * j + 2 + h].to(.bf16).to(.f32));
+                if (weights) |w| result = result.mul(common.columnWeight(b, n, w, t, j, h));
+                b.storeHalf(epi.add(column.mul(width).add(activation).mul(2)), .shared, b.f32ToBf16Bits(result));
+            }
         }
         live.close();
     }
     b.barrierCtaSyncAligned(1, consumer_threads);
     // Down GEMM K chunks per routed row, and this tile's chunk and atom column.
-    const down_chunks = @divExact(cfg.m, 2 * k_chunk);
-    const chunk = tile.m.div(2);
-    inline for (0..(n * 8 + consumer_threads - 1) / consumer_threads) |pass| {
-        // Thread `8 c + 4 k + q` holds values `8 q .. 8 q + 7` of block `k` of column `c`.
+    const outputs = @divExact(cfg.m, 128 / width);
+    const down_chunks = @divExact(outputs, k_chunk);
+    const chunk = if (width == 128) tile.m else tile.m.div(2);
+    inline for (0..(n * (width / 8) + consumer_threads - 1) / consumer_threads) |pass| {
+        // Thread `(width / 8) c + 4 k + q` holds values `8 q .. 8 q + 7` of block `k` of column `c`.
         const slot = tid.add(pass * consumer_threads);
-        const column = slot.div(8);
-        const block = slot.div(4).rem(2);
+        const column = slot.div(width / 8);
+        const block = slot.div(4).rem(width / 32);
         const part = slot.rem(4);
-        const source = epi.add(column.mul(64).add(block.mul(32)).add(part.mul(8)).mul(2));
+        const source = epi.add(column.mul(width).add(block.mul(32)).add(part.mul(8)).mul(2));
         // Columns past the tile read the copy's start: they store nothing, but
         // take part in the block's shuffles.
         const pairs = b.loadWords(4, b.select(column.lt(n), source, epi), .shared, .{});
@@ -560,8 +567,8 @@ fn storeActivations(b: *B, cfg: Config, comptime n: usize, a: Operands, tile: Ti
         var live = b.openIf(column.lt(tile.size));
         {
             // The 32 values of a block hold K words `2 part` and `2 part + 1`, stored at `part` and `4 + part`.
-            const block_address = a.out.add(tile.group.mul(cfg.n).add(column).to(.i64).mul(@divExact(cfg.m, 2)))
-                .add(tile.m.mul(64).add(block.mul(32)).add(part.mul(4)));
+            const block_address = a.out.add(tile.group.mul(cfg.n).add(column).to(.i64).mul(outputs))
+                .add(tile.m.mul(width).add(block.mul(32)).add(part.mul(4)));
             inline for (0..2) |w| {
                 const q = values[4 * w ..][0..4];
                 b.storeWords(1, block_address.add(16 * w), .global, .{b.packFp8x4(q[0], q[1], q[2], q[3])});
@@ -569,7 +576,7 @@ fn storeActivations(b: *B, cfg: Config, comptime n: usize, a: Operands, tile: Ti
             var leader = b.openIf(part.eq(0));
             const scale_address = a.out_scale
                 .add(tile.group.mul(down_chunks).add(chunk).to(.i64).mul(512))
-                .add(column.rem(32).mul(16).add(column.div(32).mul(4)).add(tile.m.rem(2).mul(2)).add(block));
+                .add(column.rem(32).mul(16).add(column.div(32).mul(4)).add(if (width == 128) block else tile.m.rem(2).mul(2).add(block)));
             b.inlinePtx("st.global.u8 [$0], $1;", &.{}, &.{ scale_address, scale.exponent }, .{ .side_effects = true });
             leader.close();
         }
