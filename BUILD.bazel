@@ -42,6 +42,7 @@ zls_completion(
         "//examples/io:playground",
         "//stdx",
         "//zml",
+        "//zml/av",
         "//zml/tokenizer/iree",
     ],
 )
