@@ -18,10 +18,8 @@ fn FloatConversionHelpers(Float: type) type {
 
     return struct {
         const mantissa_bits: u8 = @typeInfo(@FieldType(Float, "mantissa")).int.bits;
-        const exponent_bits: u8 = @typeInfo(@FieldType(Float, "exponent")).int.bits;
         const f32_mantissa_bits: u8 = @typeInfo(@FieldType(Float32, "mantissa")).int.bits;
-        const exp_bias: i16 = std.math.maxInt(@Int(.unsigned, exponent_bits - 1));
-        const exp_off: u8 = FloatConversionHelpers(Float32).exp_bias - exp_bias;
+        const exp_off: u8 = Float32.exp_bias - Float.exp_bias;
 
         /// Lossy conversion from f32 with round-to-nearest, ties-to-even.
         pub fn fromF32(f: f32) Float {
@@ -154,6 +152,7 @@ pub const Float32 = packed struct(u32) {
     exponent: u8,
     sign: u1,
 
+    const exp_bias: i16 = 127;
     pub const nan: Float32 = .{ .sign = 0, .exponent = std.math.maxInt(u8), .mantissa = 1 };
     pub const max: Float32 = .{ .sign = 0, .exponent = std.math.maxInt(u8) - 1, .mantissa = std.math.maxInt(u23) };
     pub const min: Float32 = neg(max);
@@ -179,13 +178,12 @@ pub const Float32 = packed struct(u32) {
     pub const formatNumber = Helpers.formatNumber;
 };
 
-const f32_exp_bias = FloatHelpers(Float32).expBias();
-
 pub const Float64 = packed struct(u64) {
     mantissa: u52,
     exponent: u11,
     sign: u1,
 
+    const exp_bias: i16 = 1023;
     pub const nan: Float64 = .{ .sign = 0, .exponent = std.math.maxInt(u11), .mantissa = 1 };
     pub const max: Float64 = .{ .sign = 0, .exponent = std.math.maxInt(u11) - 1, .mantissa = std.math.maxInt(u32) };
     pub const min: Float64 = neg(max);
@@ -215,6 +213,7 @@ pub const Float8E4M3B11FNUZ = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
+    const exp_bias: i16 = 11;
     pub const nan: Float8E4M3B11FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E4M3B11FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3B11FNUZ = neg(max);
@@ -236,6 +235,7 @@ pub const Float8E4M3FN = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
+    const exp_bias: i16 = 7;
     pub const nan: Float8E4M3FN = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const max: Float8E4M3FN = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = 0b110 };
     pub const min: Float8E4M3FN = neg(max);
@@ -257,6 +257,7 @@ pub const Float8E4M3FNUZ = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
+    const exp_bias: i16 = 8;
     pub const nan: Float8E4M3FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E4M3FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3FNUZ = neg(max);
@@ -280,16 +281,26 @@ test "Float8E4" {
         .lossy = &[_]f32{ 3.02344107628, 1.0 / 128.0, 1.0 / 512.0 },
     };
 
-    inline for (.{
-        Float8E4M3B11FNUZ,
-        Float8E4M3FN,
-        Float8E4M3FNUZ,
-    }) |Float8T| {
+    inline for (.{ Float8E4M3FN, Float8E4M3FNUZ }) |Float8T| {
         try testCustomFloat(Float8T, test_case_e4);
         try std.testing.expectEqual(0.0, Float8T.fromF32(1.0 / 2048.0).toF32());
 
         if (@hasDecl(Float8T, "inf")) @compileError("Float8E4 don't have ±∞ representations");
     }
+
+    try testCustomFloat(Float8E4M3B11FNUZ, .{
+        .lossless = &.{ 0, 1.0, -2, 1.0 / 64.0, -16, -1.125 / 64.0 },
+        .lossy = test_case_e4.lossy,
+    });
+    try std.testing.expectEqual(Float8E4M3B11FNUZ.zero, Float8E4M3B11FNUZ.fromF32(0x1p-14));
+
+    const b11_one: Float8E4M3B11FNUZ = @bitCast(@as(u8, 0x58));
+    try std.testing.expectEqual(b11_one, Float8E4M3B11FNUZ.fromF32(1.0));
+    try std.testing.expectEqual(1.0, b11_one.toF32());
+
+    const fnuz_one: Float8E4M3FNUZ = @bitCast(@as(u8, 0x40));
+    try std.testing.expectEqual(fnuz_one, Float8E4M3FNUZ.fromF32(1.0));
+    try std.testing.expectEqual(1.0, fnuz_one.toF32());
 }
 
 pub const Float8E5M2 = packed struct(u8) {
@@ -297,6 +308,7 @@ pub const Float8E5M2 = packed struct(u8) {
     exponent: u5,
     sign: u1,
 
+    const exp_bias: i16 = 15;
     pub const nan: Float8E5M2 = .{ .sign = 0, .exponent = std.math.maxInt(u5), .mantissa = 0b01 };
     pub const max: Float8E5M2 = .{ .sign = 0, .exponent = 0b11110, .mantissa = std.math.maxInt(u2) };
     pub const min: Float8E5M2 = neg(max);
@@ -320,6 +332,7 @@ pub const Float8E5M2FNUZ = packed struct(u8) {
     exponent: u5,
     sign: u1,
 
+    const exp_bias: i16 = 16;
     pub const nan: Float8E5M2FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E5M2FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u5), .mantissa = std.math.maxInt(u2) };
     pub const min: Float8E5M2FNUZ = neg(max);
@@ -346,6 +359,10 @@ test "Float8E5" {
     }
     try std.testing.expectEqual(Float8E5M2.max, Float8E5M2.fromF32(61439));
     try std.testing.expectEqual(Float8E5M2.inf, Float8E5M2.fromF32(61440));
+
+    const fnuz_one: Float8E5M2FNUZ = @bitCast(@as(u8, 0x40));
+    try std.testing.expectEqual(fnuz_one, Float8E5M2FNUZ.fromF32(1.0));
+    try std.testing.expectEqual(1.0, fnuz_one.toF32());
 }
 
 pub const BFloat16 = packed struct(u16) {
@@ -353,6 +370,7 @@ pub const BFloat16 = packed struct(u16) {
     exponent: u8,
     sign: u1,
 
+    const exp_bias: i16 = 127;
     pub const nan: BFloat16 = .{ .sign = 0, .exponent = std.math.maxInt(u8), .mantissa = 1 };
     pub const max: BFloat16 = .{ .sign = 0, .exponent = 0b11111110, .mantissa = std.math.maxInt(u7) };
     pub const min: BFloat16 = neg(max);
@@ -413,6 +431,7 @@ pub const Float8E4M3 = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
+    const exp_bias: i16 = 7;
     pub const nan: Float8E4M3 = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = 1 };
     pub const max: Float8E4M3 = .{ .sign = 0, .exponent = 0b1110, .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3 = neg(max);
@@ -436,6 +455,7 @@ pub const Float8E3M4 = packed struct(u8) {
     exponent: u3,
     sign: u1,
 
+    const exp_bias: i16 = 3;
     pub const nan: Float8E3M4 = .{ .sign = 0, .exponent = std.math.maxInt(u3), .mantissa = 1 };
     pub const max: Float8E3M4 = .{ .sign = 0, .exponent = 0b110, .mantissa = std.math.maxInt(u4) };
     pub const min: Float8E3M4 = neg(max);
@@ -459,6 +479,7 @@ pub const Float8E8M0 = packed struct(u8) {
     exponent: u8,
     sign: u0 = 0,
 
+    const exp_bias: i16 = 127;
     pub const max: Float8E8M0 = .{ .exponent = std.math.maxInt(u8) };
     pub const min: Float8E8M0 = .{ .exponent = 0 };
     pub const min_scale: f32 = @bitCast(Float32{ .sign = 0, .exponent = 0, .mantissa = 0b1 << 22 });
@@ -499,6 +520,7 @@ pub const Float4E2M1 = packed struct(u4) {
     exponent: u2,
     sign: u1,
 
+    const exp_bias: i16 = 1;
     pub const max: Float4E2M1 = .{ .sign = 0, .exponent = std.math.maxInt(u2), .mantissa = std.math.maxInt(u1) };
     pub const min: Float4E2M1 = neg(max);
     const Helpers = FloatHelpers(@This());
