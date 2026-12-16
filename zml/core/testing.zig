@@ -30,7 +30,7 @@ pub fn env() *const Platform {
         ) catch @panic("Pjrt not available");
 
         // Register meshes required by flash attention.
-        _ = platform.registerMesh("model", .mesh(.{ .model = .high_bandwidth })) catch unreachable;
+        _ = platform.registerMesh("model", .init(.{.model})) catch unreachable;
         _platform = platform;
     }
 

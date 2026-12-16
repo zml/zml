@@ -103,11 +103,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Decide how to partition the devices of our hardware.
     // Here we use a mixed Data parallel / Model parallel
-    const dp_mp = try platform.registerMesh("dp_mp", try .init(
-        .{ .data, .model },
-        &.{ .low_bandwidth, .high_bandwidth },
-        &.{ 2, -1 },
-    ));
+    const dp_mp = try platform.registerMesh("dp_mp", .init(.{ .data = 2, .model = null }));
     log.info("{f}", .{dp_mp});
 
     var profiler = try platform.profiler(allocator, io, .{ .session_id = "mnist" });

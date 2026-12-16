@@ -1652,7 +1652,7 @@ test "DirectMemoryWriter: replicated tensor" {
             .cpu = .{ .device_count = 4 },
         },
         .shape = Shape.init(.{ .rows = 8, .cols = 128 }, .f32),
-        .logical_mesh = .mesh(.{ .x = .high_bandwidth }),
+        .logical_mesh = .init(.{.x}),
         .strategy = .parseBindings(.{ .x = .link_x }),
     }, .{ .rows = .replicated, .cols = .replicated });
 }
@@ -1670,7 +1670,7 @@ test "DirectMemoryWriter: 1D model split with 2x2 physical mesh" {
             .cpu = .{ .device_count = 4 },
         },
         .shape = Shape.init(.{ .rows = 8, .cols = 1024 }, .f32),
-        .logical_mesh = .mesh(.{ .model = .high_bandwidth }),
+        .logical_mesh = .init(.{.model}),
         .strategy = .parseBindings(.{ .model = .link_x }),
     }, .{ .rows = .replicated, .cols = .model });
 }
@@ -1688,10 +1688,7 @@ test "DirectMemoryWriter: 2D batch/model split with 2x2 physical mesh" {
             .cpu = .{ .device_count = 4 },
         },
         .shape = Shape.init(.{ .batch = 8, .model = 1024 }, .f32),
-        .logical_mesh = .mesh(.{
-            .batch = .low_bandwidth,
-            .model = .high_bandwidth,
-        }),
+        .logical_mesh = .init(.{ .batch, .model }),
         .strategy = .parseBindings(.{ .batch = .link_x, .model = .link_y }),
     }, .{ .batch = .batch, .model = .model });
 }
@@ -1709,7 +1706,7 @@ test "DirectMemoryWriter: folded model mesh with 2x2 physical mesh" {
             .cpu = .{ .device_count = 4 },
         },
         .shape = Shape.init(.{ .model = 4096 }, .f32),
-        .logical_mesh = .mesh(.{ .model = .high_bandwidth }),
+        .logical_mesh = .init(.{.model}),
         .strategy = blk: {
             var strategy: Sharding.Strategy = .parseBindings(.{ .model = .link_x });
             strategy.addFold(.link_x, &.{ .link_x, .link_y });
@@ -1731,7 +1728,7 @@ test "DirectMemoryWriter: writableSliceGreedy with mirrored shards" {
             .cpu = .{ .device_count = 4 },
         },
         .shape = Shape.init(.{ .rows = 8, .cols = 1024 }, .f32),
-        .logical_mesh = .mesh(.{ .model = .high_bandwidth }),
+        .logical_mesh = .init(.{.model}),
         .strategy = .parseBindings(.{ .model = .link_x }),
         .write_mode = .writable_slice_greedy,
         .writable_slice_min_len = 64,
@@ -1752,10 +1749,7 @@ test "DirectMemoryWriter: 3D topology folded model + replicated batch" {
             .cpu = .{ .device_count = 8 },
         },
         .shape = Shape.init(.{ .batch = 16, .model = 4096 }, .f32),
-        .logical_mesh = .mesh(.{
-            .batch = .low_bandwidth,
-            .model = .high_bandwidth,
-        }),
+        .logical_mesh = .init(.{ .batch, .model }),
         .strategy = blk: {
             var strategy: Sharding.Strategy = .parseBindings(.{ .model = .link_x });
             strategy.addFold(.link_x, &.{ .link_x, .link_z });
@@ -1776,7 +1770,7 @@ test "MemoryWriter can produce a host pinned buffer" {
             .physical_mesh = .{ .custom = Sharding.PhysicalMesh.torus1d },
         },
         .shape = Shape.init(.{ .batch = 16, .model = 4096 }, .f32),
-        .logical_mesh = .mesh(.{ .model = .high_bandwidth }),
+        .logical_mesh = .init(.{.model}),
         .strategy = .parseBindings(.{ .model = .link_x }),
         .memory = .host_pinned,
     }, .{ .batch = .replicated, .model = .model });

@@ -250,7 +250,7 @@ pub const Tensor = struct {
         const dp_mp: Sharding.Mesh = .{
             .name = "dp_mp",
             .physical = undefined,
-            .logical = .mesh(.{ .data = .low_bandwidth, .model = .high_bandwidth }),
+            .logical = .init(.{ .data, .model }),
             .bindings = .init(&.{.init(&.{.link_x})}),
             .grid = undefined,
         };
@@ -258,7 +258,7 @@ pub const Tensor = struct {
         const mp_dp: Sharding.Mesh = .{
             .name = "mp_dp",
             .physical = undefined,
-            .logical = .mesh(.{ .model = .low_bandwidth, .data = .high_bandwidth }),
+            .logical = .init(.{ .model, .data }),
             .bindings = .init(&.{.init(&.{.link_x})}),
             .grid = undefined,
         };

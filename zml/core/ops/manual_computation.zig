@@ -478,9 +478,9 @@ test "manualComputation composes across logical and physical meshes" {
 
         // Fold three physical axes into one logical axis, or split one into three.
         const logical: Sharding.LogicalMesh = if (topology == .torus)
-            try .init(.{.model}, &.{.balanced}, &.{8})
+            .init(.{ .model = 8 })
         else
-            try Sharding.LogicalMesh.init(.{ .data, .model, .pipeline }, &.{ .low_bandwidth, .high_bandwidth, .balanced }, &.{ 2, 2, 2 });
+            .init(.{ .data = 2, .pipeline = 2, .model = 2 });
 
         const mesh = try platform.registerMesh("manual", logical);
 

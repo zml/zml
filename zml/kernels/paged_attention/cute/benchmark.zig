@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     defer platform.deinit(init.gpa, init.io);
     if (platform.target != .cuda) return error.CudaRequired;
 
-    const mesh = try platform.registerMesh("tp", .mesh(.{ .model = .high_bandwidth }));
+    const mesh = try platform.registerMesh("tp", .init(.{.model}));
     const cc = zml.platform.cuda.computeCapability(platform) orelse return error.UnknownComputeCapability;
     std.debug.print("PAGED_ATTENTION dtype={s} page_size=16 seed=42 cc={d}.{d}\n{f}\n", .{
         @tagName(args.dtype), cc.major, cc.minor, platform.fmtVerbose(),

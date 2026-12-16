@@ -372,7 +372,7 @@ pub const Platform = struct {
                 .auto => zml.Sharding.PhysicalMesh.auto(arena, target, devices),
                 .custom => |builder| builder(arena, target, devices),
             };
-            platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
+            platform.replicated_mesh = try platform.registerMesh("replicated", .init(.{.all}));
         }
 
         platform.registerFfi(
@@ -624,10 +624,10 @@ pub const Platform = struct {
             .suggest(logical, &platform.physical_mesh),
         ) catch |err| switch (err) {
             error.ExistingMesh => std.debug.panic("Another mesh already exists with this name: {s}", .{name}),
-            error.InvalidPhysicalMesh, error.InvalidStrategy, error.InvalidPhysicalAxis, error.OverlappingLogicalAxes => {
+            error.InvalidPhysicalMesh, error.InvalidStrategy, error.InvalidPhysicalAxis, error.InvalidPartialBinding, error.OverlappingLogicalAxes => {
                 std.debug.panic("ZML failed to create a valid mesh for logical mesh: {f}\nand physical_mesh: {f}\nPlease report this bug.", .{ logical, platform.physical_mesh });
             },
-            error.InvalidPartialBinding, error.InvalidLogicalDimension, error.IncompatibleLogicalDimension => {
+            error.InvalidLogicalDimension, error.IncompatibleLogicalDimension => {
                 std.debug.panic("ZML cannot satisfy the dimensions of logical mesh {f} on physical mesh {f}", .{ logical, platform.physical_mesh });
             },
             error.OutOfMemory => |e| return e,
@@ -640,7 +640,6 @@ pub const Platform = struct {
         const arena = platform.arena.allocator();
         const entry = try platform.meshes.getOrPut(arena, name);
         if (entry.found_existing) return error.ExistingMesh;
-
         errdefer _ = platform.meshes.pop();
 
         const owned_name = try arena.dupe(u8, name);
@@ -650,6 +649,55 @@ pub const Platform = struct {
         entry.value_ptr.* = owned_mesh;
 
         return owned_mesh;
+    }
+
+    /// Registers a 1D mesh derived by flattening `source`'s logical axes in
+    /// order into `axis_name`, preserving `source`'s exact device ordering.
+    pub fn registerFlattenedMesh(
+        platform: *Platform,
+        name: []const u8,
+        source: *const Sharding.Mesh,
+        comptime axis_name: anytype,
+    ) error{OutOfMemory}!*const Sharding.Mesh {
+        stdx.debug.assert(source.physical == &platform.physical_mesh, "registerFlattenedMesh source mesh belongs to a different platform", .{});
+        const arena = platform.arena.allocator();
+        const entry = try platform.meshes.getOrPut(arena, name);
+        if (entry.found_existing) std.debug.panic("Another mesh already exists with this name: {s}", .{name});
+        errdefer _ = platform.meshes.pop();
+
+        const owned_name = try arena.dupe(u8, name);
+        const owned_mesh = try arena.create(Sharding.Mesh);
+        owned_mesh.* = source.flatten(owned_name, axis_name);
+        entry.key_ptr.* = owned_name;
+        entry.value_ptr.* = owned_mesh;
+
+        return owned_mesh;
+    }
+
+    test "registerFlattenedMesh preserves source device order" {
+        var platform: Platform = undefined;
+        platform.arena = .init(std.testing.allocator);
+        defer platform.arena.deinit();
+        platform.meshes = .empty;
+        const arena = platform.arena.allocator();
+        var x_children: [2]Sharding.PhysicalNode = undefined;
+        for (&x_children, 0..) |*x_node, x| {
+            const y_children = try arena.alloc(Sharding.PhysicalNode, 4);
+            for (y_children, 0..) |*y_node, y| {
+                y_node.* = .{ .leaf = .{ .id = @intCast(x * 4 + y), .coords = @splat(0xff) } };
+            }
+            x_node.* = .axis(.link_y, .{ .mesh = .torus }, y_children);
+        }
+        platform.physical_mesh = try .fromTree(arena, .tpu, .axis(.link_x, .{ .mesh = .torus }, &x_children));
+
+        const dp = try platform.registerMesh("dp", .init(.{ .data = 4, .model = 2 }));
+        const tp = try platform.registerFlattenedMesh("tp", dp, .model);
+        try std.testing.expectEqual(tp, platform.meshes.get("tp").?);
+        try std.testing.expectEqual(@as(u32, 8), tp.numPartitionsForLogicalAxis(.model));
+        for (0..8) |i| {
+            const dc = dp.grid.logical_coords[i];
+            try std.testing.expectEqual(@as(u8, dc[0] * 2 + dc[1]), tp.grid.logical_coords[i][0]);
+        }
     }
 
     test "registerMeshWithStrategy doesn't override an existing mesh" {
@@ -662,7 +710,7 @@ pub const Platform = struct {
             .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
         }));
 
-        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const logical: Sharding.LogicalMesh = .init(.{.batch});
         const strategy: Sharding.Strategy = .parseBindings(.{ .batch = .link_x });
         const existing = try platform.registerMeshWithStrategy("existing", logical, strategy);
 
@@ -680,7 +728,7 @@ pub const Platform = struct {
             .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
         }));
 
-        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const logical: Sharding.LogicalMesh = .init(.{.batch});
         const invalid: Sharding.Strategy = .parseBindings(.{ .batch = .link_y });
 
         try std.testing.expectError(error.InvalidPhysicalAxis, platform.registerMeshWithStrategy("retry", logical, invalid));

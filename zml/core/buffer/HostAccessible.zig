@@ -1833,7 +1833,7 @@ test "HostAccessible devices holding a shard read one allocation in data-paralle
     const mesh: Sharding.Mesh = try .init(
         "data_parallel",
         &platform.physical_mesh,
-        .mesh(.{ .batch = .low_bandwidth, .model = .high_bandwidth }),
+        .init(.{ .batch, .model }),
         .parseBindings(.{ .batch = .link_x, .model = .link_y }),
     );
     try expectDevicesReadShards(platform, Shape.init(.{ .b = 4, .d = 5 }, .i32).withPartitioning(&mesh, .{ .b = .batch }));

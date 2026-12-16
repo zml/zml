@@ -201,10 +201,7 @@ pub fn main(init: std.process.Init) !void {
     }
     log.info("{f}", .{platform.physical_mesh});
 
-    const mesh: *const zml.Mesh = try platform.registerMesh(
-        "dp_mp",
-        .mesh(.{ .data = .low_bandwidth, .model = .high_bandwidth }),
-    );
+    const mesh: *const zml.Mesh = try platform.registerMesh("dp_mp", .init(.{ .data, .model }));
 
     log.info("{f}", .{mesh.logical});
     log.info("{f}", .{mesh});

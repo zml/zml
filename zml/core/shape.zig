@@ -847,7 +847,7 @@ pub const Shape = struct {
     const test_mesh: Sharding.Mesh = .{
         .name = "test_mesh",
         .physical = undefined,
-        .logical = .mesh(.{ .batch = .balanced, .feature = .balanced, .colors = .balanced }),
+        .logical = .init(.{ .batch, .feature, .colors }),
         .bindings = .init(&.{
             .init(&.{.link_x}),
             .init(&.{.link_y}),

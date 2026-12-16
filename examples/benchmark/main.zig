@@ -26,9 +26,7 @@ pub fn main(init: std.process.Init) !void {
 
     log.info("\n{f}", .{platform.fmtVerbose()});
 
-    const mesh: *const zml.Mesh = try platform.registerMesh("mesh", .mesh(
-        .{ .m = .low_bandwidth, .n = .high_bandwidth },
-    ));
+    const mesh: *const zml.Mesh = try platform.registerMesh("mesh", .init(.{ .m, .n }));
 
     const cli_args: CliArgs = stdx.flags.parse(init.minimal.args, CliArgs);
 

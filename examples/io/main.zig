@@ -169,10 +169,7 @@ pub fn main(init: std.process.Init) !void {
             var registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, args.path);
             defer registry.deinit();
 
-            const tensor_parallel: *const zml.Mesh = try platform.registerMesh(
-                "tp",
-                .mesh(.{ .model = .high_bandwidth }),
-            );
+            const tensor_parallel: *const zml.Mesh = try platform.registerMesh("tp", .init(.{.model}));
             const tp_partitioning: zml.Sharding.Partitioning = .init(&.{.sharded(@intCast(tensor_parallel.resolveLogicalAxis("model").?))});
 
             var store: zml.io.TensorStore = .fromRegistry(allocator, &registry, &.{tensor_parallel});

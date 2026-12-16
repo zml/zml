@@ -574,6 +574,17 @@ pub const PhysicalAxisTag = enum {
     link_y, // Torus/Mesh Dim Y (TPU, Trainium)
     link_z, // Torus/Mesh Dim Z (TPU v3/v4/v5)
     bus, // PCIe / NUMA (Potential isolation boundary)
+
+    /// Interconnect bandwidth tier: lower is faster.
+    /// Peer torus/mesh dimensions share a tier so exact size matches avoid
+    /// splitting physical axes without downgrading interconnect speed.
+    pub fn tier(self: PhysicalAxisTag) u2 {
+        return switch (self) {
+            .link => 0,
+            .link_x, .link_y, .link_z => 1,
+            .bus => 2,
+        };
+    }
 };
 
 /// Ring geometry style for 1D neighbor-only interconnects.
@@ -1047,23 +1058,15 @@ pub const PhysicalMesh = struct {
     }
 
     /// Preferred axis ordering by speed: fastest -> slowest.
-    /// This is used by Strategy.suggest to match intent to bandwidth.
+    /// Used by Strategy.suggest to map inner logical axes to faster links.
     pub fn shardableAxes(self: PhysicalMesh) []const PhysicalAxisTag {
         return switch (self.target) {
             .tpu => &.{ .link, .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
-            .cuda, .rocm => &.{.link},
+            .cuda, .rocm => &.{ .link, .bus },
             .cpu, .metal, .furiosa => &.{.bus},
             .oneapi => &.{ .link, .bus },
         };
-    }
-
-    pub fn isShardable(self: PhysicalMesh, tag: PhysicalAxisTag) bool {
-        for (self.shardableAxes()) |t| {
-            if (t == tag) return true;
-        }
-
-        return false;
     }
 
     pub fn format(self: PhysicalMesh, writer: *std.Io.Writer) !void {
@@ -1484,103 +1487,153 @@ pub const PhysicalMesh = struct {
     }
 };
 
-pub const LogicalAxisIntent = enum {
-    /// Needs the fastest possible path (e.g. Weight mesh / All-Reduce).
-    /// Requires high-bandwidth, low-latency interconnects (Cores/NVLink).
-    high_bandwidth,
-
-    /// Needs reliable throughput but can handle some latency (e.g. Shuffling / All-to-All).
-    /// Suitable for chip-to-chip interconnects (NeuronLink/ICI).
-    balanced,
-
-    /// Can tolerate lower bandwidth and higher latency (e.g. Batch mesh).
-    /// Suitable for system bus or network (PCIe/Ethernet).
-    low_bandwidth,
-};
-
-/// Semantic axes, their communication intents, and optional device-count constraints.
+/// Semantic mesh axes ordered from outer (least communication-intensive) to
+/// inner (most communication-intensive), with optional explicit sizes.
+///
+/// A `null` dimension infers the axis size from the underlying physical
+/// topology.
 pub const LogicalMesh = struct {
     pub const Axes = stdx.BoundedArray(Shape.Tag, MAX_MESH_RANK);
-    pub const Intents = stdx.BoundedArray(LogicalAxisIntent, MAX_MESH_RANK);
+    pub const Dimensions = [MAX_MESH_RANK]?u32;
 
     axes: Axes,
-    intents: Intents,
-    dimensions: [MAX_MESH_RANK]i32,
+    dimensions: Dimensions,
 
-    /// Create a logical mesh.
-    /// * names of the logical axes: .{ .a, .b },
-    /// * intents: intent for each axis
-    /// * dimensions: dimension for each axis, -1 infers the size from underlying topology
-    pub fn init(names: anytype, intents: []const LogicalAxisIntent, dimensions: []const i32) !LogicalMesh {
-        if (@TypeOf(names) != []const Shape.Tag) {
-            const parsed_names: []const Shape.Tag = comptime Shape.parseTags(names);
-            return .init(parsed_names, intents, dimensions);
+    /// Build a logical mesh from an ordered specification (outer -> inner):
+    /// - tuple of enum literals for automatic dimensions: `.init(.{ .data, .model })`
+    /// - struct of axis sizes (positive unsigned integer or `null` for automatic):
+    ///   `.init(.{ .data = 2, .model = 4 })`, `.init(.{ .data = 2, .model = null })`
+    ///
+    /// Runtime zero dimensions are stored and rejected by `Mesh.init` with
+    /// `error.InvalidLogicalDimension`.
+    pub fn init(spec: anytype) LogicalMesh {
+        const T = @TypeOf(spec);
+        const info = switch (@typeInfo(T)) {
+            .@"struct" => |s| s,
+            else => stdx.debug.compileError(
+                "LogicalMesh.init expects a tuple of axis tags or a struct of axis dimensions, got {}",
+                .{T},
+            ),
+        };
+        stdx.debug.assertComptime(info.field_names.len > 0, "LogicalMesh must have at least one axis", .{});
+        stdx.debug.assertComptime(
+            info.field_names.len <= MAX_MESH_RANK,
+            "LogicalMesh supports at most {d} axes, got {d}",
+            .{ MAX_MESH_RANK, info.field_names.len },
+        );
+
+        var result: LogicalMesh = .{
+            .axes = .empty,
+            .dimensions = @splat(null),
+        };
+
+        if (comptime info.is_tuple) {
+            inline for (info.field_names, info.field_types, 0..) |field_name, Field, i| {
+                if (comptime Field != @EnumLiteral()) {
+                    stdx.debug.compileError("LogicalMesh tuple elements must be enum literals such as .data, got {}", .{Field});
+                }
+                const name = comptime @tagName(@field(spec, field_name));
+                comptime validateAxisName(name);
+                comptime for (info.field_names[0..i]) |prev_field| {
+                    if (std.mem.eql(u8, @tagName(@field(spec, prev_field)), name)) {
+                        @compileError("LogicalMesh has duplicate axis name: " ++ name);
+                    }
+                };
+                result.axes.appendAssumeCapacity(name.ptr);
+            }
+            return result;
         }
 
-        if (names.len == 0 or names.len > MAX_MESH_RANK or names.len != intents.len or names.len != dimensions.len) @panic("invalid logical mesh");
-
-        var result: LogicalMesh = .{ .axes = .init(names), .intents = .init(intents), .dimensions = @splat(-1) };
-        for (names, dimensions, 0..) |name, dimension, i| {
-            if (dimension != -1 and dimension <= 0) return error.InvalidLogicalDimension;
-            if (std.mem.findScalar(Shape.Tag, names[0..i], name)) |_| {
-                @panic("invalid logical mesh");
-            }
-
-            result.dimensions[i] = dimension;
+        inline for (info.field_names, 0..) |field_name, i| {
+            comptime validateAxisName(field_name);
+            result.axes.appendAssumeCapacity(Shape.toTag(field_name));
+            result.dimensions[i] = parseDimension(field_name, @field(spec, field_name));
         }
         return result;
     }
 
-    pub fn mesh(axes_: anytype) LogicalMesh {
-        const T = @TypeOf(axes_);
-
-        var axes: Axes = .empty;
-        var intents: Intents = .empty;
-
-        inline for (comptime std.meta.fieldNames(T)) |field_name| {
-            const value = @field(axes_, field_name);
-            axes.appendAssumeCapacity(Shape.toTag(field_name));
-            intents.appendAssumeCapacity(intentFromValue(value));
-        }
-
-        if (axes.len == 0) {
-            stdx.debug.panic("LogicalMesh must have at least one axis defined", .{});
-        }
-
-        return .{ .axes = axes, .intents = intents, .dimensions = @splat(-1) };
-    }
-
     pub fn hasAxis(m: *const LogicalMesh, logical_ax: Shape.Tag) ?u3 {
-        return @truncate(std.mem.findScalar(Shape.Tag, m.axes.slice(), logical_ax) orelse return null);
+        if (@inComptime()) {
+            const target = std.mem.span(logical_ax);
+            for (0.., m.axes.constSlice()) |i, axis| {
+                if (std.mem.eql(u8, std.mem.span(axis), target)) return @truncate(i);
+            }
+            return null;
+        }
+        return @truncate(std.mem.findScalar(Shape.Tag, m.axes.constSlice(), logical_ax) orelse return null);
     }
 
-    pub fn intent(self: LogicalMesh, tag: Shape.Tag) ?LogicalAxisIntent {
-        const target = std.mem.span(tag);
-        for (self.axes.slice(), self.intents.slice()) |t, i| {
-            if (std.mem.eql(u8, std.mem.span(t), target)) return i;
+    fn validateAxisName(comptime name: []const u8) void {
+        if (name.len == 0 or
+            std.mem.eql(u8, name, "_") or
+            std.mem.eql(u8, name, "replicated") or
+            std.mem.eql(u8, name, "open"))
+        {
+            @compileError("LogicalMesh axis name '" ++ name ++ "' is reserved or empty");
         }
-
-        return null;
     }
 
-    fn intentFromValue(v: anytype) LogicalAxisIntent {
-        const V = @TypeOf(v);
-        if (V == LogicalAxisIntent) return v;
+    fn parseAxisTag(comptime axis_name: anytype) Shape.Tag {
+        const tag = comptime Shape.toTag(axis_name);
+        comptime validateAxisName(std.mem.span(tag));
+        return tag;
+    }
 
-        if (V == @EnumLiteral()) {
-            return @field(LogicalAxisIntent, @tagName(v));
+    fn validateDimIntType(comptime field_name: []const u8, comptime V: type) void {
+        switch (@typeInfo(V)) {
+            .comptime_int => {},
+            .int => |int_info| {
+                if (int_info.signedness == .signed) {
+                    @compileError("LogicalMesh axis '" ++ field_name ++ "' expects an unsigned integer or null, got " ++ @typeName(V));
+                }
+            },
+            else => stdx.debug.compileError(
+                "LogicalMesh axis '{s}' expects an unsigned integer or null, got {}",
+                .{ field_name, V },
+            ),
         }
+    }
 
-        stdx.debug.compileError("LogicalMesh intent must be LogicalAxisIntent, got {}", .{V});
+    fn parseDimension(comptime field_name: []const u8, value: anytype) ?u32 {
+        const V = @TypeOf(value);
+        return switch (@typeInfo(V)) {
+            .null => null,
+            .optional => |opt| blk: {
+                comptime validateDimIntType(field_name, opt.child);
+                break :blk if (value) |inner| parseNonNullDimension(field_name, inner) else null;
+            },
+            else => blk: {
+                comptime validateDimIntType(field_name, V);
+                break :blk parseNonNullDimension(field_name, value);
+            },
+        };
+    }
+
+    fn parseNonNullDimension(comptime field_name: []const u8, value: anytype) u32 {
+        const V = @TypeOf(value);
+        return switch (@typeInfo(V)) {
+            .comptime_int => blk: {
+                if (value <= 0) {
+                    @compileError("LogicalMesh axis '" ++ field_name ++ "' dimension must be > 0 (use null for automatic sizing)");
+                }
+                if (value > std.math.maxInt(u32)) {
+                    @compileError("LogicalMesh axis '" ++ field_name ++ "' dimension exceeds u32 range");
+                }
+                break :blk @intCast(value);
+            },
+            .int => std.math.cast(u32, value) orelse @panic("LogicalMesh dimension overflows u32"),
+            else => unreachable,
+        };
     }
 
     pub fn format(self: LogicalMesh, writer: *std.Io.Writer) !void {
         try writer.writeAll("LogicalMesh(");
-        for (self.axes.slice(), self.intents.slice(), 0..) |axis, int, i| {
-            try writer.print(" {s}={s}", .{ axis, @tagName(int) });
-            if (self.dimensions[i] != -1) try writer.print("[{d}]", .{self.dimensions[i]});
+        for (self.axes.constSlice(), 0..) |axis, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writer.print("{s}", .{axis});
+            if (self.dimensions[i]) |dim| try writer.print("[{d}]", .{dim});
         }
-        try writer.writeAll(")");
+        try writer.writeByte(')');
     }
 };
 
@@ -1620,16 +1673,7 @@ pub const Mesh = struct {
     }
 
     pub fn resolveLogicalAxis(self: *const Mesh, tag: Shape.Tag) ?u8 {
-        if (@inComptime()) {
-            for (0.., self.logical.axes.slice()) |i, logical_axis| {
-                if (std.mem.eql(u8, std.mem.span(logical_axis), std.mem.span(tag))) return @truncate(i);
-            }
-        } else {
-            for (0.., self.logical.axes.slice()) |i, logical_axis| {
-                if (logical_axis == tag) return @truncate(i);
-            }
-        }
-        return null;
+        return self.logical.hasAxis(tag);
     }
 
     pub fn init(
@@ -1653,11 +1697,16 @@ pub const Mesh = struct {
         for (strategy.bindings.slice()) |strat_binding| {
             for (logical.axes.slice(), bindings.slice()) |logical_axis, *binding_| {
                 if (std.mem.eql(u8, std.mem.span(logical_axis), std.mem.span(strat_binding.logical))) {
-                    for (strat_binding.physical.constSlice()) |part| binding_.appendAssumeCapacity(part.axis);
+                    for (strat_binding.physical.constSlice()) |part| {
+                        if (part.portion) |portion| {
+                            if (portion.size == 1) continue;
+                        }
+                        binding_.appendAssumeCapacity(part.axis);
+                    }
                     break;
                 }
             } else {
-                std.debug.panic("{f} expects strategy to only list known logical axes, got unknown {s}", .{ logical, strat_binding.logical });
+                return error.InvalidStrategy;
             }
         }
 
@@ -1674,16 +1723,58 @@ pub const Mesh = struct {
         return mesh;
     }
 
+    /// Returns a 1D mesh that flattens `self`'s logical axes in outer-to-inner
+    /// order into `axis_name`, preserving `self`'s exact device ordering and
+    /// replication count.
+    ///
+    /// Crossing between multi-axis sharding over all axes of `self` (in axis
+    /// order) and single-axis sharding over `axis_name` on the flattened mesh
+    /// requires no collectives on any physical topology.
+    pub fn flatten(self: *const Mesh, name_: []const u8, comptime axis_name: anytype) Mesh {
+        const total = self.numPartitions();
+        var logical: LogicalMesh = .{
+            .axes = .init(&.{LogicalMesh.parseAxisTag(axis_name)}),
+            .dimensions = @splat(null),
+        };
+        logical.dimensions[0] = total;
+
+        var grid: DeviceGrid = .{
+            .rank = 1,
+            .device_count = self.grid.device_count,
+            .axis_sizes = .{ total, 1, 1, 1 },
+            .logical_coords = @splat(@splat(0)),
+        };
+        for (0..self.grid.device_count) |i| {
+            var flat: u32 = 0;
+            for (0..self.grid.rank) |ax| {
+                flat = flat * self.grid.axis_sizes[ax] + self.grid.logical_coords[i][ax];
+            }
+            grid.logical_coords[i] = .{ @intCast(flat), 0, 0, 0 };
+        }
+
+        var physical_list: PhysicalList = .empty;
+        for (self.bindings.constSlice()) |axis_bindings| {
+            for (axis_bindings.constSlice()) |tag| {
+                if (std.mem.findScalar(PhysicalAxisTag, physical_list.constSlice(), tag) == null) {
+                    physical_list.appendAssumeCapacity(tag);
+                }
+            }
+        }
+
+        return .{
+            .name = name_,
+            .physical = self.physical,
+            .logical = logical,
+            .grid = grid,
+            .bindings = .init(&.{physical_list}),
+        };
+    }
+
     pub fn initTest(name_: @EnumLiteral(), tagz: anytype) Mesh {
         if (!builtin.is_test) @compileError("Cannot use zml.Sharding.Mesh.initTest outside of a test block");
-        const axes_tags = Shape.parseTags(tagz);
         return .{
             .name = @tagName(name_),
-            .logical = .{
-                .axes = .init(axes_tags),
-                .intents = .{ .buffer = @splat(.high_bandwidth), .len = axes_tags.len },
-                .dimensions = @splat(-1),
-            },
+            .logical = .init(tagz),
             .physical = undefined,
             .grid = undefined,
             .bindings = .empty,
@@ -1955,8 +2046,8 @@ pub const Mesh = struct {
 
         try writer.writeAll("┌ Mappings (logical coordinates from physical coordinates):\n");
         const num_axes = self.logical.axes.len;
-        for (self.logical.axes.slice(), self.logical.intents.slice(), 0..) |tag, intent, logical_axis| {
-            try writer.print("{s}── {s} ({s}) -> ", .{ if (logical_axis == num_axes - 1) "└" else "├", tag, @tagName(intent) });
+        for (self.logical.axes.slice(), 0..) |tag, logical_axis| {
+            try writer.print("{s}── {s} -> ", .{ if (logical_axis == num_axes - 1) "└" else "├", tag });
             try self.formatAxisMapping(writer, logical_axis);
             try writer.writeAll("\n");
         }
@@ -2109,7 +2200,7 @@ pub const DeviceGrid = struct {
             }
         }
         const devices = mesh_.devicesInCanonicalOrder();
-        if (devices.len > Platform.MAX_NUM_DEVICES) return error.InvalidPhysicalMesh;
+        if (devices.len == 0 or devices.len > Platform.MAX_NUM_DEVICES) return error.InvalidPhysicalMesh;
         var grid: DeviceGrid = .{
             .rank = @intCast(mesh_.logical.axes.len),
             .device_count = devices.len,
@@ -2121,12 +2212,12 @@ pub const DeviceGrid = struct {
             for (strategy.bindings.constSlice()) |binding_| {
                 if (!std.mem.eql(u8, std.mem.span(binding_.logical), std.mem.span(logical_tag))) continue;
                 for (binding_.physical.constSlice()) |part| {
-                    if (part.size) |size| {
+                    if (part.portion) |portion| {
                         const info = mesh_.physical.axisInfo(part.axis) orelse return error.InvalidPhysicalAxis;
                         const physical_size: u32 = @intCast(info.size);
-                        if (size == 0 or part.stride == 0 or size > physical_size or part.stride > physical_size / size) return error.InvalidPartialBinding;
-                        if (physical_size % (part.stride * size) != 0) return error.InvalidPartialBinding;
-                        try grid.appendAxis(mesh_, logical_axis, part.axis, part.stride, size);
+                        if (portion.size == 0 or portion.stride == 0 or portion.size > physical_size or portion.stride > physical_size / portion.size) return error.InvalidPartialBinding;
+                        if (physical_size % (portion.stride * portion.size) != 0) return error.InvalidPartialBinding;
+                        try grid.appendAxis(mesh_, logical_axis, part.axis, portion.stride, portion.size);
                     } else {
                         for (strategy.foldSources(part.axis) orelse &.{part.axis}) |source| {
                             if (used.contains(source)) continue;
@@ -2137,10 +2228,8 @@ pub const DeviceGrid = struct {
                     }
                 }
             }
-            const dimension = mesh_.logical.dimensions[logical_axis];
-            if (dimension != -1) {
-                if (dimension <= 0) return error.InvalidLogicalDimension;
-                const size: u32 = @intCast(dimension);
+            if (mesh_.logical.dimensions[logical_axis]) |size| {
+                if (size == 0) return error.InvalidLogicalDimension;
                 if (grid.axis_sizes[logical_axis] % size != 0) return error.IncompatibleLogicalDimension;
                 grid.axis_sizes[logical_axis] = size;
                 // Keep the least-significant portion of the ordered binding; the rest replicates.
@@ -2189,11 +2278,14 @@ pub const Strategy = struct {
         target: PhysicalAxisTag,
         sources: PhysicalList,
     };
+    pub const Portion = struct {
+        stride: u32,
+        size: u32,
+    };
     pub const PhysicalBinding = struct {
         axis: PhysicalAxisTag,
-        stride: u32 = 1,
         /// null binds the whole axis (including any explicit fold).
-        size: ?u32 = null,
+        portion: ?Portion = null,
     };
     pub const Binding = struct {
         logical: Shape.Tag,
@@ -2237,8 +2329,8 @@ pub const Strategy = struct {
     /// Append the mixed-radix portion `(coordinate / stride) % size` of a physical axis.
     /// `stride * size` must divide the physical axis size. Partial bindings do not expand folds.
     /// Portions are concatenated in insertion order, most significant first.
-    pub fn addPartialBinding(self: *Strategy, logical: anytype, physical: PhysicalAxisTag, stride: u32, size: u32) void {
-        self.appendBinding(Shape.toTag(logical), .{ .axis = physical, .stride = stride, .size = size });
+    pub fn addPartialBinding(self: *Strategy, logical: anytype, physical: PhysicalAxisTag, portion: Portion) void {
+        self.appendBinding(Shape.toTag(logical), .{ .axis = physical, .portion = portion });
     }
 
     fn appendBinding(self: *Strategy, logical: Shape.Tag, physical: PhysicalBinding) void {
@@ -2284,70 +2376,231 @@ pub const Strategy = struct {
         self.folding.appendAssumeCapacity(.{ .target = target, .sources = list });
     }
 
-    /// suggest builds a Strategy from logical intents.
+    /// Suggests a placement strategy for `logical` on `physical`.
+    ///
+    /// Logical axes are ordered from outer (least communication-intensive) to
+    /// inner (most communication-intensive):
+    /// - Inner axes are assigned first to faster physical interconnect tiers.
+    ///   Within each tier: exact match, complete whole-axis fold, clean
+    ///   single-axis split, then general multi-axis split.
+    /// - When multiple logical axes share a physical axis, they are nested
+    ///   row-major from outer (highest stride) to inner (stride 1), leaving any
+    ///   unused capacity outermost as contiguous replicas.
+    /// - A single `null` dimension infers the remaining capacity
+    ///   (`total_available / fixed_product`), producing the exact same strategy
+    ///   as specifying that size explicitly.
+    /// - Multiple `null` dimensions each claim one remaining physical axis from
+    ///   innermost to outermost, fastest tier first (largest axis first within a tier).
     pub fn suggest(logical: LogicalMesh, physical: *const PhysicalMesh) Strategy {
         var strategy: Strategy = .{ .bindings = .empty, .folding = .empty };
 
-        const base_order = physical.shardableAxes();
         var available: stdx.BoundedArray(PhysicalAxisTag, MAX_MESH_RANK) = .empty;
-        for (base_order) |tag| {
-            if (physical.hasAxis(tag)) available.appendAssumeCapacity(tag);
+        for (physical.shardableAxes()) |tag| {
+            const info = physical.axisInfo(tag) orelse continue;
+            if (info.geometry == .isolated) continue;
+            available.appendAssumeCapacity(tag);
         }
-
-        if (available.len == 0) {
-            for (physical.axisOrder().slice()) |tag| available.appendAssumeCapacity(tag);
+        for (physical.axisOrder().constSlice()) |tag| {
+            if (std.mem.findScalar(PhysicalAxisTag, available.constSlice(), tag) != null) continue;
+            const info = physical.axisInfo(tag) orelse continue;
+            if (info.geometry == .isolated) continue;
+            available.appendAssumeCapacity(tag);
         }
 
         const avail = available.constSlice();
-        if (avail.len == 0) return strategy;
-        var remaining: [MAX_MESH_RANK]u32 = @splat(1);
-        for (avail, 0..) |tag, i| remaining[i] = @intCast(physical.axis(tag));
+        const num_logical = logical.axes.len;
+        if (avail.len == 0 or num_logical == 0) return strategy;
 
-        // Reserve fixed dimensions before automatic axes can consume their capacity.
-        // Carve fixed portions from the most-significant end, leaving a contiguous
-        // low-order portion for automatic axes (e.g. model parallelism on one link).
-        for ([_]bool{ true, false }) |fixed| {
-            var counters: std.EnumArray(LogicalAxisIntent, u32) = .initFill(0);
-            inline for (std.meta.tags(LogicalAxisIntent)) |target_intent| {
-                for (logical.axes.constSlice(), logical.intents.constSlice(), 0..) |tag, intent, logical_axis| {
-                    if (intent != target_intent) continue;
-                    const i = counters.get(target_intent);
-                    counters.set(target_intent, @intCast(i + 1));
-                    const dimension = logical.dimensions[logical_axis];
-                    if ((dimension != -1) != fixed) continue;
-                    const preferred = switch (target_intent) {
-                        .high_bandwidth => i % avail.len,
-                        .balanced => (avail.len / 2 + i) % avail.len,
-                        .low_bandwidth => avail.len - 1 - (i % avail.len),
-                    };
-                    if (fixed) {
-                        if (dimension <= 1) {
-                            strategy.addPartialBinding(tag, avail[preferred], 1, 1);
-                            continue;
+        var remaining: [MAX_MESH_RANK]u32 = @splat(1);
+        var total_available: u64 = 1;
+        for (avail, 0..) |tag, p| {
+            remaining[p] = @intCast(physical.axis(tag));
+            total_available *= remaining[p];
+        }
+
+        // Resolve explicit targets; a single `null` dimension takes the remaining capacity.
+        var target_sizes: [MAX_MESH_RANK]?u32 = logical.dimensions;
+        var auto_count: usize = 0;
+        var auto_index: usize = 0;
+        var fixed_product: ?u64 = 1;
+        for (0..num_logical) |l| {
+            if (target_sizes[l]) |dim| {
+                if (dim == 0) {
+                    fixed_product = null;
+                } else if (fixed_product) |prod| {
+                    fixed_product = std.math.mul(u64, prod, dim) catch null;
+                }
+            } else {
+                auto_count += 1;
+                auto_index = l;
+            }
+        }
+        if (auto_count == 1) {
+            if (fixed_product) |prod| {
+                if (total_available % prod == 0) {
+                    target_sizes[auto_index] = @intCast(@divExact(total_available, prod));
+                    auto_count = 0;
+                }
+            }
+        }
+
+        // assign[l][p] is the factor of avail[p] allocated to logical axis l.
+        var assign: [MAX_MESH_RANK][MAX_MESH_RANK]u32 = @splat(@splat(1));
+
+        // Phase 1: Assign all logical axes with known target sizes, innermost first.
+        var l_rev = num_logical;
+        while (l_rev > 0) {
+            l_rev -= 1;
+            const size = target_sizes[l_rev] orelse continue;
+            if (size <= 1) continue;
+
+            // When unresolved inner auto axes remain (only possible if auto_count >= 2),
+            // allocate outer fixed axes from slower tiers first so faster axes stay free.
+            const has_inner_auto = auto_count > 0 and blk: {
+                for (l_rev + 1..num_logical) |inner| {
+                    if (target_sizes[inner] == null) break :blk true;
+                }
+                break :blk false;
+            };
+
+            const saved_remaining = remaining;
+            var assigned_row: [MAX_MESH_RANK]u32 = @splat(1);
+            var needed = size;
+
+            const tier_order: [3]u2 = if (has_inner_auto) .{ 2, 1, 0 } else .{ 0, 1, 2 };
+            for (tier_order) |tier| {
+                if (needed == 1) break;
+                // Pass A: exact whole-axis match within this tier.
+                for (avail, 0..) |tag, p| {
+                    if (tag.tier() != tier) continue;
+                    if (remaining[p] == needed) {
+                        assigned_row[p] *= needed;
+                        remaining[p] = 1;
+                        needed = 1;
+                        break;
+                    }
+                }
+                if (needed == 1) break;
+                // Pass B: complete whole-axis fold within this tier (commit only if exact).
+                {
+                    var trial_remaining = remaining;
+                    var trial_row = assigned_row;
+                    var trial_needed = needed;
+                    for (avail, 0..) |tag, p| {
+                        if (tag.tier() != tier) continue;
+                        if (trial_remaining[p] > 1 and trial_needed % trial_remaining[p] == 0) {
+                            const take = trial_remaining[p];
+                            trial_row[p] *= take;
+                            trial_remaining[p] = 1;
+                            trial_needed = @divExact(trial_needed, take);
+                            if (trial_needed == 1) break;
                         }
-                        var needed: u32 = @intCast(dimension);
-                        for (0..avail.len) |offset| {
-                            const axis = if (target_intent == .low_bandwidth)
-                                (preferred + avail.len - offset) % avail.len
-                            else
-                                (preferred + offset) % avail.len;
-                            const size = std.math.gcd(needed, remaining[axis]);
-                            if (size == 1) continue;
-                            remaining[axis] = @divExact(remaining[axis], size);
-                            strategy.addPartialBinding(tag, avail[axis], remaining[axis], size);
-                            needed = @divExact(needed, size);
-                            if (needed == 1) break;
+                    }
+                    if (trial_needed == 1) {
+                        remaining = trial_remaining;
+                        assigned_row = trial_row;
+                        needed = 1;
+                        break;
+                    }
+                }
+                // Pass C: clean single-axis split within this tier (smallest fitting axis).
+                var best_p: ?usize = null;
+                for (avail, 0..) |tag, p| {
+                    if (tag.tier() != tier) continue;
+                    if (remaining[p] > needed and remaining[p] % needed == 0) {
+                        if (best_p == null or remaining[p] < remaining[best_p.?]) best_p = p;
+                    }
+                }
+                if (best_p) |p| {
+                    assigned_row[p] *= needed;
+                    remaining[p] = @divExact(remaining[p], needed);
+                    needed = 1;
+                    break;
+                }
+                // Pass D: general multi-axis allocation within this tier (whole divisors, then gcd).
+                for (avail, 0..) |tag, p| {
+                    if (tag.tier() != tier) continue;
+                    if (remaining[p] > 1 and needed % remaining[p] == 0) {
+                        const take = remaining[p];
+                        assigned_row[p] *= take;
+                        remaining[p] = 1;
+                        needed = @divExact(needed, take);
+                        if (needed == 1) break;
+                    }
+                }
+                if (needed == 1) break;
+                for (avail, 0..) |tag, p| {
+                    if (tag.tier() != tier) continue;
+                    const take = std.math.gcd(needed, remaining[p]);
+                    if (take <= 1) continue;
+                    assigned_row[p] *= take;
+                    remaining[p] = @divExact(remaining[p], take);
+                    needed = @divExact(needed, take);
+                    if (needed == 1) break;
+                }
+            }
+
+            if (needed == 1) {
+                assign[l_rev] = assigned_row;
+            } else {
+                // Roll back partial assignment; Mesh.init reports IncompatibleLogicalDimension.
+                remaining = saved_remaining;
+            }
+        }
+
+        // Phase 2: Multiple unresolved auto axes each claim one remaining physical axis,
+        // innermost logical axis first, fastest tier first, largest axis within a tier.
+        if (auto_count > 0) {
+            var l_auto = num_logical;
+            while (l_auto > 0) {
+                l_auto -= 1;
+                if (target_sizes[l_auto] != null) continue;
+                for ([_]u2{ 0, 1, 2 }) |tier| {
+                    var best_p: ?usize = null;
+                    for (avail, 0..) |tag, p| {
+                        if (tag.tier() != tier) continue;
+                        if (remaining[p] > 1 and (best_p == null or remaining[p] > remaining[best_p.?])) {
+                            best_p = p;
                         }
-                        // Mesh.init reports an incompatible dimension if capacity was insufficient.
-                        if (needed == @as(u32, @intCast(dimension))) strategy.addPartialBinding(tag, avail[preferred], 1, 1);
-                    } else if (remaining[preferred] > 1) {
-                        strategy.addPartialBinding(tag, avail[preferred], 1, remaining[preferred]);
-                        remaining[preferred] = 1;
+                    }
+                    if (best_p) |p| {
+                        assign[l_auto][p] = remaining[p];
+                        remaining[p] = 1;
+                        break;
                     }
                 }
             }
         }
-        if (strategy.bindings.len == 0) strategy.addPartialBinding(logical.axes.constSlice()[0], avail[0], 1, 1);
+
+        // Phase 3: Compute strides within each physical axis from innermost logical
+        // axis (stride 1) to outermost, leaving any unused capacity outermost as replicas.
+        var strides: [MAX_MESH_RANK][MAX_MESH_RANK]u32 = @splat(@splat(1));
+        for (0..avail.len) |p| {
+            var stride: u32 = 1;
+            var l = num_logical;
+            while (l > 0) {
+                l -= 1;
+                if (assign[l][p] > 1) {
+                    strides[l][p] = stride;
+                    stride *= assign[l][p];
+                }
+            }
+        }
+
+        // Phase 4: Emit bindings in canonical physical axisOrder() (outer -> inner)
+        // so folded physical axes match PhysicalMesh canonical order.
+        const canonical = physical.axisOrder();
+        for (logical.axes.constSlice(), 0..) |logical_tag, l| {
+            for (canonical.constSlice()) |phys_tag| {
+                const p = std.mem.findScalar(PhysicalAxisTag, avail, phys_tag) orelse continue;
+                if (assign[l][p] > 1) {
+                    strategy.addPartialBinding(logical_tag, phys_tag, .{ .stride = strides[l][p], .size = assign[l][p] });
+                }
+            }
+        }
+        if (strategy.bindings.len == 0) {
+            strategy.addPartialBinding(logical.axes.constSlice()[0], avail[0], .{ .stride = 1, .size = 1 });
+        }
 
         return strategy;
     }
@@ -2636,7 +2889,7 @@ test "mesh: unknown partitioning implies replication" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{ .batch = .low_bandwidth });
+    const logical: LogicalMesh = .init(.{.batch});
 
     const strategy: Strategy = .parseBindings(.{ .batch = .link_x });
     const mesh: Sharding.Mesh = try .init("folded_mesh", &physical, logical, strategy);
@@ -2657,25 +2910,157 @@ test "mesh: unknown partitioning implies replication" {
     });
 }
 
-test "suggest splits a one-dimensional topology for fixed data and automatic model axes" {
+test "suggest nests outer-to-inner logical axes identically for fixed and automatic sizes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const runner: ShardingTest = .init(allocator);
-    const logical = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 2, -1 });
     for ([_]usize{ 2, 4, 8 }) |count| {
         const physical = try runner.physical(.{count}, .{ .mesh = .torus });
-        const mesh_ = try Mesh.init("DP-MP", &physical, logical, .suggest(logical, &physical));
-        try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.data));
-        try std.testing.expectEqual(@as(u32, @intCast(count / 2)), mesh_.numPartitionsForLogicalAxis(.model));
-        try std.testing.expectEqual(1, mesh_.numReplicas());
-        for (0..count) |i| {
-            const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[i];
-            try std.testing.expectEqual(@as(u8, @intCast(i / (count / 2))), coords[0]);
-            try std.testing.expectEqual(@as(u8, @intCast(i % (count / 2))), coords[1]);
+        const tp: u32 = @intCast(count / 2);
+        const variants = [_]LogicalMesh{
+            .init(.{ .data = 2, .model = tp }),
+            .init(.{ .data = 2, .model = null }),
+            .init(.{ .data = null, .model = tp }),
+        };
+        for (variants) |logical| {
+            const mesh_ = try Mesh.init("DP-MP", &physical, logical, .suggest(logical, &physical));
+            try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.data));
+            try std.testing.expectEqual(tp, mesh_.numPartitionsForLogicalAxis(.model));
+            try std.testing.expectEqual(1, mesh_.numReplicas());
+            for (0..count) |i| {
+                const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[i];
+                try std.testing.expectEqual(@as(u8, @intCast(i / (count / 2))), coords[0]);
+                try std.testing.expectEqual(@as(u8, @intCast(i % (count / 2))), coords[1]);
+            }
+            const shape = Shape.init(.{ .b = 8, .m = 8 }, .f32).withPartitioning(&mesh_, .{ .b = .data, .m = .model });
+            try runner.run(.{ .mesh = &mesh_, .shape = shape, .expected_num_partitions = @intCast(count), .expected_num_replicas = 1 });
         }
-        const shape = Shape.init(.{ .b = 8, .m = 8 }, .f32).withPartitioning(&mesh_, .{ .b = .data, .m = .model });
-        try runner.run(.{ .mesh = &mesh_, .shape = shape, .expected_num_partitions = @intCast(count), .expected_num_replicas = 1 });
+    }
+
+    // Three axes on a 1D mesh nest outer-to-inner regardless of which single axis is inferred.
+    const physical8 = try runner.physical(.{8}, .point_to_point);
+    for ([_]LogicalMesh{
+        .init(.{ .data = 2, .ctx = 2, .model = 2 }),
+        .init(.{ .data = 2, .ctx = null, .model = 2 }),
+        .init(.{ .data = 2, .ctx = 2, .model = null }),
+    }) |logical| {
+        const mesh3 = try Mesh.init("3d-on-1d", &physical8, logical, .suggest(logical, &physical8));
+        for (0..8) |i| {
+            const coords: [MAX_MESH_RANK]u8 = mesh3.grid.logical_coords[i];
+            try std.testing.expectEqual(@as(u8, @intCast(i / 4)), coords[0]);
+            try std.testing.expectEqual(@as(u8, @intCast((i / 2) % 2)), coords[1]);
+            try std.testing.expectEqual(@as(u8, @intCast(i % 2)), coords[2]);
+        }
+    }
+
+    // Partial device usage places unused capacity outermost so each replica is contiguous.
+    const partial_logical: LogicalMesh = .init(.{ .data = 2, .model = 2 });
+    const partial_mesh = try Mesh.init("partial", &physical8, partial_logical, .suggest(partial_logical, &physical8));
+    try std.testing.expectEqual(4, partial_mesh.numPartitions());
+    try std.testing.expectEqual(2, partial_mesh.numReplicas());
+    for (0..8) |i| {
+        const coords: [MAX_MESH_RANK]u8 = partial_mesh.grid.logical_coords[i];
+        try std.testing.expectEqual(@as(u8, @intCast((i / 2) % 2)), coords[0]);
+        try std.testing.expectEqual(@as(u8, @intCast(i % 2)), coords[1]);
+    }
+}
+
+test "suggest matches peer physical axes without splitting and respects interconnect tiers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const runner: ShardingTest = .init(allocator);
+
+    // 2x4 torus: exact whole-axis match avoids splitting link_y.
+    const physical2x4 = try runner.physical(.{ 2, 4 }, .{ .mesh = .torus });
+    for ([_]LogicalMesh{
+        .init(.{ .data = 2, .model = 4 }),
+        .init(.{ .data = 2, .model = null }),
+    }) |logical| {
+        const mesh_ = try Mesh.init("dp2-tp4", &physical2x4, logical, .suggest(logical, &physical2x4));
+        try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_x}, mesh_.binding(0));
+        try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_y}, mesh_.binding(1));
+        for (0..8) |i| {
+            const coords: [MAX_MESH_RANK]u8 = mesh_.grid.logical_coords[i];
+            try std.testing.expectEqual(@as(u8, @intCast(i / 4)), coords[0]);
+            try std.testing.expectEqual(@as(u8, @intCast(i % 4)), coords[1]);
+        }
+    }
+
+    const dp4_tp2: LogicalMesh = .init(.{ .data = 4, .model = 2 });
+    const mesh_dp4 = try Mesh.init("dp4-tp2", &physical2x4, dp4_tp2, .suggest(dp4_tp2, &physical2x4));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_y}, mesh_dp4.binding(0));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_x}, mesh_dp4.binding(1));
+
+    // Hierarchical [bus(2), link(4)] (cuda and oneapi): inner model=2 splits fast .link
+    // rather than jumping to slower .bus for an exact size match, and .bus stays usable.
+    for ([_]Target{ .oneapi, .cuda }) |target| {
+        var nodes: [2]PhysicalNode = undefined;
+        for (&nodes, 0..) |*bus_child, b| {
+            const links = try allocator.alloc(PhysicalNode, 4);
+            for (links, 0..) |*leaf, l| {
+                leaf.* = .{ .leaf = .{ .id = @intCast(b * 4 + l), .coords = Device.undefined_coords } };
+            }
+            bus_child.* = .axis(.link, .point_to_point, links);
+        }
+        const hierarchical = try PhysicalMesh.fromTree(allocator, target, .axis(.bus, .tree, &nodes));
+        const hier_logical: LogicalMesh = .init(.{ .data = 4, .model = 2 });
+        const hier_mesh = try Mesh.init("hier", &hierarchical, hier_logical, .suggest(hier_logical, &hierarchical));
+        try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link}, hier_mesh.binding(1));
+        try std.testing.expectEqual(4, hier_mesh.numPartitionsForLogicalAxis(.data));
+        try std.testing.expectEqual(2, hier_mesh.numPartitionsForLogicalAxis(.model));
+    }
+
+    // Isolated physical axes are excluded from Strategy.suggest.
+    var iso_nodes: [2]PhysicalNode = undefined;
+    for (&iso_nodes, 0..) |*iso_child, b| {
+        const links = try allocator.alloc(PhysicalNode, 2);
+        for (links, 0..) |*leaf, l| {
+            leaf.* = .{ .leaf = .{ .id = @intCast(b * 2 + l), .coords = Device.undefined_coords } };
+        }
+        iso_child.* = .axis(.link, .point_to_point, links);
+    }
+    const isolated = try PhysicalMesh.fromTree(allocator, .cuda, .axis(.bus, .isolated, &iso_nodes));
+    const iso_mesh = try Mesh.init("iso", &isolated, .init(.{.model}), .suggest(.init(.{.model}), &isolated));
+    try std.testing.expectEqual(2, iso_mesh.numPartitionsForLogicalAxis(.model));
+    try std.testing.expectEqual(2, iso_mesh.numReplicas());
+
+    // Single-axis split beats cross-axis fragmentation within a tier.
+    {
+        const phys = try runner.physical(.{ 2, 8 }, .{ .mesh = .torus });
+        const logical: LogicalMesh = .init(.{ .model = 4 });
+        const mesh_ = try Mesh.init("single-split", &phys, logical, .suggest(logical, &phys));
+        try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_y}, mesh_.binding(0));
+        try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.model));
+    }
+    {
+        // Even when a preceding axis shares a factor (gcd(6, 4) = 2), suggest picks
+        // the single axis divisible by 4 instead of splitting across both axes.
+        const phys = try runner.physical(.{ 6, 8 }, .{ .mesh = .torus });
+        const strategy = Strategy.suggest(.init(.{ .model = 4 }), &phys);
+        try std.testing.expectEqual(@as(usize, 1), strategy.bindings.len);
+        const parts = strategy.bindings.get(0).physical.constSlice();
+        try std.testing.expectEqual(@as(usize, 1), parts.len);
+        try std.testing.expectEqual(PhysicalAxisTag.link_y, parts[0].axis);
+        try std.testing.expectEqual(Strategy.Portion{ .stride = 1, .size = 4 }, parts[0].portion.?);
+    }
+
+    // Multiple automatic axes on an asymmetric same-tier mesh give the inner axis
+    // the larger physical axis.
+    const auto2x4 = try Mesh.init("auto2x4", &physical2x4, .init(.{ .data, .model }), .suggest(.init(.{ .data, .model }), &physical2x4));
+    try std.testing.expectEqual(2, auto2x4.numPartitionsForLogicalAxis(.data));
+    try std.testing.expectEqual(4, auto2x4.numPartitionsForLogicalAxis(.model));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_x}, auto2x4.binding(0));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_y}, auto2x4.binding(1));
+
+    // A single automatic axis folds all physical axes in canonical order.
+    const physical3d = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
+    const single_auto = try Mesh.init("all", &physical3d, .init(.{.model}), .suggest(.init(.{.model}), &physical3d));
+    try std.testing.expectEqual(8, single_auto.numPartitionsForLogicalAxis(.model));
+    try std.testing.expectEqual(1, single_auto.numReplicas());
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), single_auto.grid.logical_coords[i][0]);
     }
 }
 
@@ -2684,20 +3069,61 @@ test "suggest reserves fixed dimensions across physical axes before automatic al
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 4, 3 }, .{ .mesh = .torus });
-    const logical = try LogicalMesh.init(.{ .model, .data }, &.{ .high_bandwidth, .low_bandwidth }, &.{ -1, 6 });
+    const logical: LogicalMesh = .init(.{ .data = 6, .model = null });
     const mesh_ = try Mesh.init("split", &physical, logical, .suggest(logical, &physical));
-    try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.data));
+    try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(1, mesh_.numReplicas());
 
-    const fixed = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 3, 4 });
+    const fixed: LogicalMesh = .init(.{ .data = 3, .model = 4 });
     const fixed_mesh = try Mesh.init("fixed", &physical, fixed, .suggest(fixed, &physical));
     try std.testing.expectEqual(12, fixed_mesh.numPartitions());
-    const impossible = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 5, -1 });
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_y}, fixed_mesh.binding(0));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{.link_x}, fixed_mesh.binding(1));
+
+    const impossible: LogicalMesh = .init(.{ .data = 5, .model = null });
     try std.testing.expectError(error.IncompatibleLogicalDimension, Mesh.init("impossible", &physical, impossible, .suggest(impossible, &physical)));
-    const replica_logical = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 1, 1 });
+
+    const zero_dim: u32 = 0;
+    const invalid_zero: LogicalMesh = .init(.{ .data = zero_dim, .model = 2 });
+    try std.testing.expectError(error.InvalidLogicalDimension, Mesh.init("zero", &physical, invalid_zero, .suggest(invalid_zero, &physical)));
+
+    const replica_logical: LogicalMesh = .init(.{ .data = 1, .model = 1 });
     const replica_mesh = try Mesh.init("replicated", &physical, replica_logical, .suggest(replica_logical, &physical));
     try std.testing.expectEqual(12, replica_mesh.numReplicas());
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{}, replica_mesh.binding(0));
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{}, replica_mesh.binding(1));
+}
+
+test "Mesh.flatten preserves row-major device order and replicas on arbitrary topologies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const runner: ShardingTest = .init(arena.allocator());
+
+    // On 2x4 with (data=4, model=2), dp maps data->link_y and model->link_x,
+    // so flattened order differs from canonical device order.
+    const physical2x4 = try runner.physical(.{ 2, 4 }, .{ .mesh = .torus });
+    const dp_logical: LogicalMesh = .init(.{ .data = 4, .model = 2 });
+    const dp = try Mesh.init("dp", &physical2x4, dp_logical, .suggest(dp_logical, &physical2x4));
+    const flat = dp.flatten("tp", .model);
+    try std.testing.expectEqual(8, flat.numPartitions());
+    try std.testing.expectEqual(1, flat.numReplicas());
+    for (0..8) |i| {
+        const dc = dp.grid.logical_coords[i];
+        try std.testing.expectEqual(@as(u8, dc[0] * 2 + dc[1]), flat.grid.logical_coords[i][0]);
+    }
+
+    // Flattening preserves extra physical replicas.
+    const physical3d = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
+    const dp2x2: LogicalMesh = .init(.{ .data = 2, .model = 2 });
+    const partial = try Mesh.init("partial", &physical3d, dp2x2, .suggest(dp2x2, &physical3d));
+    const partial_flat = partial.flatten("flat_partial", .all);
+    try std.testing.expectEqual(4, partial_flat.numPartitions());
+    try std.testing.expectEqual(2, partial_flat.numReplicas());
+    for (0..8) |i| {
+        const dc = partial.grid.logical_coords[i];
+        try std.testing.expectEqual(@as(u8, dc[0] * 2 + dc[1]), partial_flat.grid.logical_coords[i][0]);
+    }
 }
 
 test "mesh: suggest strategy realization" {
@@ -2707,10 +3133,7 @@ test "mesh: suggest strategy realization" {
 
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
 
-    const logical: LogicalMesh = .mesh(.{
-        .batch = .low_bandwidth,
-        .model = .high_bandwidth,
-    });
+    const logical: LogicalMesh = .init(.{ .batch, .model });
 
     const strategy: Strategy = .suggest(logical, &physical);
     const mesh: Mesh = try .init("suggested_mesh", &physical, logical, strategy);
@@ -2724,12 +3147,12 @@ test "mesh: suggest strategy realization" {
         .expected_sdy = "#sdy.sharding<@suggested_mesh, [{\"batch\"}, {\"model\"}], replicated={\"__replica_0\"}>",
         .expected_shards = &.{
             .{ .device_id = 0, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } }, // x0, y0, z0
-            .{ .device_id = 1, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } }, // x0, y0, z1 (batch split)
-            .{ .device_id = 2, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } }, // x0, y1, z0 (replicated y)
+            .{ .device_id = 1, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } }, // x0, y0, z1 (replicated z)
+            .{ .device_id = 2, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } }, // x0, y1, z0 (batch split)
             .{ .device_id = 3, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } }, // x0, y1, z1
             .{ .device_id = 4, .slices = &.{ .{ 0, 2 }, .{ 2, 2 } } }, // x1, y0, z0 (model split)
-            .{ .device_id = 5, .slices = &.{ .{ 2, 2 }, .{ 2, 2 } } },
-            .{ .device_id = 6, .slices = &.{ .{ 0, 2 }, .{ 2, 2 } } },
+            .{ .device_id = 5, .slices = &.{ .{ 0, 2 }, .{ 2, 2 } } },
+            .{ .device_id = 6, .slices = &.{ .{ 2, 2 }, .{ 2, 2 } } },
             .{ .device_id = 7, .slices = &.{ .{ 2, 2 }, .{ 2, 2 } } },
         },
     });
@@ -2742,10 +3165,7 @@ test "mesh: suggest leaves conflicting logical axes replicated" {
 
     const physical = try runner.physical(.{4}, .point_to_point);
 
-    const logical: LogicalMesh = .mesh(.{
-        .model = .high_bandwidth,
-        .experts = .high_bandwidth,
-    });
+    const logical: LogicalMesh = .init(.{ .experts, .model });
 
     const strategy: Strategy = .suggest(logical, &physical);
 
@@ -2786,7 +3206,7 @@ test "mesh: multiple physical axes on one logical dimension (folding)" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{ .model = .high_bandwidth });
+    const logical: LogicalMesh = .init(.{.model});
 
     {
         const strategy: Strategy = .parseBindings(.{ .model = .{ .link_x, .link_y } });
@@ -2833,7 +3253,7 @@ test "mesh: explicit strategy folding" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{ .model = .high_bandwidth });
+    const logical: LogicalMesh = .init(.{.model});
 
     var strategy: Strategy = .parseBindings(.{ .model = .link_x });
     strategy.addFold(.link_x, &.{ .link_x, .link_z });
@@ -2864,7 +3284,7 @@ test "mesh: open and replicated dimension mix" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{ .batch = .low_bandwidth, .model = .high_bandwidth });
+    const logical: LogicalMesh = .init(.{ .batch, .model });
 
     const strategy: Strategy = .parseBindings(.{ .batch = .link_x, .model = .link_y });
 
@@ -2890,7 +3310,7 @@ test "mesh: full 3D cluster mesh" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{ .batch = .low_bandwidth, .model = .high_bandwidth, .context = .balanced });
+    const logical: LogicalMesh = .init(.{ .batch, .model, .context });
 
     const strategy: Strategy = .parseBindings(.{
         .batch = .link_x,
@@ -2926,10 +3346,7 @@ test "mesh: num partitions for logical axis" {
     const runner: ShardingTest = .init(arena.allocator());
 
     const physical: PhysicalMesh = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    const logical: LogicalMesh = .mesh(.{
-        .model = .high_bandwidth,
-        .batch = .low_bandwidth,
-    });
+    const logical: LogicalMesh = .init(.{ .model, .batch });
 
     var strategy: Strategy = .parseBindings(.{ .model = .link_x });
     strategy.addFold(.link_x, &.{ .link_x, .link_z });
@@ -2945,7 +3362,7 @@ test "mesh: size-one and unbound logical axes leave all devices replicated" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 1, 6 }, .{ .mesh = .torus });
-    const mesh_ = try Mesh.init("replicas", &physical, .mesh(.{ .data = .balanced, .model = .balanced }), .parseBindings(.{ .data = .link_x }));
+    const mesh_ = try Mesh.init("replicas", &physical, .init(.{ .data, .model }), .parseBindings(.{ .data = .link_x }));
     try runner.run(.{
         .mesh = &mesh_,
         .shape = Shape.init(.{ .batch = 12 }, .f32).withPartitioning(&mesh_, .{ .batch = .data }),
@@ -2961,7 +3378,7 @@ test "mesh: logical partitions and replicas can have different sizes" {
     const physical = try runner.physical(.{ 2, 3, 2 }, .{ .mesh = .torus });
     var strategy: Strategy = .parseBindings(.{ .model = .link_x });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
-    const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced }), strategy);
+    const mesh_ = try Mesh.init("folded", &physical, .init(.{.model}), strategy);
     try runner.run(.{
         .mesh = &mesh_,
         .shape = Shape.init(.{ .model = 8 }, .f32).withPartitioning(&mesh_, .{ .model = .model }),
@@ -2975,7 +3392,7 @@ test "localized shapes do not retain global sharding" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{2}, .{ .mesh = .torus });
-    const mesh_ = try Mesh.init("local", &physical, .mesh(.{ .batch = .balanced }), .parseBindings(.{ .batch = .link_x }));
+    const mesh_ = try Mesh.init("local", &physical, .init(.{.batch}), .parseBindings(.{ .batch = .link_x }));
     try std.testing.expectEqual(mesh_.bindings.constSlice()[0].constSlice().ptr, mesh_.binding(0).ptr);
     const global = Shape.init(.{ .batch = 8 }, .f32).withPartitioning(&mesh_, .{ .batch = .batch });
     const local = try shardedShape(global);
@@ -2991,7 +3408,7 @@ test "GSPMD tiles use tensor axis order and logical partition indices" {
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
-    const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
+    const mesh_ = try Mesh.init("tiles", &physical, .init(.{ .batch, .model }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
     const shape = Shape.init(.{ .batch = 8, .model = 8 }, .f32).withPartitioning(&mesh_, .{ .batch = .batch, .model = .model });
     const ids = try mesh_.gspmdTileAssignment(arena.allocator(), shape);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6, 1, 3, 5, 7 }, ids);
@@ -3003,7 +3420,7 @@ test "DeviceGrid stores aligned logical coordinates in canonical order" {
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(3 - i);
-    const mesh_ = try Mesh.init("grid", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), .parseBindings(.{ .model = .link_y, .data = .link_x }));
+    const mesh_ = try Mesh.init("grid", &physical, .init(.{ .model, .data }), .parseBindings(.{ .model = .link_y, .data = .link_x }));
     const expected = [_][4]u8{ .{ 0, 0, 0, 0 }, .{ 1, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 1, 1, 0, 0 } };
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&mesh_.grid.logical_coords) % 16);
     for (mesh_.grid.logical_coords[0..mesh_.grid.device_count], expected, 0..) |coords, want, i| {
@@ -3033,12 +3450,12 @@ test "partial bindings share physical axes and combine portions in order" {
     const allocator = arena.allocator();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 4, 6 }, .{ .mesh = .torus });
-    const logical = try LogicalMesh.init(.{ .model, .data }, &.{ .balanced, .low_bandwidth }, &.{ -1, -1 });
+    const logical: LogicalMesh = .init(.{ .model, .data });
     var strategy: Strategy = .init;
-    strategy.addPartialBinding(.model, .link_y, 2, 3);
-    strategy.addPartialBinding(.model, .link_x, 1, 2);
-    strategy.addPartialBinding(.data, .link_x, 2, 2);
-    strategy.addPartialBinding(.data, .link_y, 1, 2);
+    strategy.addPartialBinding(.model, .link_y, .{ .stride = 2, .size = 3 });
+    strategy.addPartialBinding(.model, .link_x, .{ .stride = 1, .size = 2 });
+    strategy.addPartialBinding(.data, .link_x, .{ .stride = 2, .size = 2 });
+    strategy.addPartialBinding(.data, .link_y, .{ .stride = 1, .size = 2 });
     const mesh_ = try Mesh.init("partial", &physical, logical, strategy);
     try std.testing.expectEqual(6, mesh_.numPartitionsForLogicalAxis(.model));
     try std.testing.expectEqual(4, mesh_.numPartitionsForLogicalAxis(.data));
@@ -3049,7 +3466,7 @@ test "partial bindings share physical axes and combine portions in order" {
         try std.testing.expectEqual((device.coords[0] / 2) * 2 + device.coords[1] % 2, coords[1]);
     }
     const formatted = try std.fmt.allocPrint(allocator, "{f}", .{mesh_});
-    try std.testing.expect(std.mem.indexOf(u8, formatted, "model (balanced) -> (link_y / 2) * 2 + (link_x % 2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "model -> (link_y / 2) * 2 + (link_x % 2)") != null);
     const shape = Shape.init(.{ .m = 12, .d = 8 }, .f32).withPartitioning(&mesh_, .{ .m = .model, .d = .data });
     try runner.run(.{ .mesh = &mesh_, .shape = shape, .expected_num_partitions = 24, .expected_num_replicas = 1 });
 }
@@ -3059,7 +3476,7 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 4, 6 }, .{ .mesh = .torus });
-    const logical = try LogicalMesh.init(.{ .model, .data, .unused }, &.{ .balanced, .low_bandwidth, .balanced }, &.{ 2, -1, 1 });
+    const logical: LogicalMesh = .init(.{ .model = 2, .data = null, .unused = 1 });
     var strategy: Strategy = .parseBindings(.{ .model = .link_x, .data = .link_y });
     const mesh_ = try Mesh.init("constrained", &physical, logical, strategy);
     try std.testing.expectEqual(2, mesh_.numPartitionsForLogicalAxis(.model));
@@ -3070,23 +3487,23 @@ test "fixed logical dimensions constrain whole partial and folded bindings" {
         try std.testing.expectEqual(device.coords[0] % 2, mesh_.grid.logical_coords[i][0]);
     }
 
-    const fixed = try LogicalMesh.init(.{.model}, &.{.balanced}, &.{2});
+    const fixed: LogicalMesh = .init(.{ .model = 2 });
     strategy = .init;
-    strategy.addPartialBinding(.model, .link_x, 1, 4);
+    strategy.addPartialBinding(.model, .link_x, .{ .stride = 1, .size = 4 });
     const partial = try Mesh.init("partial", &physical, fixed, strategy);
     try std.testing.expectEqual(2, partial.numPartitions());
     try std.testing.expectEqual(12, partial.numReplicas());
 
     strategy = .parseBindings(.{ .model = .link_x });
     strategy.addFold(.link_x, &.{ .link_y, .link_x });
-    const folded = try Mesh.init("folded", &physical, try LogicalMesh.init(.{.model}, &.{.balanced}, &.{8}), strategy);
+    const folded = try Mesh.init("folded", &physical, .init(.{ .model = 8 }), strategy);
     try std.testing.expectEqual(8, folded.numPartitions());
     try std.testing.expectEqual(3, folded.numReplicas());
     for (physical.devices_in_canonical_order, 0..) |device, i| {
         try std.testing.expectEqual((device.coords[1] * 4 + device.coords[0]) % 8, folded.grid.logical_coords[i][0]);
     }
-    for ([_]i32{ 5, 32 }) |dimension| {
-        try std.testing.expectError(error.IncompatibleLogicalDimension, Mesh.init("invalid", &physical, try LogicalMesh.init(.{.model}, &.{.balanced}, &.{dimension}), strategy));
+    for ([_]u32{ 5, 32 }) |dimension| {
+        try std.testing.expectError(error.IncompatibleLogicalDimension, Mesh.init("invalid", &physical, .init(.{ .model = dimension }), strategy));
     }
 }
 
@@ -3095,19 +3512,26 @@ test "partial bindings reject invalid portions and correlated logical axes" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{8}, .{ .mesh = .torus });
-    for ([_][2]u32{ .{ 0, 2 }, .{ 1, 0 }, .{ 3, 2 }, .{ 1, 3 }, .{ 4, 4 }, .{ 1, std.math.maxInt(u32) } }) |portion| {
+    for ([_]Strategy.Portion{
+        .{ .stride = 0, .size = 2 },
+        .{ .stride = 1, .size = 0 },
+        .{ .stride = 3, .size = 2 },
+        .{ .stride = 1, .size = 3 },
+        .{ .stride = 4, .size = 4 },
+        .{ .stride = 1, .size = std.math.maxInt(u32) },
+    }) |portion| {
         var strategy: Strategy = .init;
-        strategy.addPartialBinding(.model, .link_x, portion[0], portion[1]);
-        try std.testing.expectError(error.InvalidPartialBinding, Mesh.init("invalid", &physical, .mesh(.{ .model = .balanced }), strategy));
+        strategy.addPartialBinding(.model, .link_x, portion);
+        try std.testing.expectError(error.InvalidPartialBinding, Mesh.init("invalid", &physical, .init(.{.model}), strategy));
     }
     var strategy: Strategy = .init;
-    strategy.addPartialBinding(.model, .link_y, 1, 2);
-    try std.testing.expectError(error.InvalidPhysicalAxis, Mesh.init("invalid", &physical, .mesh(.{ .model = .balanced }), strategy));
+    strategy.addPartialBinding(.model, .link_y, .{ .stride = 1, .size = 2 });
+    try std.testing.expectError(error.InvalidPhysicalAxis, Mesh.init("invalid", &physical, .init(.{.model}), strategy));
     strategy = .init;
-    strategy.addPartialBinding(.model, .link_x, 1, 2);
-    strategy.addPartialBinding(.data, .link_x, 1, 2);
+    strategy.addPartialBinding(.model, .link_x, .{ .stride = 1, .size = 2 });
+    strategy.addPartialBinding(.data, .link_x, .{ .stride = 1, .size = 2 });
     // Four claimed partitions fit on eight devices, but only two coordinates occur.
-    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), strategy));
+    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .init(.{ .model, .data }), strategy));
 }
 
 test "DeviceGrid resolves folds once in strategy order" {
@@ -3119,7 +3543,7 @@ test "DeviceGrid resolves folds once in strategy order" {
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(11 - i);
     var strategy: Strategy = .parseBindings(.{ .model = .{ .link_x, .link_z } });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
-    const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced }), strategy);
+    const mesh_ = try Mesh.init("folded", &physical, .init(.{.model}), strategy);
     strategy.folding = .empty;
 
     try std.testing.expectEqual(4, mesh_.numPartitions());
@@ -3129,7 +3553,7 @@ test "DeviceGrid resolves folds once in strategy order" {
         try std.testing.expectEqual(coord, mesh_.grid.logical_coords[i][0]);
     }
     const formatted = try std.fmt.allocPrint(allocator, "{f}", .{mesh_});
-    try std.testing.expect(std.mem.indexOf(u8, formatted, "model (balanced) -> link_z * 2 + link_x\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "model -> link_z * 2 + link_x\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, formatted, "model=0,1,2,3 -> devices=[11,9,7],[5,3,1],[10,8,6],[4,2,0]") != null);
 }
 
@@ -3140,11 +3564,11 @@ test "DeviceGrid validates fold sources and overlapping folded axes" {
     const physical = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
     var strategy: Strategy = .parseBindings(.{ .model = .link_x });
     strategy.addFold(.link_y, &.{ .link_y, .link_z });
-    try std.testing.expectError(error.InvalidPhysicalAxis, Mesh.init("invalid", &physical, .mesh(.{ .model = .balanced }), strategy));
+    try std.testing.expectError(error.InvalidPhysicalAxis, Mesh.init("invalid", &physical, .init(.{.model}), strategy));
 
     strategy = .parseBindings(.{ .model = .link_x, .data = .link_y });
     strategy.addFold(.link_x, &.{ .link_x, .link_y });
-    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), strategy));
+    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .init(.{ .model, .data }), strategy));
 }
 
 test "Placement owns dimensions and byte steps across copies" {
@@ -3172,7 +3596,7 @@ test "Placement byte steps and dot product exceed 32 bits" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{Platform.MAX_NUM_DEVICES}, .{ .mesh = .torus });
-    const mesh_ = try Mesh.init("wide", &physical, .mesh(.{ .model = .balanced }), .parseBindings(.{ .model = .link_x }));
+    const mesh_ = try Mesh.init("wide", &physical, .init(.{.model}), .parseBindings(.{ .model = .link_x }));
     const shape = Shape.init(.{ .m = 2 * Platform.MAX_NUM_DEVICES, .n = 1 << 30 }, .f32).withPartitioning(&mesh_, .{ .m = .model });
     const placement = try Sharding.Placement.init(&shape);
     try std.testing.expectEqual(@as(usize, 1) << 33, placement.byteOffset(1));
@@ -3187,7 +3611,7 @@ test "DeviceGrid rejects overlapping logical axes" {
     defer arena.deinit();
     const runner: ShardingTest = .init(arena.allocator());
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), .parseBindings(.{ .model = .{ .link_x, .link_y }, .data = .{ .link_y, .link_z } })));
+    try std.testing.expectError(error.OverlappingLogicalAxes, Mesh.init("overlap", &physical, .init(.{ .model, .data }), .parseBindings(.{ .model = .{ .link_x, .link_y }, .data = .{ .link_y, .link_z } })));
 }
 
 test "Shardy meshes preserve logical order and unused physical replicas" {
@@ -3196,7 +3620,7 @@ test "Shardy meshes preserve logical order and unused physical replicas" {
     const allocator = arena.allocator();
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
-    const mesh_ = try Mesh.init("logical", &physical, .mesh(.{ .batch = .balanced, .model = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
+    const mesh_ = try Mesh.init("logical", &physical, .init(.{ .batch, .model }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
     const registry: *mlir.DialectRegistry = try .init();
     defer registry.deinit();
     shardy.registerDialect(registry);
@@ -3226,7 +3650,7 @@ test "GSPMD attributes use logical tile sizes and replica groups" {
     const runner: ShardingTest = .init(allocator);
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
-    const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced, .unused = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
+    const mesh_ = try Mesh.init("tiles", &physical, .init(.{ .batch, .model, .unused }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
 
     const Case = struct { shape: Shape, expected: []const u8 };
     const cases = [_]Case{
@@ -3271,7 +3695,7 @@ test "GSPMD attributes preserve folded logical axis order" {
     const physical = try runner.physical(.{ 2, 2, 2 }, .{ .mesh = .torus });
     var strategy: Strategy = .parseBindings(.{ .model = .link_x, .batch = .link_y });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
-    const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced, .batch = .balanced }), strategy);
+    const mesh_ = try Mesh.init("folded", &physical, .init(.{ .model, .batch }), strategy);
     const sharded = Shape.init(.{ .model = 8, .batch = 8 }, .f32).withPartitioning(&mesh_, .{ .model = .model, .batch = .batch });
     const actual = try mesh_.gspmdShardingAttrForShape(allocator, ctx, sharded);
     try std.testing.expect(actual.eql(.string(ctx, "{devices=[4,2]0,2,4,6,1,3,5,7}")));
@@ -3295,7 +3719,7 @@ test "GSPMD executes a reduction across a folded logical axis" {
     defer platform.deinit(allocator, io);
     var strategy: Strategy = .parseBindings(.{ .model = .link_x, .data = .link_y });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
-    const mesh_ = try platform.registerMeshWithStrategy("logical", .mesh(.{ .data = .balanced, .model = .balanced }), strategy);
+    const mesh_ = try platform.registerMeshWithStrategy("logical", .init(.{ .data, .model }), strategy);
 
     const Functions = struct {
         fn forward(input: zml.Tensor) zml.Tensor {
