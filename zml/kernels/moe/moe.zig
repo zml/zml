@@ -144,10 +144,17 @@ pub const Partitioning = struct {
     },
     out_specs: Logical,
 
-    /// Shards the `.expert` dimension of both projections over `mesh_axis`.
+    /// Shards the `.expert` dimension of both projections over `mesh_axes`
+    /// (a single enum literal such as `.experts` or an ordered tuple such as `.{ .data, .model }`).
     /// Other dimensions, input tokens, routing IDs/weights and output are replicated.
-    pub fn expert(comptime mesh_axis: @EnumLiteral()) Partitioning {
-        const experts: Logical = .parse(.{ .expert = mesh_axis });
+    pub fn expert(comptime mesh_axes: anytype) Partitioning {
+        const experts: Logical = comptime blk: {
+            const parsed: Logical = .parse(.{ .expert = mesh_axes });
+            if (parsed.mapping.entries.get(0).dim == .open) {
+                @compileError("moe.Partitioning.expert requires closed sharding (mesh axis, tuple of mesh axes, or .replicated), not .open");
+            }
+            break :blk parsed;
+        };
         return .{
             .in_specs = .{
                 .input = .replicated,
@@ -206,15 +213,22 @@ pub fn forwardMoe(
     // The expert-axis reduction must add contributions for the same token rows.
     // Sharding tokens along that axis would mix contributions for different tokens.
     stdx.debug.assert(shapes.ids.partition(.t) == tokens and shapes.weights.partition(.t) == tokens and output_shape.partition(.t) == tokens and output_shape.partition(.d) == .replicated, "MoE input, routing and output must have matching token partitioning", .{});
-    stdx.debug.assert(shapes.down.partition(.expert) == experts and (!experts.isSharded() or experts != tokens), "MoE projections must agree on expert partitioning; tokens must be replicated along the expert axis", .{});
+    stdx.debug.assert(shapes.down.partition(.expert) == experts and !experts.overlaps(tokens), "MoE projections must agree on expert partitioning; tokens must be replicated along the expert axes", .{});
     for ([_]zml.Shape{ shapes.gate_up, shapes.down }) |shape| {
         stdx.debug.assert(!shape.containsPartitionSpec(.open), "MoE kernel weight partitioning must be closed", .{});
         for (0..shape.rank()) |axis| {
             stdx.debug.assert(axis == shape.axis(.expert) or shape.partition(axis) == .replicated, "MoE kernel weights can only be partitioned along experts", .{});
         }
     }
-    const expert_axis = experts.meshAxis();
-    const parallel = if (expert_axis) |axis| mesh.grid.axis_sizes[axis] > 1 else false;
+    const Logical = zml.Sharding.Partitioning.Logical;
+    const expert_axes = experts.axes();
+    var expert_partitions: u32 = 1;
+    var expert_tags: Logical.MeshAxes = .empty;
+    for (expert_axes.constSlice()) |axis| {
+        expert_partitions *= mesh.grid.axis_sizes[axis];
+        expert_tags.appendAssumeCapacity(mesh.logical.axes.get(axis));
+    }
+    const parallel = expert_partitions > 1;
     if (backend == .metal) stdx.debug.assert(!parallel, "This MoE backend does not support expert parallelism", .{});
 
     const Call = struct {
@@ -226,7 +240,7 @@ pub fn forwardMoe(
         backend: Backend,
         opts: Options,
         mesh: *const zml.Mesh,
-        expert_axis: ?u3,
+        expert_tags: Logical.MeshAxes,
         global_experts: u32,
 
         fn forward(args: @This(), _: zml.Shape) zml.Tensor {
@@ -235,7 +249,7 @@ pub fn forwardMoe(
                 .weights = args.weights,
                 .global_num_experts = args.global_experts,
                 .local_num_experts = @intCast(args.gate_up.weight.dim(.expert)),
-                .expert_start = if (args.expert_axis) |axis| zml.ops.axisIndex(args.mesh, args.mesh.logical.axes.get(axis)).convert(.i32).scale(args.gate_up.weight.dim(.expert)) else null,
+                .expert_start = if (args.expert_tags.len > 0) zml.ops.linearAxisIndex(args.mesh, args.expert_tags.constSlice()).convert(.i32).scale(args.gate_up.weight.dim(.expert)) else null,
             };
             const output = switch (args.backend) {
                 .stablehlo => stablehlo.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
@@ -246,7 +260,7 @@ pub fn forwardMoe(
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
-            return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
+            return if (args.expert_tags.len > 0) zml.ops.allReduceOnAxes(output, zml.Tensor.add, args.mesh, args.expert_tags.constSlice()) else output;
         }
     };
     const args: Call = .{
@@ -258,27 +272,23 @@ pub fn forwardMoe(
         .backend = backend,
         .opts = opts,
         .mesh = mesh,
-        .expert_axis = if (parallel) expert_axis else null,
+        .expert_tags = if (parallel) expert_tags else .empty,
         .global_experts = @intCast(gate_up.weight.dim(.expert)),
     };
-    const Logical = zml.Sharding.Partitioning.Logical;
+    const expert_spec = Logical.fromShapeAxes(shapes.gate_up, .expert);
     var projection_specs: [2]zml.ops.PartitionSpecs(nn.Linear) = undefined;
     for ([_]nn.Linear{ gate_up, down }, &projection_specs) |linear, *specs| {
         meta.mapAlloc(struct {
-            fn spec(ctx: struct { experts: i64, axis: ?zml.Shape.Tag }, tensor: zml.Tensor) Logical {
-                const axis = ctx.axis orelse return .replicated;
-                if (tensor.count() == 1) return .replicated;
+            fn spec(ctx: struct { experts: i64, expert_spec: Logical }, tensor: zml.Tensor) Logical {
+                if (ctx.expert_spec == .replicated or tensor.count() == 1) return .replicated;
                 // Packed scales may be untagged; experts are their leading dimension.
                 const dim = tensor.shape().hasTag(.expert) orelse 0;
                 stdx.debug.assert(tensor.dim(dim) == ctx.experts, "MoE tensor must contain {} experts, got {f}", .{ ctx.experts, tensor.shape() });
-                return .{ .mapping = .{
-                    .src = .init(&.{if (tensor.shape().hasTag(.expert) != null) zml.Shape.toTag(.expert) else zml.Shape.toTag(._0)}),
-                    .tgt = .init(&.{axis}),
-                } };
+                return if (tensor.shape().hasTag(.expert) != null) ctx.expert_spec else ctx.expert_spec.renameTag(.expert, ._0);
             }
         }.spec, zml.Compiler.current().arena.allocator(), .{
             .experts = linear.weight.dim(.expert),
-            .axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
+            .expert_spec = expert_spec,
         }, linear, specs) catch @panic("OOM");
     }
     // Option tensors with an `.expert` axis are sharded like the projections; others are replicated.
@@ -287,7 +297,7 @@ pub fn forwardMoe(
         fn spec(per_expert: Logical, tensor: zml.Tensor) Logical {
             return if (tensor.shape().hasTag(.expert) != null) per_expert else .replicated;
         }
-    }.spec, zml.Compiler.current().arena.allocator(), projection_specs[1].weight, opts, &opts_specs) catch @panic("OOM");
+    }.spec, zml.Compiler.current().arena.allocator(), expert_spec, opts, &opts_specs) catch @panic("OOM");
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
         .in_specs = .{
             .input = partitioning.in_specs.input,
@@ -299,4 +309,103 @@ pub fn forwardMoe(
         },
         .out_specs = partitioning.out_specs,
     });
+}
+
+test "forwardMoe shards experts across multiple mesh axes" {
+    if (comptime !zml.Target.cpu.isEnabled()) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    for ([_]u32{ 1, 2, 4 }) |data_parallel| {
+        const platform = try zml.Platform.init(allocator, io, .cpu, .{ .cpu = .{ .device_count = 4 } });
+        defer platform.deinit(allocator, io);
+        const dp = try platform.registerMesh("dp", .init(.{ .data = data_parallel, .model = null }));
+
+        const num_tokens = 4;
+        const width = 4;
+        const intermediate = 4;
+        const num_experts = 8;
+        const topk = 2;
+
+        const Outputs = struct { sharded: zml.Tensor, reference: zml.Tensor };
+        const Functions = struct {
+            fn forward(input: zml.Tensor) Outputs {
+                const dp_mesh = zml.Compiler.current().mesh(.dp);
+                const gate_up_shape: zml.Shape = .init(.{ .expert = num_experts, .dout = 2 * intermediate, .d = width }, .f32);
+                const down_shape: zml.Shape = .init(.{ .expert = num_experts, .d = width, .dout = intermediate }, .f32);
+                const gate_up_w = zml.Tensor.arange(.{ .end = @intCast(gate_up_shape.count()) }, .f32).scale(0.01).addConstant(-0.3).reshape(gate_up_shape);
+                const down_w = zml.Tensor.arange(.{ .end = @intCast(down_shape.count()) }, .f32).scale(0.01).addConstant(-0.2).reshape(down_shape);
+                const scale = zml.Tensor.arange(.{ .end = num_experts * width }, .f32).scale(0.05).addConstant(0.5).reshape(.{ .expert = num_experts, .d = width });
+
+                const ids = zml.Tensor.constantTensor(.init(.{ .t = num_tokens, .topk = topk }, .i32), std.mem.sliceAsBytes(&[_]i32{
+                    0, 7,
+                    2, 5,
+                    3, 4,
+                    6, -1,
+                }));
+                const weights = zml.Tensor.constantTensor(.init(.{ .t = num_tokens, .topk = topk }, .f32), std.mem.sliceAsBytes(&[_]f32{
+                    0.7, 0.3,
+                    0.4, 0.6,
+                    0.2, 0.8,
+                    1.0, 0.0,
+                }));
+                const opts: Options = .{
+                    .activation = .{ .swiglu = .{} },
+                    .quantize_input = false,
+                    .routing_weight_placement = .after_down,
+                    .normalize = .{ .per_route_after_down = .{ .rms = .{ .eps = 1e-2, .scale = scale } } },
+                };
+
+                const sharded_gate_up: nn.Linear = .init(gate_up_w.withPartitioning(.dp, .{ .expert = .{ .data, .model } }), null, .d);
+                const sharded_down: nn.Linear = .init(down_w.withPartitioning(.dp, .{ .expert = .{ .data, .model } }), null, .dout);
+                const sharded = forwardMoe(
+                    input,
+                    ids,
+                    weights,
+                    sharded_gate_up,
+                    sharded_down,
+                    .stablehlo,
+                    dp_mesh,
+                    .expert(.{ .data, .model }),
+                    opts,
+                );
+                const reference = forwardMoe(
+                    input,
+                    ids,
+                    weights,
+                    .init(gate_up_w, null, .d),
+                    .init(down_w, null, .dout),
+                    .stablehlo,
+                    zml.Compiler.current().platform.replicated_mesh,
+                    .expert(.replicated),
+                    opts,
+                );
+                return .{ .sharded = sharded, .reference = reference };
+            }
+        };
+
+        const input_shape: zml.Shape = .init(.{ .t = num_tokens, .d = width }, .f32);
+        const exe = try platform.compileFn(allocator, io, Functions.forward, .{zml.Tensor.fromShape(input_shape)}, .{ .meshes = &.{dp} });
+        defer exe.deinit();
+
+        var input_vals: [num_tokens][width]f32 = undefined;
+        for (0..num_tokens) |t| for (0..width) |d| {
+            input_vals[t][d] = @as(f32, @floatFromInt(@as(i32, @intCast(t * width + d)) - 7)) * 0.25;
+        };
+        var input_buf = try zml.Buffer.fromBytes(io, platform, input_shape, std.mem.asBytes(&input_vals));
+        defer input_buf.deinit();
+
+        var runner = try exe.runner(allocator);
+        defer runner.deinit(allocator);
+        var out: zml.Bufferized(Outputs) = undefined;
+        runner.run(io, .{input_buf}, .{&out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Outputs, &out);
+
+        const sharded = try out.sharded.getValue([num_tokens][width]f32, io);
+        const reference = try out.reference.getValue([num_tokens][width]f32, io);
+        for (0..num_tokens) |t| for (0..width) |d| {
+            try std.testing.expectApproxEqAbs(reference[t][d], sharded[t][d], 1e-4);
+        };
+    }
 }

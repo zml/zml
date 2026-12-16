@@ -202,7 +202,7 @@ pub const Shape = struct {
         return self._dims.constSlice();
     }
 
-    fn isAxisConvertible(comptime T: type) bool {
+    pub fn isAxisConvertible(comptime T: type) bool {
         return stdx.meta.isInteger(T) or isTagConvertible(T);
     }
 
@@ -440,15 +440,9 @@ pub const Shape = struct {
             }
 
             const partitioning = self._sharding.get(i);
-            switch (partitioning) {
-                .replicated => {},
-                .open => try writer.writeAll("/?"),
-                // this state is invalid, but don't panic cause we may be called from a panic
-                .out_of_bound => try writer.writeAll("/!"),
-                else => {
-                    const mesh_ax = partitioning.meshAxis().?;
-                    try writer.print("/{s}", .{self._sharding.mesh.?.logical.axes.get(mesh_ax)});
-                },
+            if (partitioning != .replicated) {
+                try writer.writeByte('/');
+                try partitioning.formatOnMesh(self._sharding.mesh, writer);
             }
 
             need_comma = true;
@@ -722,7 +716,7 @@ pub const Shape = struct {
 
         const shape = Shape.init(.{ .a = 10, .c = 12, .b = 11 }, .f32).withPartitioning(&test_mesh, .{ .a = .batch, .c = .colors, .b = .open }).transpose(.{ 0, 2, 1 });
         try testing.expect(shape.eqlWithTags(Shape.init(.{ .a = 10, .b = 11, .c = 12 }, .f32)));
-        try testing.expectEqualDeep(Sharding.Partitioning.init(&.{ .mesh_axis_0, .open, .mesh_axis_2 }), shape._sharding.partition);
+        try testing.expectEqualDeep(Sharding.Partitioning.init(&.{ .sharded(0), .open, .sharded(2) }), shape._sharding.partition);
     }
 
     /// Tag each ax of this shape with tags from a tuple.
@@ -891,19 +885,24 @@ pub const Shape = struct {
         stdx.debug.assertComptime(stdx.meta.isStruct(T), "Mapping must be a struct, e.g., .{ .old_axis = .new_axis }", .{});
         var res = self;
         for (0..self.rank()) |ax| {
-            const mesh_axis = self.partition(ax).meshAxis() orelse continue;
-            inline for (comptime std.meta.fieldNames(T)) |field_name| {
-                const old_axis = mesh.resolveLogicalAxis(toTag(field_name)) orelse
-                    stdx.debug.panic("Mesh '{s}' has no logical axis '{s}'", .{ mesh.name, field_name });
-                if (mesh_axis == old_axis) {
-                    const new_tag = toTag(@field(mapping, field_name));
-                    const new_axis = mesh.resolveLogicalAxis(new_tag) orelse
-                        stdx.debug.panic("Mesh '{s}' has no logical axis '{s}'", .{ mesh.name, new_tag });
-                    res._sharding = res._sharding.set(ax, .sharded(@intCast(new_axis)));
-                    break;
+            var dim_axes = self.partition(ax).axes();
+            if (dim_axes.len == 0) continue;
+            for (dim_axes.slice()) |*mesh_axis| {
+                inline for (comptime std.meta.fieldNames(T)) |field_name| {
+                    const old_axis = mesh.resolveLogicalAxis(toTag(field_name)) orelse
+                        stdx.debug.panic("Mesh '{s}' has no logical axis '{s}'", .{ mesh.name, field_name });
+                    if (mesh_axis.* == old_axis) {
+                        const new_tag = toTag(@field(mapping, field_name));
+                        const new_axis = mesh.resolveLogicalAxis(new_tag) orelse
+                            stdx.debug.panic("Mesh '{s}' has no logical axis '{s}'", .{ mesh.name, new_tag });
+                        mesh_axis.* = new_axis;
+                        break;
+                    }
                 }
             }
+            res._sharding = res._sharding.set(ax, .shardedAxes(dim_axes.constSlice()));
         }
+        stdx.debug.assert(res._sharding.partition.hasUniqueAxes(), "{f}.mapPartitioningAxes({s}, ...) produced duplicate mesh axes", .{ res, mesh.name });
         return res;
     }
 
@@ -917,6 +916,11 @@ pub const Shape = struct {
         const partial = shape.mapPartitioningAxes(&test_mesh, .{ .batch = .colors });
         try testing.expectEqual(Sharding.PartitionSpec.sharded(2), partial.partition(.batch));
         try testing.expectEqual(shape.partition(.features), partial.partition(.features));
+
+        const multi = Shape.init(.{ .batch = 64, .features = 512 }, .f32)
+            .withPartitioning(&test_mesh, .{ .batch = .{ .batch, .feature } });
+        const multi_mapped = multi.mapPartitioningAxes(&test_mesh, .{ .batch = .colors, .feature = .batch });
+        try testing.expectEqual(Sharding.PartitionSpec.shardedAxes(&.{ 2, 0 }), multi_mapped.partition(.batch));
     }
 
     pub fn withDefaultPartitioning(self: Shape) Shape {
@@ -1581,7 +1585,8 @@ pub const Shape = struct {
 
     test "shape transformations preserve partition specs and clear unused slots" {
         var shape = Shape.init(.{ 2, 3, 4 }, .f32);
-        shape._sharding = .{ .mesh = &test_mesh, .partition = Sharding.Partitioning.out_of_bound.set(0, .mesh_axis_0).set(1, .open).set(2, .mesh_axis_1) };
+        const multi: Sharding.PartitionSpec = .shardedAxes(&.{ 0, 2 });
+        shape._sharding = .{ .mesh = &test_mesh, .partition = Sharding.Partitioning.out_of_bound.set(0, multi).set(1, .open).set(2, .sharded(1)) };
         for ([_]Shape{
             shape.insert(1, .{5}),
             shape.append(.{5}),
@@ -1602,10 +1607,10 @@ pub const Shape = struct {
         try testing.expectEqual(parts.set(3, .replicated), shape.appendDim(5, null)._sharding.partition);
         try testing.expectEqual(parts.orderedRemove(1), shape.remove(1)._sharding.partition);
         const removed = shape.removeMany(.{ 0, 1 });
-        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, .mesh_axis_1), removed._sharding.partition);
+        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, .sharded(1)), removed._sharding.partition);
         try testing.expectEqual(Sharding.PartitionSpec.replicated, removed.append(.{5}).partition(1));
-        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, .mesh_axis_1).set(1, .mesh_axis_0).set(2, .open), shape.transpose(.{ 2, 0, 1 })._sharding.partition);
-        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, .mesh_axis_0).set(1, .replicated).set(2, .replicated).set(3, .mesh_axis_1), shape.splitAxis(1, .{ 1, 3 })._sharding.partition);
+        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, .sharded(1)).set(1, multi).set(2, .open), shape.transpose(.{ 2, 0, 1 })._sharding.partition);
+        try testing.expectEqual(Sharding.Partitioning.out_of_bound.set(0, multi).set(1, .replicated).set(2, .replicated).set(3, .sharded(1)), shape.splitAxis(1, .{ 1, 3 })._sharding.partition);
         try testing.expectEqual(Sharding.Partitioning.replicated(3), shape.withDefaultPartitioning()._sharding.partition);
         try testing.expectEqual(Sharding.Partitioning.replicated(3), shape.withReplicatedPartitioning()._sharding.partition);
     }

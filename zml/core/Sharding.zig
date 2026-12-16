@@ -21,6 +21,7 @@ mesh: ?*const Mesh,
 partition: Partitioning,
 
 pub const MAX_MESH_RANK = 4;
+pub const MeshAxis = std.math.IntFittingRange(0, MAX_MESH_RANK - 1);
 
 /// Full replication across participating devices.
 /// For buffers, each device holds a complete copy. Applied as a graph constraint,
@@ -87,14 +88,15 @@ test isCompatible {
     const tp: Mesh = .initTest(.tp, .{.model});
     const dp: Mesh = .initTest(.dp, .{ .data, .model });
 
-    const sharded: Sharding = .{ .mesh = &tp, .partition = .init(&.{ .mesh_axis_0, .replicated }) };
+    const sharded: Sharding = .{ .mesh = &tp, .partition = .init(&.{ .sharded(0), .replicated }) };
     const cases = [_]struct { lhs: Sharding, rhs: Sharding, compatible: bool }{
         .{ .lhs = .replicated, .rhs = .replicated, .compatible = true },
         .{ .lhs = .replicated, .rhs = sharded, .compatible = true },
         .{ .lhs = sharded, .rhs = sharded, .compatible = true },
         .{ .lhs = sharded, .rhs = .{ .mesh = &tp, .partition = .open(2) }, .compatible = true },
         .{ .lhs = sharded.set(1, .open), .rhs = sharded.set(0, .open), .compatible = true },
-        .{ .lhs = sharded, .rhs = sharded.set(0, .mesh_axis_1), .compatible = false },
+        .{ .lhs = sharded, .rhs = sharded.set(0, .sharded(1)), .compatible = false },
+        .{ .lhs = sharded, .rhs = sharded.set(0, .shardedAxes(&.{ 0, 1 })), .compatible = false },
         .{ .lhs = sharded, .rhs = sharded.set(0, .replicated), .compatible = false },
         .{ .lhs = sharded, .rhs = .{ .mesh = &dp, .partition = sharded.partition }, .compatible = false },
         .{ .lhs = sharded, .rhs = .{ .mesh = &dp, .partition = .open(2) }, .compatible = false },
@@ -113,8 +115,9 @@ test isCompatible {
 /// Without a mesh, prints `{replicated}` for full replication or `{open}` for
 /// unspecified graph sharding.
 ///
-/// With a mesh, entries follow tensor dimension order, e.g. `{data,replicated,?}@dp`:
+/// With a mesh, entries follow tensor dimension order, e.g. `{(data,model),replicated,?}@dp`:
 /// - `data`: split this dimension over the logical mesh axis named `data`.
+/// - `(data,model)`: split this dimension over `data` (major) then `model` (minor).
 /// - `replicated`: keep this dimension whole on each shard.
 /// - `?`: leave this dimension to partitioner inference during compilation.
 /// - `@dp`: the mesh name.
@@ -128,61 +131,141 @@ pub fn format(self: Sharding, writer: *std.Io.Writer) !void {
     try writer.writeByte('{');
     for (specs[0..rank], 0..) |spec, i| {
         if (i > 0) try writer.writeByte(',');
-        switch (spec) {
-            .replicated => try writer.writeAll("replicated"),
-            .open => try writer.writeByte('?'),
-            .out_of_bound => try writer.writeByte('!'),
-            else => try writer.print("{s}", .{mesh.logical.axes.get(spec.meshAxis().?)}),
-        }
+        try spec.formatOnMesh(mesh, writer);
     }
     try writer.print("}}@{s}", .{mesh.name});
 }
 
 /// Describes how one tensor dimension is distributed across a logical mesh.
-/// A mesh axis splits the dimension. `.replicated` keeps it whole on each shard.
-/// In a graph constraint, `.open` lets the partitioner choose either behavior.
-/// Executable buffers require closed sharding specs: a mesh axis or `.replicated`.
-pub const PartitionSpec = enum(u4) {
-    mesh_axis_0 = 0,
-    mesh_axis_1 = 1,
-    mesh_axis_2 = 2,
-    mesh_axis_3 = 3,
-    mesh_axis_4 = 4,
-    mesh_axis_5 = 5,
-    mesh_axis_6 = 6,
-    mesh_axis_7 = 7,
-    // an 8D mesh seems already a lot, the max we know about is 3D.
-    replicated = 8,
+/// One or more ordered mesh axes (major to minor) split the dimension.
+/// `.replicated` keeps it whole on each shard. In a graph constraint, `.open`
+/// lets the partitioner choose either behavior.
+/// Executable buffers require closed sharding specs: sharded or `.replicated`.
+pub const PartitionSpec = enum(u16) {
+    replicated = @bitCast(Repr{ .kind = .replicated, .len = 0, ._pad = 0, .axis_0 = 0, .axis_1 = 0, .axis_2 = 0, .axis_3 = 0 }),
+    open = @bitCast(Repr{ .kind = .open, .len = 0, ._pad = 0, .axis_0 = 0, .axis_1 = 0, .axis_2 = 0, .axis_3 = 0 }),
+    out_of_bound = @bitCast(Repr{ .kind = .out_of_bound, .len = 0, ._pad = 0, .axis_0 = 0, .axis_1 = 0, .axis_2 = 0, .axis_3 = 0 }),
+    _,
 
-    // Partitioning don't encode the rank of corresponding tensor, so this is used to mark invalid positions.
-    out_of_bound = 0xa,
-    open = 15,
+    const Kind = enum(u2) {
+        replicated = 0,
+        sharded = 1,
+        open = 2,
+        out_of_bound = 3,
+    };
 
-    pub fn sharded(mesh_axis: u3) PartitionSpec {
-        return @fromBackingInt(@intCast(mesh_axis));
+    const Repr = packed struct(u16) {
+        kind: Kind,
+        len: u3,
+        _pad: u3,
+        axis_0: MeshAxis,
+        axis_1: MeshAxis,
+        axis_2: MeshAxis,
+        axis_3: MeshAxis,
+    };
+
+    pub const Axes = stdx.BoundedArray(MeshAxis, MAX_MESH_RANK);
+
+    fn encode(r: Repr) PartitionSpec {
+        return @fromBackingInt(@as(u16, @bitCast(r)));
     }
 
-    /// Extract the mesh axis along which we are sharded. Null if not sharded.
-    pub fn meshAxis(self: PartitionSpec) ?u3 {
-        const ax = @backingInt(self);
-        return if (ax < @backingInt(PartitionSpec.replicated)) @intCast(ax) else null;
+    fn decode(self: PartitionSpec) Repr {
+        return @bitCast(@backingInt(self));
+    }
+
+    pub fn sharded(mesh_axis: MeshAxis) PartitionSpec {
+        return encode(.{ .kind = .sharded, .len = 1, ._pad = 0, .axis_0 = mesh_axis, .axis_1 = 0, .axis_2 = 0, .axis_3 = 0 });
+    }
+
+    pub fn shardedAxes(mesh_axes: []const MeshAxis) PartitionSpec {
+        stdx.debug.assert(mesh_axes.len > 0 and mesh_axes.len <= MAX_MESH_RANK, "PartitionSpec.shardedAxes expects 1..{d} axes, got {d}", .{ MAX_MESH_RANK, mesh_axes.len });
+        var used: std.StaticBitSet(MAX_MESH_RANK) = .empty;
+        var slots: [MAX_MESH_RANK]MeshAxis = @splat(0);
+        for (mesh_axes, 0..) |ax, i| {
+            stdx.debug.assert(!used.isSet(ax), "PartitionSpec.shardedAxes received duplicate mesh axis {d}", .{ax});
+            used.set(ax);
+            slots[i] = ax;
+        }
+        return encode(.{
+            .kind = .sharded,
+            .len = @intCast(mesh_axes.len),
+            ._pad = 0,
+            .axis_0 = slots[0],
+            .axis_1 = slots[1],
+            .axis_2 = slots[2],
+            .axis_3 = slots[3],
+        });
+    }
+
+    /// Ordered logical mesh axes (major to minor) sharding this dimension.
+    /// Empty when not sharded. Returned by value; do not retain a slice past the temporary.
+    pub fn axes(self: PartitionSpec) Axes {
+        const r = self.decode();
+        if (r.kind != .sharded) return .empty;
+        const all = [MAX_MESH_RANK]MeshAxis{ r.axis_0, r.axis_1, r.axis_2, r.axis_3 };
+        return .init(all[0..r.len]);
     }
 
     pub fn isSharded(self: PartitionSpec) bool {
-        return @backingInt(self) < @backingInt(PartitionSpec.replicated);
+        return self.decode().kind == .sharded;
     }
 
     pub fn isClosed(self: PartitionSpec) bool {
-        return @backingInt(self) <= @backingInt(PartitionSpec.replicated);
+        return switch (self) {
+            .replicated => true,
+            .open, .out_of_bound => false,
+            _ => self.isSharded(),
+        };
+    }
+
+    /// Returns true if both specs reference at least one common mesh axis.
+    pub fn overlaps(self: PartitionSpec, other: PartitionSpec) bool {
+        if (!self.isSharded() or !other.isSharded()) return false;
+        const a = self.axes();
+        const b = other.axes();
+        for (a.constSlice()) |ax| {
+            for (b.constSlice()) |bx| {
+                if (ax == bx) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Formats the spec against `mesh` without panicking on missing or out-of-range metadata.
+    pub fn formatOnMesh(self: PartitionSpec, mesh: ?*const Mesh, writer: *std.Io.Writer) !void {
+        switch (self) {
+            .replicated => try writer.writeAll("replicated"),
+            .open => try writer.writeByte('?'),
+            .out_of_bound => try writer.writeByte('!'),
+            _ => {
+                const dim_axes = self.axes();
+                const multi = dim_axes.len > 1;
+                if (multi) try writer.writeByte('(');
+                for (dim_axes.constSlice(), 0..) |ax, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    if (mesh) |m| {
+                        if (ax < m.logical.axes.len) {
+                            try writer.print("{s}", .{m.logical.axes.get(ax)});
+                            continue;
+                        }
+                    }
+                    try writer.print("axis_{d}", .{ax});
+                }
+                if (multi) try writer.writeByte(')');
+            },
+        }
     }
 
     test isClosed {
-        try std.testing.expect(PartitionSpec.mesh_axis_2.isClosed());
+        try std.testing.expect(PartitionSpec.sharded(2).isClosed());
+        try std.testing.expect(PartitionSpec.shardedAxes(&.{ 0, 1 }).isClosed());
         try std.testing.expect(!PartitionSpec.open.isClosed());
-
         try std.testing.expect(PartitionSpec.replicated.isClosed());
-
         try std.testing.expect(!PartitionSpec.out_of_bound.isClosed());
+        try std.testing.expect(PartitionSpec.shardedAxes(&.{ 0, 1 }) != PartitionSpec.shardedAxes(&.{ 1, 0 }));
+        try std.testing.expect(PartitionSpec.shardedAxes(&.{ 0, 1 }).overlaps(.sharded(1)));
+        try std.testing.expect(!PartitionSpec.shardedAxes(&.{ 0, 1 }).overlaps(.sharded(2)));
     }
 };
 
@@ -196,13 +279,6 @@ pub const Partitioner = union(enum) {
         };
     }
 };
-
-fn shapeHasAxisPartition(shape: Shape) bool {
-    for (0..shape.rank()) |ax| {
-        if (shape.partition(ax).meshAxis()) |_| return true;
-    }
-    return false;
-}
 
 pub const DimSharding = union(enum) {
     sharded: struct {
@@ -278,26 +354,17 @@ pub fn sdyManualAxesAttr(
     return .get(ctx, axes);
 }
 
-pub const Partitioning = packed struct {
-    _0: PartitionSpec,
-    _1: PartitionSpec,
-    _2: PartitionSpec,
-    _3: PartitionSpec,
-    _4: PartitionSpec,
-    _5: PartitionSpec,
-    _6: PartitionSpec,
-    _7: PartitionSpec,
+pub const Partitioning = struct {
+    specs: [MAX_RANK]PartitionSpec,
 
     pub const out_of_bound: Partitioning = splat(.out_of_bound);
 
     const MAX_RANK = Shape.MAX_RANK;
-    const Vec = @Vector(MAX_RANK, u4);
 
     pub fn init(specs: []const PartitionSpec) Partitioning {
+        std.debug.assert(specs.len <= MAX_RANK);
         var res: Partitioning = out_of_bound;
-        for (0.., specs) |i, spec| {
-            res = res.set(i, spec);
-        }
+        @memcpy(res.specs[0..specs.len], specs);
         return res;
     }
 
@@ -310,36 +377,31 @@ pub const Partitioning = packed struct {
     }
 
     pub fn splat(spec: PartitionSpec) Partitioning {
-        const vec: Vec = @splat(@backingInt(spec));
-        return @bitCast(vec);
+        return .{ .specs = @splat(spec) };
     }
 
     pub fn repeat(spec: PartitionSpec, rank_: usize) Partitioning {
         std.debug.assert(rank_ <= MAX_RANK);
-        const splatted: Vec = @splat(@backingInt(spec));
-        const mask = std.simd.iota(u4, 8) < @as(Vec, @splat(@truncate(rank_)));
-        return @bitCast(@select(u4, mask, splatted, @as(Vec, @bitCast(out_of_bound))));
+        var res: Partitioning = out_of_bound;
+        @memset(res.specs[0..rank_], spec);
+        return res;
     }
 
     pub fn get(p: Partitioning, ax: usize) PartitionSpec {
         std.debug.assert(ax < MAX_RANK);
-        const pack: u32 = @bitCast(p);
-        const shift: u5 = @intCast(4 * ax);
-        return @fromBackingInt(@truncate(pack >> shift));
+        return p.specs[ax];
     }
 
     pub fn set(p: Partitioning, ax: usize, spec: PartitionSpec) Partitioning {
         std.debug.assert(ax < MAX_RANK);
-        const pack: u32 = @bitCast(p);
-        const shift: u5 = @intCast(4 * ax);
-        const mask = @as(u32, 0xf) << shift;
-        return @bitCast((pack & ~mask) | (@as(u32, @backingInt(spec)) << shift));
+        var res = p;
+        res.specs[ax] = spec;
+        return res;
     }
 
     pub fn rank(p: Partitioning) u8 {
-        for (0..MAX_RANK) |i_usize| {
-            const i: u8 = @truncate(i_usize);
-            if (p.get(i) == .out_of_bound) return i;
+        for (p.specs, 0..) |spec, i| {
+            if (spec == .out_of_bound) return @intCast(i);
         }
         return MAX_RANK;
     }
@@ -347,32 +409,34 @@ pub const Partitioning = packed struct {
     /// Inserts a spec, shifting subsequent slots right and discarding the last slot.
     pub fn insert(p: Partitioning, ax: usize, spec: PartitionSpec) Partitioning {
         std.debug.assert(ax < MAX_RANK);
-        const pack: u32 = @bitCast(p);
-        const shift: u5 = @intCast(4 * ax);
-        const lower_mask = (@as(u32, 1) << shift) - 1;
-        return @bitCast((pack & lower_mask) | ((pack & ~lower_mask) << 4) | (@as(u32, @backingInt(spec)) << shift));
-    }
-
-    /// Removes a spec, shifting subsequent slots left and filling the last with unknown.
-    pub fn orderedRemove(p: Partitioning, ax: usize) Partitioning {
-        std.debug.assert(ax < MAX_RANK);
-        const pack: u32 = @bitCast(p);
-        const shift: u5 = @intCast(4 * ax);
-        const lower_mask = (@as(u32, 1) << shift) - 1;
-        return @bitCast((pack & lower_mask) | ((pack >> 4) & ~lower_mask) | (@as(u32, @backingInt(PartitionSpec.out_of_bound)) << 28));
-    }
-
-    pub fn toArray(p: Partitioning) [MAX_RANK]PartitionSpec {
-        var res: [MAX_RANK]PartitionSpec = undefined;
-        for (&res, 0..) |*spec, ax| spec.* = p.get(ax);
+        var res = p;
+        std.mem.copyBackwards(PartitionSpec, res.specs[ax + 1 ..], p.specs[ax .. MAX_RANK - 1]);
+        res.specs[ax] = spec;
         return res;
     }
 
+    /// Removes a spec, shifting subsequent slots left and filling the last with out_of_bound.
+    pub fn orderedRemove(p: Partitioning, ax: usize) Partitioning {
+        std.debug.assert(ax < MAX_RANK);
+        var res = p;
+        std.mem.copyForwards(PartitionSpec, res.specs[ax .. MAX_RANK - 1], p.specs[ax + 1 ..]);
+        res.specs[MAX_RANK - 1] = .out_of_bound;
+        return res;
+    }
+
+    pub fn toArray(p: Partitioning) [MAX_RANK]PartitionSpec {
+        return p.specs;
+    }
+
+    pub fn eql(lhs: Partitioning, rhs: Partitioning) bool {
+        return std.mem.eql(PartitionSpec, &lhs.specs, &rhs.specs);
+    }
+
     pub fn hasUniqueAxes(p: Partitioning) bool {
-        var used_mesh_axes: std.StaticBitSet(MAX_RANK) = .empty;
-        for (0..MAX_RANK) |shape_ax| {
-            const spec = p.get(shape_ax);
-            if (spec.meshAxis()) |mesh_axis| {
+        var used_mesh_axes: std.StaticBitSet(MAX_MESH_RANK) = .empty;
+        for (p.specs) |spec| {
+            const dim_axes = spec.axes();
+            for (dim_axes.constSlice()) |mesh_axis| {
                 if (used_mesh_axes.isSet(mesh_axis)) return false;
                 used_mesh_axes.set(mesh_axis);
             }
@@ -381,14 +445,24 @@ pub const Partitioning = packed struct {
     }
 
     test hasUniqueAxes {
-        try std.testing.expect(hasUniqueAxes(.init(&.{ .mesh_axis_0, .mesh_axis_1, .replicated, .mesh_axis_2 })));
-        try std.testing.expect(!hasUniqueAxes(.init(&.{ .mesh_axis_0, .mesh_axis_1, .replicated, .mesh_axis_0 })));
+        try std.testing.expect(hasUniqueAxes(.init(&.{ .sharded(0), .sharded(1), .replicated, .sharded(2) })));
+        try std.testing.expect(hasUniqueAxes(.init(&.{ .shardedAxes(&.{ 0, 1 }), .sharded(2), .replicated })));
+        try std.testing.expect(!hasUniqueAxes(.init(&.{ .sharded(0), .sharded(1), .replicated, .sharded(0) })));
+        try std.testing.expect(!hasUniqueAxes(.init(&.{ .shardedAxes(&.{ 0, 1 }), .sharded(1) })));
     }
 
-    test "packed access and updates" {
-        try std.testing.expectEqual(32, @bitSizeOf(Partitioning));
-        try std.testing.expectEqual(4, @sizeOf(Partitioning));
-        inline for (std.meta.tags(PartitionSpec)) |spec| {
+    test "access and updates" {
+        try std.testing.expectEqual(16, @sizeOf(Partitioning));
+        const sample_specs = [_]PartitionSpec{
+            .replicated,
+            .open,
+            .out_of_bound,
+            .sharded(0),
+            .sharded(3),
+            .shardedAxes(&.{ 0, 1 }),
+            .shardedAxes(&.{ 2, 1, 0, 3 }),
+        };
+        for (sample_specs) |spec| {
             const filled = Partitioning.splat(spec);
             for (0..MAX_RANK) |ax| {
                 try std.testing.expectEqual(spec, filled.get(ax));
@@ -407,17 +481,25 @@ pub const Partitioning = packed struct {
     }
 
     test "insertion and removal at every slot" {
-        var parts: Partitioning = .out_of_bound;
-        for (0..MAX_RANK) |ax| parts = parts.set(ax, @fromBackingInt(@intCast(ax)));
-        const original = parts.toArray();
+        const original_specs = [MAX_RANK]PartitionSpec{
+            .sharded(0),
+            .sharded(1),
+            .sharded(2),
+            .sharded(3),
+            .shardedAxes(&.{ 0, 1 }),
+            .replicated,
+            .open,
+            .out_of_bound,
+        };
+        const parts: Partitioning = .{ .specs = original_specs };
         for (0..MAX_RANK) |ax| {
-            var inserted = original;
-            std.mem.copyBackwards(PartitionSpec, inserted[ax + 1 ..], original[ax .. MAX_RANK - 1]);
+            var inserted = original_specs;
+            std.mem.copyBackwards(PartitionSpec, inserted[ax + 1 ..], original_specs[ax .. MAX_RANK - 1]);
             inserted[ax] = .open;
             try std.testing.expectEqualSlices(PartitionSpec, &inserted, &parts.insert(ax, .open).toArray());
 
-            var removed = original;
-            std.mem.copyForwards(PartitionSpec, removed[ax .. MAX_RANK - 1], original[ax + 1 ..]);
+            var removed = original_specs;
+            std.mem.copyForwards(PartitionSpec, removed[ax .. MAX_RANK - 1], original_specs[ax + 1 ..]);
             removed[MAX_RANK - 1] = .out_of_bound;
             try std.testing.expectEqualSlices(PartitionSpec, &removed, &parts.orderedRemove(ax).toArray());
             try std.testing.expectEqual(parts, parts.orderedRemove(ax).insert(ax, parts.get(ax)));
@@ -429,17 +511,17 @@ pub const Partitioning = packed struct {
         try std.testing.expectEqual(PartitionSpec.out_of_bound, comptime_parts.get(7));
     }
 
-    /// Parse a struct literal into a partitioning object.
-    /// The struct passed to partitioning must only have fields names present in `tags`.
-    /// The ordering of tags matter, the return struct will map names to axis as specified by `tags`.
-    /// The default value is important.
-    /// In Tensor code unspecified axis will be inferred as `.open` while in shape code, it's `.replicated`.
+    /// Parse a struct literal, `.replicated`, or `Logical` into a partitioning object.
+    /// The struct passed to partitioning must only have field names present in `tags`.
+    /// The ordering of tags matters; the return struct maps names to axes as specified by `tags`.
+    /// The default value is important:
+    /// In Tensor code unspecified axes are inferred as `.open`, while in Shape code they are `.replicated`.
     pub fn parse(tags: []const [*:0]const u8, mesh: *const Mesh, default_value: PartitionSpec, partitioning: anytype) Partitioning {
         const logical = if (@TypeOf(partitioning) == Logical)
             partitioning
         else
             // capture all the comptime logic in Logical.
-            comptime Logical.parse(partitioning);
+            comptime Logical.init(partitioning);
 
         return logical.applyUseAll(tags, mesh, default_value);
     }
@@ -447,13 +529,26 @@ pub const Partitioning = packed struct {
     pub const Logical = union(enum) {
         /// Replicates every dimension, including when used as a graph constraint.
         replicated,
-        mapping: struct {
-            src: Shape.TagsArray,
-            tgt: Shape.TagsArray,
-        },
+        mapping: Mapping,
 
-        const replicated_tag: Shape.Tag = Shape.toTag(.replicated);
-        const open_tag: Shape.Tag = Shape.toTag(.open);
+        pub const MeshAxes = stdx.BoundedArray(Shape.Tag, MAX_MESH_RANK);
+
+        pub const DimSpec = union(enum) {
+            replicated,
+            open,
+            sharded: MeshAxes,
+        };
+
+        pub const Entry = struct {
+            src: Shape.Tag,
+            dim: DimSpec,
+        };
+
+        pub const Mapping = struct {
+            entries: stdx.BoundedArray(Entry, Shape.MAX_RANK),
+        };
+
+        const positional_tags = [Shape.MAX_RANK]Shape.Tag{ "_0", "_1", "_2", "_3", "_4", "_5", "_6", "_7" };
 
         /// Accepts `.replicated`, an existing logical partitioning, or a mapping
         /// supported by `parse`.
@@ -469,31 +564,174 @@ pub const Partitioning = packed struct {
         pub fn parse(v: anytype) Logical {
             const V = @TypeOf(v);
 
-            var src_: Shape.TagsArray = .empty;
-            var tgt_: Shape.TagsArray = .empty;
-
-            if (comptime stdx.meta.isStruct(V)) {
-                const field_names = comptime std.meta.fieldNames(V);
-                stdx.debug.assertComptime(field_names.len <= @TypeOf(src_).max_len, "Too many tags in struct {} ({d})", .{ V, field_names.len });
-                inline for (field_names) |field_name| {
-                    const fv = @field(v, field_name);
-                    tgt_.appendAssumeCapacity(@tagName(fv));
-
-                    if (!comptime stdx.meta.isTuple(V)) {
-                        src_.appendAssumeCapacity(field_name);
-                    }
-                }
-                return .{ .mapping = .{ .src = src_, .tgt = tgt_ } };
+            if (comptime !stdx.meta.isStruct(V)) {
+                stdx.debug.compileError("Sharding.Partitioning.parse expects a struct mapping tensor axes to mesh axes, eg .{{ .b = .data, .d = .model }} or .{{ .b = .{{ .data, .model }} }}, got: {any}", .{V});
             }
 
-            stdx.debug.compileError("Sharding.Partitioning.parse expects a struct of enum literals, eg {{ .b = .data, .d = .model }}, got: {any}", .{V});
+            const field_names = comptime std.meta.fieldNames(V);
+            if (comptime stdx.meta.isTuple(V) and field_names.len > 0) {
+                stdx.debug.compileError("Sharding.Partitioning.parse expects named tensor axes, eg .{{ .b = .data }}, got tuple: {any}", .{V});
+            }
+            stdx.debug.assertComptime(field_names.len <= Shape.MAX_RANK, "Too many tags in struct {} ({d})", .{ V, field_names.len });
+
+            var entries: stdx.BoundedArray(Entry, Shape.MAX_RANK) = .empty;
+            comptime var seen_mesh_axes: stdx.BoundedArray([]const u8, MAX_MESH_RANK) = .empty;
+
+            inline for (field_names) |field_name| {
+                const fv = @field(v, field_name);
+                const F = @TypeOf(fv);
+                const dim: DimSpec = comptime dim: {
+                    if (F == @EnumLiteral()) {
+                        const tag_name = @tagName(fv);
+                        if (std.mem.eql(u8, tag_name, "replicated")) break :dim .replicated;
+                        if (std.mem.eql(u8, tag_name, "open")) break :dim .open;
+                        for (seen_mesh_axes.constSlice()) |seen| {
+                            if (std.mem.eql(u8, seen, tag_name)) {
+                                stdx.debug.compileError("Duplicate logical mesh axis '.{s}' in sharding specification", .{tag_name});
+                            }
+                        }
+                        if (seen_mesh_axes.len == MAX_MESH_RANK) {
+                            stdx.debug.compileError("Sharding specification references more than {d} logical mesh axes", .{MAX_MESH_RANK});
+                        }
+                        seen_mesh_axes.appendAssumeCapacity(tag_name);
+                        break :dim .{ .sharded = .init(&.{Shape.toTag(fv)}) };
+                    }
+                    if (stdx.meta.isTuple(F)) {
+                        const elem_names = std.meta.fieldNames(F);
+                        if (elem_names.len == 0) {
+                            stdx.debug.compileError("Empty mesh axis tuple for tensor axis '.{s}'; use .replicated or .open explicitly", .{field_name});
+                        }
+                        if (elem_names.len > MAX_MESH_RANK) {
+                            stdx.debug.compileError("Too many mesh axes ({d}) for tensor axis '.{s}'; max is {d}", .{ elem_names.len, field_name, MAX_MESH_RANK });
+                        }
+                        var mesh_axes: MeshAxes = .empty;
+                        for (elem_names) |elem_name| {
+                            const ev = @field(fv, elem_name);
+                            if (@TypeOf(ev) != @EnumLiteral()) {
+                                stdx.debug.compileError("Expected enum literal mesh axis in tuple for '.{s}', got {any}", .{ field_name, @TypeOf(ev) });
+                            }
+                            const tag_name = @tagName(ev);
+                            if (std.mem.eql(u8, tag_name, "replicated") or std.mem.eql(u8, tag_name, "open")) {
+                                stdx.debug.compileError("'.{s}' cannot appear inside a multi-axis tuple for '.{s}'", .{ tag_name, field_name });
+                            }
+                            for (seen_mesh_axes.constSlice()) |seen| {
+                                if (std.mem.eql(u8, seen, tag_name)) {
+                                    stdx.debug.compileError("Duplicate logical mesh axis '.{s}' in sharding specification", .{tag_name});
+                                }
+                            }
+                            if (seen_mesh_axes.len == MAX_MESH_RANK) {
+                                stdx.debug.compileError("Sharding specification references more than {d} logical mesh axes", .{MAX_MESH_RANK});
+                            }
+                            seen_mesh_axes.appendAssumeCapacity(tag_name);
+                            mesh_axes.appendAssumeCapacity(Shape.toTag(ev));
+                        }
+                        break :dim .{ .sharded = mesh_axes };
+                    }
+                    stdx.debug.compileError("Expected mesh axis enum literal or tuple of enum literals for '.{s}', got {any}", .{ field_name, F });
+                };
+                entries.appendAssumeCapacity(.{ .src = Shape.toTag(field_name), .dim = dim });
+            }
+            return .{ .mapping = .{ .entries = entries } };
+        }
+
+        /// Extracts a logical partitioning matching every dimension of `shape`.
+        /// Returns `.replicated` if `shape` is fully replicated; otherwise emits
+        /// an explicit entry for every dimension (using positional tags for untagged
+        /// dimensions) so closed replicated dimensions stay closed under `Tensor.withPartitioning`.
+        pub fn fromShape(shape: Shape) Logical {
+            if (shape._sharding.isFullyReplicated()) return .replicated;
+            var entries: stdx.BoundedArray(Entry, Shape.MAX_RANK) = .empty;
+            for (0..shape.rank()) |ax| {
+                const raw_tag = shape.tag(ax);
+                const src = if (raw_tag != Shape.TagUnknown) raw_tag else positional_tags[ax];
+                entries.appendAssumeCapacity(.{
+                    .src = src,
+                    .dim = dimSpecFromShape(shape, ax),
+                });
+            }
+            return .{ .mapping = .{ .entries = entries } };
+        }
+
+        /// Extracts the logical partitioning of specific dimensions from `shape`.
+        /// `dims` may be a single axis, a tuple of axes, or `[]const Shape.Tag`.
+        /// Returns `.replicated` if every selected dimension is replicated.
+        pub fn fromShapeAxes(shape: Shape, dims: anytype) Logical {
+            const resolved = if (comptime Shape.isAxisConvertible(@TypeOf(dims)))
+                shape.parseAxes(.{dims})[0]
+            else
+                shape.parseAxes(dims)[0];
+            var entries: stdx.BoundedArray(Entry, Shape.MAX_RANK) = .empty;
+            var has_non_replicated = false;
+            for (resolved.constSlice()) |ax| {
+                const dim = dimSpecFromShape(shape, ax);
+                if (dim != .replicated) has_non_replicated = true;
+                const raw_tag = shape.tag(ax);
+                const src = if (raw_tag != Shape.TagUnknown) raw_tag else positional_tags[ax];
+                entries.appendAssumeCapacity(.{ .src = src, .dim = dim });
+            }
+            return if (has_non_replicated) .{ .mapping = .{ .entries = entries } } else .replicated;
+        }
+
+        /// Renames one mapped source tensor axis tag. Returns `.replicated` unchanged.
+        /// Panics if `old` is not mapped or if `new` is already mapped to another entry.
+        pub fn renameTag(self: Logical, old: anytype, new: anytype) Logical {
+            var mapping = switch (self) {
+                .replicated => return .replicated,
+                .mapping => |m| m,
+            };
+            const old_tag = Shape.toTag(old);
+            const new_tag = Shape.toTag(new);
+            const old_name = std.mem.span(old_tag);
+            const new_name = std.mem.span(new_tag);
+            var found: ?usize = null;
+            for (mapping.entries.constSlice(), 0..) |entry, i| {
+                const name = std.mem.span(entry.src);
+                if (std.mem.eql(u8, name, old_name)) {
+                    found = i;
+                } else if (std.mem.eql(u8, name, new_name)) {
+                    stdx.debug.panic("Logical.renameTag: target tag '{s}' already present in mapping", .{new_name});
+                }
+            }
+            const index = found orelse stdx.debug.panic("Logical.renameTag: source tag '{s}' not present in mapping", .{old_name});
+            mapping.entries.slice()[index].src = new_tag;
+            return .{ .mapping = mapping };
+        }
+
+        pub fn entryCount(self: Logical) usize {
+            return switch (self) {
+                .replicated => 0,
+                .mapping => |m| m.entries.len,
+            };
+        }
+
+        fn dimSpecFromShape(shape: Shape, ax: usize) DimSpec {
+            const spec = shape.partition(ax);
+            return switch (spec) {
+                .replicated => .replicated,
+                .open => .open,
+                .out_of_bound => @panic("Sharding.Partitioning.Logical: out_of_bound partition spec"),
+                _ => blk: {
+                    const mesh = shape._sharding.mesh orelse @panic("Sharding.Partitioning.Logical: sharded dimension requires a mesh");
+                    var mesh_axes: MeshAxes = .empty;
+                    const dim_axes = spec.axes();
+                    for (dim_axes.constSlice()) |mesh_ax| {
+                        mesh_axes.appendAssumeCapacity(mesh.logical.axes.get(mesh_ax));
+                    }
+                    break :blk .{ .sharded = mesh_axes };
+                },
+            };
         }
 
         test "Logical.parse" {
-            const logical = comptime Logical.parse(.{ .a = .x, .b = .y });
+            const logical = comptime Logical.parse(.{ .a = .x, .b = .{ .y, .z }, .c = .replicated, .d = .open });
 
-            try std.testing.expectEqualSlices(Shape.Tag, &.{ "a".ptr, "b".ptr }, logical.mapping.src.constSlice());
-            try std.testing.expectEqualSlices(Shape.Tag, &.{ "x".ptr, "y".ptr }, logical.mapping.tgt.constSlice());
+            try std.testing.expectEqual(@as(usize, 4), logical.mapping.entries.len);
+            try std.testing.expectEqualStrings("a", std.mem.span(logical.mapping.entries.get(0).src));
+            try std.testing.expectEqualSlices(Shape.Tag, &.{"x"}, logical.mapping.entries.get(0).dim.sharded.constSlice());
+            try std.testing.expectEqualStrings("b", std.mem.span(logical.mapping.entries.get(1).src));
+            try std.testing.expectEqualSlices(Shape.Tag, &.{ "y", "z" }, logical.mapping.entries.get(1).dim.sharded.constSlice());
+            try std.testing.expectEqual(DimSpec.replicated, logical.mapping.entries.get(2).dim);
+            try std.testing.expectEqual(DimSpec.open, logical.mapping.entries.get(3).dim);
         }
 
         test "Logical.replicated" {
@@ -507,6 +745,24 @@ pub const Partitioning = packed struct {
             try std.testing.expectEqual(Partitioning.open(tags.len), unspecified.applyUseAll(tags, &mesh, .open));
         }
 
+        test "Logical.fromShape and helpers" {
+            const mesh: Mesh = .initTest(.dp, .{ .data, .model });
+            const shape = Shape.init(.{ .b = 8, .d = 4 }, .f32).withPartitioning(&mesh, .{ .b = .{ .data, .model }, .d = .replicated });
+            const from_shape = Logical.fromShape(shape);
+            try std.testing.expectEqual(shape._sharding.partition, from_shape.applyUseAll(shape.tags(), &mesh, .open));
+
+            const b_only = Logical.fromShapeAxes(shape, .b);
+            try std.testing.expectEqual(@as(usize, 1), b_only.entryCount());
+            const renamed = b_only.renameTag(.b, .owner);
+            const owner_shape = Shape.init(.{ .owner = 8, .k = 2 }, .i32).withPartitioning(&mesh, renamed);
+            try std.testing.expectEqual(PartitionSpec.shardedAxes(&.{ 0, 1 }), owner_shape.partition(.owner));
+            try std.testing.expectEqual(PartitionSpec.replicated, owner_shape.partition(.k));
+
+            const untagged = Shape.init(.{ 8, 4 }, .f32).withPartitioning(&mesh, .{ ._0 = .{ .data, .model } });
+            const from_untagged = Logical.fromShape(untagged);
+            try std.testing.expectEqual(untagged._sharding.partition, from_untagged.applyUseAll(untagged.tags(), &mesh, .open));
+        }
+
         pub fn apply(logical: *const Logical, tags: []const [*:0]const u8, mesh: *const Mesh, default_value: PartitionSpec) struct { Partitioning, ?u8 } {
             const mapping = switch (logical.*) {
                 .replicated => return .{ .replicated(tags.len), null },
@@ -516,21 +772,25 @@ pub const Partitioning = packed struct {
             var partition_: Partitioning = .repeat(default_value, tags.len);
             var missing_src_axis: ?u8 = null;
 
-            for (0.., mapping.src.slice(), mapping.tgt.slice()) |i, shape_tag, mesh_tag| {
-                const shape_ax = Shape.axisFromTagMaybe(tags, shape_tag) orelse {
+            for (0.., mapping.entries.constSlice()) |i, entry| {
+                const shape_ax = Shape.axisFromTagMaybe(tags, entry.src) orelse {
                     missing_src_axis = @intCast(i);
                     continue;
                 };
 
-                const spec: PartitionSpec = if (mesh_tag == Logical.replicated_tag)
-                    .replicated
-                else if (mesh_tag == Logical.open_tag)
-                    .open
-                else spec: {
-                    const mesh_ax = mesh.resolveLogicalAxis(mesh_tag) orelse {
-                        stdx.debug.panic("{f} has no logical axis '{s}'", .{ mesh, mesh_tag });
-                    };
-                    break :spec .sharded(@intCast(mesh_ax));
+                const spec: PartitionSpec = switch (entry.dim) {
+                    .replicated => .replicated,
+                    .open => .open,
+                    .sharded => |mesh_tags| spec: {
+                        var resolved: PartitionSpec.Axes = .empty;
+                        for (mesh_tags.constSlice()) |mesh_tag| {
+                            const mesh_ax = mesh.resolveLogicalAxis(mesh_tag) orelse {
+                                stdx.debug.panic("{f} has no logical axis '{s}'", .{ mesh, mesh_tag });
+                            };
+                            resolved.appendAssumeCapacity(mesh_ax);
+                        }
+                        break :spec .shardedAxes(resolved.constSlice());
+                    },
                 };
                 partition_ = partition_.set(shape_ax, spec);
             }
@@ -541,7 +801,7 @@ pub const Partitioning = packed struct {
             const p, const missing_shape_axis = logical.apply(tags, mesh, default_value);
 
             if (missing_shape_axis) |ax| {
-                std.debug.panic("{f} doesn't have an axis {s} to be partitioned on.", .{ stdx.fmt.stringsZ(tags), logical.mapping.src.get(ax) });
+                std.debug.panic("{f} doesn't have an axis {s} to be partitioned on.", .{ stdx.fmt.stringsZ(tags), logical.mapping.entries.get(ax).src });
             }
             return p;
         }
@@ -1552,7 +1812,7 @@ pub const LogicalMesh = struct {
         return result;
     }
 
-    pub fn hasAxis(m: *const LogicalMesh, logical_ax: Shape.Tag) ?u3 {
+    pub fn hasAxis(m: *const LogicalMesh, logical_ax: Shape.Tag) ?MeshAxis {
         if (@inComptime()) {
             const target = std.mem.span(logical_ax);
             for (0.., m.axes.constSlice()) |i, axis| {
@@ -1672,7 +1932,7 @@ pub const Mesh = struct {
         return self.bindings.constSlice()[mesh_axis].constSlice();
     }
 
-    pub fn resolveLogicalAxis(self: *const Mesh, tag: Shape.Tag) ?u8 {
+    pub fn resolveLogicalAxis(self: *const Mesh, tag: Shape.Tag) ?MeshAxis {
         return self.logical.hasAxis(tag);
     }
 
@@ -1810,7 +2070,7 @@ pub const Mesh = struct {
         return @divExact(self.numDevices(), self.numPartitions());
     }
 
-    pub fn axis(mesh: *const Mesh, ax: @EnumLiteral()) u3 {
+    pub fn axis(mesh: *const Mesh, ax: @EnumLiteral()) MeshAxis {
         return mesh.logical.hasAxis(Shape.toTag(ax)) orelse std.debug.panic("Mesh(name={s}) doesn't have axis {}: {f}", .{ mesh.name, ax, mesh.logical });
     }
 
@@ -1859,8 +2119,9 @@ pub const Mesh = struct {
     /// The tensor rank and logical mesh rank are independent.
     ///
     /// Each dimension spec is encoded as follows:
-    /// - `PartitionSpec.sharded(i)` -> `{"axis_name"}`: split the dimension over
-    ///   logical mesh axis `i`. The dimension is closed to further partitioning.
+    /// - `PartitionSpec.sharded(i)` / `PartitionSpec.shardedAxes(&.{ i, j })` ->
+    ///   `{"axis_i"}` / `{"axis_i", "axis_j"}`: split the dimension over the listed
+    ///   logical mesh axes in order (major to minor). Closed to further partitioning.
     /// - `.replicated` -> `{}`: keep the dimension whole on each shard. It is
     ///   closed, so the partitioner cannot assign a mesh axis to it.
     /// - `.open` -> `{?}`: let the partitioner infer sharding from the graph.
@@ -1882,6 +2143,12 @@ pub const Mesh = struct {
     /// ```
     /// `batch` is split over `data`. The partitioner may assign `model` to `hidden`.
     /// The unused `model` axis stays available because an open dimension exists.
+    ///
+    /// ```
+    /// Partitioning: .{ .batch = .{ .data, .model }, .hidden = .replicated }
+    /// #sdy.sharding<@dp_mp, [{"data", "model"}, {}]>
+    /// ```
+    /// `batch` is split over `data` (major) then `model` (minor).
     ///
     /// ```
     /// Partitioning: .{ .batch = .data, .hidden = .replicated }
@@ -1910,14 +2177,19 @@ pub const Mesh = struct {
         var used: [MAX_MESH_RANK]bool = @splat(false);
         const has_open_dimension = shape.containsPartitionSpec(.open);
         for (0.., dimensions) |i, *d| {
-            d.* = switch (shape.partition(i)) {
-                .out_of_bound => @panic("undefined"),
+            const spec = shape.partition(i);
+            d.* = switch (spec) {
+                .out_of_bound => @panic("sdyShardingAttrForShape: out_of_bound partition spec"),
                 .replicated => .replicated(ctx),
                 .open => .open(ctx, &.{}),
-                else => d: {
-                    const ax = shape.partition(i).meshAxis().?;
-                    used[ax] = true;
-                    break :d .closed(ctx, &.{.named(ctx, std.mem.span(data.logical.axes.get(ax)))});
+                _ => d: {
+                    const dim_axes = spec.axes();
+                    var axis_attrs: stdx.BoundedArray(*const shardy.AxisRefAttr, MAX_MESH_RANK) = .empty;
+                    for (dim_axes.constSlice()) |ax| {
+                        used[ax] = true;
+                        axis_attrs.appendAssumeCapacity(.named(ctx, std.mem.span(data.logical.axes.get(ax))));
+                    }
+                    break :d .closed(ctx, axis_attrs.constSlice());
                 },
             };
         }
@@ -1945,9 +2217,11 @@ pub const Mesh = struct {
         var tile_shape: stdx.BoundedArray(i64, Shape.MAX_RANK + 1) = .empty;
         var tile_count: usize = 1;
         for (0..shape.rank()) |i| {
-            const size = if (shape.partition(i).meshAxis()) |ax| self.grid.axis_sizes[ax] else 1;
+            var size: i64 = 1;
+            const dim_axes = shape.partition(i).axes();
+            for (dim_axes.constSlice()) |ax| size *= self.grid.axis_sizes[ax];
             tile_shape.appendAssumeCapacity(size);
-            tile_count *= size;
+            tile_count *= @intCast(size);
         }
         if (tile_count == 1) return .string(ctx, "{replicated}");
 
@@ -1989,17 +2263,16 @@ pub const Mesh = struct {
 
     fn gspmdTileAssignment(self: *const Mesh, allocator: std.mem.Allocator, shape: Shape) ![]u32 {
         _ = try Sharding.Placement.init(&shape);
+        std.debug.assert(shape._sharding.partition.hasUniqueAxes());
         const devices = self.devicesInCanonicalOrder();
-        var tile_axes: stdx.BoundedArray(u8, MAX_MESH_RANK) = .empty;
-        var used_axes: u8 = 0;
+        var tile_axes: stdx.BoundedArray(MeshAxis, MAX_MESH_RANK) = .empty;
         var tile_count: usize = 1;
         for (0..shape.rank()) |ax| {
-            const logical_axis = shape.partition(ax).meshAxis() orelse continue;
-            const bit = @as(u8, 1) << @intCast(logical_axis);
-            if (used_axes & bit != 0) continue;
-            used_axes |= bit;
-            tile_axes.appendAssumeCapacity(@intCast(logical_axis));
-            tile_count *= self.grid.axis_sizes[logical_axis];
+            const dim_axes = shape.partition(ax).axes();
+            for (dim_axes.constSlice()) |logical_axis| {
+                tile_axes.appendAssumeCapacity(logical_axis);
+                tile_count *= self.grid.axis_sizes[logical_axis];
+            }
         }
         const replicas_per_tile = @divExact(devices.len, tile_count);
         const replica_indices = try allocator.alloc(usize, tile_count);
@@ -2648,12 +2921,19 @@ pub const Placement = struct {
         for (shape.dims(), result.local_dims.slice(), 0..) |dim, *result_local_dim, ax| {
             result_local_dim.* = dim;
             const mesh_ = result.mesh_ptr orelse continue;
-            const logical_axis = shape.partition(ax).meshAxis() orelse continue;
-            const count = mesh_.grid.axis_sizes[logical_axis];
-            if (@rem(dim, count) != 0) return error.IncompatibleSharding;
-            const local_dim = @divExact(dim, count);
-            result_local_dim.* = local_dim;
-            result.byte_steps[logical_axis] = @intCast(local_dim * byte_strides[ax]);
+            const dim_axes = shape.partition(ax).axes();
+            if (dim_axes.len == 0) continue;
+            var stride_elems: u64 = @intCast(dim);
+            const dim_byte_stride: u64 = @intCast(byte_strides[ax]);
+            for (dim_axes.constSlice()) |logical_axis| {
+                const count: u64 = mesh_.grid.axis_sizes[logical_axis];
+                if (count > 1) {
+                    if (stride_elems % count != 0) return error.IncompatibleSharding;
+                    stride_elems = @divExact(stride_elems, count);
+                    result.byte_steps[logical_axis] = stride_elems * dim_byte_stride;
+                }
+            }
+            result_local_dim.* = @intCast(stride_elems);
         }
         return result;
     }
@@ -2673,6 +2953,7 @@ pub const Placement = struct {
 
     pub fn slices(pl: *const Placement, device_index: usize, source: Shape) Slices {
         std.debug.assert(source.rank() == pl.local_dims.len);
+        if (builtin.mode == .debug) std.debug.assert(source._sharding.partition.hasUniqueAxes());
         var res: Slices = .{ .buffer = undefined, .len = pl.local_dims.len };
         if (pl.mesh_ptr == null) {
             for (res.slice(), pl.local_dims.constSlice()) |*slice, dim| slice.* = .{ .start = 0, .size = dim };
@@ -2681,13 +2962,11 @@ pub const Placement = struct {
         const grid = &pl.mesh_ptr.?.grid;
         std.debug.assert(device_index < grid.device_count);
         const coords: [MAX_MESH_RANK]u8 = grid.logical_coords[device_index];
-        var used_axes: u8 = 0;
         for (res.slice(), pl.local_dims.constSlice(), 0..) |*r, size, ax| {
             var coordinate: i64 = 0;
-            if (source.partition(ax).meshAxis()) |logical_axis| {
-                const bit = @as(u8, 1) << @intCast(logical_axis);
-                if (used_axes & bit == 0) coordinate = coords[logical_axis];
-                used_axes |= bit;
+            const dim_axes = source.partition(ax).axes();
+            for (dim_axes.constSlice()) |logical_axis| {
+                coordinate = coordinate * grid.axis_sizes[logical_axis] + coords[logical_axis];
             }
             r.* = .{ .start = coordinate * size, .size = size };
         }
@@ -3746,4 +4025,144 @@ test "GSPMD executes a reduction across a folded logical axis" {
     var output = try exe.eval(allocator, io, .{input_buffer});
     defer output.deinit();
     try std.testing.expectEqual(expected, try output.getValue([4]i32, io));
+}
+
+test "multi-axis dimension sharding lowers to Shardy, GSPMD and Placement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const ctx: *mlir.Context = try .init(.{ .threading = false });
+    defer ctx.deinit();
+    const runner: ShardingTest = .init(allocator);
+
+    const physical = try runner.physical(.{4}, .point_to_point);
+    const logical: LogicalMesh = .init(.{ .data = 2, .model = 2 });
+    const dp = try Mesh.init("dp", &physical, logical, .suggest(logical, &physical));
+
+    const data_major = Shape.init(.{ .b = 8, .d = 2 }, .f32).withPartitioning(&dp, .{ .b = .{ .data, .model }, .d = .replicated });
+    try runner.run(.{
+        .mesh = &dp,
+        .shape = data_major,
+        .expected_num_partitions = 4,
+        .expected_num_replicas = 1,
+        .expected_sdy = "#sdy.sharding<@dp, [{\"data\", \"model\"}, {}]>",
+        .expected_shards = &.{
+            .{ .device_id = 0, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 1, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 2, .slices = &.{ .{ 4, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 3, .slices = &.{ .{ 6, 2 }, .{ 0, 2 } } },
+        },
+    });
+    const gspmd_dm = try dp.gspmdShardingAttrForShape(allocator, ctx, data_major);
+    try std.testing.expect(gspmd_dm.eql(.string(ctx, "{devices=[4,1]0,1,2,3}")));
+
+    // Reversing the axis tuple reverses major/minor ordering across shards.
+    const model_major = Shape.init(.{ .b = 8, .d = 2 }, .f32).withPartitioning(&dp, .{ .b = .{ .model, .data }, .d = .replicated });
+    try runner.run(.{
+        .mesh = &dp,
+        .shape = model_major,
+        .expected_num_partitions = 4,
+        .expected_num_replicas = 1,
+        .expected_sdy = "#sdy.sharding<@dp, [{\"model\", \"data\"}, {}]>",
+        .expected_shards = &.{
+            .{ .device_id = 0, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 1, .slices = &.{ .{ 4, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 2, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } },
+            .{ .device_id = 3, .slices = &.{ .{ 6, 2 }, .{ 0, 2 } } },
+        },
+    });
+    const gspmd_mm = try dp.gspmdShardingAttrForShape(allocator, ctx, model_major);
+    try std.testing.expect(gspmd_mm.eql(.string(ctx, "{devices=[4,1]0,2,1,3}")));
+
+    const sharding_fmt = try std.fmt.allocPrint(allocator, "{f}", .{data_major._sharding});
+    try std.testing.expectEqualStrings("{(data,model),replicated}@dp", sharding_fmt);
+    const shape_fmt = try std.fmt.allocPrint(allocator, "{f}", .{data_major});
+    try std.testing.expectEqualStrings("{b=8/(data,model),d=2,f32}@dp", shape_fmt);
+
+    // Non-divisible product is rejected by Placement.
+    const bad = Shape.init(.{ .b = 6, .d = 2 }, .f32).withPartitioning(&dp, .{ .b = .{ .data, .model } });
+    try std.testing.expectError(error.IncompatibleSharding, Placement.init(&bad));
+
+    // Flattening a 2D mesh produces identical tile assignments and shard slices
+    // to multi-axis sharding over its ordered axes, even when layout is transposed.
+    const physical2x4 = try runner.physical(.{ 2, 4 }, .{ .mesh = .torus });
+    const dp2x4_logical: LogicalMesh = .init(.{ .data = 4, .model = 2 });
+    const dp2x4 = try Mesh.init("dp2x4", &physical2x4, dp2x4_logical, .suggest(dp2x4_logical, &physical2x4));
+    const flat2x4 = dp2x4.flatten("flat2x4", .all);
+    const multi_shape = Shape.init(.{ .b = 16, .d = 2 }, .f32).withPartitioning(&dp2x4, .{ .b = .{ .data, .model }, .d = .replicated });
+    const flat_shape = Shape.init(.{ .b = 16, .d = 2 }, .f32).withPartitioning(&flat2x4, .{ .b = .all, .d = .replicated });
+    const multi_tiles = try dp2x4.gspmdTileAssignment(allocator, multi_shape);
+    const flat_tiles = try flat2x4.gspmdTileAssignment(allocator, flat_shape);
+    try std.testing.expectEqualSlices(u32, flat_tiles, multi_tiles);
+    const multi_pl = try Placement.init(&multi_shape);
+    const flat_pl = try Placement.init(&flat_shape);
+    for (0..8) |i| {
+        try std.testing.expectEqual(flat_pl.byteOffset(i), multi_pl.byteOffset(i));
+    }
+}
+
+test "multi-axis sharding executes round-trip on Shardy and GSPMD" {
+    if (comptime !Target.cpu.isEnabled()) return error.SkipZigTest;
+
+    const zml = @import("core.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const platform = try Platform.init(allocator, io, .cpu, .{ .cpu = .{ .device_count = 4 } });
+    defer platform.deinit(allocator, io);
+    const dp = try platform.registerMesh("dp", .init(.{ .data = 2, .model = 2 }));
+
+    const Functions = struct {
+        fn forward(x: zml.Tensor) zml.Tensor {
+            const flat = x.merge(.{ .b = .{ .shard, .b } })
+                .withPartitioning(.dp, .{ .b = .{ .data, .model }, .d = .replicated });
+            const doubled = zml.ops.manualComputation(struct {
+                fn body(local: zml.Tensor, _: Shape) zml.Tensor {
+                    return local.scale(2);
+                }
+            }.body, flat, flat.shape(), zml.Compiler.current().mesh(.dp), .{
+                .in_specs = .parse(.{ .b = .{ .data, .model }, .d = .replicated }),
+                .out_specs = .parse(.{ .b = .{ .data, .model }, .d = .replicated }),
+            });
+            return doubled.splitAxis(.b, .{ .shard = x.dim(.shard), .b = x.dim(.b) })
+                .withPartitioning(.dp, .{ .shard = .data, .b = .model, .d = .replicated });
+        }
+    };
+
+    const input_shape = Shape.init(.{ .shard = 2, .b = 4, .d = 2 }, .f32)
+        .withPartitioning(dp, .{ .shard = .data, .b = .model, .d = .replicated });
+    const values = [2][4][2]f32{
+        .{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 } },
+        .{ .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 } },
+    };
+    var expected: [2][4][2]f32 = undefined;
+    for (0..2) |s| for (0..4) |b| for (0..2) |d| {
+        expected[s][b][d] = values[s][b][d] * 2;
+    };
+
+    for ([_]Partitioner{ .shardy, .gspmd }) |partitioner| {
+        const exe = try platform.compileFn(allocator, io, Functions.forward, .{zml.Tensor.fromShape(input_shape)}, .{
+            .meshes = &.{dp},
+            .partitioner = partitioner,
+        });
+        defer exe.deinit();
+        var input_buf = try zml.Buffer.fromBytes(io, platform, input_shape, std.mem.asBytes(&values));
+        defer input_buf.deinit();
+        var output = try exe.eval(allocator, io, .{input_buf});
+        defer output.deinit();
+        const host = try output.toSliceAlloc(allocator, io);
+        defer host.free(allocator);
+        try std.testing.expectEqualSlices(f32, std.mem.bytesAsSlice(f32, std.mem.asBytes(&expected)), host.constItems(f32));
+    }
+
+    // Verify host Buffer round-trip directly on a multi-axis sharded shape.
+    const flat_shape = Shape.init(.{ .b = 8, .d = 2 }, .f32)
+        .withPartitioning(dp, .{ .b = .{ .model, .data }, .d = .replicated });
+    const flat_vals = [8][2]f32{
+        .{ 1, 2 },  .{ 3, 4 },   .{ 5, 6 },   .{ 7, 8 },
+        .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 },
+    };
+    var flat_buf = try zml.Buffer.fromBytes(io, platform, flat_shape, std.mem.asBytes(&flat_vals));
+    defer flat_buf.deinit();
+    try std.testing.expectEqual(flat_vals, try flat_buf.getValue([8][2]f32, io));
 }

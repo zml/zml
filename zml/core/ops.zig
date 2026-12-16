@@ -93,8 +93,14 @@ pub fn allReduce(inputs: anytype, comptime func_: anytype) AllReduceReturnType(@
 /// `.parse(.{ .t = .data })` keeps tokens split across `.data` and declares the
 /// result replicated along `.experts`.
 pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axis: anytype) AllReduceReturnType(@TypeOf(inputs)) {
-    const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical reduction axis");
-    const size = mesh.grid.axis_sizes[logical_axis];
+    return allReduceOnAxes(inputs, func_, mesh, @as([]const Shape.Tag, &.{Shape.toTag(axis)}));
+}
+
+/// Reduces corresponding tensor elements across one or more logical mesh `axes`
+/// (a tuple of enum literals such as `.{ .data, .model }` or `[]const Shape.Tag`).
+/// Partitions sharing coordinates on all remaining mesh axes form one reduction group.
+pub fn allReduceOnAxes(inputs: anytype, comptime func_: anytype, mesh: *const Sharding.Mesh, axes: anytype) AllReduceReturnType(@TypeOf(inputs)) {
+    const resolved = resolveLogicalMeshAxes(mesh, axes);
     var groups: [Platform.MAX_NUM_DEVICES]i64 = undefined;
     var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
     const replicas = mesh.numReplicas();
@@ -104,13 +110,42 @@ pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sh
         var group: usize = 0;
         for (0..mesh.logical.axes.len) |dim| {
             tile = tile * mesh.grid.axis_sizes[dim] + coords[dim];
-            if (dim != logical_axis) group = group * mesh.grid.axis_sizes[dim] + coords[dim];
+            if (!resolved.mask.isSet(dim)) group = group * mesh.grid.axis_sizes[dim] + coords[dim];
+        }
+        var member: usize = 0;
+        for (resolved.axes.constSlice()) |ax| {
+            member = member * mesh.grid.axis_sizes[ax] + coords[ax];
         }
         group = group * replicas + replica_indices[tile];
         replica_indices[tile] += 1;
-        groups[group * size + coords[logical_axis]] = @intCast(device);
+        groups[group * resolved.size + member] = @intCast(device);
     }
-    return allReduceGroups(inputs, func_, groups[0..mesh.numDevices()], size);
+    return allReduceGroups(inputs, func_, groups[0..mesh.numDevices()], resolved.size);
+}
+
+fn resolveLogicalMeshAxes(mesh: *const Sharding.Mesh, axes: anytype) struct {
+    axes: stdx.BoundedArray(Sharding.MeshAxis, Sharding.MAX_MESH_RANK),
+    mask: std.StaticBitSet(Sharding.MAX_MESH_RANK),
+    size: usize,
+} {
+    const tags: []const Shape.Tag = switch (@typeInfo(@TypeOf(axes))) {
+        .pointer => |ptr| if (ptr.size == .slice and ptr.child == Shape.Tag) axes else Shape.parseTags(axes),
+        else => Shape.parseTags(axes),
+    };
+    if (tags.len == 0 or tags.len > Sharding.MAX_MESH_RANK) {
+        stdx.debug.panic("Expected 1..{d} logical mesh axes, got {d}", .{ Sharding.MAX_MESH_RANK, tags.len });
+    }
+    var resolved: stdx.BoundedArray(Sharding.MeshAxis, Sharding.MAX_MESH_RANK) = .empty;
+    var mask: std.StaticBitSet(Sharding.MAX_MESH_RANK) = .empty;
+    var size: usize = 1;
+    for (tags) |tag| {
+        const logical_axis = mesh.resolveLogicalAxis(tag) orelse stdx.debug.panic("Unknown logical mesh axis '{s}' on mesh '{s}'", .{ tag, mesh.name });
+        if (mask.isSet(logical_axis)) stdx.debug.panic("Duplicate logical mesh axis '{s}' on mesh '{s}'", .{ tag, mesh.name });
+        mask.set(logical_axis);
+        resolved.appendAssumeCapacity(logical_axis);
+        size *= mesh.grid.axis_sizes[logical_axis];
+    }
+    return .{ .axes = resolved, .mask = mask, .size = size };
 }
 
 /// Reduces corresponding tensor elements independently within each process group.
@@ -294,11 +329,121 @@ fn AllReduceReturnType(comptime InputsT: type) type {
 /// 0 and 1. Use this coordinate inside a manual computation to identify a shard
 /// along one axis while `partitionId()` identifies a partition across the whole mesh.
 pub fn axisIndex(mesh: *const Sharding.Mesh, axis: anytype) Tensor {
-    const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical mesh axis");
+    return linearAxisIndex(mesh, @as([]const Shape.Tag, &.{Shape.toTag(axis)}));
+}
+
+/// Returns the current process's zero-based linearized coordinate across `axes`
+/// in major-to-minor order (matching multi-axis `PartitionSpec` shard order) as a scalar u32.
+///
+/// Example: for a mesh `{.data = 2, .model = 2}` and `axes = .{ .data, .model }`,
+/// returns `coords[.data] * 2 + coords[.model]`.
+pub fn linearAxisIndex(mesh: *const Sharding.Mesh, axes: anytype) Tensor {
+    const resolved = resolveLogicalMeshAxes(mesh, axes);
     var coords: [Platform.MAX_NUM_DEVICES]u32 = undefined;
-    for (coords[0..mesh.numDevices()], 0..) |*coord, i| coord.* = mesh.grid.logical_coords[i][logical_axis];
+    for (coords[0..mesh.numDevices()], 0..) |*coord, i| {
+        var index: u32 = 0;
+        for (resolved.axes.constSlice()) |ax| {
+            index = index * mesh.grid.axis_sizes[ax] + mesh.grid.logical_coords[i][ax];
+        }
+        coord.* = index;
+    }
     return Tensor.constantTensor(.init(.{ .device = mesh.numDevices() }, .u32), std.mem.sliceAsBytes(coords[0..mesh.numDevices()]))
         .gather(.{ .device = partitionId() }, .{});
+}
+
+test "allReduceOnAxes and linearAxisIndex" {
+    if (comptime !platforms.Platform.cpu.isEnabled()) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const platform = try Platform.init(allocator, io, .cpu, .{ .cpu = .{ .device_count = 4 } });
+    defer platform.deinit(allocator, io);
+    const dp = try platform.registerMesh("dp", .init(.{ .data = 2, .model = 2 }));
+    const rep = try platform.registerMesh("rep", .init(.{ .model = 2 }));
+
+    const Outputs = struct {
+        dm_idx: Tensor,
+        md_idx: Tensor,
+        sum_all: Tensor,
+        sum_model: Tensor,
+        sum_rep: Tensor,
+    };
+    const Functions = struct {
+        fn forward(x: Tensor) Outputs {
+            const dp_mesh = Compiler.current().mesh(.dp);
+            const rep_mesh = Compiler.current().mesh(.rep);
+            const dm_shape = Shape.init(.{ .b = 4 }, .u32).withPartitioning(dp_mesh, .{ .b = .{ .data, .model } });
+            const dm_idx = manualComputation(struct {
+                fn body(m: *const Sharding.Mesh, _: Shape) Tensor {
+                    return linearAxisIndex(m, .{ .data, .model }).reshape(.{ .b = 1 });
+                }
+            }.body, dp_mesh, dm_shape, dp_mesh, .{
+                .in_specs = {},
+                .out_specs = .parse(.{ .b = .{ .data, .model } }),
+            });
+            const md_idx = manualComputation(struct {
+                fn body(m: *const Sharding.Mesh, _: Shape) Tensor {
+                    return linearAxisIndex(m, .{ .model, .data }).reshape(.{ .b = 1 });
+                }
+            }.body, dp_mesh, dm_shape, dp_mesh, .{
+                .in_specs = {},
+                .out_specs = .parse(.{ .b = .{ .data, .model } }),
+            });
+            const sum_all = manualComputation(struct {
+                fn body(args: struct { x: Tensor, m: *const Sharding.Mesh }, _: Shape) Tensor {
+                    return allReduceOnAxes(args.x, Tensor.add, args.m, .{ .data, .model });
+                }
+            }.body, .{ .x = x, .m = dp_mesh }, Shape.init(.{ .b = 1 }, .i32).withPartitioning(dp_mesh, .replicated), dp_mesh, .{
+                .in_specs = .{ .x = .parse(.{ .b = .{ .data, .model } }) },
+                .out_specs = .replicated,
+            });
+            const sum_model = manualComputation(struct {
+                fn body(args: struct { x: Tensor, m: *const Sharding.Mesh }, _: Shape) Tensor {
+                    return allReduceOnAxes(args.x, Tensor.add, args.m, .{.model});
+                }
+            }.body, .{ .x = x, .m = dp_mesh }, Shape.init(.{ .b = 2 }, .i32).withPartitioning(dp_mesh, .{ .b = .data }), dp_mesh, .{
+                .in_specs = .{ .x = .parse(.{ .b = .{ .data, .model } }) },
+                .out_specs = .parse(.{ .b = .data }),
+            });
+            const x_rep = x.withPartitioning(.rep, .{ .b = .model });
+            const sum_rep = manualComputation(struct {
+                fn body(args: struct { x: Tensor, m: *const Sharding.Mesh }, _: Shape) Tensor {
+                    return allReduceOnAxes(args.x, Tensor.add, args.m, .{.model});
+                }
+            }.body, .{ .x = x_rep, .m = rep_mesh }, Shape.init(.{ .b = 2 }, .i32).withPartitioning(rep_mesh, .replicated), rep_mesh, .{
+                .in_specs = .{ .x = .parse(.{ .b = .model }) },
+                .out_specs = .replicated,
+            });
+            return .{
+                .dm_idx = dm_idx,
+                .md_idx = md_idx,
+                .sum_all = sum_all,
+                .sum_model = sum_model,
+                .sum_rep = sum_rep,
+            };
+        }
+    };
+
+    const x_shape = Shape.init(.{ .b = 4 }, .i32).withPartitioning(dp, .{ .b = .{ .data, .model } });
+    const exe = try platform.compileFn(allocator, io, Functions.forward, .{Tensor.fromShape(x_shape)}, .{ .meshes = &.{ dp, rep } });
+    defer exe.deinit();
+
+    const vals = [4]i32{ 1, 10, 100, 1000 };
+    var x_buf = try Buffer.fromBytes(io, platform, x_shape, std.mem.asBytes(&vals));
+    defer x_buf.deinit();
+
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    var out: Bufferized(Outputs) = undefined;
+    runner.run(io, .{x_buf}, .{&out}, .{ .wait = true });
+    defer Buffer.deinitAll(Outputs, &out);
+
+    try std.testing.expectEqual([4]u32{ 0, 1, 2, 3 }, try out.dm_idx.getValue([4]u32, io));
+    try std.testing.expectEqual([4]u32{ 0, 2, 1, 3 }, try out.md_idx.getValue([4]u32, io));
+    try std.testing.expectEqual([1]i32{1111}, try out.sum_all.getValue([1]i32, io));
+    try std.testing.expectEqual([2]i32{ 11, 1100 }, try out.sum_model.getValue([2]i32, io));
+    try std.testing.expectEqual([2]i32{ 101, 1010 }, try out.sum_rep.getValue([2]i32, io));
 }
 
 pub fn partitionId() Tensor {
