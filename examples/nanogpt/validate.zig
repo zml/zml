@@ -119,7 +119,10 @@ fn testBackward(
     defer res.deinit(allocator);
 
     exe.call(io, args, &res, .{});
-    var out = res.get(zml.Bufferized(backward.Backward(@TypeOf(layer)))); // { .dx, .grad = { .weight, ... } }
+    var out: zml.Bufferized(backward.Backward(@TypeOf(layer))) = undefined; // { .dx, .grad = { .weight, ... } }
+    out.grad = try zml.mem.bufferize(allocator, @TypeOf(layer), &layer);
+    res.fill(&out);
+
     defer out.dx.deinit();
     defer out.grad.weight.deinit();
 
@@ -173,7 +176,9 @@ fn testMlpBackward(
     defer res.deinit(allocator);
 
     exe.call(io, args, &res, .{});
-    var out = res.get(zml.Bufferized(backward.Backward(model.Mlp)));
+    var out: zml.Bufferized(backward.Backward(model.Mlp)) = undefined;
+    out.grad = try zml.mem.bufferize(allocator, model.Mlp, &layer);
+    res.fill(&out);
     defer out.dx.deinit();
     defer out.grad.c_fc.weight.deinit();
     defer out.grad.c_proj.weight.deinit();
@@ -230,7 +235,9 @@ fn testAttnBackward(
     defer res.deinit(allocator);
 
     exe.call(io, args, &res, .{});
-    var out = res.get(zml.Bufferized(backward.Backward(model.Attn)));
+    var out: zml.Bufferized(backward.Backward(model.Attn)) = undefined;
+    out.grad = try zml.mem.bufferize(allocator, model.Attn, &layer);
+    res.fill(&out);
     defer out.dx.deinit();
     defer out.grad.c_attn.weight.deinit();
     defer out.grad.c_proj.weight.deinit();
@@ -282,7 +289,9 @@ fn testBlockBackward(
     defer res.deinit(allocator);
 
     exe.call(io, args, &res, .{});
-    var out = res.get(zml.Bufferized(backward.Backward(model.Block)));
+    var out: zml.Bufferized(backward.Backward(model.Block)) = undefined;
+    out.grad = try zml.mem.bufferize(allocator, model.Block, &layer);
+    res.fill(&out);
     defer out.dx.deinit();
     defer out.grad.ln_1.weight.deinit();
     defer out.grad.attn.c_attn.weight.deinit();
