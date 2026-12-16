@@ -18,5 +18,7 @@ zig_test(
     deps = [
         ":enzyme",
         "//mlir",
+        "//mlir/dialects/arith",
+        "//mlir/dialects/func",
     ],
 )
