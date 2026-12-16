@@ -1583,8 +1583,18 @@ pub const Builder = struct {
             return self.identityAttr(dt, switch (kind) {
                 .sum => @as(f64, 0),
                 .prod => @as(f64, 1),
-                .max => -std.math.inf(f64),
-                .min => std.math.inf(f64),
+                .max => switch (dt) {
+                    .f8e4m3fn => -448.0,
+                    .f8e8m0fnu => 0x1p-127,
+                    .f4e2m1fn => -6.0,
+                    else => -std.math.inf(f64),
+                },
+                .min => switch (dt) {
+                    .f8e4m3fn => 448.0,
+                    .f8e8m0fnu => 0x1p127,
+                    .f4e2m1fn => 6.0,
+                    else => std.math.inf(f64),
+                },
             });
         }
         const bits: u32 = intBitwidth(dt);
@@ -1786,6 +1796,25 @@ fn expectRoundTrip(ctx: *mlir.Context, ir: [:0]const u8) !void {
     const parsed = try mlir.Module.parse(ctx, ir);
     defer parsed.deinit();
     try std.testing.expect(parsed.operation().verify());
+}
+
+test "min and max identities use the representable extrema of each float format" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "identities");
+    defer b.deinit();
+    _ = try b.declareArgs(.{});
+
+    for ([_]struct { dtype: DType, low: f64, high: f64 }{
+        .{ .dtype = .f8e4m3fn, .low = -448, .high = 448 },
+        .{ .dtype = .f8e8m0fnu, .low = 0x1p-127, .high = 0x1p127 },
+        .{ .dtype = .f4e2m1fn, .low = -6, .high = 6 },
+        .{ .dtype = .f8e5m2, .low = -std.math.inf(f64), .high = std.math.inf(f64) },
+    }) |case| {
+        const src = b.full(&.{8}, 1, case.dtype);
+        try std.testing.expect(b.kindIdentity(src, .max).eql(b.identityAttr(case.dtype, case.low)));
+        try std.testing.expect(b.kindIdentity(src, .min).eql(b.identityAttr(case.dtype, case.high)));
+    }
 }
 
 test "empty entry round-trips" {
