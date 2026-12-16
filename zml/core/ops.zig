@@ -423,6 +423,30 @@ pub const ReduceWindowOpts = struct {
     base_dilations: []const i64,
     window_dilations: []const i64,
     padding: []const [2]i64,
+
+    /// Create options for a 1D cumulative operation on a tensor of shape `shape`,
+    /// along the axis `axis`.
+    /// This is used for example to generate the options for `Tensor.cumulativeMax` along
+    /// the desired axis.
+    pub inline fn cumulative(shape: Shape, axis: anytype) ReduceWindowOpts {
+        const rk = shape.rank();
+        const a = shape.axis(axis);
+
+        // WARN: inline fn return reference to local buffers, currently works in zig
+        // but not future proof.
+        var window_dimensions = constants.ones_i64;
+        window_dimensions[a] = shape.dim(a);
+        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
+        padding[a] = .{ shape.dim(a) - 1, 0 };
+
+        return .{
+            .base_dilations = constants.ones_i64[0..rk],
+            .window_dilations = constants.ones_i64[0..rk],
+            .window_strides = constants.ones_i64[0..rk],
+            .window_dimensions = window_dimensions[0..rk],
+            .padding = padding[0..rk],
+        };
+    }
 };
 
 pub fn ReduceWindowFn(N: comptime_int) type {

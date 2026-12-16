@@ -596,6 +596,11 @@ pub const Tensor = struct {
         return _result(self._shape.withDtype(.bool), op.result(0));
     }
 
+    /// Returns a Tensor containing booleans indicating if each element of the input Tensor is a NaN.
+    pub fn isNaN(self: Tensor) Tensor {
+        return self.cmp(.NE, self);
+    }
+
     /// Returns a Tensor containing the element-wise number of bits set in the input Tensor.
     pub fn popcnt(self: Tensor) Tensor {
         stdx.debug.assert(self.dtype().isInteger(), "popcnt expects tensor type to be an integer, got {}", .{self.dtype()});
@@ -1516,6 +1521,16 @@ pub const Tensor = struct {
         return _result(self._shape, op.result(0));
     }
 
+    /// Returns a Tensor containing the element-wise lower bound clamping operation of the input Tensor.
+    pub fn clampMin(self: Tensor, min_: Tensor) Tensor {
+        return self.clamp(min_, .constant(self.dtype().maxValue()));
+    }
+
+    /// Returns a Tensor containing the element-wise upper bound clamping operation of the input Tensor.
+    pub fn clampMax(self: Tensor, max_: Tensor) Tensor {
+        return self.clamp(.constant(self.dtype().minValue()), max_);
+    }
+
     /// Matrix multiplication, where contracting axes are specified using their tags.
     /// eg dot(.{ .a, .b, .c }, .{ .a, .c, .d }, .c) -> .{ .a, .b, .d }
     /// Axes with the same tag on both sides, and which aren't contracting,
@@ -2001,25 +2016,11 @@ pub const Tensor = struct {
     /// [0, 1, 0, 1, 0, 0, 1, 1].cumulativeSum(0) -> [0, 1, 1, 2, 2, 2, 3, 4]
     /// The last value contains the sum of all element in the array.
     pub fn cumulativeSum(self: Tensor, axis_: anytype) Tensor {
-        const rk = self.rank();
-        const a = self.axis(axis_);
-
-        var window_dimensions = constants.ones_i64;
-        window_dimensions[a] = self.dim(a);
-        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
-        padding[a] = .{ self.dim(a) - 1, 0 };
-
         const result = ops.reduceWindow(
             1,
             .{self},
             .{.scalar(0, self.dtype())},
-            .{
-                .base_dilations = constants.ones_i64[0..rk],
-                .window_dilations = constants.ones_i64[0..rk],
-                .window_strides = constants.ones_i64[0..rk],
-                .window_dimensions = window_dimensions[0..rk],
-                .padding = padding[0..rk],
-            },
+            .cumulative(self.shape(), axis_),
             struct {
                 fn add(values: ops.ReduceArgs) [1]Tensor {
                     return .{.add(values.left, values.right)};
@@ -2062,6 +2063,89 @@ pub const Tensor = struct {
         defer res.deinit();
 
         try std.testing.expectEqual([2][5]f32{ .{ 0, 1, 2, 2, 3 }, .{ 3, 4, 4, 6, 7 } }, try res.getValue([2][5]f32, std.testing.io));
+    }
+
+    /// Returns a Tensor containing the cumulative maximum of elements over the given axis.
+    /// Output shape is the same as input shape.
+    /// [-2, 1, 0, 4, 0, 3, 5, 1].cumulativeMax(0) -> [-2, 1, 1, 4, 4, 4, 5, 5]
+    /// The last value contains the max of all element in the array.
+    pub fn cumulativeMax(self: Tensor, axis_: anytype) Tensor {
+        const dt = self.dtype();
+        const result = ops.reduceWindow(
+            1,
+            .{self},
+            .{.constant(dt.minValue())},
+            .cumulative(self.shape(), axis_),
+            struct {
+                fn max(values: ops.ReduceArgs) [1]Tensor {
+                    return .{.maximum(values.left, values.right)};
+                }
+            }.max,
+        );
+        return result[0];
+    }
+
+    test cumulativeMax {
+        const zml = @import("core.zig");
+        const platform = zml.testing.env();
+
+        const Local = struct {
+            pub fn _cummax(input: Tensor) Tensor {
+                const x = input.withPartialTags(.{.n});
+                const y = x.cumulativeMax(.n);
+                // Check that tags are propagated
+                std.debug.assert(y.shape().eqlWithTags(x.shape()));
+                return y;
+            }
+        };
+
+        const x: Tensor = .init(.{ 2, 5 }, .f32);
+
+        var exe = try zml.module.compile(
+            std.testing.allocator,
+            std.testing.io,
+            Local._cummax,
+            .{x},
+            platform,
+            .{},
+        );
+        defer exe.deinit();
+
+        var x_buffer: zml.Buffer = try .fromBytes(
+            std.testing.io,
+            platform,
+            x.shape(),
+            @ptrCast(&[2][5]f32{ .{ -3, 1, 5, 0, 1 }, .{ 3, 1, 10, 2, 1 } }),
+        );
+        defer x_buffer.deinit();
+
+        var res = try exe.eval(std.testing.allocator, std.testing.io, .{x_buffer});
+        defer res.deinit();
+
+        try std.testing.expectEqual(
+            [2][5]f32{ .{ -3, 1, 5, 5, 5 }, .{ 3, 3, 10, 10, 10 } },
+            try res.getValue([2][5]f32, std.testing.io),
+        );
+    }
+
+    /// Returns a Tensor containing the cumulative minimum of elements over the given axis.
+    /// Output shape is the same as input shape.
+    /// [2, -1, 0, -4, 0, -3, -5, 1].cumulativeMin(0) -> [2, -1, -1, -4, -4, -4, -5, -5]
+    /// The last value contains the min of all element in the array.
+    pub fn cumulativeMin(self: Tensor, axis_: anytype) Tensor {
+        const dt = self.dtype();
+        const result = ops.reduceWindow(
+            1,
+            .{self},
+            .{.constant(dt.maxValue())},
+            .cumulative(self.shape(), axis_),
+            struct {
+                fn min(values: ops.ReduceArgs) [1]Tensor {
+                    return .{.minimum(values.left, values.right)};
+                }
+            }.min,
+        );
+        return result[0];
     }
 
     /// Returns a transposed Tensor computed using the given axes.
@@ -2652,6 +2736,13 @@ pub const Tensor = struct {
     /// Returns a Tensor containing the element-wise logarithm operation of the input Tensor.
     pub fn log(self: Tensor) Tensor {
         const op = stablehlo.log(mlirCtx(), self.value(), currentLoc()).appendTo(currentBlock());
+        return _result(self._shape, op.result(0));
+    }
+
+    /// Returns a Tensor containing the element-wise log(1 + x) of the input Tensor,
+    /// accurate for x close to zero.
+    pub fn log1p(self: Tensor) Tensor {
+        const op = stablehlo.log_plus_one(mlirCtx(), self.value(), currentLoc()).appendTo(currentBlock());
         return _result(self._shape, op.result(0));
     }
 
