@@ -94,7 +94,7 @@ fn FloatConversionHelpers(Float: type) type {
 
         fn f32Mantissa(x: Float) @FieldType(Float32, "mantissa") {
             const T = @FieldType(Float32, "mantissa");
-            return @as(T, x.mantissa) << f32_mantissa_bits - mantissa_bits;
+            return @as(T, x.mantissa) << (f32_mantissa_bits - mantissa_bits);
         }
     };
 }
