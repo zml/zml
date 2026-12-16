@@ -47,27 +47,14 @@ pub const Meshes = struct {
     experts: *const zml.Mesh,
 
     pub fn init(platform: *zml.Platform) !Meshes {
-        switch (platform.target) {
-            .tpu => {
-                const has_link_y = platform.physical_mesh.hasAxis(.link_y);
-
-                var strategy_experts: zml.Sharding.Strategy = .parseBindings(.{ .experts = .link_x });
-                var strategy_model: zml.Sharding.Strategy = .parseBindings(.{ .model = .link_x });
-                if (has_link_y) {
-                    strategy_experts.addFold(.link_x, &.{ .link_x, .link_y });
-                    strategy_model.addFold(.link_x, &.{ .link_x, .link_y });
-                }
-
-                return .{
-                    .model = try platform.registerMeshWithStrategy("model", .mesh(.{ .model = .high_bandwidth }), strategy_model),
-                    .experts = try platform.registerMeshWithStrategy("experts", .mesh(.{ .experts = .high_bandwidth }), strategy_experts),
-                };
-            },
-            .cuda, .rocm, .oneapi, .neuron, .metal, .cpu, .furiosa => return .{
-                .model = try platform.registerMesh("model", .mesh(.{ .model = .high_bandwidth })),
-                .experts = try platform.registerMesh("experts", .mesh(.{ .experts = .high_bandwidth })),
-            },
-        }
+        // A fixed dimension makes `Strategy.suggest` combine physical axes, fastest first, until
+        // every device holds a shard: on TPU, cores of a chip (`link`) then chips (`link_x`, `link_y`).
+        // An automatic dimension would bind a single physical axis and replicate over the others.
+        const devices: i32 = @intCast(platform.physical_mesh.countDevices());
+        return .{
+            .model = try platform.registerMesh("model", try .init(.{.model}, &.{.high_bandwidth}, &.{devices})),
+            .experts = try platform.registerMesh("experts", try .init(.{.experts}, &.{.high_bandwidth}, &.{devices})),
+        };
     }
 
     pub fn all(self: Meshes) [2]*const zml.Mesh {

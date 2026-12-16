@@ -3,13 +3,12 @@
 //! `Repro:` files are in the reproducer repository, platform/furiosa.
 const std = @import("std");
 
+const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 const builder = @import("dsl/tcl/builder");
 const stdx = @import("stdx");
-
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const tcl = zml.kernel.tcl;
-const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 
 /// WORKAROUND (TCC 2026.5.0b0): flash decode with 8192-key chunks fails to
 /// lower, so decode chunks hold 4096 keys. Repro: repro_flash_decode_8k_chunks.py.
@@ -102,7 +101,7 @@ pub const paged = struct {
         stdx.debug.assert(k_cache.dim(.page) * k_cache.dim(.k_chunk) <= std.math.maxInt(i32) and q.dim(.b) <= std.math.maxInt(i32), "TCL attention indices must fit in I32", .{});
         const compiler = zml.Compiler.current();
         stdx.debug.assert(compiler.platform.target == .furiosa, "TCL attention requires Furiosa chips", .{});
-        const attributes = compiler.platform.devices[0].pjrt_device.attributes(compiler.platform.pjrt_api) catch
+        const attributes = compiler.platform.local_devices[0].global.pjrt_device.attributes(compiler.platform.pjrt_api) catch
             std.debug.panic("TCL attention could not verify the Furiosa device's PE range", .{});
         defer attributes.deinit();
         const first_pe = attributes.get("pe_start");

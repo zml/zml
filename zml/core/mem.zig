@@ -6,7 +6,7 @@ const meta = @import("zml/meta");
 const pjrt = @import("pjrt");
 
 const Buffer = @import("buffer.zig").Buffer;
-const Device = @import("platform.zig").Device;
+const LocalDevice = @import("platform.zig").LocalDevice;
 const Memory = @import("platform.zig").Memory;
 const Platform = @import("platform.zig").Platform;
 const Tensor = @import("tensor.zig").Tensor;
@@ -18,9 +18,9 @@ pub const DmaAllocator = union(enum) {
     uib: UninitializedBufferAllocator,
     dmam: DmaMapAllocator,
 
-    pub fn init(parent: std.mem.Allocator, device: *const Device) DmaAllocator {
-        return switch (device.platform.target) {
-            .cuda => .{ .dmam = .init(parent, device.platform) },
+    pub fn init(parent: std.mem.Allocator, device: *const LocalDevice) DmaAllocator {
+        return switch (device.global.platform.target) {
+            .cuda => .{ .dmam = .init(parent, device.global.platform) },
             .rocm, .oneapi, .tpu, .furiosa => .{ .uib = .init(device.memory(.host_pinned).?) },
             .cpu, .neuron, .metal => .{ .passthrough = parent },
         };
@@ -308,7 +308,7 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
     if (ModelBufferized == Buffer) {
         bufferized_.* = .{
             // I'm not sure I like that. I'd rather set all fields but _shards than leaving most of the m undefined.
-            ._shape = model._shape,
+            ._global_shape = model._shape,
             ._shards = .empty,
             ._platform = undefined,
         };
