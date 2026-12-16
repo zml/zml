@@ -436,17 +436,20 @@ pub const BFloat16 = packed struct(u16) {
         return @bitCast([2]u16{ 0, @bitCast(self) });
     }
 
-    /// Truncates to BF16 and sets the quiet bit for NaNs.
+    /// Rounds to nearest BF16, ties to even, and sets the quiet bit for NaNs.
     pub fn fromF32(float32: f32) BFloat16 {
         const bits: u32 = @bitCast(float32);
         const magnitude = bits & 0x7fff_ffff;
 
-        // The subtraction sets the high bit exactly when the magnitude exceeds infinity.
-        const is_nan = (0x7f80_0000 -% magnitude) >> 31;
+        if (magnitude > 0x7f80_0000) {
+            @branchHint(.unlikely);
+            const quiet_nan: u16 = @truncate((bits >> 16) | 0x0040);
+            return @bitCast(quiet_nan);
+        }
 
-        // For NaNs, we set bit 6, the BF16 quiet NaN bit
-        const quiet_bit = is_nan << 6;
-        const result: u16 = @truncate((bits >> 16) | quiet_bit);
+        // A halfway value carries only when the retained low bit is odd.
+        const rounding_bias = 0x7fff + ((bits >> 16) & 1);
+        const result: u16 = @truncate((bits + rounding_bias) >> 16);
         return @bitCast(result);
     }
 
@@ -457,18 +460,37 @@ pub const BFloat16 = packed struct(u16) {
 };
 
 test BFloat16 {
-    // From https://en.wikipedia.org/wiki/Bfloat16_floating-point_format#Examples
+    // Finite conversion examples from https://en.wikipedia.org/wiki/Bfloat16_floating-point_format#Examples
     try std.testing.expectEqual(BFloat16.fromF32(0), BFloat16{ .sign = 0, .exponent = 0, .mantissa = 0 });
     try std.testing.expectEqual(BFloat16.fromF32(-2), BFloat16{ .sign = 1, .exponent = 127 + 1, .mantissa = 0 });
-    try std.testing.expectEqual(BFloat16.fromF32(3.02344107628), BFloat16{ .sign = 0, .exponent = 127 + 1, .mantissa = 65 });
+    try std.testing.expectEqual(BFloat16.fromF32(3.02344107628), BFloat16{ .sign = 0, .exponent = 127 + 1, .mantissa = 66 });
     try std.testing.expectEqual(BFloat16.fromF32(1.0 / 128.0), BFloat16{ .sign = 0, .exponent = 127 - 7, .mantissa = 0 });
+
+    // Rounding on either side of a midpoint, with ties to even.
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x3f80_7fff))), BFloat16{ .sign = 0, .exponent = 127, .mantissa = 0 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x3f80_8000))), BFloat16{ .sign = 0, .exponent = 127, .mantissa = 0 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x3f80_8001))), BFloat16{ .sign = 0, .exponent = 127, .mantissa = 1 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x3f81_8000))), BFloat16{ .sign = 0, .exponent = 127, .mantissa = 2 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0xbf81_8000))), BFloat16{ .sign = 1, .exponent = 127, .mantissa = 2 });
+
+    // Subnormal ties at signed zero and the smallest normal value.
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x8000_8000))), BFloat16{ .sign = 1, .exponent = 0, .mantissa = 0 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x007f_8000))), BFloat16{ .sign = 0, .exponent = 1, .mantissa = 0 });
+
+    // Infinity encodings and finite overflow to signed infinity.
     try std.testing.expectEqual(std.mem.toBytes(BFloat16.inf.neg()), [_]u8{ 0x80, 0xff });
     try std.testing.expectEqual(BFloat16.inf, BFloat16.fromF32(std.math.inf(f32)));
-    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x3f81_8000))), BFloat16{ .sign = 0, .exponent = 127, .mantissa = 1 });
+    try std.testing.expectEqual(BFloat16.inf, BFloat16.fromF32(@bitCast(@as(u32, 0x7f7f_ffff))));
+    try std.testing.expectEqual(BFloat16.minus_inf, BFloat16.fromF32(@bitCast(@as(u32, 0xff7f_ffff))));
+
+    // NaN sign and retained payload bits, with the quiet bit set.
     try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x7f80_0001))), BFloat16{ .sign = 0, .exponent = 255, .mantissa = 0x40 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0xff80_0001))), BFloat16{ .sign = 1, .exponent = 255, .mantissa = 0x40 });
     try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0x7fff_f000))), BFloat16{ .sign = 0, .exponent = 255, .mantissa = 127 });
     try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0xffff_8000))), BFloat16{ .sign = 1, .exponent = 255, .mantissa = 127 });
+    try std.testing.expectEqual(BFloat16.fromF32(@bitCast(@as(u32, 0xffff_ffff))), BFloat16{ .sign = 1, .exponent = 255, .mantissa = 127 });
 
+    // Exact and approximate f32 round trips.
     try testCustomFloat(BFloat16, .{
         .lossless = &[_]f32{ 0, -2, 1.0 / 128.0, -1e64, std.math.inf(f32) },
         .lossy = &[_]f32{3.02344107628},
