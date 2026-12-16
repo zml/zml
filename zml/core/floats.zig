@@ -59,6 +59,13 @@ fn FloatConversionHelpers(Float: type) type {
             @setRuntimeSafety(false);
 
             if (x == zero) return 0.0;
+            if (x == zero.neg()) return -0.0;
+
+            if (@hasDecl(Float, "isNan") and x.isNan()) {
+                @branchHint(.unlikely);
+                return std.math.nan(f32);
+            }
+
             if (isInf(x)) {
                 @branchHint(.unlikely);
                 return if (x.sign == 0) std.math.inf(f32) else -std.math.inf(f32);
@@ -70,12 +77,15 @@ fn FloatConversionHelpers(Float: type) type {
                     .exponent = @as(u8, x.exponent) + exp_off,
                     .mantissa = f32Mantissa(x),
                 }
-            else
-                .{
+            else blk: {
+                const leading_zeros: u8 = @clz(x.mantissa);
+                const shift = f32_mantissa_bits - mantissa_bits + leading_zeros + 1;
+                break :blk .{
                     .sign = x.sign,
-                    .exponent = exp_off - @clz(x.mantissa),
-                    .mantissa = @as(u23, x.mantissa) << @clz(x.mantissa),
+                    .exponent = exp_off - leading_zeros,
+                    .mantissa = @truncate(@as(FullMantissa, x.mantissa) << @intCast(shift)),
                 };
+            };
             return @bitCast(vf32);
         }
 
@@ -288,7 +298,12 @@ test "Float8E4" {
     inline for (.{ Float8E4M3B11FNUZ, Float8E4M3FNUZ }) |Float| {
         try std.testing.expectEqual(Float.zero, Float.zero.neg());
         try std.testing.expectEqual(Float.nan, Float.nan.neg());
+        try std.testing.expect(std.math.isNan(Float.nan.toF32()));
     }
+
+    try std.testing.expect(std.math.isNan(Float8E4M3FN.nan.toF32()));
+    const negative_zero: Float8E4M3FN = @bitCast(@as(u8, 0x80));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(negative_zero.toF32())));
 
     // With 4 bits of exponents power of two can be represented exactly up to 64.
     const test_case_e4: TestCase = .{
@@ -314,10 +329,14 @@ test "Float8E4" {
     const b11_one: Float8E4M3B11FNUZ = @bitCast(@as(u8, 0x58));
     try std.testing.expectEqual(b11_one, Float8E4M3B11FNUZ.fromF32(1.0));
     try std.testing.expectEqual(1.0, b11_one.toF32());
+    const b11_subnormal: Float8E4M3B11FNUZ = @bitCast(@as(u8, 0x03));
+    try std.testing.expectEqual(3 * 0x1p-13, b11_subnormal.toF32());
 
     const fnuz_one: Float8E4M3FNUZ = @bitCast(@as(u8, 0x40));
     try std.testing.expectEqual(fnuz_one, Float8E4M3FNUZ.fromF32(1.0));
     try std.testing.expectEqual(1.0, fnuz_one.toF32());
+    const fnuz_subnormal: Float8E4M3FNUZ = @bitCast(@as(u8, 0x03));
+    try std.testing.expectEqual(3 * 0x1p-10, fnuz_subnormal.toF32());
     try std.testing.expectEqual(Float8E4M3FNUZ.zero, Float8E4M3FNUZ.fromF32(-0x1p-11));
     try std.testing.expectEqual(Float8E4M3FNUZ.zero, Float8E4M3FNUZ.fromF32(-0.0));
 }
@@ -371,6 +390,11 @@ pub const Float8E5M2FNUZ = packed struct(u8) {
 test "Float8E5" {
     try std.testing.expectEqual(Float8E5M2FNUZ.zero, Float8E5M2FNUZ.zero.neg());
     try std.testing.expectEqual(Float8E5M2FNUZ.nan, Float8E5M2FNUZ.nan.neg());
+    try std.testing.expect(std.math.isNan(Float8E5M2FNUZ.nan.toF32()));
+    try std.testing.expect(std.math.isNan(Float8E5M2.nan.toF32()));
+
+    const negative_zero: Float8E5M2 = @bitCast(@as(u8, 0x80));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(negative_zero.toF32())));
 
     const test_case_e5: TestCase = .{
         .lossless = &[_]f32{ 0, 1.0, -2, 1.0 / 128.0, -128 },
@@ -385,6 +409,8 @@ test "Float8E5" {
     const fnuz_one: Float8E5M2FNUZ = @bitCast(@as(u8, 0x40));
     try std.testing.expectEqual(fnuz_one, Float8E5M2FNUZ.fromF32(1.0));
     try std.testing.expectEqual(1.0, fnuz_one.toF32());
+    const fnuz_subnormal: Float8E5M2FNUZ = @bitCast(@as(u8, 0x03));
+    try std.testing.expectEqual(3 * 0x1p-17, fnuz_subnormal.toF32());
     try std.testing.expectEqual(Float8E5M2FNUZ.zero, Float8E5M2FNUZ.fromF32(-0x1p-18));
     try std.testing.expectEqual(Float8E5M2FNUZ.zero, Float8E5M2FNUZ.fromF32(-0.0));
 }
