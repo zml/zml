@@ -1,0 +1,22 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+zig_library(
+    name = "enzyme",
+    import_name = "mlir/dialects/enzyme",
+    main = "enzyme.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//mlir",
+        "@enzyme//:CInterface",
+    ],
+)
+
+zig_test(
+    name = "test",
+    main = "test.zig",
+    deps = [
+        ":enzyme",
+        "//mlir",
+    ],
+)
