@@ -1905,7 +1905,7 @@ pub const Builder = struct {
         std.debug.assert(inits.len == reduction_result_types.len);
 
         const scratch = self.arena.allocator();
-        const idx_ty = .index(self.ctx);
+        const idx_ty = mlir.Type.index(self.ctx);
         const iv_types = scratch.alloc(*const mlir.Type, lbs.len) catch @panic("Builder.parallel OOM");
         const iv_locs = scratch.alloc(*const mlir.Location, lbs.len) catch @panic("Builder.parallel OOM");
         for (iv_types, iv_locs) |*t, *l| {
@@ -2130,3 +2130,24 @@ pub const Builder = struct {
         return try self.allocator.dupeSentinel(u8, al.written(), 0);
     }
 };
+
+test "parallel emits a verified loop with index bounds" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "parallel_loop", &.{});
+    defer b.deinit();
+
+    const zero = b.emit(arith.constant_index(ctx, 0, b.loc()));
+    const one = b.emit(arith.constant_index(ctx, 1, b.loc()));
+    _ = b.parallel(&.{zero}, &.{one}, &.{one}, &.{}, &.{}, struct {
+        fn body(_: *Builder, _: []const Value, _: void) []const Value {
+            return &.{};
+        }
+    }.body, .{}, {});
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+}
