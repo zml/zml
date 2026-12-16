@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const constants = @import("zml/constants");
 const func = @import("mlir/dialects/func");
 const mlir = @import("mlir");
 const pjrt = @import("pjrt");
@@ -2485,6 +2486,15 @@ pub const Placement = struct {
             .offset_bytes = offset_bytes,
             .byte_strides = slice.byte_strides,
         };
+    }
+
+    /// Returns the untiled row-major host layout expected by ZML `Slice`.
+    pub fn hostLayout(pl: *const Placement) pjrt.MemoryLayout {
+        return .tiled(.{
+            .minor_to_major = constants.minorToMajor(@intCast(pl.local_dims.len)),
+            .tile_dims = &.{},
+            .tile_dims_sizes = &.{},
+        });
     }
 
     pub fn format(pl: *const Placement, writer: *std.Io.Writer) std.Io.Writer.Error!void {
