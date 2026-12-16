@@ -23,16 +23,22 @@ fn FloatConversionHelpers(Float: type) type {
         const exp_bias: i16 = std.math.maxInt(@Int(.unsigned, exponent_bits - 1));
         const exp_off: u8 = FloatConversionHelpers(Float32).exp_bias - exp_bias;
 
-        /// Lossy conversion from f32, similar to @floatCast
+        /// Lossy conversion from f32 with round-to-nearest, ties-to-even.
         pub fn fromF32(f: f32) Float {
             @setRuntimeSafety(false);
 
             const vf32: Float32 = @bitCast(f);
-            const exponent: i16 = @as(i16, vf32.exponent) - exp_off;
-            const overflow = std.math.isInf(f) or exponent > std.math.maxInt(@FieldType(Float, "exponent"));
+            const rounded_mantissa, const exponent_with_carry = roundF32Mantissa(vf32.mantissa, vf32.exponent);
+
+            const exponent_overflow = if (comptime @hasDecl(Float, "inf"))
+                exponent_with_carry >= Float.inf.exponent
+            else
+                exponent_with_carry > std.math.maxInt(@FieldType(Float, "exponent"));
+            const overflow = std.math.isInf(f) or exponent_overflow;
+
             if (overflow) {
                 @branchHint(.unlikely);
-                return if (@hasDecl(Float, "inf"))
+                return if (@hasDecl(Float, "inf") and !std.math.isNan(f))
                     if (vf32.sign == 0) Float.inf else Float.minus_inf
                 else if (@hasDecl(Float, "nan"))
                     Float.nan
@@ -40,18 +46,11 @@ fn FloatConversionHelpers(Float: type) type {
                     std.debug.panic("{} doesn't have infinite representations", .{Float});
             }
 
-            return if (exponent <= 0)
-                .{
-                    .sign = vf32.sign,
-                    .exponent = 0,
-                    .mantissa = shiftMantissa(vf32.mantissa, @intCast(-exponent)),
-                }
-            else
-                .{
-                    .sign = vf32.sign,
-                    .exponent = @intCast(exponent),
-                    .mantissa = truncMantissa(vf32.mantissa),
-                };
+            return .{
+                .sign = vf32.sign,
+                .exponent = @intCast(exponent_with_carry),
+                .mantissa = rounded_mantissa,
+            };
         }
 
         /// Lossless conversion to f32.
@@ -79,22 +78,40 @@ fn FloatConversionHelpers(Float: type) type {
             return @bitCast(vf32);
         }
 
-        fn truncMantissa(f32_mantissa: u32) @FieldType(Float, "mantissa") {
-            const rounding_val: u32 = @as(u32, 1) << (f32_mantissa_bits - mantissa_bits - 1);
-            return @truncate((f32_mantissa + rounding_val) >> (f32_mantissa_bits - mantissa_bits));
+        fn roundF32Mantissa(f32_mantissa: u23, f32_exponent: u8) struct { @FieldType(Float, "mantissa"), u8 } {
+            const hidden_bit: FullMantissa = @as(FullMantissa, 1) << f32_mantissa_bits;
+            const full_mantissa: FullMantissa = hidden_bit | f32_mantissa;
+
+            const rounded_full_mantissa = roundFullMantissa(full_mantissa, f32_exponent);
+            const rounded_mantissa: @FieldType(Float, "mantissa") = @truncate(rounded_full_mantissa);
+
+            const exponent_base = f32_exponent -| (exp_off + 1);
+            const exponent_with_carry = exponent_base + @as(u8, @intCast(rounded_full_mantissa >> mantissa_bits));
+
+            return .{ rounded_mantissa, exponent_with_carry };
         }
 
-        fn shiftMantissa(f32_mantissa: u32, underflow: u8) @FieldType(Float, "mantissa") {
-            const upper_bit: u32 = @as(u32, 1) << f32_mantissa_bits;
-            const full_mant32: u32 = f32_mantissa | upper_bit;
-            // divide the mantissa proportionally to the exponent underflow
-            const shifted_mant: u32 = full_mant32 >> @truncate(underflow + 1);
-            return truncMantissa(shifted_mant);
+        /// Holds the 23 stored fraction bits and the implicit leading 1 of a normal f32.
+        const FullMantissa = @Int(.unsigned, f32_mantissa_bits + 1);
+
+        /// Rounds using the half and sticky bits of Cox's unrounded representation.
+        /// https://research.swtch.com/fp#unround
+        fn roundFullMantissa(full_mantissa: FullMantissa, f32_exponent: u8) FullMantissa {
+            const precision_shift: u8 = f32_mantissa_bits - mantissa_bits;
+            const shift = precision_shift + ((exp_off + 1) -| f32_exponent);
+            if (shift > @bitSizeOf(FullMantissa)) return 0;
+
+            const discarded_bits: std.math.Log2Int(FullMantissa) = @intCast(shift - 1);
+            const with_half_bit: @Int(.unsigned, @bitSizeOf(FullMantissa) + 2) = full_mantissa >> discarded_bits;
+            const sticky = (with_half_bit << discarded_bits) != full_mantissa;
+            const unrounded = (with_half_bit << 1) | @intFromBool(sticky);
+
+            const odd = (unrounded >> 2) & 1;
+            return @intCast((unrounded + 1 + odd) >> 2);
         }
 
-        fn f32Mantissa(x: Float) @FieldType(Float32, "mantissa") {
-            const T = @FieldType(Float32, "mantissa");
-            return @as(T, x.mantissa) << (f32_mantissa_bits - mantissa_bits);
+        fn f32Mantissa(x: Float) u23 {
+            return @as(u23, x.mantissa) << (f32_mantissa_bits - mantissa_bits);
         }
     };
 }
@@ -327,6 +344,8 @@ test "Float8E5" {
     inline for (.{ Float8E5M2, Float8E5M2FNUZ }) |Float8T| {
         try testCustomFloat(Float8T, test_case_e5);
     }
+    try std.testing.expectEqual(Float8E5M2.max, Float8E5M2.fromF32(61439));
+    try std.testing.expectEqual(Float8E5M2.inf, Float8E5M2.fromF32(61440));
 }
 
 pub const BFloat16 = packed struct(u16) {
@@ -510,6 +529,19 @@ pub const Float4E2M1 = packed struct(u4) {
             r.* = .fromF32(Float4E2M1.values[i]);
         }
         try std.testing.expectEqualSlices(u4, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, @ptrCast(&from_f32_res));
+
+        for ([_]struct { f32, u4 }{
+            .{ 0.25, 0 },
+            .{ 0x1.000002p-2, 1 },
+            .{ 0.75, 2 },
+            .{ 1.25, 2 },
+            .{ 1.75, 4 },
+            .{ 0x1.8p-32, 0 },
+        }) |case| {
+            const input, const magnitude = case;
+            try std.testing.expectEqual(magnitude, @as(u4, @bitCast(fromF32(input))));
+            try std.testing.expectEqual(magnitude | 8, @as(u4, @bitCast(fromF32(-input))));
+        }
     }
 
     pub const Packed = packed struct(@Int(.unsigned, @bitSizeOf(Float4E2M1) * 2)) {
