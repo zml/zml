@@ -4,9 +4,11 @@ const stdx = @import("stdx");
 
 const zml = @import("zml/core");
 const kernel = @import("attention.zig");
+const backward = @import("attention_backward.zig");
 
 test {
     _ = kernel;
+    _ = backward;
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
@@ -93,4 +95,65 @@ fn decodeResources(platform: *const zml.Platform) kernel.DecodeResources {
         result.shared_bytes = @min(result.shared_bytes, shared.int64);
     }
     return result;
+}
+
+/// Causal attention for training, without KV cache: queries and keys are the same positions.
+///
+/// **Shapes**:
+///   - q, out:  .{ .b, .q, .h, .hd }
+///   - k, v:    .{ .b, .k, .h, .hd }
+///   - lse:     .{ .b, .h, .q } f32, the natural logsumexp of the scaled scores of every query,
+///              saved for `attentionBackward`.
+pub const TrainOutput = struct { out: zml.Tensor, lse: zml.Tensor };
+
+pub fn trainSupported(q: zml.Shape, k: zml.Shape) bool {
+    return backward.supported(trainConfig(q, k));
+}
+
+fn trainConfig(q: zml.Shape, k: zml.Shape) kernel.Config {
+    return .{
+        .batch = q.dim(.b),
+        .query_length = q.dim(.q),
+        .key_length = k.dim(.k),
+        .query_heads = q.dim(.h),
+        .kv_heads = k.dim(.h),
+        .head_dim = q.dim(.hd),
+        .dtype = zml.kernel.cute.from(q.dtype()),
+    };
+}
+
+pub fn attentionTrain(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor) TrainOutput {
+    const q_ = q.transpose(.{ .b, .q, .h, .hd });
+    const k_ = k.transpose(.{ .b, .k, .h, .hd });
+    const v_ = v.transpose(.{ .b, .k, .h, .hd });
+    const cfg = trainConfig(q_.shape(), k_.shape());
+    stdx.debug.assert(backward.supported(cfg) and kernel.prefillSupported(cfg), "CuTe training attention does not support {f} {f}", .{ q.shape(), k.shape() });
+    stdx.debug.assert(q.dtype() == k.dtype() and q.dtype() == v.dtype() and k_.shape().eql(v_.shape()), "CuTe training attention requires matching Q/K/V", .{});
+    const positions = zml.Tensor.zeroes(zml.Shape.init(.{ .b = cfg.batch }, .i32));
+    const result = kernel.PrefillTrain.call(
+        .{ .q = q_, .k = k_, .v = v_, .positions = positions },
+        .{ .out = q_.shape(), .lse = zml.Shape.init(.{ .b = cfg.batch, .h = cfg.query_heads, .q = cfg.query_length }, .f32) },
+        .{ .cfg = cfg },
+    );
+    return .{ .out = result.out.transpose(q.shape()), .lse = result.lse };
+}
+
+pub const Gradients = struct { dq: zml.Tensor, dk: zml.Tensor, dv: zml.Tensor };
+
+/// Gradients of `attentionTrain` with respect to q, k and v, given its output and lse.
+pub fn attentionBackward(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, out: zml.Tensor, lse: zml.Tensor, dout: zml.Tensor) Gradients {
+    const q_ = q.transpose(.{ .b, .q, .h, .hd });
+    const k_ = k.transpose(.{ .b, .k, .h, .hd });
+    const v_ = v.transpose(.{ .b, .k, .h, .hd });
+    const do_ = dout.convert(q.dtype()).transpose(.{ .b, .q, .h, .hd });
+    const cfg = trainConfig(q_.shape(), k_.shape());
+    stdx.debug.assert(backward.supported(cfg), "CuTe attention backward does not support {f} {f}", .{ q.shape(), k.shape() });
+    // D = rowsum(dO * O) = rowsum(dP * P), in f32.
+    const delta = do_.convert(.f32).mul(out.convert(.f32).transpose(.{ .b, .q, .h, .hd })).sum(.hd).squeeze(.hd).transpose(.{ .b, .h, .q });
+    const grads = backward.Backward.call(
+        .{ .q = q_, .k = k_, .v = v_, .dout = do_, .lse = lse.transpose(.{ .b, .h, .q }), .delta = delta },
+        .{ .dq = q_.shape(), .dk = k_.shape(), .dv = v_.shape() },
+        .{ .cfg = cfg },
+    );
+    return .{ .dq = grads.dq.transpose(q.shape()), .dk = grads.dk.transpose(k.shape()), .dv = grads.dv.transpose(v.shape()) };
 }

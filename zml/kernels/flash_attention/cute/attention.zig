@@ -335,6 +335,18 @@ pub const Prefill = cute.Program(Config, .{
 
 const prefill_kernel_name = "flash_attention_cute_prefill_kernel";
 
+/// `Prefill` that also returns the natural-log logsumexp of the scaled scores of every row,
+/// `lse[b, h, q] = log(sum_k exp(q.k / sqrt(D)))`, f32. The backward pass recomputes the
+/// probabilities from it: `P = exp(q.k / sqrt(D) - lse)`.
+pub const PrefillTrain = cute.Program(Config, .{
+    .name = "flash_attention_cute_prefill_train",
+    .inputs = &.{ "q", "k", "v", "positions" },
+    .outputs = &.{ "out", "lse" },
+    .run = prefillTrainProgram,
+});
+
+const prefill_train_kernel_name = "flash_attention_cute_prefill_train_kernel";
+
 /// Keys per tile (FA2's kBlockN).
 const prefill_keys = 64;
 
@@ -361,31 +373,58 @@ fn prefillGrid(cfg: Config) [3]i32 {
     return .{ @intCast(@divTrunc(cfg.query_length + prefillRows(cfg) - 1, prefillRows(cfg))), @intCast(cfg.query_heads), @intCast(cfg.batch) };
 }
 
+pub const LaunchConfig = @typeInfo(@TypeOf(B.makeLaunchConfig)).@"fn".return_type.?;
+
+fn prefillLaunchConfig(b: *B, cfg: Config, kernel_name: []const u8) LaunchConfig {
+    const grid = prefillGrid(cfg);
+    return b.makeLaunchConfig(.{
+        .grid = .{ b.constant(.i32, grid[0]), b.constant(.i32, grid[1]), b.constant(.i32, grid[2]) },
+        .block = .{ b.constant(.i32, block[0]), b.constant(.i32, block[1]), b.constant(.i32, block[2]) },
+        .dynamic_smem = b.kernelSmemSize(kernel_name),
+        .stream = b.cudaStream(),
+    });
+}
+
 fn prefillProgram(b: *B, cfg: Config) cute.FinishError!void {
+    return prefillProgramImpl(b, cfg, false);
+}
+
+fn prefillTrainProgram(b: *B, cfg: Config) cute.FinishError!void {
+    return prefillProgramImpl(b, cfg, true);
+}
+
+fn prefillProgramImpl(b: *B, cfg: Config, comptime with_lse: bool) cute.FinishError!void {
     std.debug.assert(prefillSupported(cfg));
+    const kernel_name = if (with_lse) prefill_train_kernel_name else prefill_kernel_name;
+    const program_name = if (with_lse) PrefillTrain.name else Prefill.name;
     switch (cfg.head_dim) {
         inline 32, 64, 128, 256 => |d| switch (cfg.dtype) {
             inline .bf16, .f16 => |dt| {
-                b.beginFunction(prefill_kernel_name, .cuda_kernel);
-                try prefillSized(b, cfg, d, dt);
+                b.beginFunction(kernel_name, .cuda_kernel);
+                try prefillSized(b, cfg, d, dt, with_lse);
                 b.endFunction(block);
 
-                b.beginFunction(Prefill.name, .host);
-                const host = try b.declareArgs(.{
-                    .q = .{ .ptr = dt },
-                    .k = .{ .ptr = dt },
-                    .v = .{ .ptr = dt },
-                    .positions = .{ .ptr = cute.DType.i32 },
-                    .out = .{ .ptr = dt },
-                });
-                const grid = prefillGrid(cfg);
-                const config = b.makeLaunchConfig(.{
-                    .grid = .{ b.constant(.i32, grid[0]), b.constant(.i32, grid[1]), b.constant(.i32, grid[2]) },
-                    .block = .{ b.constant(.i32, block[0]), b.constant(.i32, block[1]), b.constant(.i32, block[2]) },
-                    .dynamic_smem = b.kernelSmemSize(prefill_kernel_name),
-                    .stream = b.cudaStream(),
-                });
-                const launch = b.launchEx(prefill_kernel_name, config, .{ host.q, host.k, host.v, host.positions, host.out });
+                b.beginFunction(program_name, .host);
+                const launch = if (with_lse) l: {
+                    const host = try b.declareArgs(.{
+                        .q = .{ .ptr = dt },
+                        .k = .{ .ptr = dt },
+                        .v = .{ .ptr = dt },
+                        .positions = .{ .ptr = cute.DType.i32 },
+                        .out = .{ .ptr = dt },
+                        .lse = .{ .ptr = cute.DType.f32 },
+                    });
+                    break :l b.launchEx(kernel_name, prefillLaunchConfig(b, cfg, kernel_name), .{ host.q, host.k, host.v, host.positions, host.out, host.lse });
+                } else l: {
+                    const host = try b.declareArgs(.{
+                        .q = .{ .ptr = dt },
+                        .k = .{ .ptr = dt },
+                        .v = .{ .ptr = dt },
+                        .positions = .{ .ptr = cute.DType.i32 },
+                        .out = .{ .ptr = dt },
+                    });
+                    break :l b.launchEx(kernel_name, prefillLaunchConfig(b, cfg, kernel_name), .{ host.q, host.k, host.v, host.positions, host.out });
+                };
                 b.returnHostStatus(b.cudaResultStatus(launch));
                 b.endFunction(null);
             },
@@ -397,11 +436,11 @@ fn prefillProgram(b: *B, cfg: Config) cute.FinishError!void {
 
 /// PTX `max.f32` (FMNMX). `Value.maximum` and `Value.maxnum` both lower to NaN-handling compare and
 /// select sequences (three instructions); prefill scores are never NaN, masked ones are -inf.
-fn fmax(b: *B, x: Value, y: Value) Value {
+pub fn fmax(b: *B, x: Value, y: Value) Value {
     return b.callIntrinsic("llvm.nvvm.fmax.f", &.{ x, y }, .float(b.ctx, .f32)).?;
 }
 
-fn unpackStruct(b: *B, comptime n: usize, value: Value, dtype: cute.DType) [n]Value {
+pub fn unpackStruct(b: *B, comptime n: usize, value: Value, dtype: cute.DType) [n]Value {
     var result: [n]Value = undefined;
     for (&result, 0..) |*r, i| {
         r.* = b.emit(llvm.extractvalue(b.ctx, value.inner, dtype.toMlir(b.ctx), &.{@intCast(i)}, b.loc()));
@@ -410,7 +449,7 @@ fn unpackStruct(b: *B, comptime n: usize, value: Value, dtype: cute.DType) [n]Va
 }
 
 /// `ldmatrix.x4`: lanes 8i..8i+7 address the rows of matrix i, the result holds the four 8x8 fragments.
-fn matrixLoad(b: *B, comptime transpose: bool, address: Value) [4]Value {
+pub fn matrixLoad(b: *B, comptime transpose: bool, address: Value) [4]Value {
     const assembly = "ldmatrix.sync.aligned.m8n8.x4" ++ (if (transpose) ".trans" else "") ++ ".shared.b16 {$0, $1, $2, $3}, [$4];";
     const result = b.emit(llvm.inline_asm(b.ctx, assembly, &.{address.inner}, .{
         .result_type = llvm.structType(b.ctx, &@as([4]*const mlir.Type, @splat(.int(b.ctx, .i32)))),
@@ -421,7 +460,7 @@ fn matrixLoad(b: *B, comptime transpose: bool, address: Value) [4]Value {
 }
 
 /// `mma.sync.m16n8k16` with f32 accumulators: acc += a (16x16, row) @ b (16x8, col).
-fn mma(b: *B, comptime dtype: cute.DType, a: [4]Value, rhs: [2]Value, acc: [4]Value) [4]Value {
+pub fn mma(b: *B, comptime dtype: cute.DType, a: [4]Value, rhs: [2]Value, acc: [4]Value) [4]Value {
     const assembly = "mma.sync.aligned.m16n8k16.row.col.f32." ++ @tagName(dtype) ++ "." ++ @tagName(dtype) ++ ".f32 " ++
         "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};";
     const result = b.emit(llvm.inline_asm(b.ctx, assembly, &.{ a[0].inner, a[1].inner, a[2].inner, a[3].inner, rhs[0].inner, rhs[1].inner, acc[0].inner, acc[1].inner, acc[2].inner, acc[3].inner }, .{
@@ -433,11 +472,11 @@ fn mma(b: *B, comptime dtype: cute.DType, a: [4]Value, rhs: [2]Value, acc: [4]Va
 
 /// The four f32 accumulators of one mma.sync, carried across loop iterations as one value (the loop
 /// carries at most 64 values).
-fn packAcc(b: *B, values: [4]Value) Value {
+pub fn packAcc(b: *B, values: [4]Value) Value {
     return b.emit(vector.from_elements(b.ctx, &.{ values[0].inner, values[1].inner, values[2].inner, values[3].inner }, .vector(&.{4}, .float(b.ctx, .f32)), b.loc()));
 }
 
-fn unpackAcc(b: *B, value: Value) [4]Value {
+pub fn unpackAcc(b: *B, value: Value) [4]Value {
     var result: [4]Value = undefined;
     for (&result, 0..) |*r, i| {
         r.* = b.vectorExtract(value, @intCast(i), .f32);
@@ -693,9 +732,16 @@ fn PrefillTile(comptime d: i64, comptime dt: cute.DType) type {
     };
 }
 
-fn prefillSized(b: *B, cfg: Config, comptime d: i64, comptime dt: cute.DType) cute.FinishError!void {
+fn prefillSized(b: *B, cfg: Config, comptime d: i64, comptime dt: cute.DType, comptime with_lse: bool) cute.FinishError!void {
     const T = PrefillTile(d, dt);
-    const a = try b.declareArgs(.{
+    const a = if (with_lse) try b.declareArgs(.{
+        .q = .{ .ptr = dt },
+        .k = .{ .ptr = dt },
+        .v = .{ .ptr = dt },
+        .positions = .{ .ptr = cute.DType.i32 },
+        .out = .{ .ptr = dt },
+        .lse = .{ .ptr = cute.DType.f32 },
+    }) else try b.declareArgs(.{
         .q = .{ .ptr = dt },
         .k = .{ .ptr = dt },
         .v = .{ .ptr = dt },
@@ -789,6 +835,17 @@ fn prefillSized(b: *B, cfg: Config, comptime d: i64, comptime dt: cute.DType) cu
             const query = t.queryOf(mi, h);
             var valid = b.openIf(query.lt(cfg.query_length));
             {
+                if (with_lse) {
+                    // The row max is the same in the four lanes of the quad: lane % 4 == 0 stores
+                    // lse = ln(2) * (max * scale + log2(sum)), scale being log2(e) / sqrt(D).
+                    var store_lse = b.openIf(t.lane.rem(4).eq(0));
+                    {
+                        const lse = results[mi * 2 + h].mul(T.scale).add(sum.log2()).mul(std.math.ln2);
+                        const row = batch.to(.i64).mul(cfg.query_heads).add(head.to(.i64)).mul(cfg.query_length).add(query.to(.i64));
+                        b.storeWords(1, b.ptrToInt(a.lse, .i64).add(row.mul(4)), .global, .{lse.bitCast(.i32)});
+                        store_lse.close();
+                    }
+                }
                 const row_offset = q_base.add(query.to(.i64).mul(q_stride)).add(t.lane.rem(4).mul(2).to(.i64));
                 inline for (0..T.out_tiles) |di| {
                     const acc = unpackAcc(b, results[T.accIndex(mi, di)]);

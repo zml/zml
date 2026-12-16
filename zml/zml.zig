@@ -27,6 +27,7 @@ pub const FnExe = core.FnExe;
 pub const floats = core.floats;
 pub const io = core.io;
 pub const kernel = core.kernel;
+pub const flash_attention = @import("zml/kernels/flash_attention");
 pub const moe = @import("zml/kernels/moe");
 pub const paged_attention = @import("zml/kernels/paged_attention");
 pub const logo = @import("zml/logo");

@@ -2,7 +2,10 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "cute",
-    srcs = ["attention.zig"],
+    srcs = [
+        "attention.zig",
+        "attention_backward.zig",
+    ],
     import_name = "zml/kernels/flash_attention/cute",
     main = "cute.zig",
     tags = ["manual"],
