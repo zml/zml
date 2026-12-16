@@ -1946,6 +1946,35 @@ pub fn scatter(
     context: anytype,
     opts: Tensor.ScatterOpts,
 ) stdx.meta.FnReturn(func_) {
+    // Note: I was a bit lazy here, and I only look at tags on the first tensor.
+    // we probably should check all of them.
+    const self = meta.first(Tensor, inputs);
+    const update = meta.first(Tensor, updates);
+    var indices_per_axis, var indices_axes = Shape.parseStruct(Tensor, index_tensors);
+
+    if (indices_per_axis.len == 0) return inputs;
+
+    // validate coord axes: all coord_axes should exist inside self
+    for (indices_axes.constSlice()) |t| {
+        stdx.debug.assert(self._shape.hasTag(t) != null, "zml.ops.scatter expects axes of indices to be axes of inputs, got input={f} and indices={any}", .{ self, indices_axes.constSlice() });
+    }
+
+    // Handle scalar indices by broadcasting them to the indices with the highest rank.
+    const indices_shape = blk: {
+        var higher_rank = indices_per_axis.get(0).shape();
+        for (indices_per_axis.constSlice()[1..]) |indices| {
+            if (indices.rank() > higher_rank.rank()) {
+                higher_rank = indices.shape();
+            }
+        }
+        break :blk higher_rank;
+    };
+    for (indices_per_axis.slice()) |*idx| {
+        stdx.debug.assert(idx.shape().canBroadcastTo(indices_shape), "zml.ops.scatter expects all indices tensor to have the same shape, got {any}", .{indices_per_axis.slice()});
+        stdx.debug.assert(idx.dtype() == indices_shape.dtype(), "zml.ops.scatter expects all indices tensor to have the same dtype, got {any}", .{indices_per_axis.slice()});
+        idx.* = idx.broad(indices_shape);
+    }
+
     const compiler = Compiler.current();
     var arena = std.heap.ArenaAllocator.init(compiler.allocator);
     defer arena.deinit();
@@ -1988,40 +2017,6 @@ pub fn scatter(
         _ = stablehlo.returns(mlir_ctx, &result_values, compiler.location).appendTo(update_block);
         break :b .{ update_block, result };
     };
-
-    // Note: I was a bit lazy here, and I only look at tags on the first tensor.
-    // we probably should check all of them.
-    const self = meta.first(Tensor, inputs);
-    const update = meta.first(Tensor, updates);
-    var indices_per_axis, var indices_axes = Shape.parseStruct(Tensor, index_tensors);
-
-    if (indices_per_axis.len == 0) return inputs;
-
-    // validate coord axes: all coord_axes should exist inside self
-    for (indices_axes.constSlice()) |t| {
-        stdx.debug.assert(self._shape.hasTag(t) != null, "zml.ops.scatter expects axes of indices to be axes of inputs, got input={f} and indices={any}", .{ self, indices_axes.constSlice() });
-    }
-
-    // Handle scalar indices by broadcasting them to the indices with the highest rank.
-    const indices_shape = blk: {
-        var higher_rank = indices_per_axis.get(0).shape();
-        for (indices_per_axis.constSlice()[1..]) |indices| {
-            if (indices.rank() > higher_rank.rank()) {
-                higher_rank = indices.shape();
-            }
-        }
-        break :blk higher_rank;
-    };
-    for (indices_per_axis.slice()) |*idx| {
-        stdx.debug.assert(idx.shape().canBroadcastTo(indices_shape), "zml.ops.scatter expects all indices tensor to have the same shape, got {any}", .{indices_per_axis.slice()});
-        stdx.debug.assert(idx.dtype() == indices_shape.dtype(), "zml.ops.scatter expects all indices tensor to have the same dtype, got {any}", .{indices_per_axis.slice()});
-        idx.* = idx.broad(indices_shape);
-    }
-
-    // rewrite simple scatters to dynamicUpdateSlice.
-    if (@TypeOf(inputs) == struct { Tensor } and indices_shape.rank() == 0) {
-        return .{self.dynamicUpdateSlice(index_tensors, update)};
-    }
 
     var updates_values: [inputs.len]*const mlir.Value = undefined;
     LoweringCompatibility.preserveScatterDropSemantics(indices_per_axis.slice(), updates, opts, &updates_values);

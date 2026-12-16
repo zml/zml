@@ -3584,6 +3584,10 @@ pub const Tensor = struct {
                 );
             }
 
+            pub fn _scatterScalar(x: Tensor, scalar_idx: Tensor, upd: Tensor) Tensor {
+                return x.scatterSlices(.{ .a = scalar_idx }, upd, .{ .update_fn = Tensor.ScatterOpts.increment });
+            }
+
             pub fn _scatterCB(self: Tensor, coords: Tensor, updates: Tensor) Tensor {
                 return self.scatterSlices(
                     .{ .c = coords.slice(.coord, .single(0)), .b = coords.slice(.coord, .single(1)) },
@@ -3722,6 +3726,38 @@ pub const Tensor = struct {
             };
             try std.testing.expect(operand.shape().eql(result.shape()));
             try std.testing.expectEqual(expected, result.getValue(@TypeOf(expected), std.testing.io));
+        }
+        {
+            const io = std.testing.io;
+            const allocator = std.testing.allocator;
+            const input = [5]i32{ 1, 2, 3, 4, 5 };
+            const update = [2]i32{ 10, 20 };
+            const x: Tensor = .init(.{ .a = input.len }, .i32);
+            const scalar_idx: Tensor = .init(.{}, .i32);
+            const upd: Tensor = .init(.{ .a = update.len }, .i32);
+
+            var exe = try zml.module.compile(allocator, io, Local._scatterScalar, .{ x, scalar_idx, upd }, platform, .{});
+            defer exe.deinit();
+
+            var x_buffer: zml.Buffer = try .fromBytes(io, platform, x.shape(), std.mem.sliceAsBytes(&input));
+            defer x_buffer.deinit();
+            var update_buffer: zml.Buffer = try .fromBytes(io, platform, upd.shape(), std.mem.sliceAsBytes(&update));
+            defer update_buffer.deinit();
+
+            inline for (.{
+                .{ .indice = 1, .expected = .{ 1, 12, 23, 4, 5 } },
+            }) |t| {
+                var index_buffer: zml.Buffer = try .fromBytes(io, platform, scalar_idx.shape(), std.mem.asBytes(&@as(i32, t.indice)));
+                defer index_buffer.deinit();
+
+                var result = try exe.eval(allocator, io, .{ x_buffer, index_buffer, update_buffer });
+                defer result.deinit();
+
+                try std.testing.expect(x.shape().eql(result.shape()));
+                const output = try result.getValue(@TypeOf(input), io);
+
+                try std.testing.expectEqual(t.expected, output);
+            }
         }
     }
 
@@ -4301,7 +4337,7 @@ pub const Tensor = struct {
     /// self.dynamicSlice(offsets_) := update
     /// Examples:
     /// ```
-    /// Tensor(.{ .a = 2, .b = 5 }).dynamicUpdateSlice(.{ .a = scalar(1, .i32) }, Tensor(.{ .b = 5 }));
+    /// Tensor(.{ .a = 2, .b = 5 }).dynamicUpdateSlice(.{ .a = .scalar(1, .i32) }, Tensor(.{ .b = 5 }));
     /// ```
     pub fn dynamicUpdateSlice(self: Tensor, offset_: anytype, update_: Tensor) Tensor {
         // TODO: add updateSlice for when the offset isn't dynamic
@@ -4366,7 +4402,7 @@ pub const Tensor = struct {
             // This is only allowed when using tagged sliced.
             offset_values = @splat(zero);
             for (offset.constSlice(), offset_tags.constSlice()) |start, t| {
-                const a = self._shape.hasTag(t) orelse stdx.debug.panic("dynamicUpdateSlice expects input tensor to have tags used in 'offset_' but {s} is missing (input shape is {f})", .{ t, self._shape });
+                const a = self._shape.hasTag(t) orelse stdx.debug.panic("dynamicUpdateSlice expects input tensor to have tags used in 'offset_' but .{s} tag is missing (input shape is {f})", .{ t, self._shape });
                 offset_values[a] = start.value();
             }
         }
