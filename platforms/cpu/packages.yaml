@@ -11,6 +11,7 @@ sources:
 
 archs:
   - "amd64"
+  - "arm64"
 
 packages:
   - "llvm-libunwind1" # LLVM 22 runtime from llvm-toolchain-bookworm-22.

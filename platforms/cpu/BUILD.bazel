@@ -3,6 +3,22 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_library")
 
 config_setting(
+    name = "linux_arm64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux_amd64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
     name = "darwin_arm64",
     constraint_values = [
         "@platforms//os:macos",
@@ -23,13 +39,15 @@ copy_to_directory(
     srcs = select({
         ":darwin_arm64": ["@libzml_cpu_darwin_arm64//:libzml_cpu"],
         ":darwin_amd64": ["@libzml_cpu_darwin_amd64//:libzml_cpu"],
-        "@platforms//os:linux": ["@libzml_cpu_linux_amd64//:libzml_cpu"],
+        ":linux_arm64": ["@libzml_cpu_linux_arm64//:libzml_cpu"],
+        ":linux_amd64": ["@libzml_cpu_linux_amd64//:libzml_cpu"],
     }),
     out = "sandbox",
     include_external_repositories = ["**"],
     replace_prefixes = {
         "libzml_cpu_so": "lib",
         "usr/lib/x86_64-linux-gnu": "lib",
+        "usr/lib/aarch64-linux-gnu": "lib",
     },
 )
 
