@@ -426,6 +426,9 @@ llvm.configure(targets = [
 ])
 use_repo(llvm, "llvm-project")
 
+enzyme = use_extension("//third_party/enzyme:enzyme.bzl", "enzyme")
+use_repo(enzyme, "enzyme")
+
 apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
 apt.install(
     name = "apt_cpu",
