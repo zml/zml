@@ -484,4 +484,5 @@ test "copy a local file through the VFS" {
 
 test {
     _ = HF;
+    _ = @import("parallel_read.zig");
 }

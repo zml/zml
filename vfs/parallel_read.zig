@@ -159,15 +159,17 @@ pub const ContentRange = struct {
 };
 
 pub fn parseContentRange(value: []const u8) ?ContentRange {
-    const space = std.mem.indexOfScalar(u8, value, ' ') orelse return null;
-    const dash = std.mem.indexOfScalar(u8, value, '-') orelse return null;
-    const slash = std.mem.indexOfScalar(u8, value, '/') orelse return null;
+    const unit, const range = std.mem.cutScalar(u8, value, ' ') orelse return null;
+    if (!std.ascii.eqlIgnoreCase(unit, "bytes")) return null;
+    const bounds, const total_str = std.mem.cutScalar(u8, range, '/') orelse return null;
+    const start_str, const end_str = std.mem.cutScalar(u8, bounds, '-') orelse return null;
 
-    return .{
-        .start = std.fmt.parseInt(u64, value[space + 1 .. dash], 10) catch return null,
-        .end = std.fmt.parseInt(u64, value[dash + 1 .. slash], 10) catch return null,
-        .total = std.fmt.parseInt(u64, value[slash + 1 ..], 10) catch return null,
-    };
+    const start = std.fmt.parseInt(u64, start_str, 10) catch return null;
+    const end = std.fmt.parseInt(u64, end_str, 10) catch return null;
+    const total = std.fmt.parseInt(u64, total_str, 10) catch return null;
+    if (start > end or end >= total) return null;
+
+    return .{ .start = start, .end = end, .total = total };
 }
 
 pub fn readSize(file_size: u64, offset: u64, data: []const []u8) usize {
@@ -208,4 +210,17 @@ pub fn readChunk(
         if (remaining == 0) break;
         skip = 0;
     }
+}
+
+test parseContentRange {
+    try std.testing.expectEqual(
+        ContentRange{ .start = 0, .end = 9, .total = 100 },
+        parseContentRange("bytes 0-9/100").?,
+    );
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes */100"));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("x-bytes 0/100"));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes -/100"));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes 10-0/100"));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes 0-100/100"));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange(""));
 }
