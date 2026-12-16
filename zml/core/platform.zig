@@ -97,11 +97,11 @@ pub const Memory = struct {
     pub fn isOfKind(self: Memory, kind_: Kind) bool {
         switch (self.platform.target) {
             .cuda, .rocm, .oneapi, .tpu, .furiosa => {
-                const zml_kind: Memory.Kind = switch (self.kind().len) {
-                    "device".len => .device,
-                    "pinned_host".len => .host_pinned,
-                    "unpinned_host".len => .host_unpinned,
-                    else => std.debug.panic("unknown memory {s}", .{self.kind()}),
+                const pjrt_kind = self.pjrt_memory.kind(self.platform.pjrt_api) orelse return false;
+                const zml_kind: Memory.Kind = switch (pjrt_kind) {
+                    .device => .device,
+                    .host_pinned => .host_pinned,
+                    .host_unpinned => .host_unpinned,
                 };
                 return zml_kind == kind_;
             },
