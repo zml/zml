@@ -51,6 +51,7 @@ location: *const mlir.Location,
 
 channel_id: i64 = 0,
 composite_id: i64 = 0,
+mosaic_tpu_body_cache: std.StringHashMapUnmanaged([]const u8) = .empty,
 
 threadlocal var _current: ?*Compiler = null;
 

@@ -12,6 +12,7 @@ zig_library(
         "quant/scale.zig",
         "quant/spec.zig",
         "quant/vmem.zig",
+        "rmsnorm.zig",
         "weight_dequant.zig",
     ],
     import_name = "zml/kernels/scaled_dot/mosaic_tpu",

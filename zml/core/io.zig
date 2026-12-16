@@ -558,9 +558,40 @@ pub const Loader = struct {
         if (node) |*n| writer.setProgress(n);
         defer if (node != null) writer.setProgress(null);
 
+        const pad_cols: ?struct { src_row_bytes: usize, dst_row_bytes: usize } = blk: {
+            if (shape.rank() != 2 or sources.len == 0) break :blk null;
+            const first = sources[0].shape;
+            if (first.rank() != 2 or first.dtype() != shape.dtype()) break :blk null;
+            if (first.dim(1) >= shape.dim(1)) break :blk null;
+            if (shape.dtype().bitSizeOf() < 8 or shape.dtype().bitSizeOf() % 8 != 0) break :blk null;
+            const elem_bytes = shape.dtype().sizeOf();
+            var total_rows: i64 = 0;
+            for (sources) |source| {
+                if (source.shape.rank() != 2 or source.shape.dtype() != shape.dtype() or source.shape.dim(1) != first.dim(1)) {
+                    return error.InvalidConcatenatedSize;
+                }
+                total_rows += source.shape.dim(0);
+            }
+            if (total_rows != shape.dim(0)) return error.InvalidConcatenatedSize;
+            break :blk .{
+                .src_row_bytes = @as(usize, @intCast(first.dim(1))) * elem_bytes,
+                .dst_row_bytes = @as(usize, @intCast(shape.dim(1))) * elem_bytes,
+            };
+        };
+
         if (writer == .buffered) {
             const dst = writer.buffered.interface.buffer;
-            if (sources.len == 1) {
+            if (pad_cols) |pad| {
+                if (shape.byteSize() == dst.len) {
+                    try readMultiParallelPadded(io, sources, dst, pad.src_row_bytes, pad.dst_row_bytes);
+                    writer.buffered.interface.end = dst.len;
+                    _ = self.bytes_loaded.fetchAdd(dst.len, .monotonic);
+                    if (node) |*n| n.setCompletedItems(dst.len / scale);
+                    try writer.interface().flush();
+                    buffer.* = result;
+                    return;
+                }
+            } else if (sources.len == 1) {
                 const source = sources[0];
                 const total_bytes = source.shape.byteSize();
                 if (total_bytes == dst.len and total_bytes >= 16 * 1024 * 1024 and
@@ -607,14 +638,31 @@ pub const Loader = struct {
         };
 
         var total: usize = 0;
-        for (sources) |source| {
-            var reader = try source.reader(io, &.{}, .{});
-            defer reader.deinit();
+        if (pad_cols) |pad| {
+            const pad_bytes = pad.dst_row_bytes - pad.src_row_bytes;
+            for (sources) |source| {
+                var reader = try source.reader(io, &.{}, .{});
+                defer reader.deinit();
 
-            const streamed = try reader.interface.streamRemaining(active_writer);
-            if (streamed != source.shape.byteSize()) return error.TruncatedTensor;
-            _ = self.bytes_loaded.fetchAdd(streamed, .monotonic);
-            total += streamed;
+                const src_rows: usize = @intCast(source.shape.dim(0));
+                for (0..src_rows) |_| {
+                    reader.interface.streamExact(active_writer, pad.src_row_bytes) catch return error.TruncatedTensor;
+                    try active_writer.splatByteAll(0, pad_bytes);
+                }
+                const row_total = src_rows * pad.dst_row_bytes;
+                _ = self.bytes_loaded.fetchAdd(row_total, .monotonic);
+                total += row_total;
+            }
+        } else {
+            for (sources) |source| {
+                var reader = try source.reader(io, &.{}, .{});
+                defer reader.deinit();
+
+                const streamed = try reader.interface.streamRemaining(active_writer);
+                if (streamed != source.shape.byteSize()) return error.TruncatedTensor;
+                _ = self.bytes_loaded.fetchAdd(streamed, .monotonic);
+                total += streamed;
+            }
         }
 
         if (total != shape.byteSize()) return error.InvalidConcatenatedSize;
@@ -720,6 +768,90 @@ pub const Loader = struct {
                 io,
                 sources[start_i..end_i],
                 dst[byte_offset..][0..chunk_bytes],
+                &failed,
+            });
+            byte_offset += chunk_bytes;
+        }
+        try group.await(io);
+        if (failed.load(.acquire)) return error.TruncatedTensor;
+    }
+
+    fn readMultiParallelPadded(
+        io: std.Io,
+        sources: []const *const safetensors.Tensor,
+        dst: []u8,
+        src_row_bytes: usize,
+        dst_row_bytes: usize,
+    ) !void {
+        const num_workers = @min(sources.len, 32);
+        const chunk = @divCeil(sources.len, num_workers);
+
+        const Worker = struct {
+            fn run(
+                w_io: std.Io,
+                w_sources: []const *const safetensors.Tensor,
+                w_dst: []u8,
+                w_src_row: usize,
+                w_dst_row: usize,
+                failed: *std.atomic.Value(bool),
+            ) void {
+                var off: usize = 0;
+                for (w_sources) |src| {
+                    if (failed.load(.monotonic)) return;
+                    const src_rows: usize = @intCast(src.shape.dim(0));
+                    const src_bytes = src_rows * w_src_row;
+                    const dst_bytes = src_rows * w_dst_row;
+                    const dst_slice = w_dst[off..][0..dst_bytes];
+                    const tail_off = dst_bytes - src_bytes;
+
+                    var reader = src.reader(w_io, &.{}, .{}) catch {
+                        failed.store(true, .release);
+                        return;
+                    };
+                    defer reader.deinit();
+
+                    // Stream raw rows into the tail of `dst_slice`, then expand forward in-place.
+                    // Since `s_pos(r) - d_pos(r) = (src_rows - r) * (dst_row - src_row) > 0`
+                    // and `d_pos(r) + dst_row <= s_pos(r + 1)`, `copyForwards` + zero-fill is exact.
+                    var fixed_w: std.Io.Writer = .fixed(dst_slice[tail_off..][0..src_bytes]);
+                    const streamed = reader.interface.streamRemaining(&fixed_w) catch {
+                        failed.store(true, .release);
+                        return;
+                    };
+                    if (streamed != src_bytes) {
+                        failed.store(true, .release);
+                        return;
+                    }
+                    for (0..src_rows) |r| {
+                        const s_pos = tail_off + r * w_src_row;
+                        const d_pos = r * w_dst_row;
+                        std.mem.copyForwards(u8, dst_slice[d_pos..][0..w_src_row], dst_slice[s_pos..][0..w_src_row]);
+                        @memset(dst_slice[d_pos + w_src_row .. d_pos + w_dst_row], 0);
+                    }
+                    off += dst_bytes;
+                }
+            }
+        };
+
+        var failed: std.atomic.Value(bool) = .init(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+
+        var byte_offset: usize = 0;
+        for (0..num_workers) |w_idx| {
+            const start_i = w_idx * chunk;
+            if (start_i >= sources.len) break;
+            const end_i = @min(start_i + chunk, sources.len);
+            var chunk_bytes: usize = 0;
+            for (sources[start_i..end_i]) |src| {
+                chunk_bytes += @as(usize, @intCast(src.shape.dim(0))) * dst_row_bytes;
+            }
+            group.async(io, Worker.run, .{
+                io,
+                sources[start_i..end_i],
+                dst[byte_offset..][0..chunk_bytes],
+                src_row_bytes,
+                dst_row_bytes,
                 &failed,
             });
             byte_offset += chunk_bytes;

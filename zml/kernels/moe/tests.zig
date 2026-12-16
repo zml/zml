@@ -1280,3 +1280,378 @@ test "Mosaic TPU quantized expert projections on two TensorCores" {
         try nv.check(std.testing.allocator, std.testing.io, platform, &nv_exe);
     }
 }
+
+test "Mosaic TPU TopKRouterKernel" {
+    const platform = zml.testing.env();
+    if (platform.target != .tpu or !zml.moe.mosaic_tpu.isAvailable(platform)) return error.SkipZigTest;
+
+    // Exercise fused VMEM TensorCore TopKRouterKernel (`tokens = 1, 8, 16`, 256/512 experts, topk=8,
+    // including score ties and padding tokens `positions < 0`) against StableHLO reference.
+    for ([_]struct { tokens: i64, experts: i64, topk: u32, norm: bool, scale: f32, softmax_topk: bool }{
+        .{ .tokens = 1, .experts = 256, .topk = 8, .norm = true, .scale = 2.5, .softmax_topk = false },
+        .{ .tokens = 8, .experts = 256, .topk = 8, .norm = true, .scale = 2.5, .softmax_topk = false },
+        .{ .tokens = 16, .experts = 256, .topk = 8, .norm = true, .scale = 2.5, .softmax_topk = false },
+        .{ .tokens = 16, .experts = 512, .topk = 8, .norm = false, .scale = 1.0, .softmax_topk = false },
+        .{ .tokens = 16, .experts = 256, .topk = 8, .norm = true, .scale = 1.0, .softmax_topk = true },
+    }) |tc| {
+        const RouterOutputs = struct { act_w: Tensor, act_id: Tensor, ref_w: Tensor, ref_id: Tensor };
+        const RouterFn = struct {
+            tokens: i64,
+            experts: i64,
+            topk: u32,
+            norm: bool,
+            scale: f32,
+            softmax_topk: bool,
+
+            pub fn forward(self: @This()) RouterOutputs {
+                const s_shape = Shape.init(.{ .t = self.tokens, .expert = self.experts }, .f32);
+                const idx = Tensor.arange(.{ .end = @intCast(s_shape.count()) }, .i32).reshape(s_shape);
+                // Construct deterministic scores in (0, 1) with intentional ties across chunks.
+                const scores = idx.mul(Tensor.scalar(17, .i32)).addConstant(5).remainder(Tensor.scalar(97, .i32)).convert(.f32).addConstant(1.0).scale(0.01);
+                const bias = Tensor.arange(.{ .end = @intCast(self.experts) }, .i32)
+                    .mul(Tensor.scalar(13, .i32)).remainder(Tensor.scalar(29, .i32)).convert(.f32).scale(0.02).withTags(.{.expert});
+                const biased = if (self.softmax_topk) scores else scores.add(bias.broad(s_shape));
+                const pos = Tensor.arange(.{ .end = @intCast(self.tokens) }, .i32)
+                    .mask(Tensor.arange(.{ .end = @intCast(self.tokens) }, .i32).remainder(Tensor.scalar(3, .i32)).cmp(.NE, Tensor.scalar(2, .i32)), -1).withTags(.{.t});
+
+                std.debug.assert(zml.moe.mosaic_tpu.canTopKRouter(scores, self.topk));
+                const act_w, const act_id = zml.moe.mosaic_tpu.topKRouter(scores, biased, pos, .{
+                    .topk = self.topk,
+                    .norm_topk_prob = self.norm,
+                    .routed_scaling_factor = self.scale,
+                    .softmax_topk = self.softmax_topk,
+                });
+
+                const tk = biased.topK(.{ .topk = .expert }, self.topk, .{});
+                const ref_ids_raw = tk.indices.convert(.i32);
+                var ref_w_raw = scores.gather(.{ .expert = ref_ids_raw }, .{});
+                if (self.softmax_topk) {
+                    ref_w_raw = ref_w_raw.softmax(.topk);
+                } else if (self.norm) {
+                    ref_w_raw = ref_w_raw.div(ref_w_raw.sum(.topk).addConstant(1e-20));
+                }
+                const active = pos.cmp(.GE, Tensor.scalar(0, .i32)).broad(ref_ids_raw.shape().withDtype(.bool));
+                return .{
+                    .act_w = act_w,
+                    .act_id = act_id,
+                    .ref_w = ref_w_raw.scale(self.scale).mask(active, 0),
+                    .ref_id = ref_ids_raw.mask(active, -1),
+                };
+            }
+        };
+        const rfn: RouterFn = .{ .tokens = tc.tokens, .experts = tc.experts, .topk = tc.topk, .norm = tc.norm, .scale = tc.scale, .softmax_topk = tc.softmax_topk };
+        const r_exe = try platform.compileFn(std.testing.allocator, std.testing.io, RouterFn.forward, .{rfn}, .{});
+        defer r_exe.deinit();
+        var r_runner = try r_exe.runner(std.testing.allocator);
+        defer r_runner.deinit(std.testing.allocator);
+        var r_out: zml.Bufferized(RouterOutputs) = undefined;
+        r_runner.run(std.testing.io, .{}, .{&r_out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(RouterOutputs, &r_out);
+
+        const act_id = try r_out.act_id.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer act_id.free(std.testing.allocator);
+        const ref_id = try r_out.ref_id.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer ref_id.free(std.testing.allocator);
+        try std.testing.expectEqualSlices(i32, ref_id.items(i32), act_id.items(i32));
+
+        const act_w = try r_out.act_w.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer act_w.free(std.testing.allocator);
+        const ref_w = try r_out.ref_w.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer ref_w.free(std.testing.allocator);
+        for (ref_w.items(f32), act_w.items(f32)) |r, a| {
+            try std.testing.expectApproxEqAbs(r, a, 1e-5);
+        }
+    }
+}
+
+test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-stacked, prefill)" {
+    const platform = zml.testing.env();
+    if (!zml.moe.mosaic_tpu.isAvailable(platform)) return error.SkipZigTest;
+    const cap = zml.platform.tpu.computeCapability(platform);
+    if (!zml.moe.mosaic_tpu.gmm_ep.supportsDualMxuMx4(cap)) return error.SkipZigTest;
+
+    const mesh = platform.meshes.get("tp8_fused_test") orelse blk: {
+        const lm: zml.Sharding.LogicalMesh = try .init(.{.model}, &.{.high_bandwidth}, &.{@intCast(platform.physical_mesh.countDevices())});
+        break :blk try @constCast(platform).registerMeshWithStrategy("tp8_fused_test", lm, .suggest(lm, &platform.physical_mesh));
+    };
+    const shards: i64 = @intCast(mesh.numPartitionsForLogicalAxis(.model));
+
+    for ([_]struct { tokens: i64, experts: i64, topk: i64, d: i64, local_mid: i64, unrouted: bool, stacked: bool }{
+        .{ .tokens = 1, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = false, .stacked = false },
+        .{ .tokens = 8, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = false },
+        .{ .tokens = 16, .experts = 32, .topk = 8, .d = 1024, .local_mid = 256, .unrouted = true, .stacked = true },
+        .{ .tokens = 32, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = true },
+    }) |tc| {
+        const TpFn = struct {
+            tokens: i64,
+            experts: i64,
+            topk: i64,
+            d: i64,
+            local_mid: i64,
+            shards: i64,
+            unrouted: bool,
+            stacked: bool,
+            mesh: *const zml.Mesh,
+
+            pub fn forward(self: @This()) Outputs {
+                const mid_global = self.local_mid * self.shards;
+                const d_blks = @divExact(self.d, 128);
+                const m_loc_blks = @divExact(self.local_mid, 128);
+                const m_glob_blks = @divExact(mid_global, 128);
+
+                // Deterministic BF16 activations.
+                const x_sh = Shape.init(.{ .t = self.tokens, .d = self.d }, .bf16);
+                const x_i = Tensor.arange(.{ .end = @intCast(x_sh.count()) }, .i32).reshape(x_sh);
+                const x = x_i.mul(Tensor.scalar(13, .i32)).addConstant(7).remainder(Tensor.scalar(23, .i32))
+                    .sub(Tensor.scalar(11, .i32)).convert(.f32).scale(1.0 / 32.0).convert(.bf16)
+                    .withPartitioning(self.mesh, .{ .t = .replicated, .d = .replicated });
+
+                // Routing IDs (with optional unrouted -1 padding tokens and duplicate-free topk).
+                const r_sh = Shape.init(.{ .t = self.tokens, .topk = self.topk }, .i32);
+                const r_i = Tensor.arange(.{ .end = @intCast(r_sh.count()) }, .i32).reshape(r_sh);
+                const raw_ids = r_i.mul(Tensor.scalar(5, .i32)).addConstant(1).remainder(Tensor.scalar(self.experts, .i32));
+                const tok_idx = Tensor.arange(.{ .end = @intCast(self.tokens) }, .i32).withTags(.{.t});
+                const active = tok_idx.remainder(Tensor.scalar(4, .i32)).cmp(.NE, Tensor.scalar(3, .i32)).broad(r_sh.withDtype(.bool));
+                const ids = (if (self.unrouted) raw_ids.mask(active, -1) else raw_ids)
+                    .withPartitioning(self.mesh, .{ .t = .replicated, .topk = .replicated });
+                const raw_w = r_i.remainder(Tensor.scalar(5, .i32)).convert(.f32).addConstant(1.0).scale(0.15);
+                const weights = (if (self.unrouted) raw_w.mask(active, 0) else raw_w)
+                    .withPartitioning(self.mesh, .{ .t = .replicated, .topk = .replicated });
+
+                // Global gate & up weights [E, D, M_global] FP8 and scales [E, D/128, M_global/128] F32.
+                const g_sh = Shape.init(.{ .expert = self.experts, .d = self.d, .mid = mid_global }, .f8e4m3fn);
+                const g_i = Tensor.arange(.{ .end = @intCast(g_sh.count()) }, .i32).reshape(g_sh);
+                const gate_w = g_i.mul(Tensor.scalar(7, .i32)).remainder(Tensor.scalar(15, .i32)).sub(Tensor.scalar(7, .i32))
+                    .convert(.f32).scale(0.25).convert(.f8e4m3fn);
+                const up_w = g_i.mul(Tensor.scalar(11, .i32)).addConstant(3).remainder(Tensor.scalar(15, .i32)).sub(Tensor.scalar(7, .i32))
+                    .convert(.f32).scale(0.25).convert(.f8e4m3fn);
+
+                const gs_sh = Shape.init(.{ .expert = self.experts, .dk = d_blks, .dm = m_glob_blks }, .f32);
+                const gs_i = Tensor.arange(.{ .end = @intCast(gs_sh.count()) }, .i32).reshape(gs_sh);
+                const gate_s = gs_i.remainder(Tensor.scalar(7, .i32)).convert(.f32).addConstant(1.0).scale(0.2);
+                const up_s = gs_i.mul(Tensor.scalar(3, .i32)).addConstant(2).remainder(Tensor.scalar(7, .i32)).convert(.f32).addConstant(1.0).scale(0.2);
+
+                const dn_sh = Shape.init(.{ .expert = self.experts, .mid = mid_global, .d = self.d }, .f8e4m3fn);
+                const dn_i = Tensor.arange(.{ .end = @intCast(dn_sh.count()) }, .i32).reshape(dn_sh);
+                const dn_w_glob = dn_i.mul(Tensor.scalar(9, .i32)).addConstant(5).remainder(Tensor.scalar(15, .i32)).sub(Tensor.scalar(7, .i32))
+                    .convert(.f32).scale(0.25).convert(.f8e4m3fn);
+                const dns_sh = Shape.init(.{ .expert = self.experts, .dm = m_glob_blks, .dk = d_blks }, .f32);
+                const dns_i = Tensor.arange(.{ .end = @intCast(dns_sh.count()) }, .i32).reshape(dns_sh);
+                const dn_s_glob = dns_i.mul(Tensor.scalar(5, .i32)).addConstant(1).remainder(Tensor.scalar(7, .i32)).convert(.f32).addConstant(1.0).scale(0.2);
+
+                // Pack per-shard TP layout:
+                // gu_w: [E, D, shards, 2, local_mid] -> [E, D, 2*M_global] sharded on last dim!
+                const gate_split = gate_w.splitAxis(.mid, .{ .sh = self.shards, .loc = self.local_mid });
+                const up_split = up_w.splitAxis(.mid, .{ .sh = self.shards, .loc = self.local_mid });
+                const gu_w_3d = Tensor.concatenate(&.{ gate_split, up_split }, .loc)
+                    .merge(.{ .dout = .{ .sh, .loc } })
+                    .withPartitioning(self.mesh, .{ .expert = .replicated, .d = .replicated, .dout = .model });
+
+                // gu_s: per-shard [E, d_blks, 2*m_loc_blks] flattened -> [shards * E * d_blks * 2 * m_loc_blks] sharded on dim 0!
+                const gs_split = gate_s.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks });
+                const us_split = up_s.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks });
+                const gu_s_1d = Tensor.concatenate(&.{ gs_split, us_split }, .loc)
+                    .transpose(.{ .sh, .expert, .dk, .loc })
+                    .flatten().withTags(.{.sc})
+                    .withPartitioning(self.mesh, .{ .sc = .model });
+
+                // dn_w: [E, M_global, D] sharded on .mid (.model)
+                const dn_w_3d = dn_w_glob.withPartitioning(self.mesh, .{ .expert = .replicated, .mid = .model, .d = .replicated });
+                // dn_s: per-shard [E, m_loc_blks, d_blks] flattened -> [shards * E * m_loc_blks * d_blks] sharded on dim 0!
+                const dn_s_1d = dn_s_glob.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks })
+                    .transpose(.{ .sh, .expert, .loc, .dk })
+                    .flatten().withTags(.{.sc})
+                    .withPartitioning(self.mesh, .{ .sc = .model });
+
+                const actual = if (self.stacked) blk_st: {
+                    const gu_w_4d = Tensor.stack(&.{ gu_w_3d.scale(0), gu_w_3d }, 0, .layer)
+                        .withPartitioning(self.mesh, .{ .layer = .replicated, .expert = .replicated, .d = .replicated, .dout = .model });
+                    const dn_w_4d = Tensor.stack(&.{ dn_w_3d.scale(0), dn_w_3d }, 0, .layer)
+                        .withPartitioning(self.mesh, .{ .layer = .replicated, .expert = .replicated, .mid = .model, .d = .replicated });
+                    break :blk_st zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_4d, gu_s_1d, dn_w_4d, dn_s_1d, 1, self.mesh, .model);
+                } else zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_3d, gu_s_1d, dn_w_3d, dn_s_1d, null, self.mesh, .model);
+
+                // Exact FP32 reference: dequantize full block-128 weights and compute standard MoE.
+                const expandB128 = struct {
+                    fn call(s: Tensor, d1: i64, d2: i64) Tensor {
+                        return s.reshape(.{ s.dim(0), s.dim(1), 1, s.dim(2), 1 })
+                            .broad(Shape.init(.{ s.dim(0), s.dim(1), 128, s.dim(2), 128 }, .f32))
+                            .reshape(.{ s.dim(0), d1, d2 });
+                    }
+                }.call;
+                const gate_f32 = gate_w.convert(.f32).mul(expandB128(gate_s, self.d, mid_global).withTags(.{ .expert, .d, .mid }));
+                const up_f32 = up_w.convert(.f32).mul(expandB128(up_s, self.d, mid_global).withTags(.{ .expert, .d, .mid }));
+                const gu_ref = Tensor.concatenate(&.{ gate_f32, up_f32 }, .mid).transpose(.{ .expert, .mid, .d }).withTags(.{ .expert, .dout, .d });
+                const dn_ref = dn_w_glob.convert(.f32).mul(expandB128(dn_s_glob, mid_global, self.d).withTags(.{ .expert, .mid, .d }))
+                    .transpose(.{ .expert, .d, .mid }).withTags(.{ .expert, .d, .dout });
+                const ref = reference.reference(
+                    x.convert(.f32),
+                    ids,
+                    weights,
+                    zml.nn.Linear.init(gu_ref, null, .d),
+                    zml.nn.Linear.init(dn_ref, null, .dout),
+                    .{ .activation = .{ .swiglu = .{} }, .routing_weight_placement = .after_down, .input_quantization = .none },
+                ).convert(.bf16).withPartitioning(self.mesh, .{ .t = .replicated, .d = .replicated });
+                return .{ .actual = actual, .expected = ref };
+            }
+        };
+
+        const tfn: TpFn = .{
+            .tokens = tc.tokens,
+            .experts = tc.experts,
+            .topk = tc.topk,
+            .d = tc.d,
+            .local_mid = tc.local_mid,
+            .shards = shards,
+            .unrouted = tc.unrouted,
+            .stacked = tc.stacked,
+            .mesh = mesh,
+        };
+        const exe = try platform.compileFn(std.testing.allocator, std.testing.io, TpFn.forward, .{tfn}, .{ .meshes = &.{mesh} });
+        defer exe.deinit();
+        var runner = try exe.runner(std.testing.allocator);
+        defer runner.deinit(std.testing.allocator);
+        var out: zml.Bufferized(Outputs) = undefined;
+        runner.run(std.testing.io, .{}, .{&out}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Outputs, &out);
+
+        const exp_s = try out.expected.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer exp_s.free(std.testing.allocator);
+        const act_s = try out.actual.toSliceAlloc(std.testing.allocator, std.testing.io);
+        defer act_s.free(std.testing.allocator);
+        var sq_err: f64 = 0;
+        var sq_ref: f64 = 0;
+        var max_err: f64 = 0;
+        var max_ref: f64 = 0;
+        for (exp_s.items(zml.floats.BFloat16), act_s.items(zml.floats.BFloat16)) |e_bf, a_bf| {
+            const e: f64 = e_bf.toF32();
+            const a: f64 = a_bf.toF32();
+            try std.testing.expect(std.math.isFinite(a));
+            const d = @abs(a - e);
+            sq_err += d * d;
+            sq_ref += e * e;
+            max_err = @max(max_err, d);
+            max_ref = @max(max_ref, @abs(e));
+        }
+        const rel_rms = @sqrt(sq_err / @max(sq_ref, 1e-12));
+        try std.testing.expect(rel_rms < 0.015);
+        try std.testing.expect(max_err <= @max(0.05 * max_ref, 0.0625));
+    }
+}
+
+test "TPU MXFP4 relu2 + per-route RMSNorm combine matches reference" {
+    const platform = zml.testing.env();
+    if (!zml.moe.mosaic_tpu.isAvailable(platform)) return error.SkipZigTest;
+    const cap = zml.platform.tpu.computeCapability(platform);
+    if (!zml.moe.mosaic_tpu.gmm_ep.supportsDualMxuMx4(cap)) return error.SkipZigTest;
+
+    const NormTestFn = struct {
+        tokens: i64,
+        experts: i64,
+        topk: i64,
+        d: i64,
+        mid: i64,
+        eps: f32,
+
+        pub fn forward(self: @This()) Outputs {
+            const x_sh = Shape.init(.{ .t = self.tokens, .d = self.d }, .bf16);
+            const x_i = Tensor.arange(.{ .end = @intCast(x_sh.count()) }, .i32).reshape(x_sh);
+            const x = x_i.mul(Tensor.scalar(13, .i32)).addConstant(7).remainder(Tensor.scalar(23, .i32))
+                .sub(Tensor.scalar(11, .i32)).convert(.f32).scale(1.0 / 32.0).convert(.bf16);
+
+            const r_sh = Shape.init(.{ .t = self.tokens, .topk = self.topk }, .i32);
+            const r_i = Tensor.arange(.{ .end = @intCast(r_sh.count()) }, .i32).reshape(r_sh);
+            const raw_ids = r_i.mul(Tensor.scalar(5, .i32)).addConstant(1).remainder(Tensor.scalar(self.experts, .i32));
+            const tok_idx = Tensor.arange(.{ .end = @intCast(self.tokens) }, .i32).withTags(.{.t});
+            const active = tok_idx.remainder(Tensor.scalar(4, .i32)).cmp(.NE, Tensor.scalar(3, .i32)).broad(r_sh.withDtype(.bool));
+            const ids = raw_ids.mask(active, -1);
+            const weights = r_i.remainder(Tensor.scalar(5, .i32)).convert(.f32).addConstant(1.0).scale(0.3).mask(active, 0);
+
+            const up_sh = Shape.init(.{ .expert = self.experts, .d = @divExact(self.d, 2), .mid = self.mid }, .i8);
+            const up_w = Tensor.arange(.{ .end = @intCast(up_sh.count()) }, .i32).reshape(up_sh)
+                .mul(Tensor.scalar(7, .i32)).remainder(Tensor.scalar(15, .i32)).addConstant(1).convert(.i8);
+            const up_s_sh = Shape.init(.{ .expert = self.experts, .d = @divExact(self.d, 32), .mid = self.mid }, .i8);
+            const up_s = Tensor.arange(.{ .end = @intCast(up_s_sh.count()) }, .i32).reshape(up_s_sh)
+                .remainder(Tensor.scalar(3, .i32)).addConstant(125).convert(.u8).bitCast(.i8);
+
+            const dn_sh = Shape.init(.{ .expert = self.experts, .mid = @divExact(self.mid, 2), .d = self.d }, .i8);
+            const dn_w = Tensor.arange(.{ .end = @intCast(dn_sh.count()) }, .i32).reshape(dn_sh)
+                .mul(Tensor.scalar(11, .i32)).remainder(Tensor.scalar(15, .i32)).addConstant(1).convert(.i8);
+            const dn_s_sh = Shape.init(.{ .expert = self.experts, .mid = @divExact(self.mid, 32), .d = self.d }, .i8);
+            const dn_s = Tensor.arange(.{ .end = @intCast(dn_s_sh.count()) }, .i32).reshape(dn_s_sh)
+                .remainder(Tensor.scalar(3, .i32)).addConstant(125).convert(.u8).bitCast(.i8);
+
+            const sc_sh = Shape.init(.{ .expert = self.experts, .d = self.d }, .f32);
+            const norm_scale = Tensor.arange(.{ .end = @intCast(sc_sh.count()) }, .i32).reshape(sc_sh)
+                .remainder(Tensor.scalar(11, .i32)).convert(.f32).addConstant(5.0).scale(0.1);
+
+            const up_lin: zml.nn.Linear = .{
+                .weight = up_w,
+                .tag = Shape.toTag(.d),
+                .quantization = .{ .scheme = .mxfp4, .scales = up_s },
+            };
+            const dn_lin: zml.nn.Linear = .{
+                .weight = dn_w,
+                .tag = Shape.toTag(.mid),
+                .quantization = .{ .scheme = .mxfp4, .scales = dn_s },
+            };
+            const opts: GlobalOptions = .{
+                .activation = .relu2,
+                .quantize_input = false,
+                .routing_weight_placement = .after_down,
+                .normalize = .{ .per_route_after_down = .{ .rms = .{ .eps = self.eps, .scale = norm_scale } } },
+            };
+            const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
+            const routing: LocalRouting = .{
+                .ids = ids,
+                .weights = weights,
+                .local_num_experts = @intCast(self.experts),
+                .global_num_experts = @intCast(self.experts),
+            };
+            const actual = zml.moe.mosaic_tpu.fusedExperts(x, routing, up_lin, dn_lin, opts);
+            const up_lin_ref: zml.nn.Linear = .{
+                .weight = up_w.transpose(.{ .expert, .mid, .d }),
+                .tag = Shape.toTag(.d),
+                .quantization = .{ .scheme = .mxfp4, .scales = up_s.transpose(.{ .expert, .mid, .d }).bitCast(.f8e8m0) },
+            };
+            const dn_lin_ref: zml.nn.Linear = .{
+                .weight = dn_w.transpose(.{ .expert, .d, .mid }),
+                .tag = Shape.toTag(.mid),
+                .quantization = .{ .scheme = .mxfp4, .scales = dn_s.transpose(.{ .expert, .d, .mid }).bitCast(.f8e8m0) },
+            };
+            const expected = reference.fusedExperts(x, routing, up_lin_ref, dn_lin_ref, opts);
+            return .{ .actual = actual, .expected = expected };
+        }
+    };
+
+    const nfn: NormTestFn = .{ .tokens = 16, .experts = 16, .topk = 4, .d = 512, .mid = 256, .eps = 1e-6 };
+    const exe = try platform.compileFn(std.testing.allocator, std.testing.io, NormTestFn.forward, .{nfn}, .{});
+    defer exe.deinit();
+    var runner = try exe.runner(std.testing.allocator);
+    defer runner.deinit(std.testing.allocator);
+    var out: zml.Bufferized(Outputs) = undefined;
+    runner.run(std.testing.io, .{}, .{&out}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Outputs, &out);
+
+    const exp_s = try out.expected.toSliceAlloc(std.testing.allocator, std.testing.io);
+    defer exp_s.free(std.testing.allocator);
+    const act_s = try out.actual.toSliceAlloc(std.testing.allocator, std.testing.io);
+    defer act_s.free(std.testing.allocator);
+    var sq_err: f64 = 0;
+    var sq_ref: f64 = 0;
+    var max_err: f64 = 0;
+    var max_ref: f64 = 0;
+    for (exp_s.items(zml.floats.BFloat16), act_s.items(zml.floats.BFloat16)) |e_bf, a_bf| {
+        const e: f64 = e_bf.toF32();
+        const a: f64 = a_bf.toF32();
+        try std.testing.expect(std.math.isFinite(a));
+        const d = @abs(a - e);
+        sq_err += d * d;
+        sq_ref += e * e;
+        max_err = @max(max_err, d);
+        max_ref = @max(max_ref, @abs(e));
+    }
+    const rel_rms = @sqrt(sq_err / @max(sq_ref, 1e-12));
+    try std.testing.expect(rel_rms < 0.015);
+    try std.testing.expect(max_err <= @max(0.05 * max_ref, 0.0625));
+}

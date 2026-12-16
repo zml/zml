@@ -215,8 +215,8 @@ pub const QuantSpec = struct {
                 const rs_n = rhs_scale_shape.dim(rhs_n);
                 const exp_k = @divCeil(k_dim, blk.block_k);
                 const exp_n = @divCeil(n_dim, blk.block_n);
-                const k_padded = checkScaleAxis(rs_k, exp_k, rhs_k_major, raw_rs_dt, true);
-                const n_padded = checkScaleAxis(rs_n, exp_n, rhs_k_major, raw_rs_dt, false);
+                const k_padded = checkScaleAxis(rs_k, exp_k, axisShardCount(rhs_scale_shape, rhs_k), rhs_k_major, raw_rs_dt, true);
+                const n_padded = checkScaleAxis(rs_n, exp_n, axisShardCount(rhs_scale_shape, rhs_n), rhs_k_major, raw_rs_dt, false);
                 if (k_padded or n_padded) scale_layout = .tpu_padded;
             },
             .per_channel => {
@@ -291,7 +291,13 @@ fn validateScaleDtype(scheme: Quantization.Scheme, scale_dt: DataType) void {
     stdx.debug.assert(ok, "scaled_dot: unsupported scale dtype {t} for scheme {t}", .{ scale_dt, scheme });
 }
 
-fn checkScaleAxis(actual: i64, expected: i64, k_major: bool, raw_dt: DataType, is_k_axis: bool) bool {
+fn axisShardCount(shape: Shape, ax: i64) i64 {
+    const mesh = shape._sharding.mesh orelse return 1;
+    const ma = shape.partition(@as(usize, @intCast(ax))).meshAxis() orelse return 1;
+    return @intCast(mesh.grid.axis_sizes[ma]);
+}
+
+fn checkScaleAxis(actual: i64, expected: i64, shard_count: i64, k_major: bool, raw_dt: DataType, is_k_axis: bool) bool {
     if (actual == expected) return false;
     if (k_major) {
         const align_step: i64 = if (is_k_axis) switch (raw_dt) {
@@ -302,6 +308,12 @@ fn checkScaleAxis(actual: i64, expected: i64, k_major: bool, raw_dt: DataType, i
         } else 128;
         if (align_step > 1 and actual == std.mem.alignForwardAnyAlign(i64, expected, align_step)) {
             return true;
+        }
+        if (align_step > 1 and shard_count > 1 and @mod(expected, shard_count) == 0) {
+            const local_expected = @divExact(expected, shard_count);
+            if (actual == shard_count * std.mem.alignForwardAnyAlign(i64, local_expected, align_step)) {
+                return true;
+            }
         }
     }
     stdx.debug.panic(

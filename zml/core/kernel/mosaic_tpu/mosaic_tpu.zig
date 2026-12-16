@@ -262,15 +262,37 @@ pub fn Kernel(
                 }
                 break :blk targetGeometry(cap);
             } else .{};
-            const ir = emitForTarget(cur.allocator, opts.cfg, target) catch |err|
-                std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: emit failed: {}", .{ name, err });
-            defer cur.allocator.free(ir);
-
             const serde_pipeline: [:0]const u8 = if (spec.target_serde_version) |version|
                 std.fmt.comptimePrint("mosaic-serde{{serialize=true target-version={d}}}", .{version})
             else
                 default_serde_pipeline;
-            const backend_config = buildBackendConfig(cur.allocator, ir, serde_pipeline, spec.outputs.len > 1, extras) catch |err|
+
+            const b64 = blk_body: {
+                var key_buf: std.ArrayList(u8) = .empty;
+                defer key_buf.deinit(cur.allocator);
+                appendCacheKey(&key_buf, cur.allocator, @intFromPtr(spec.run)) catch @panic("OOM");
+                appendCacheKey(&key_buf, cur.allocator, name) catch @panic("OOM");
+                appendCacheKey(&key_buf, cur.allocator, serde_pipeline) catch @panic("OOM");
+                appendCacheKey(&key_buf, cur.allocator, target) catch @panic("OOM");
+                appendCacheKey(&key_buf, cur.allocator, opts.cfg) catch @panic("OOM");
+
+                if (cur.mosaic_tpu_body_cache.get(key_buf.items)) |cached| {
+                    break :blk_body cached;
+                }
+
+                const ir = emitForTarget(cur.allocator, opts.cfg, target) catch |err|
+                    std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: emit failed: {}", .{ name, err });
+                defer cur.allocator.free(ir);
+
+                const arena_alloc = cur.arena.allocator();
+                const serialized = serializeIrBase64(arena_alloc, ir, serde_pipeline) catch |err|
+                    std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: serialize failed: {}", .{ name, err });
+                const owned_key = arena_alloc.dupe(u8, key_buf.items) catch @panic("OOM");
+                cur.mosaic_tpu_body_cache.put(arena_alloc, owned_key, serialized) catch @panic("OOM");
+                break :blk_body serialized;
+            };
+
+            const backend_config = buildBackendConfig(cur.allocator, b64, spec.outputs.len > 1, extras) catch |err|
                 std.debug.panic("zml.kernel.mosaic_tpu.Kernel({s}).call: backend_config build failed: {}", .{ name, err });
             defer cur.allocator.free(backend_config);
 
@@ -349,14 +371,90 @@ fn checkOperandCount(kernel_name: []const u8, option: []const u8, len: usize, ex
     stdx.debug.assert(len == 0 or len == expected, "zml.kernel.mosaic_tpu.Kernel({s}).call: {s} has {d} entries, expected {d}", .{ kernel_name, option, len, expected });
 }
 
-/// Serializes `ir` and returns the `tpu_custom_call` backend config JSON.
-/// `extras` is the kernel's `CallExtras`.
-fn buildBackendConfig(
+fn appendCacheKey(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value: anytype) !void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => try buf.append(allocator, @intFromBool(value)),
+        .int, .float => try buf.appendSlice(allocator, std.mem.asBytes(&value)),
+        .@"enum" => {
+            const tag = @backingInt(value);
+            try buf.appendSlice(allocator, std.mem.asBytes(&tag));
+        },
+        .optional => {
+            if (value) |v| {
+                try buf.append(allocator, 1);
+                try appendCacheKey(buf, allocator, v);
+            } else {
+                try buf.append(allocator, 0);
+            }
+        },
+        .@"union" => |u| {
+            const tag_type = u.tag_type orelse @compileError("mosaic_tpu cache key requires tagged union, got " ++ @typeName(T));
+            const active: tag_type = value;
+            try appendCacheKey(buf, allocator, active);
+            switch (value) {
+                inline else => |payload| try appendCacheKey(buf, allocator, payload),
+            }
+        },
+        .array => |arr| {
+            const len: u64 = arr.len;
+            try buf.appendSlice(allocator, std.mem.asBytes(&len));
+            for (value) |elem| try appendCacheKey(buf, allocator, elem);
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                const len: u64 = value.len;
+                try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                if (ptr.child == u8) {
+                    try buf.appendSlice(allocator, value);
+                } else {
+                    for (value) |elem| try appendCacheKey(buf, allocator, elem);
+                }
+            },
+            .one => switch (@typeInfo(ptr.child)) {
+                .array => {
+                    const slice: []const @typeInfo(ptr.child).array.child = value;
+                    try appendCacheKey(buf, allocator, slice);
+                },
+                else => {
+                    const addr: usize = @intFromPtr(value);
+                    try buf.appendSlice(allocator, std.mem.asBytes(&addr));
+                },
+            },
+            else => {
+                const addr: usize = @intFromPtr(value);
+                try buf.appendSlice(allocator, std.mem.asBytes(&addr));
+            },
+        },
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_attrs) |fname, attrs| {
+                if (!attrs.@"comptime") {
+                    try appendCacheKey(buf, allocator, @field(value, fname));
+                }
+            }
+        },
+        else => @compileError("mosaic_tpu cache key: unsupported config field type " ++ @typeName(T)),
+    }
+}
+
+var register_serde_state: std.atomic.Value(u8) = .init(0);
+
+fn registerMosaicSerdePassOnce() void {
+    if (register_serde_state.load(.acquire) == 2) return;
+    if (register_serde_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        mosaic_tpu_dialect.registerMosaicSerdePass();
+        register_serde_state.store(2, .release);
+        return;
+    }
+    while (register_serde_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+}
+
+/// Runs `mosaic-serde` on `ir`, writes MLIR bytecode, and returns the base64-encoded body.
+fn serializeIrBase64(
     allocator: std.mem.Allocator,
     ir: [:0]const u8,
     serde_pipeline: [:0]const u8,
-    tuple_result: bool,
-    extras: anytype,
 ) ![]u8 {
     const ctx = try newContext();
     defer ctx.deinit();
@@ -364,7 +462,7 @@ fn buildBackendConfig(
     const module = try mlir.Module.parse(ctx, ir);
     defer module.deinit();
 
-    mosaic_tpu_dialect.registerMosaicSerdePass();
+    registerMosaicSerdePassOnce();
     const prev_allow_unregistered = ctx.allowUnregisteredDialects();
     ctx.setAllowUnregisteredDialects(true);
     defer ctx.setAllowUnregisteredDialects(prev_allow_unregistered);
@@ -375,14 +473,21 @@ fn buildBackendConfig(
     try pm.runOnOp(module.operation());
 
     const Encoder = std.base64.standard.Encoder;
-    const b64 = b64: {
-        var bytecode: std.Io.Writer.Allocating = .init(allocator);
-        defer bytecode.deinit();
-        try module.operation().writeBytecode(.{ .desired_emit_version = 0 }, &bytecode.writer);
-        const buf = try allocator.alloc(u8, Encoder.calcSize(bytecode.written().len));
-        break :b64 Encoder.encode(buf, bytecode.written());
-    };
-    defer allocator.free(b64);
+    var bytecode: std.Io.Writer.Allocating = .init(allocator);
+    defer bytecode.deinit();
+    try module.operation().writeBytecode(.{ .desired_emit_version = 0 }, &bytecode.writer);
+    const buf = try allocator.alloc(u8, Encoder.calcSize(bytecode.written().len));
+    _ = Encoder.encode(buf, bytecode.written());
+    return buf;
+}
+
+/// Wraps a serialized base64 Mosaic body and `CallExtras` into `tpu_custom_call` backend config JSON.
+fn buildBackendConfig(
+    allocator: std.mem.Allocator,
+    b64: []const u8,
+    tuple_result: bool,
+    extras: anytype,
+) ![]u8 {
 
     // Dynamic grid bounds are the leading operands of the custom call.
     const operand_offset: i64 = @intCast(extras.dynamic_grid_bounds.len);

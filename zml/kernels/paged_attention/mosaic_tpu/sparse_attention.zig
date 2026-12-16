@@ -207,9 +207,12 @@ pub const PrefillKernel = zml.kernel.mosaic_tpu.Kernel(PrefillCfg, .{
 pub const BuildBitmapScCfg = struct {
     num_q_tokens: i64,
     num_q_pad: i64,
+    blk_rows: i64 = 4,
     topk: i64,
     topk_pad: i64,
     kv_words_pad: i64,
+    words_per_kv_tile: i64,
+    num_kv_tiles_pad: i64,
     max_num_seqs: i64,
     seqs_pad: i64,
     qsl_pad: i64,
@@ -221,7 +224,7 @@ pub const BuildBitmapScCfg = struct {
 pub const BuildBitmapScKernel = zml.kernel.mosaic_tpu.Kernel(BuildBitmapScCfg, .{
     .name = "sparse_paged_attention_build_bitmap_sc",
     .inputs = &.{ "indices", "seq_lens", "query_start_len" },
-    .outputs = &.{ "key_bits", "dup_flags" },
+    .outputs = &.{ "key_bits", "sub_tile_active", "dup_flags" },
     .run = runBuildBitmapSc,
 });
 
@@ -270,6 +273,40 @@ pub fn call(
     }
 
     const idx_i32 = if (indices.dtype() == .i32) indices else indices.convert(.i32);
+    const sl_i32_all = if (seq_lens.dtype() == .i32) seq_lens else seq_lens.convert(.i32);
+    const qsl_i32_all = if (query_start_len.dtype() == .i32) query_start_len else query_start_len.convert(.i32);
+
+    // In mixed prefill+decode batches, `PrefillGroupedKernel` packs `q_blk` tokens (up to 64)
+    // per Q-block and scans the union of active KV tiles per overlapping sequence, causing each
+    // 1-token decode sequence to run full `[q_rows, kv_tile]` FlashAttention over all its KV tiles.
+    // Route single-token sequences (`q_len == 1`) through the fast compact `callDecode` path
+    // (`[max_num_seqs]` static shape) and keep `PrefillGroupedKernel` purely for multi-token prefill.
+    const split_single_q = max_num_seqs >= 2;
+    const is_single_q_opt: ?zml.Tensor, const q_start_opt: ?zml.Tensor, const pf_seq_lens: zml.Tensor, const dec_out_opt: ?zml.Tensor = if (split_single_q) blk_split: {
+        const qsl_t = qsl_i32_all.withTags(.{.e});
+        const q_start = qsl_t.slice(.e, .{ .end = max_num_seqs }).rename(.{ .e = .s });
+        const q_end = qsl_t.slice(.e, .{ .start = 1 }).rename(.{ .e = .s });
+        const q_len = q_end.sub(q_start);
+        const sl_t = sl_i32_all.withTags(.{.s});
+        const is_single = q_len.cmp(.EQ, .scalar(1, .i32))
+            .logical(.AND, q_start.cmp(.GE, .scalar(0, .i32)))
+            .logical(.AND, q_start.cmp(.LT, .scalar(@as(i32, @intCast(num_q_tokens)), .i32)))
+            .logical(.AND, sl_t.cmp(.GT, .scalar(0, .i32)));
+        const zeros_s = zml.Tensor.zeroes(sl_t.shape());
+        const sl_pf = is_single.select(zeros_s, sl_t);
+        const sl_dec = is_single.select(sl_t, zeros_s);
+        const safe_row = is_single.select(q_start, zeros_s);
+        const q_dec = q.withTags(.{ .b, .hkv, .hg, .hd })
+            .gather(.{ .b = safe_row }, .{})
+            .rename(.{ .s = .b });
+        const idx_dec = idx_i32.withTags(.{ .b, .topk })
+            .gather(.{ .b = safe_row }, .{})
+            .rename(.{ .s = .b });
+        const qsl_dec = zml.Tensor.iota(.init(.{ .e = max_num_seqs + 1 }, .i32), .e);
+        const out_dec = callDecode(q_dec, kv_pages, idx_dec, sl_dec, block_table, qsl_dec, sm_scale);
+        break :blk_split .{ is_single, q_start, sl_pf, out_dec };
+    } else .{ null, null, sl_i32_all, null };
+
     const num_kv_tiles = @divCeil(max_seqlen_k, kv_tile_prefill);
     const words_per_kv_tile = @divExact(kv_tile_prefill, 32);
     const kv_words_pad = std.mem.alignForward(i64, num_kv_tiles * words_per_kv_tile, LANES);
@@ -280,12 +317,17 @@ pub fn call(
     const topk_pad = std.mem.alignForward(i64, topk, LANES);
     const platform = zml.Compiler.current().platform;
     const cap = if (platform.target == .tpu) zml.platform.tpu.computeCapability(platform) else .v7x;
+    const num_kv_tiles_raw = @divExact(kv_words_pad, words_per_kv_tile);
+    const num_kv_tiles_pad = std.mem.alignForward(i64, num_kv_tiles_raw, LANES);
+    const sc_blk_rows: i64 = 4;
     const seqs_pad_sc = std.mem.alignForward(i64, max_num_seqs, 16);
     const qsl_pad_sc = std.mem.alignForward(i64, max_num_seqs + 1, 16);
-    const sc_bitmap_vmem_words = 8 * topk_pad + 8 * kv_words_pad + seqs_pad_sc + qsl_pad_sc + 16;
-    const use_sc_bitmap = (cap == .v7 or cap == .v7x) and sc_bitmap_vmem_words <= 112 * 1024;
+    const sc_bitmap_vmem_words = sc_blk_rows * topk_pad + sc_blk_rows * kv_words_pad + num_kv_tiles_pad + seqs_pad_sc + qsl_pad_sc + 16;
+    const use_sc_bitmap = (cap == .v7 or cap == .v7x) and sc_bitmap_vmem_words <= 112 * 1024 and
+        words_per_kv_tile <= 16 and (words_per_kv_tile & (words_per_kv_tile - 1)) == 0 and
+        @mod(kv_words_pad, 16 * words_per_kv_tile) == 0;
 
-    const key_bits_raw, const no_dups = if (use_sc_bitmap) blk_sc: {
+    const key_bits_raw, const sub_tile_active_opt, const no_dups = if (use_sc_bitmap) blk_sc: {
         const seqs_pad = std.mem.alignForward(i64, max_num_seqs, 16);
         const qsl_pad = std.mem.alignForward(i64, max_num_seqs + 1, 16);
         const idx_pad_q = if (num_q_pad > num_q_tokens or topk_pad > topk)
@@ -295,26 +337,28 @@ pub fn call(
             })
         else
             idx_i32.withTags(.{ .b, .topk });
-        const sl_i32 = if (seq_lens.dtype() == .i32) seq_lens else seq_lens.convert(.i32);
         const sl_pad = if (seqs_pad > max_num_seqs)
-            sl_i32.withTags(.{.s}).pad(0, .{ .s = zml.Tensor.Pad{ .high = seqs_pad - max_num_seqs } })
+            pf_seq_lens.withTags(.{.s}).pad(0, .{ .s = zml.Tensor.Pad{ .high = seqs_pad - max_num_seqs } })
         else
-            sl_i32.withTags(.{.s});
-        const qsl_i32 = if (query_start_len.dtype() == .i32) query_start_len else query_start_len.convert(.i32);
+            pf_seq_lens.withTags(.{.s});
         const qsl_padded = if (qsl_pad > max_num_seqs + 1)
-            qsl_i32.withTags(.{.e}).pad(0, .{ .e = zml.Tensor.Pad{ .high = qsl_pad - (max_num_seqs + 1) } })
+            qsl_i32_all.withTags(.{.e}).pad(0, .{ .e = zml.Tensor.Pad{ .high = qsl_pad - (max_num_seqs + 1) } })
         else
-            qsl_i32.withTags(.{.e});
+            qsl_i32_all.withTags(.{.e});
         const sc_cfg: BuildBitmapScCfg = .{
             .num_q_tokens = num_q_tokens,
             .num_q_pad = num_q_pad,
+            .blk_rows = sc_blk_rows,
             .topk = topk,
             .topk_pad = topk_pad,
             .kv_words_pad = kv_words_pad,
+            .words_per_kv_tile = words_per_kv_tile,
+            .num_kv_tiles_pad = num_kv_tiles_pad,
             .max_num_seqs = max_num_seqs,
             .seqs_pad = seqs_pad,
             .qsl_pad = qsl_pad,
         };
+        const num_sub_blks = @divExact(num_q_pad, sc_blk_rows);
         const dup_len = sc_cfg.num_cores * sc_cfg.num_subcores * sc_cfg.lanes;
         const sc_out = BuildBitmapScKernel.call(
             .{
@@ -324,6 +368,7 @@ pub fn call(
             },
             .{
                 .key_bits = zml.Shape.init(.{ .b = num_q_pad, .w = kv_words_pad }, .i32),
+                .sub_tile_active = zml.Shape.init(.{ .sb = num_sub_blks, .t = num_kv_tiles_pad }, .i32),
                 .dup_flags = zml.Shape.init(.{ .u = dup_len }, .i32),
             },
             .{
@@ -332,18 +377,18 @@ pub fn call(
                     .device_type = .sparsecore,
                     .tiling = .compact,
                     .input_memory_spaces = &.{ .hbm, .hbm, .hbm },
-                    .output_memory_spaces = &.{ .hbm, .hbm },
+                    .output_memory_spaces = &.{ .hbm, .hbm, .hbm },
                     .disable_bounds_checks = true,
                     .disable_semaphore_checks = true,
                 },
             },
         );
         const nd = sc_out.dup_flags.cmp(.EQ, .scalar(0, .i32)).all(.u).squeeze(.u);
-        break :blk_sc .{ sc_out.key_bits, nd };
+        break :blk_sc .{ sc_out.key_bits, @as(?zml.Tensor, sc_out.sub_tile_active), nd };
     } else blk_tc: {
         // Fallback bitmap construction via StableHLO scatter on non-SC targets or >128k context.
         const q_iota = zml.Tensor.iota(.init(.{ .b = num_q_tokens }, .i32), .b);
-        const seq_ends = query_start_len.withTags(.{.e}).slice(.e, .{ .start = 1 });
+        const seq_ends = qsl_i32_all.withTags(.{.e}).slice(.e, .{ .start = 1 });
         const q_seq_idx = q_iota.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32))
             .cmp(.GE, seq_ends.broad(.init(.{ .b = num_q_tokens, .e = max_num_seqs }, .i32)))
             .convert(.i32)
@@ -351,7 +396,7 @@ pub fn call(
             .squeeze(.e);
         const q_active = q_seq_idx.cmp(.LT, .scalar(max_num_seqs, .i32));
         const safe_seq = q_seq_idx.minimum(.scalar(max_num_seqs - 1, .i32));
-        const q_seq_len = seq_lens.withTags(.{.s}).gather(.{ .s = safe_seq }, .{}).mask(q_active, 0);
+        const q_seq_len = pf_seq_lens.withTags(.{.s}).gather(.{ .s = safe_seq }, .{}).mask(q_active, 0);
 
         const idx_t = idx_i32.withTags(.{ .b, .topk });
         const valid = idx_t.cmp(.GE, .scalar(0, .i32))
@@ -368,7 +413,7 @@ pub fn call(
         const valid_cnt = valid.convert(.i32).sum(.topk).squeeze(.topk);
         const unique_cnt = kb.popcnt().sum(.w).squeeze(.w);
         const nd = unique_cnt.cmp(.EQ, valid_cnt).all(.b).squeeze(.b);
-        break :blk_tc .{ kb, nd };
+        break :blk_tc .{ kb, @as(?zml.Tensor, null), nd };
     };
 
     const BranchCtx = struct {
@@ -376,6 +421,7 @@ pub fn call(
         kv_pages: zml.Tensor,
         indices: zml.Tensor,
         key_bits_raw: zml.Tensor,
+        sub_tile_active: ?zml.Tensor,
         seq_lens: zml.Tensor,
         block_table: zml.Tensor,
         query_start_len: zml.Tensor,
@@ -388,6 +434,7 @@ pub fn call(
                 self.q,
                 self.kv_pages,
                 self.key_bits_raw,
+                self.sub_tile_active,
                 self.seq_lens,
                 self.block_table,
                 self.query_start_len,
@@ -409,18 +456,31 @@ pub fn call(
             );
         }
     };
-    return zml.ops.@"if"(BranchCtx, .{
+    const out_pf = zml.ops.@"if"(BranchCtx, .{
         .q = q,
         .kv_pages = kv_pages,
         .indices = idx_i32,
         .key_bits_raw = key_bits_raw,
-        .seq_lens = seq_lens,
+        .sub_tile_active = sub_tile_active_opt,
+        .seq_lens = pf_seq_lens,
         .block_table = block_table,
-        .query_start_len = query_start_len,
+        .query_start_len = qsl_i32_all,
         .sm_scale = sm_scale,
         .kv_tile = kv_tile_prefill,
         .kv_words_pad = kv_words_pad,
     }, no_dups);
+
+    if (dec_out_opt) |out_dec| {
+        const oob_rows = zml.Tensor.iota(.init(.{ .s = max_num_seqs }, .i32), .s).addConstant(@as(i32, @intCast(num_q_tokens)));
+        const scatter_rows = is_single_q_opt.?.select(q_start_opt.?, oob_rows);
+        return out_pf.withTags(.{ .b, .hkv, .hg, .hd })
+            .scatterSlices(.{ .b = scatter_rows }, out_dec.withTags(.{ .s, .hkv, .hg, .hd }), .{
+                .indices_are_unique = true,
+                .update_fn = zml.Tensor.ScatterOpts.override,
+            })
+            .withTags(q.shape().tags());
+    }
+    return out_pf;
 }
 
 fn callDecode(
@@ -1056,6 +1116,7 @@ fn callPrefillGrouped(
     q: zml.Tensor,
     kv_pages: zml.Tensor,
     key_bits_raw: zml.Tensor, // [num_q_tokens or num_q_pad, kv_words_pad] i32
+    sub_tile_active: ?zml.Tensor, // [num_sub_blks, num_kv_tiles_pad] i32 (from BuildBitmapScKernel)
     seq_lens: zml.Tensor,
     block_table: zml.Tensor,
     query_start_len: zml.Tensor,
@@ -1099,18 +1160,26 @@ fn callPrefillGrouped(
         key_bits_raw.withTags(.{ .b, .w });
     const bits_3d = bits_pad.reshape(.{ num_q_blocks, q_blk, kv_words_pad });
 
-    const active_raw = bits_pad
-        .reshape(.{ .qb = num_q_blocks, .q = q_blk, .t = num_kv_tiles_raw, .w = words_per_kv_tile })
-        .cmp(.NE, .scalar(0, .i32))
-        .convert(.i32)
-        .sum(.q)
-        .squeeze(.q)
-        .sum(.w)
-        .squeeze(.w);
-    const tile_active = if (num_kv_tiles_pad > num_kv_tiles_raw)
-        active_raw.pad(0, .{ .t = zml.Tensor.Pad{ .high = num_kv_tiles_pad - num_kv_tiles_raw } })
-    else
-        active_raw;
+    const tile_active = if (sub_tile_active) |sub_act| blk_sub: {
+        const sub_per_qb = @divExact(sub_act.dim(0), num_q_blocks);
+        break :blk_sub if (sub_per_qb == 1)
+            sub_act.reshape(.{ .qb = num_q_blocks, .t = num_kv_tiles_pad })
+        else
+            sub_act.reshape(.{ .qb = num_q_blocks, .sb = sub_per_qb, .t = num_kv_tiles_pad }).sum(.sb).squeeze(.sb);
+    } else blk_raw: {
+        const active_raw = bits_pad
+            .reshape(.{ .qb = num_q_blocks, .q = q_blk, .t = num_kv_tiles_raw, .w = words_per_kv_tile })
+            .cmp(.NE, .scalar(0, .i32))
+            .convert(.i32)
+            .sum(.q)
+            .squeeze(.q)
+            .sum(.w)
+            .squeeze(.w);
+        break :blk_raw if (num_kv_tiles_pad > num_kv_tiles_raw)
+            active_raw.pad(0, .{ .t = zml.Tensor.Pad{ .high = num_kv_tiles_pad - num_kv_tiles_raw } })
+        else
+            active_raw;
+    };
 
     const bt_i32 = if (block_table.dtype() == .i32) block_table else block_table.convert(.i32);
     const bt_pad = if (pages_per_seq_pad > pages_per_seq)
@@ -2379,14 +2448,23 @@ fn runPrefill(b: *mtt.Builder, cfg: PrefillCfg) mtt.FinishError!void {
 /// replacing XLA's slow generic `bitwise_or` scatter fusion (~12.5 ms/layer -> ~0.15 ms/layer).
 fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void {
     std.debug.assert(cfg.lanes == 16);
-    std.debug.assert(@mod(cfg.num_q_pad, 8) == 0 and cfg.num_q_pad >= 8);
+    std.debug.assert(cfg.blk_rows == 4 or cfg.blk_rows == 8);
+    std.debug.assert(@mod(cfg.num_q_pad, cfg.blk_rows) == 0 and cfg.num_q_pad >= cfg.blk_rows);
     std.debug.assert(@mod(cfg.topk_pad, 128) == 0 and cfg.topk_pad >= 128);
     std.debug.assert(@mod(cfg.kv_words_pad, 128) == 0 and cfg.kv_words_pad >= 128);
+    std.debug.assert(@mod(cfg.num_kv_tiles_pad, 16) == 0 and cfg.num_kv_tiles_pad >= 16);
+    std.debug.assert(cfg.words_per_kv_tile >= 1 and cfg.words_per_kv_tile <= 16 and (cfg.words_per_kv_tile & (cfg.words_per_kv_tile - 1)) == 0);
     std.debug.assert(@mod(cfg.seqs_pad, 16) == 0 and cfg.seqs_pad >= cfg.max_num_seqs);
     std.debug.assert(@mod(cfg.qsl_pad, 16) == 0 and cfg.qsl_pad >= cfg.max_num_seqs + 1);
 
     const units = cfg.num_cores * cfg.num_subcores;
     const dup_len = units * cfg.lanes;
+    const num_blks = @divExact(cfg.num_q_pad, cfg.blk_rows);
+    const blk_rows_u: usize = @intCast(cfg.blk_rows);
+    const wpt = cfg.words_per_kv_tile;
+    const chunk_w: i64 = @max(@as(i64, 128), 16 * wpt);
+    std.debug.assert(@mod(cfg.kv_words_pad, chunk_w) == 0);
+
     const Spec = mtt.ArgSpec.Kind;
     const a = try b.declareArgsOpts(.{
         .core_idx = Spec{ .scalar = .i32 },
@@ -2395,11 +2473,13 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
         .seq_lens = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .hbm } },
         .query_start_len = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .hbm } },
         .key_bits = Spec{ .ref = .{ .shape = &.{ cfg.num_q_pad, cfg.kv_words_pad }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
+        .sub_tile_active = Spec{ .ref = .{ .shape = &.{ num_blks, cfg.num_kv_tiles_pad }, .dtype = .i32, .memory_space = .hbm, .role = .output } },
         .dup_flags = Spec{ .ref = .{ .shape = &.{dup_len}, .dtype = .i32, .memory_space = .hbm, .role = .output } },
         .sl_buf = Spec{ .ref = .{ .shape = &.{cfg.seqs_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .qsl_buf = Spec{ .ref = .{ .shape = &.{cfg.qsl_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
-        .idx_buf = Spec{ .ref = .{ .shape = &.{ 8, cfg.topk_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
-        .bits_buf = Spec{ .ref = .{ .shape = &.{ 8, cfg.kv_words_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .idx_buf = Spec{ .ref = .{ .shape = &.{ cfg.blk_rows, cfg.topk_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .bits_buf = Spec{ .ref = .{ .shape = &.{ cfg.blk_rows, cfg.kv_words_pad }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+        .act_buf = Spec{ .ref = .{ .shape = &.{cfg.num_kv_tiles_pad}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .dup_buf = Spec{ .ref = .{ .shape = &.{cfg.lanes}, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
         .dma_sem = .{ .sem_array = .{ .shape = &.{1}, .kind = .dma } },
     }, &.{}, .{
@@ -2410,22 +2490,29 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
         .pallas_window_params = true,
         .window_hbm_refs = true,
         .sc_transform_indices = true,
-        .scratch_operands = 6,
+        .scratch_operands = 7,
     });
 
     const c0 = b.constant(.i32, 0);
     const c1 = b.constant(.i32, 1);
     const c5 = b.constant(.i32, 5);
-    const c8 = b.constant(.i32, 8);
+    const blk_rows_c = b.constant(.i32, cfg.blk_rows);
     const c16 = b.constant(.i32, 16);
     const c31 = b.constant(.i32, 31);
     const topk_c = b.constant(.i32, cfg.topk);
     const num_q_c = b.constant(.i32, cfg.num_q_tokens);
     const max_seqs_c = b.constant(.i32, cfg.max_num_seqs);
     const words_c = b.constant(.i32, cfg.kv_words_pad);
-    const num_blks = @divExact(cfg.num_q_pad, 8);
+    const tiles_pad_c = b.constant(.i32, cfg.num_kv_tiles_pad);
+    const chunk_w_c = b.constant(.i32, chunk_w);
+    const chunk_w_m1_c = b.constant(.i32, chunk_w - 1);
+    const neg_chunk_w_c = b.constant(.i32, -chunk_w);
+    const wpt_shift: i32 = @intCast(std.math.log2_int(u64, @intCast(wpt)));
+    const wpt_shift_c = b.constant(.i32, wpt_shift);
+    const tiles_per_vec = @divExact(@as(i64, 16), wpt);
 
     const zero_v = b.zeros(&.{cfg.lanes}, .i32);
+    const ones_v = b.splat(@as(i32, 1), &.{cfg.lanes}, .i32);
     const lane_iota = b.iota(&.{cfg.lanes}, .i32, &.{0});
 
     const sem = b.semAt(a.dma_sem, &.{c0});
@@ -2437,20 +2524,28 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
     const total_active_q = b.minsi(b.scalarLoad(a.qsl_buf, &.{b.constIndex(cfg.max_num_seqs)}), num_q_c);
     const unit = b.addi(b.muli(a.core_idx, b.constant(.i32, cfg.num_subcores)), a.subcore_idx);
 
-    var blk_lp = b.openFor(unit, b.constant(.i32, num_blks), b.constant(.i32, units), .{c0});
+    var blk_lp = b.openFor(unit, b.constant(.i32, num_blks), b.constant(.i32, units), .{zero_v});
     {
         const blk = blk_lp.iv;
         const dup_in = blk_lp.carried[0];
-        const q_base = b.muli(blk, c8);
+        const q_base = b.muli(blk, blk_rows_c);
         const blk_active = b.cmpi(.slt, q_base, total_active_q);
 
-        var if_act = b.openIfElse(blk_active, .{.i32});
+        // Zero act_buf once per block (only `num_kv_tiles_pad / 16` vector stores).
+        var za = b.openFor(c0, tiles_pad_c, c16, .{});
         {
-            const idx_hbm = b.memRefSlice(a.indices, &.{ q_base, c0 }, &.{ 8, cfg.topk_pad }, &.{});
-            b.enqueueDma(idx_hbm, a.idx_buf, sem, .{});
-            b.waitDma2(sem, idx_hbm, a.idx_buf, .{});
+            b.vectorStoreAt(a.act_buf, zero_v, &.{b.toIndex(b.assumeMultiple(za.iv, 16))});
+            za.close();
+        }
 
-            // Advance `seq_idx` once to the first sequence covering `q_base`.
+        var if_act = b.openIfElse(blk_active, .{zero_v});
+        {
+            const idx_hbm = b.memRefSlice(a.indices, &.{ q_base, c0 }, &.{ cfg.blk_rows, cfg.topk_pad }, &.{});
+            b.enqueueDma(idx_hbm, a.idx_buf, sem, .{});
+
+            // Advance `seq_idx` to the first sequence covering `q_base`, and compute
+            // `max_blk_sl` across the `blk_rows` queries so we only zero and DMA the active
+            // prefix `[0..blk_words)` instead of all 4096 words (full 128k context).
             var s_init = b.openWhile(.{c0}, .{.i32});
             {
                 const s = s_init.before_carried[0];
@@ -2462,137 +2557,170 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
             {
                 s_init.yieldAfter(.{b.addi(s_init.after_carried[0], c1)});
             }
+            const first_seq = s_init.results[0];
 
-            var r_lp = b.openFor(c0, c8, c1, .{ dup_in, s_init.results[0] });
+            var sl_lp = b.openFor(c0, blk_rows_c, c1, .{ c0, first_seq });
             {
-                const r = r_lp.iv;
-                const r_dup = r_lp.carried[0];
-                const r_seq_in = r_lp.carried[1];
+                const r = sl_lp.iv;
+                const cur_max = sl_lp.carried[0];
+                const r_seq_in = sl_lp.carried[1];
                 const q_idx = b.addi(q_base, r);
-                const bits_row = b.memRefAt(a.bits_buf, &.{ r, c0 }, &.{cfg.kv_words_pad}, &.{});
-
-                // Advance `r_seq` to the sequence owning `q_idx`.
-                var s_adv = b.openWhile(.{r_seq_in}, .{.i32});
+                var s_adv0 = b.openWhile(.{r_seq_in}, .{.i32});
                 {
-                    const s = s_adv.before_carried[0];
+                    const s = s_adv0.before_carried[0];
                     const in_b = b.cmpi(.slt, s, max_seqs_c);
                     const safe_s = b.minsi(s, b.subi(max_seqs_c, c1));
                     const s_end = b.scalarLoad(a.qsl_buf, &.{b.toIndex(b.addi(safe_s, c1))});
-                    s_adv.yieldBefore(b.andi(in_b, b.cmpi(.sle, s_end, q_idx)), .{s});
+                    s_adv0.yieldBefore(b.andi(in_b, b.cmpi(.sle, s_end, q_idx)), .{s});
                 }
                 {
-                    s_adv.yieldAfter(.{b.addi(s_adv.after_carried[0], c1)});
+                    s_adv0.yieldAfter(.{b.addi(s_adv0.after_carried[0], c1)});
                 }
-                const cur_s = s_adv.results[0];
+                const cur_s = s_adv0.results[0];
                 const row_valid = b.andi(b.cmpi(.slt, q_idx, total_active_q), b.cmpi(.slt, cur_s, max_seqs_c));
                 const safe_cur_s = b.minsi(cur_s, b.subi(max_seqs_c, c1));
                 const r_sl = b.select(row_valid, b.scalarLoad(a.sl_buf, &.{b.toIndex(safe_cur_s)}), c0);
+                sl_lp.yield(.{ b.maxsi(cur_max, r_sl), cur_s });
+            }
+            const max_blk_sl = sl_lp.results[0];
+            const raw_words = b.shrui(b.addi(max_blk_sl, c31), c5);
+            const blk_words = b.minsi(words_c, b.andi(b.addi(raw_words, chunk_w_m1_c), neg_chunk_w_c));
 
-                var if_r = b.openIfElse(b.cmpi(.sgt, r_sl, c0), .{.i32});
+            b.waitDma2(sem, idx_hbm, a.idx_buf, .{});
+
+            var if_nz_words = b.openIfElse(b.cmpi(.sgt, blk_words, c0), .{zero_v});
+            {
+                var r_lp = b.openFor(c0, blk_rows_c, c1, .{ dup_in, first_seq });
                 {
-                    var zr = b.openFor(c0, words_c, c16, .{});
+                    const r = r_lp.iv;
+                    const r_dup = r_lp.carried[0];
+                    const r_seq_in = r_lp.carried[1];
+                    const q_idx = b.addi(q_base, r);
+                    const bits_row = b.memRefAt(a.bits_buf, &.{ r, c0 }, &.{cfg.kv_words_pad}, &.{});
+
+                    // Zero only `[0..blk_words)` in VMEM.
+                    var zr = b.openFor(c0, blk_words, c16, .{});
                     {
-                        b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(zr.iv)});
+                        b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(b.assumeMultiple(zr.iv, 16))});
                         zr.close();
                     }
 
-                    const r_idx = b.toIndex(r);
-                    const c3 = b.constant(.i32, 3);
-                    const c4 = b.constant(.i32, 4);
-                    const c15 = b.constant(.i32, 15);
-                    const c32 = b.constant(.i32, 32);
-                    const c_ffff = b.constant(.i32, 0xFFFF);
-                    const c_0xf = b.constant(.i32, 0xF);
-                    const ones_v = b.splat(@as(i32, 1), &.{cfg.lanes}, .i32);
-                    const topk_v = b.splat(topk_c, &.{cfg.lanes}, .i32);
-                    const r_sl_v = b.splat(r_sl, &.{cfg.lanes}, .i32);
-                    const c3_v = b.splat(c3, &.{cfg.lanes}, .i32);
-                    const c15_v = b.splat(c15, &.{cfg.lanes}, .i32);
-                    const lane_mod4 = b.andi(lane_iota, c3_v);
-                    const is_end_of_quad = b.cmpi(.eq, lane_mod4, c3_v);
-                    const next_lane = b.minsi(b.addi(lane_iota, ones_v), c15_v);
-
-                    const orBitWordVmem = struct {
-                        fn update(
-                            bb: *mtt.Builder,
-                            bits_row_: mtt.Value,
-                            iota_: mtt.Value,
-                            zv_: mtt.Value,
-                            c4_: mtt.Value,
-                            c15_: mtt.Value,
-                            c16_: mtt.Value,
-                            w_: mtt.Value,
-                            mask_: mtt.Value,
-                            dup_in_: mtt.Value,
-                        ) mtt.Value {
-                            const w_base = bb.toIndex(bb.muli(bb.shrui(w_, c4_), c16_));
-                            const w_lane = bb.andi(w_, c15_);
-                            const w_lane_v = bb.splat(w_lane, &.{16}, .i32);
-                            const v_old = bb.vectorLoadShape(bits_row_, &.{w_base}, &.{16});
-                            const m_v = bb.select(bb.cmpi(.eq, iota_, w_lane_v), bb.splat(mask_, &.{16}, .i32), zv_);
-                            bb.vectorStoreAt(bits_row_, bb.ori(v_old, m_v), &.{w_base});
-                            const hit_s = bb.vectorExtract(bb.dynamicGather(bb.andi(v_old, m_v), w_lane_v, &.{0}), &.{0});
-                            return bb.ori(dup_in_, hit_s);
-                        }
-                    }.update;
-
-                    const scPopCount16 = struct {
-                        fn count(bb: *mtt.Builder, iota_: mtt.Value, mask_i1: mtt.Value, zv: mtt.Value, ov: mtt.Value) mtt.Value {
-                            var acc = bb.select(mask_i1, ov, zv);
-                            inline for (.{ 8, 4, 2, 1 }) |d| {
-                                const partner = bb.dynamicGather(acc, bb.xori(iota_, bb.splat(@as(i32, d), &.{16}, .i32)), &.{0});
-                                acc = bb.addi(acc, partner);
-                            }
-                            return bb.vectorExtract(acc, &.{0});
-                        }
-                    }.count;
-
-                    const scAll16 = struct {
-                        fn all(bb: *mtt.Builder, iota_: mtt.Value, mask_i1: mtt.Value, zv: mtt.Value, ov: mtt.Value) mtt.Value {
-                            var acc = bb.select(mask_i1, ov, zv);
-                            inline for (.{ 8, 4, 2, 1 }) |d| {
-                                const partner = bb.dynamicGather(acc, bb.xori(iota_, bb.splat(@as(i32, d), &.{16}, .i32)), &.{0});
-                                acc = bb.andi(acc, partner);
-                            }
-                            return bb.vectorExtract(acc, &.{0});
-                        }
-                    }.all;
-
-                    var k_lp = b.openFor(c0, b.constant(.i32, cfg.topk_pad), c16, .{r_dup});
+                    // Advance `r_seq` to the sequence owning `q_idx`.
+                    var s_adv = b.openWhile(.{r_seq_in}, .{.i32});
                     {
-                        const ti = k_lp.iv;
-                        const d_cur = k_lp.carried[0];
-                        const v = b.vectorLoadShape(a.idx_buf, &.{ r_idx, b.toIndex(ti) }, &.{cfg.lanes});
-                        const ti_v = b.addi(b.splat(ti, &.{cfg.lanes}, .i32), lane_iota);
-                        const valid_v = b.andi(b.cmpi(.slt, ti_v, topk_v), b.andi(b.cmpi(.sge, v, zero_v), b.cmpi(.slt, v, r_sl_v)));
-                        // Single butterfly gives both `cnt == 0` (skip) and `cnt == 16` (all valid).
-                        const valid_cnt = scPopCount16(b, lane_iota, valid_v, zero_v, ones_v);
+                        const s = s_adv.before_carried[0];
+                        const in_b = b.cmpi(.slt, s, max_seqs_c);
+                        const safe_s = b.minsi(s, b.subi(max_seqs_c, c1));
+                        const s_end = b.scalarLoad(a.qsl_buf, &.{b.toIndex(b.addi(safe_s, c1))});
+                        s_adv.yieldBefore(b.andi(in_b, b.cmpi(.sle, s_end, q_idx)), .{s});
+                    }
+                    {
+                        s_adv.yieldAfter(.{b.addi(s_adv.after_carried[0], c1)});
+                    }
+                    const cur_s = s_adv.results[0];
+                    const row_valid = b.andi(b.cmpi(.slt, q_idx, total_active_q), b.cmpi(.slt, cur_s, max_seqs_c));
+                    const safe_cur_s = b.minsi(cur_s, b.subi(max_seqs_c, c1));
+                    const r_sl = b.select(row_valid, b.scalarLoad(a.sl_buf, &.{b.toIndex(safe_cur_s)}), c0);
 
-                        var if_any = b.openIfElse(b.cmpi(.sgt, valid_cnt, c0), .{.i32});
+                    var if_r = b.openIfElse(b.cmpi(.sgt, r_sl, c0), .{zero_v});
+                    {
+                        const r_idx = b.toIndex(r);
+                        const c3 = b.constant(.i32, 3);
+                        const c4 = b.constant(.i32, 4);
+                        const c8 = b.constant(.i32, 8);
+                        const c12 = b.constant(.i32, 12);
+                        const c15 = b.constant(.i32, 15);
+                        const c32 = b.constant(.i32, 32);
+                        const c_ffff = b.constant(.i32, 0xFFFF);
+                        const c_0xf = b.constant(.i32, 0xF);
+                        const topk_v = b.splat(topk_c, &.{cfg.lanes}, .i32);
+                        const r_sl_v = b.splat(r_sl, &.{cfg.lanes}, .i32);
+                        const c3_v = b.splat(c3, &.{cfg.lanes}, .i32);
+                        const c15_v = b.splat(c15, &.{cfg.lanes}, .i32);
+                        const lane_mod4 = b.andi(lane_iota, c3_v);
+                        const is_end_of_quad = b.cmpi(.eq, lane_mod4, c3_v);
+                        const next_lane = b.minsi(b.addi(lane_iota, ones_v), c15_v);
+
+                        // Accumulate duplicate hits directly into a 16-lane vector `dup_v`
+                        // (zero cross-lane `dynamicGather` or VPU->scalar `vectorExtract` per update).
+                        const orBitWordVmem = struct {
+                            fn update(
+                                bb: *mtt.Builder,
+                                bits_row_: mtt.Value,
+                                iota_: mtt.Value,
+                                zv_: mtt.Value,
+                                c4_: mtt.Value,
+                                c15_: mtt.Value,
+                                c16_: mtt.Value,
+                                w_: mtt.Value,
+                                mask_: mtt.Value,
+                                dup_v_in_: mtt.Value,
+                            ) mtt.Value {
+                                const w_base = bb.toIndex(bb.assumeMultiple(bb.muli(bb.shrui(w_, c4_), c16_), 16));
+                                const w_lane = bb.andi(w_, c15_);
+                                const w_lane_v = bb.splat(w_lane, &.{16}, .i32);
+                                const v_old = bb.vectorLoadShape(bits_row_, &.{w_base}, &.{16});
+                                const m_v = bb.select(bb.cmpi(.eq, iota_, w_lane_v), bb.splat(mask_, &.{16}, .i32), zv_);
+                                bb.vectorStoreAt(bits_row_, bb.ori(v_old, m_v), &.{w_base});
+                                return bb.ori(dup_v_in_, bb.andi(v_old, m_v));
+                            }
+                        }.update;
+
+                        const scPopCount16 = struct {
+                            fn count(bb: *mtt.Builder, iota_: mtt.Value, mask_i1: mtt.Value, zv: mtt.Value, ov: mtt.Value) mtt.Value {
+                                var acc = bb.select(mask_i1, ov, zv);
+                                inline for (.{ 8, 4, 2, 1 }) |d| {
+                                    const partner = bb.dynamicGather(acc, bb.xori(iota_, bb.splat(@as(i32, d), &.{16}, .i32)), &.{0});
+                                    acc = bb.addi(acc, partner);
+                                }
+                                return bb.vectorExtract(acc, &.{0});
+                            }
+                        }.count;
+
+                        const scAll16 = struct {
+                            fn all(bb: *mtt.Builder, iota_: mtt.Value, mask_i1: mtt.Value, zv: mtt.Value, ov: mtt.Value) mtt.Value {
+                                var acc = bb.select(mask_i1, ov, zv);
+                                inline for (.{ 8, 4, 2, 1 }) |d| {
+                                    const partner = bb.dynamicGather(acc, bb.xori(iota_, bb.splat(@as(i32, d), &.{16}, .i32)), &.{0});
+                                    acc = bb.andi(acc, partner);
+                                }
+                                return bb.vectorExtract(acc, &.{0});
+                            }
+                        }.all;
+
+                        var k_lp = b.openFor(c0, b.constant(.i32, cfg.topk_pad), c16, .{r_dup});
                         {
-                            var if_full = b.openIfElse(b.cmpi(.eq, valid_cnt, c16), .{.i32});
-                            {
-                                // 1-cycle endpoint pre-filter skips the `is_contig` butterfly on sparse chunks.
-                                const v0 = b.vectorExtract(v, &.{0});
-                                const v15 = b.vectorExtract(v, &.{15});
-                                var if_maybe_contig = b.openIfElse(b.cmpi(.eq, v15, b.addi(v0, c15)), .{.i32});
-                                {
-                                    const is_ramp_v = b.cmpi(.eq, v, b.addi(b.splat(v0, &.{cfg.lanes}, .i32), lane_iota));
-                                    if_maybe_contig.yieldThen(.{scAll16(b, lane_iota, is_ramp_v, zero_v, ones_v)});
-                                }
-                                {
-                                    if_maybe_contig.yieldElse(.{c0});
-                                }
-                                const is_contig = b.cmpi(.ne, if_maybe_contig.results[0], c0);
+                            const ti = k_lp.iv;
+                            const d_cur = k_lp.carried[0];
+                            const v = b.vectorLoadShape(a.idx_buf, &.{ r_idx, b.toIndex(b.assumeMultiple(ti, 16)) }, &.{cfg.lanes});
+                            const ti_v = b.addi(b.splat(ti, &.{cfg.lanes}, .i32), lane_iota);
+                            const valid_v = b.andi(b.cmpi(.slt, ti_v, topk_v), b.andi(b.cmpi(.sge, v, zero_v), b.cmpi(.slt, v, r_sl_v)));
 
-                                var if_contig = b.openIfElse(is_contig, .{.i32});
+                            // Fast path: test 16 valid 4-aligned quads in ONE 16-lane reduction
+                            // (hits ~99% of iterations on compressed-indexer models like Qwen4,
+                            // and also covers 4-aligned 16-contiguous runs with a 3-compare scalar check).
+                            const v_next = b.dynamicGather(v, next_lane, &.{0});
+                            const ok_mod4 = b.cmpi(.eq, b.andi(v, c3_v), lane_mod4);
+                            const ok_step = b.ori(is_end_of_quad, b.cmpi(.eq, v_next, b.addi(v, ones_v)));
+                            const is_quad4 = b.cmpi(.ne, scAll16(b, lane_iota, b.andi(valid_v, b.andi(ok_mod4, ok_step)), zero_v, ones_v), c0);
+
+                            var if_quad_fast = b.openIfElse(is_quad4, .{zero_v});
+                            {
+                                const v0 = b.vectorExtract(v, &.{0});
+                                const v4 = b.vectorExtract(v, &.{4});
+                                const v8 = b.vectorExtract(v, &.{8});
+                                const v12 = b.vectorExtract(v, &.{12});
+                                const is_q_contig = b.andi(
+                                    b.cmpi(.eq, v4, b.addi(v0, c4)),
+                                    b.andi(b.cmpi(.eq, v8, b.addi(v0, c8)), b.cmpi(.eq, v12, b.addi(v0, c12))),
+                                );
+                                var if_qc = b.openIfElse(is_q_contig, .{zero_v});
                                 {
-                                    // Fast path 1: 16 consecutive valid tokens — set 16 bits in 1 or 2 VMEM updates.
                                     const w = b.shrui(v0, c5);
                                     const off = b.andi(v0, c31);
                                     const lo_mask = b.shli(c_ffff, off);
                                     const dup0 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, lo_mask, d_cur);
-                                    var if_hi = b.openIfElse(b.cmpi(.sgt, off, c16), .{.i32});
+                                    var if_hi = b.openIfElse(b.cmpi(.sgt, off, c16), .{zero_v});
                                     {
                                         const hi_mask = b.shrui(c_ffff, b.subi(c32, off));
                                         const dup1 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, b.addi(w, c1), hi_mask, dup0);
@@ -2601,104 +2729,176 @@ fn runBuildBitmapSc(b: *mtt.Builder, cfg: BuildBitmapScCfg) mtt.FinishError!void
                                     {
                                         if_hi.yieldElse(.{dup0});
                                     }
-                                    if_contig.yieldThen(.{if_hi.results[0]});
+                                    if_qc.yieldThen(.{if_hi.results[0]});
                                 }
                                 {
-                                    // Fast path 2: 4 aligned valid 4-token compressed groups — 4 VMEM updates.
-                                    const v_next = b.dynamicGather(v, next_lane, &.{0});
-                                    const ok_mod4 = b.cmpi(.eq, b.andi(v, c3_v), lane_mod4);
-                                    const ok_step = b.ori(is_end_of_quad, b.cmpi(.eq, v_next, b.addi(v, ones_v)));
-                                    const is_quad4 = b.cmpi(.ne, scAll16(b, lane_iota, b.andi(ok_mod4, ok_step), zero_v, ones_v), c0);
-
-                                    var if_quad = b.openIfElse(is_quad4, .{.i32});
-                                    {
-                                        var q_dup = d_cur;
-                                        inline for ([_]i64{ 0, 4, 8, 12 }) |qlane| {
-                                            const gp = b.vectorExtract(v, &.{qlane});
-                                            const w = b.shrui(gp, c5);
-                                            const bit4 = b.shli(c_0xf, b.andi(gp, c31));
-                                            q_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit4, q_dup);
-                                        }
-                                        if_quad.yieldThen(.{q_dup});
+                                    var q_dup = d_cur;
+                                    inline for (.{ v0, v4, v8, v12 }) |gp| {
+                                        const w = b.shrui(gp, c5);
+                                        const bit4 = b.shli(c_0xf, b.andi(gp, c31));
+                                        q_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit4, q_dup);
                                     }
-                                    {
-                                        var g_dup = d_cur;
-                                        inline for (0..16) |lane| {
-                                            const pos = b.vectorExtract(v, &.{@as(i64, @intCast(lane))});
-                                            const w = b.shrui(pos, c5);
-                                            const bit = b.shli(c1, b.andi(pos, c31));
-                                            g_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, g_dup);
-                                        }
-                                        if_quad.yieldElse(.{g_dup});
-                                    }
-                                    if_contig.yieldElse(.{if_quad.results[0]});
+                                    if_qc.yieldElse(.{q_dup});
                                 }
-                                if_full.yieldThen(.{if_contig.results[0]});
+                                if_quad_fast.yieldThen(.{if_qc.results[0]});
                             }
                             {
-                                // Partial chunk (1..15 valid elements): vector-register extract, no extra butterflies.
-                                var p_dup = d_cur;
-                                inline for (0..16) |lane| {
-                                    const pos = b.vectorExtract(v, &.{@as(i64, @intCast(lane))});
-                                    const ok_pos = b.andi(
-                                        b.cmpi(.slt, b.addi(ti, b.constant(.i32, @as(i64, @intCast(lane)))), topk_c),
-                                        b.andi(b.cmpi(.sge, pos, c0), b.cmpi(.slt, pos, r_sl)),
-                                    );
-                                    var if_ok = b.openIfElse(ok_pos, .{.i32});
+                                const valid_cnt = scPopCount16(b, lane_iota, valid_v, zero_v, ones_v);
+                                var if_any = b.openIfElse(b.cmpi(.sgt, valid_cnt, c0), .{zero_v});
+                                {
+                                    var if_full = b.openIfElse(b.cmpi(.eq, valid_cnt, c16), .{zero_v});
                                     {
-                                        const w = b.shrui(pos, c5);
-                                        const bit = b.shli(c1, b.andi(pos, c31));
-                                        if_ok.yieldThen(.{orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, p_dup)});
+                                        const v0 = b.vectorExtract(v, &.{0});
+                                        const v15 = b.vectorExtract(v, &.{15});
+                                        var if_maybe_contig = b.openIfElse(b.cmpi(.eq, v15, b.addi(v0, c15)), .{.i32});
+                                        {
+                                            const is_ramp_v = b.cmpi(.eq, v, b.addi(b.splat(v0, &.{cfg.lanes}, .i32), lane_iota));
+                                            if_maybe_contig.yieldThen(.{scAll16(b, lane_iota, is_ramp_v, zero_v, ones_v)});
+                                        }
+                                        {
+                                            if_maybe_contig.yieldElse(.{c0});
+                                        }
+                                        const is_contig = b.cmpi(.ne, if_maybe_contig.results[0], c0);
+
+                                        var if_contig = b.openIfElse(is_contig, .{zero_v});
+                                        {
+                                            const w = b.shrui(v0, c5);
+                                            const off = b.andi(v0, c31);
+                                            const lo_mask = b.shli(c_ffff, off);
+                                            const dup0 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, lo_mask, d_cur);
+                                            var if_hi = b.openIfElse(b.cmpi(.sgt, off, c16), .{zero_v});
+                                            {
+                                                const hi_mask = b.shrui(c_ffff, b.subi(c32, off));
+                                                const dup1 = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, b.addi(w, c1), hi_mask, dup0);
+                                                if_hi.yieldThen(.{dup1});
+                                            }
+                                            {
+                                                if_hi.yieldElse(.{dup0});
+                                            }
+                                            if_contig.yieldThen(.{if_hi.results[0]});
+                                        }
+                                        {
+                                            var g_dup = d_cur;
+                                            inline for (0..16) |lane| {
+                                                const pos = b.vectorExtract(v, &.{@as(i64, @intCast(lane))});
+                                                const w = b.shrui(pos, c5);
+                                                const bit = b.shli(c1, b.andi(pos, c31));
+                                                g_dup = orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, g_dup);
+                                            }
+                                            if_contig.yieldElse(.{g_dup});
+                                        }
+                                        if_full.yieldThen(.{if_contig.results[0]});
                                     }
                                     {
-                                        if_ok.yieldElse(.{p_dup});
+                                        var p_dup = d_cur;
+                                        inline for (0..16) |lane| {
+                                            const pos = b.vectorExtract(v, &.{@as(i64, @intCast(lane))});
+                                            const ok_pos = b.andi(
+                                                b.cmpi(.slt, b.addi(ti, b.constant(.i32, @as(i64, @intCast(lane)))), topk_c),
+                                                b.andi(b.cmpi(.sge, pos, c0), b.cmpi(.slt, pos, r_sl)),
+                                            );
+                                            var if_ok = b.openIfElse(ok_pos, .{zero_v});
+                                            {
+                                                const w = b.shrui(pos, c5);
+                                                const bit = b.shli(c1, b.andi(pos, c31));
+                                                if_ok.yieldThen(.{orBitWordVmem(b, bits_row, lane_iota, zero_v, c4, c15, c16, w, bit, p_dup)});
+                                            }
+                                            {
+                                                if_ok.yieldElse(.{p_dup});
+                                            }
+                                            p_dup = if_ok.results[0];
+                                        }
+                                        if_full.yieldElse(.{p_dup});
                                     }
-                                    p_dup = if_ok.results[0];
+                                    if_any.yieldThen(.{if_full.results[0]});
                                 }
-                                if_full.yieldElse(.{p_dup});
+                                {
+                                    if_any.yieldElse(.{d_cur});
+                                }
+                                if_quad_fast.yieldElse(.{if_any.results[0]});
                             }
-                            if_any.yieldThen(.{if_full.results[0]});
+                            k_lp.yield(.{if_quad_fast.results[0]});
                         }
-                        {
-                            if_any.yieldElse(.{d_cur});
-                        }
-                        k_lp.yield(.{if_any.results[0]});
+                        if_r.yieldThen(.{k_lp.results[0]});
                     }
-                    if_r.yieldThen(.{k_lp.results[0]});
-                }
-                {
-                    var zr = b.openFor(c0, words_c, c16, .{});
                     {
-                        b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(zr.iv)});
-                        zr.close();
+                        if_r.yieldElse(.{r_dup});
                     }
-                    if_r.yieldElse(.{r_dup});
+                    r_lp.yield(.{ if_r.results[0], cur_s });
                 }
-                r_lp.yield(.{ if_r.results[0], cur_s });
+
+                // Compute `act_buf[0..blk_tiles)` directly in VMEM from the active `[0..blk_words)`
+                // slice of `bits_buf` (eliminating XLA's full `[num_q_pad, 4096]` reduction).
+                const blk_tiles = b.shrui(blk_words, wpt_shift_c);
+                var t_lp = b.openFor(c0, blk_tiles, c16, .{});
+                {
+                    const t_base = b.assumeMultiple(t_lp.iv, 16);
+                    const w_start = b.shli(t_base, wpt_shift_c);
+                    var packed_act = zero_v;
+                    for (0..@intCast(wpt)) |gu| {
+                        const g_i64: i64 = @intCast(gu);
+                        const w_off = b.assumeMultiple(b.addi(w_start, b.constant(.i32, g_i64 * 16)), 16);
+                        var row_or = zero_v;
+                        for (0..blk_rows_u) |ru| {
+                            const rv = b.vectorLoadShape(a.bits_buf, &.{ b.constIndex(@as(i64, @intCast(ru))), b.toIndex(w_off) }, &.{cfg.lanes});
+                            row_or = if (ru == 0) rv else b.ori(row_or, rv);
+                        }
+                        var fold_d: i64 = 1;
+                        while (fold_d < wpt) : (fold_d *= 2) {
+                            const partner = b.dynamicGather(row_or, b.xori(lane_iota, b.splat(@as(i32, @intCast(fold_d)), &.{cfg.lanes}, .i32)), &.{0});
+                            row_or = b.ori(row_or, partner);
+                        }
+                        const dst_lo = g_i64 * tiles_per_vec;
+                        const dst_hi = dst_lo + tiles_per_vec;
+                        const src_idx = b.shli(b.subi(lane_iota, b.splat(@as(i32, @intCast(dst_lo)), &.{cfg.lanes}, .i32)), b.splat(wpt_shift, &.{cfg.lanes}, .i32));
+                        const safe_src = b.andi(src_idx, b.splat(@as(i32, 15), &.{cfg.lanes}, .i32));
+                        const gathered = b.dynamicGather(row_or, safe_src, &.{0});
+                        const in_dst = b.andi(
+                            b.cmpi(.sge, lane_iota, b.splat(@as(i32, @intCast(dst_lo)), &.{cfg.lanes}, .i32)),
+                            b.cmpi(.slt, lane_iota, b.splat(@as(i32, @intCast(dst_hi)), &.{cfg.lanes}, .i32)),
+                        );
+                        packed_act = b.select(in_dst, gathered, packed_act);
+                    }
+                    b.vectorStoreAt(a.act_buf, b.select(b.cmpi(.ne, packed_act, zero_v), ones_v, zero_v), &.{b.toIndex(t_base)});
+                    t_lp.close();
+                }
+
+                // DMA only the active `[0..blk_words)` prefix of `bits_buf` to HBM in `chunk_w` chunks.
+                const chunk_w_i32: i32 = @intCast(chunk_w);
+                var d_enq = b.openFor(c0, blk_words, chunk_w_c, .{});
+                {
+                    const d_off = b.assumeMultiple(d_enq.iv, chunk_w_i32);
+                    const src_c = b.memRefSlice(a.bits_buf, &.{ c0, d_off }, &.{ cfg.blk_rows, chunk_w }, &.{});
+                    const dst_c = b.memRefSlice(a.key_bits, &.{ q_base, d_off }, &.{ cfg.blk_rows, chunk_w }, &.{});
+                    b.enqueueDma(src_c, dst_c, sem, .{});
+                    d_enq.close();
+                }
+                var d_wait = b.openFor(c0, blk_words, chunk_w_c, .{});
+                {
+                    const d_off = b.assumeMultiple(d_wait.iv, chunk_w_i32);
+                    const src_c = b.memRefSlice(a.bits_buf, &.{ c0, d_off }, &.{ cfg.blk_rows, chunk_w }, &.{});
+                    const dst_c = b.memRefSlice(a.key_bits, &.{ q_base, d_off }, &.{ cfg.blk_rows, chunk_w }, &.{});
+                    b.waitDma2(sem, src_c, dst_c, .{});
+                    d_wait.close();
+                }
+                if_nz_words.yieldThen(.{r_lp.results[0]});
             }
-            if_act.yieldThen(.{r_lp.results[0]});
+            {
+                if_nz_words.yieldElse(.{dup_in});
+            }
+            if_act.yieldThen(.{if_nz_words.results[0]});
         }
         {
-            // Entire 8-row block is inactive padding: zero directly in VMEM without reading indices.
-            inline for (0..8) |ru| {
-                const bits_row = b.memRefAt(a.bits_buf, &.{ b.constant(.i32, @as(i64, @intCast(ru))), c0 }, &.{cfg.kv_words_pad}, &.{});
-                var zr = b.openFor(c0, words_c, c16, .{});
-                {
-                    b.vectorStoreAt(bits_row, zero_v, &.{b.toIndex(zr.iv)});
-                    zr.close();
-                }
-            }
             if_act.yieldElse(.{dup_in});
         }
 
-        const out_hbm = b.memRefSlice(a.key_bits, &.{ q_base, c0 }, &.{ 8, cfg.kv_words_pad }, &.{});
-        b.enqueueDma(a.bits_buf, out_hbm, sem, .{});
-        b.waitDma2(sem, a.bits_buf, out_hbm, .{});
+        const act_hbm = b.memRefAt(a.sub_tile_active, &.{ blk, c0 }, &.{cfg.num_kv_tiles_pad}, &.{});
+        b.enqueueDma(a.act_buf, act_hbm, sem, .{});
+        b.waitDma2(sem, a.act_buf, act_hbm, .{});
         blk_lp.yield(.{if_act.results[0]});
     }
 
-    const dup_flag = b.select(b.cmpi(.ne, blk_lp.results[0], c0), c1, c0);
-    b.vectorStoreAt(a.dup_buf, b.splat(dup_flag, &.{cfg.lanes}, .i32), &.{b.constIndex(0)});
+    b.vectorStoreAt(a.dup_buf, blk_lp.results[0], &.{b.constIndex(0)});
     const dup_hbm = b.memRefSlice(a.dup_flags, &.{b.muli(unit, c16)}, &.{cfg.lanes}, &.{});
     b.enqueueDma(a.dup_buf, dup_hbm, sem, .{});
     b.waitDma2(sem, a.dup_buf, dup_hbm, .{});

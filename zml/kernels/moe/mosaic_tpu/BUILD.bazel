@@ -4,6 +4,7 @@ zig_library(
     name = "mosaic_tpu",
     srcs = [
         "gmm_ep.zig",
+        "tp_fused.zig",
     ],
     import_name = "zml/kernels/moe/mosaic_tpu",
     main = "mosaic_tpu.zig",

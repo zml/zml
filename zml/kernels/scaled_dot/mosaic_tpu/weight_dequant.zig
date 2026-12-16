@@ -30,6 +30,9 @@ pub const PostScaleKind = enum {
 
 pub const Cfg = struct {
     batch_size: i64 = 1,
+    /// When > 0, `rhs` and `rhs_scale` have a leading `[rhs_layers, ...]` HBM axis indexed
+    /// zero-copy inside the kernel via a 1-element `.smem` `layer_idx` scalar prefetch.
+    rhs_layers: i64 = 0,
     m: i64,
     n: i64,
     k: i64,
@@ -699,6 +702,7 @@ const PipeCtx = struct {
     mx4_s_f32_scratch: ?mtt.Value = null,
     lhs_pad_scratch: ?mtt.Value = null,
     predecoded_rhs_scale_in_prologue: bool = false,
+    layer_idx_ref: ?mtt.Value = null,
 };
 
 const GridCoords = struct {
@@ -749,13 +753,14 @@ fn lhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopa
 fn rhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
     const g = decodeGrid(b, ctx.cfg, indices);
+    const outer_idx: ?mtt.Value = if (ctx.layer_idx_ref) |lref| b.scalarLoad(lref, &.{b.constIndex(0)}) else g.batch;
     if (ctx.cfg.rhs_k_major) {
-        if (g.batch) |b_idx| {
+        if (outer_idx) |b_idx| {
             return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = g.n } });
         }
         return makeIndex(b, &.{ .{ .scalar = g.k }, .{ .scalar = g.n } });
     }
-    if (g.batch) |b_idx| {
+    if (outer_idx) |b_idx| {
         return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.n }, .{ .scalar = g.k } });
     }
     return makeIndex(b, &.{ .{ .scalar = g.n }, .{ .scalar = g.k } });
@@ -765,24 +770,25 @@ fn rhsScaleIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*a
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
     const cfg = ctx.cfg;
     const g = decodeGrid(b, cfg, indices);
+    const outer_idx: ?mtt.Value = if (ctx.layer_idx_ref) |lref| b.scalarLoad(lref, &.{b.constIndex(0)}) else g.batch;
     const c0 = b.constant(.i32, 0);
     if (cfg.isKMajorMx4OrNvfp4()) {
         // K-major `[B?, k_s_pad, n]` windowed by `(k_s_win, bn)` (or `(nIn, k_s_pad, n)` when `nIn > 1`).
         if (cfg.nIn() > 1) {
-            if (g.batch) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = c0 }, .{ .scalar = g.n } });
+            if (outer_idx) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = c0 }, .{ .scalar = g.n } });
             return makeIndex(b, &.{ .{ .scalar = g.k }, .{ .scalar = c0 }, .{ .scalar = g.n } });
         }
-        if (g.batch) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = c0 }, .{ .scalar = g.n } });
+        if (outer_idx) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = c0 }, .{ .scalar = g.n } });
         return makeIndex(b, &.{ .{ .scalar = c0 }, .{ .scalar = g.n } });
     }
     if (cfg.block_n > 1) {
-        return makeIndex(b, &.{ .{ .scalar = g.batch.? }, .{ .scalar = c0 }, .{ .scalar = c0 } });
+        return makeIndex(b, &.{ .{ .scalar = outer_idx.? }, .{ .scalar = c0 }, .{ .scalar = c0 } });
     }
     if (cfg.nIn() > 1) {
-        if (g.batch) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = g.n }, .{ .scalar = c0 } });
+        if (outer_idx) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.k }, .{ .scalar = g.n }, .{ .scalar = c0 } });
         return makeIndex(b, &.{ .{ .scalar = g.k }, .{ .scalar = g.n }, .{ .scalar = c0 } });
     }
-    if (g.batch) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.n }, .{ .scalar = c0 } });
+    if (outer_idx) |b_idx| return makeIndex(b, &.{ .{ .scalar = b_idx }, .{ .scalar = g.n }, .{ .scalar = c0 } });
     return makeIndex(b, &.{ .{ .scalar = g.n }, .{ .scalar = c0 } });
 }
 
@@ -1094,13 +1100,289 @@ fn makeBody(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind) pipel
     }.call;
 }
 
-fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
+pub fn canUseLinearKStream(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, cfg: Cfg) bool {
+    if (has_lhs_scale or ps_kind != .none) return false;
+    if (cfg.impl != .dual_mxu or cfg.batch_size != 1 or cfg.packed_4bit) return false;
+    if (!cfg.rhs_k_major or cfg.block_k != 128 or cfg.block_n != 128) return false;
+    if (cfg.rhs_scale_dtype != .f32 or cfg.lhs_dtype != .bf16) return false;
+    if (cfg.nBatch() != 1 or cfg.nOut() != 1 or cfg.nIn() != 1) return false;
+    if (cfg.n_s_pad != cfg.capability.numLanes() or cfg.n < 512 or @mod(cfg.n, 256) != 0) return false;
+    if (cfg.n_lane_mult != 2) return false;
+    const max_acc_slots: i64 = if (cfg.capability.numAccumulators()) |acc| @intCast(acc) else return false;
+    const total_steps = cfg.stepsN() + @intFromBool(cfg.hasTail256());
+    const acc_slots_per_step = @divExact(cfg.bmVec(), cfg.capability.numSublanes());
+    return total_steps <= 16 and total_steps * acc_slots_per_step <= max_acc_slots;
+}
+
+/// Whether `runLinearKStream` passes `lhs` and `out` directly in VMEM (zero HBM round-trip).
+/// Requires `cfg.m` to be a multiple of the hardware sublane count (8 on TPU v7/v7x).
+pub fn linearKUsesVmemIo(cfg: Cfg) bool {
+    return @mod(cfg.m, cfg.capability.numSublanes()) == 0;
+}
+
+/// Inner-K 3-stage linear HBM streaming kernel for decode K-major `fp8_block128` (`.f32` scales):
+/// Streams `[k_slab, N]` weight slabs linearly (zero 2D HBM striding) into 3 VMEM ring buffers,
+/// keeps `rhs_scale` (and `lhs`/`out` when sublane-aligned) directly in VMEM (zero DMA stall),
+/// and caches `expandScaleCols128To256` across up to 4 K-steps per 1024-K scale group while
+/// keeping all `total_steps` dual-MXU accumulators live across K.
+fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.Value, rhs_scale_arg: mtt.Value, out_arg: mtt.Value, vmem_io: bool, layer_idx_smem: ?mtt.Value) void {
+    const k_slab = plan.linearKSlab(cfg.k, cfg.n);
+    const k_slab_u: usize = @intCast(k_slab);
+    const num_k_slabs: usize = @intCast(@divExact(cfg.k, k_slab));
+    const slab_k_steps: usize = @intCast(@divExact(k_slab, 256));
+    const grp_steps: usize = @min(slab_k_steps, @as(usize, 4));
+    const num_stages: usize = @min(@as(usize, 3), num_k_slabs);
+    const pre_slabs: usize = @min(@as(usize, 2), num_k_slabs);
+
+    const rows = cfg.bmVec();
+    const unpadded_m = cfg.bm < rows;
+    const steps_n: usize = @intCast(cfg.stepsN());
+    const has_tail = cfg.hasTail256();
+    const total_steps: usize = steps_n + @intFromBool(has_tail);
+    const total_slab_ops: usize = slab_k_steps * total_steps;
+
+    const c0_i32 = b.constant(.i32, 0);
+    const c0_idx = b.constIndex(0);
+    const li_opt: ?mtt.Value = if (layer_idx_smem) |sm| b.scalarLoad(sm, &.{c0_idx}) else null;
+
+    var rhs_bufs: [3]mtt.Value = undefined;
+    var rhs_sems: [3]mtt.Value = undefined;
+    for (0..num_stages) |st| {
+        rhs_bufs[st] = b.annotate(b.memRefAlloca(&.{ k_slab, cfg.n }, cfg.rhs_dtype, .vmem), .{ .no_store = true });
+        rhs_sems[st] = b.semAlloc(.dma);
+    }
+
+    const lhs_buf: mtt.Value = if (vmem_io) lhs_arg else b.memRefAlloca(&.{ cfg.m, cfg.k }, cfg.lhs_dtype, .vmem);
+    const out_buf: mtt.Value = if (vmem_io) out_arg else b.memRefAlloca(&.{ cfg.m, cfg.n }, cfg.out_dtype, .vmem);
+    const lhs_sem: ?mtt.Value = if (vmem_io) null else b.semAlloc(.dma);
+    const out_sem: ?mtt.Value = if (vmem_io) null else b.semAlloc(.dma);
+
+    const rhs_scale_vmem: mtt.Value = if (li_opt != null)
+        b.annotate(b.memRefAlloca(&.{ cfg.k_s_pad, cfg.n_s_pad }, cfg.rhs_scale_dtype, .vmem), .{ .no_store = true })
+    else
+        rhs_scale_arg;
+    const scale_sem: ?mtt.Value = if (li_opt != null) b.semAlloc(.dma) else null;
+    const scale_src: mtt.Value = if (li_opt) |li| b.memRefSlot(rhs_scale_arg, li, &.{ cfg.k_s_pad, cfg.n_s_pad }) else undefined;
+
+    // Enqueue initial weight slab DMAs (and LHS/scale DMAs when in HBM).
+    if (lhs_sem) |sem| b.enqueueDma(lhs_arg, lhs_buf, sem, .{});
+    if (scale_sem) |sem| b.enqueueDma(scale_src, rhs_scale_vmem, sem, .{});
+    for (0..pre_slabs) |p| {
+        const k_off = b.constant(.i32, @as(i64, @intCast(p * k_slab_u)));
+        const src_p = if (li_opt) |li|
+            b.memRefAt(rhs_hbm, &.{ li, k_off, c0_i32 }, &.{ k_slab, cfg.n }, &.{})
+        else
+            b.memRefAt(rhs_hbm, &.{ k_off, c0_i32 }, &.{ k_slab, cfg.n }, &.{});
+        b.enqueueDma(src_p, rhs_bufs[p], rhs_sems[p], .{});
+    }
+    if (lhs_sem) |sem| b.waitDma2(sem, lhs_arg, lhs_buf, .{});
+    if (scale_sem) |sem| b.waitDma2(sem, scale_src, rhs_scale_vmem, .{});
+
+    const eff_lhs_ref: mtt.Value = if (unpadded_m) blk_pad: {
+        const pad_buf = b.memRefAlloca(&.{ rows, cfg.k }, .bf16, .vmem);
+        const pad_zeros = b.zeros(&.{ rows - cfg.bm, 256 }, .bf16);
+        const k_steps_all: usize = @intCast(cfg.stepsK());
+        for (0..k_steps_all) |ks| {
+            const k_off = b.constIndex(@as(i64, @intCast(ks)) * 256);
+            const x_valid = b.vectorLoadShape(lhs_buf, &.{ c0_idx, k_off }, &.{ cfg.bm, 256 });
+            b.vectorStoreAt(pad_buf, b.concatenate(&.{ x_valid, pad_zeros }, 0), &.{ c0_idx, k_off });
+        }
+        break :blk_pad pad_buf;
+    } else lhs_buf;
+
+    const decodeOp = struct {
+        fn call(op: usize, total_steps_: usize, grp_steps_: usize) struct { j: usize, lk: usize } {
+            const ops_per_grp_ = total_steps_ * grp_steps_;
+            const g_ = op / ops_per_grp_;
+            const rem_ = op % ops_per_grp_;
+            const j_ = rem_ / grp_steps_;
+            const lg_ = rem_ % grp_steps_;
+            return .{ .j = j_, .lk = g_ * grp_steps_ + lg_ };
+        }
+    }.call;
+
+    const dequant256Cached = struct {
+        fn call(builder: *mtt.Builder, slab_ref: mtt.Value, s_8x256: mtt.Value, local_k0: i64, r0: i64, n_off: i64) mtt.Value {
+            const w_bf16 = builder.vectorLoadShape(slab_ref, &.{ builder.constIndex(local_k0), builder.constIndex(n_off) }, &.{ 256, 256 }).to(.bf16);
+            const row0_128 = quant.scale.broadcastScaleRow128Bf16(builder, s_8x256, r0);
+            const row1_128 = quant.scale.broadcastScaleRow128Bf16(builder, s_8x256, r0 + 1);
+            return builder.mulf(w_bf16, builder.concatenate(&.{ row0_128, row1_128 }, 0));
+        }
+    }.call;
+
+    const ScaleCache = struct {
+        loaded_kg: ?usize = null,
+        cur_s_8x128: mtt.Value = undefined,
+        cached_kg: ?usize = null,
+        cached_j: ?usize = null,
+        s0_8x256: mtt.Value = undefined,
+        s1_8x256: mtt.Value = undefined,
+
+        fn push(
+            self: *@This(),
+            builder: *mtt.Builder,
+            s_vmem: mtt.Value,
+            slab_ref: mtt.Value,
+            gk: usize,
+            lk: usize,
+            j: usize,
+            is_tail: bool,
+            reg: i32,
+        ) void {
+            const kg = gk / 4;
+            if (self.loaded_kg == null or self.loaded_kg.? != kg) {
+                self.cur_s_8x128 = builder.vectorLoadShape(s_vmem, &.{ builder.constIndex(@intCast(kg * 8)), builder.constIndex(0) }, &.{ 8, 128 });
+                self.loaded_kg = kg;
+            }
+            if (self.cached_kg == null or self.cached_kg.? != kg or self.cached_j == null or self.cached_j.? != j) {
+                const n_blk0: i64 = @as(i64, @intCast(j)) * 4;
+                self.s0_8x256 = quant.scale.expandScaleCols128To256(builder, self.cur_s_8x128, 8, builder.constant(.i32, n_blk0), 128, null);
+                if (!is_tail) {
+                    self.s1_8x256 = quant.scale.expandScaleCols128To256(builder, self.cur_s_8x128, 8, builder.constant(.i32, n_blk0 + 2), 128, null);
+                }
+                self.cached_kg = kg;
+                self.cached_j = j;
+            }
+            const r0: i64 = @intCast((gk % 4) * 2);
+            const local_k0: i64 = @intCast(lk * 256);
+            const n_off: i64 = @as(i64, @intCast(j)) * 512;
+            builder.matmulPushRhs(dequant256Cached(builder, slab_ref, self.s0_8x256, local_k0, r0, n_off), 0, .{ .staging_register = reg });
+            if (!is_tail) {
+                builder.matmulPushRhs(dequant256Cached(builder, slab_ref, self.s1_8x256, local_k0, r0, n_off + 256), 1, .{ .staging_register = reg });
+            }
+        }
+    };
+
+    b.traceStart(10, "w8a16_linear_k");
+    const region = b.openRegion();
+    {
+        var acc0: [16]mtt.AccRef = undefined;
+        var acc1: [16]mtt.AccRef = undefined;
+        for (0..total_steps) |j| {
+            const is_tail = has_tail and j == steps_n;
+            acc0[j] = b.allocAcc(.{ rows, 256 }, .f32, 0);
+            if (!is_tail) acc1[j] = b.allocAcc(.{ rows, 256 }, .f32, 1);
+        }
+
+        var sc: ScaleCache = .{};
+        var reg_toggle: usize = 0;
+
+        for (0..num_k_slabs) |s| {
+            if (s + pre_slabs < num_k_slabs) {
+                const pf = s + pre_slabs;
+                const pf_st = pf % num_stages;
+                const pf_k = b.constant(.i32, @as(i64, @intCast(pf * k_slab_u)));
+                const pf_src = if (li_opt) |li|
+                    b.memRefAt(rhs_hbm, &.{ li, pf_k, c0_i32 }, &.{ k_slab, cfg.n }, &.{})
+                else
+                    b.memRefAt(rhs_hbm, &.{ pf_k, c0_i32 }, &.{ k_slab, cfg.n }, &.{});
+                b.enqueueDma(pf_src, rhs_bufs[pf_st], rhs_sems[pf_st], .{});
+            }
+            const cur_st = s % num_stages;
+            const cur_k = b.constant(.i32, @as(i64, @intCast(s * k_slab_u)));
+            const cur_src = if (li_opt) |li|
+                b.memRefAt(rhs_hbm, &.{ li, cur_k, c0_i32 }, &.{ k_slab, cfg.n }, &.{})
+            else
+                b.memRefAt(rhs_hbm, &.{ cur_k, c0_i32 }, &.{ k_slab, cfg.n }, &.{});
+            b.waitDma2(rhs_sems[cur_st], cur_src, rhs_bufs[cur_st], .{});
+            const slab_ref = rhs_bufs[cur_st];
+
+            // Pre-stage op 0 (j = 0, lk = 0) of this slab.
+            {
+                const op0 = decodeOp(0, total_steps, grp_steps);
+                const gk0 = s * slab_k_steps + op0.lk;
+                const is_tail0 = has_tail and op0.j == steps_n;
+                sc.push(b, rhs_scale_vmem, slab_ref, gk0, op0.lk, op0.j, is_tail0, @intCast(reg_toggle % 2));
+            }
+
+            for (0..total_slab_ops) |op| {
+                const cur = decodeOp(op, total_steps, grp_steps);
+                const is_tail = has_tail and cur.j == steps_n;
+                const gk = s * slab_k_steps + cur.lk;
+
+                const reg_cur: i32 = @intCast(reg_toggle % 2);
+                const reg_next: i32 = @intCast((reg_toggle + 1) % 2);
+
+                if (op + 1 < total_slab_ops) {
+                    const nxt = decodeOp(op + 1, total_steps, grp_steps);
+                    const n_is_tail = has_tail and nxt.j == steps_n;
+                    const n_gk = s * slab_k_steps + nxt.lk;
+                    sc.push(b, rhs_scale_vmem, slab_ref, n_gk, nxt.lk, nxt.j, n_is_tail, reg_next);
+                }
+
+                const cur_lhs_k = b.vectorLoadShape(eff_lhs_ref, &.{ c0_idx, b.constIndex(@intCast(gk * 256)) }, &.{ rows, 256 });
+                b.matmulAccLhs(acc0[cur.j], cur_lhs_k, .{ .load_staged_rhs = reg_cur });
+                if (!is_tail) {
+                    b.matmulAccLhs(acc1[cur.j], cur_lhs_k, .{ .load_staged_rhs = reg_cur });
+                }
+                reg_toggle += 1;
+            }
+        }
+
+        for (0..total_steps) |j| {
+            const is_tail = has_tail and j == steps_n;
+            const n_off: i64 = @as(i64, @intCast(j)) * 512;
+            const res0 = b.matmulPop(acc0[j]);
+            if (unpadded_m) {
+                const s0 = b.vectorExtractStridedSlice(res0, &.{ 0, 0 }, &.{ cfg.bm, 256 }, &.{ 1, 1 });
+                b.vectorStoreAt(out_buf, s0.to(cfg.out_dtype), &.{ c0_idx, b.constIndex(n_off) });
+                if (!is_tail) {
+                    const res1 = b.matmulPop(acc1[j]);
+                    const s1 = b.vectorExtractStridedSlice(res1, &.{ 0, 0 }, &.{ cfg.bm, 256 }, &.{ 1, 1 });
+                    b.vectorStoreAt(out_buf, s1.to(cfg.out_dtype), &.{ c0_idx, b.constIndex(n_off + 256) });
+                }
+            } else {
+                b.vectorStoreAt(out_buf, res0.to(cfg.out_dtype), &.{ c0_idx, b.constIndex(n_off) });
+                if (!is_tail) {
+                    const res1 = b.matmulPop(acc1[j]);
+                    b.vectorStoreAt(out_buf, res1.to(cfg.out_dtype), &.{ c0_idx, b.constIndex(n_off + 256) });
+                }
+            }
+        }
+    }
+    b.closeRegion(region);
+    b.traceStop();
+
+    if (out_sem) |sem| {
+        b.enqueueDma(out_buf, out_arg, sem, .{});
+        b.waitDma2(sem, out_buf, out_arg, .{});
+    }
+}
+
+fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, comptime has_layer_idx: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
     validateConfig(cfg);
     std.debug.assert(cfg.hasLhsScale() == has_lhs_scale);
     std.debug.assert(cfg.post_scale_kind == ps_kind);
+    if (has_layer_idx) std.debug.assert(cfg.rhs_layers > 0 and cfg.batch_size == 1 and !has_lhs_scale and ps_kind == .none);
+
+    if (canUseLinearKStream(has_lhs_scale, ps_kind, cfg)) {
+        const vmem_io = linearKUsesVmemIo(cfg);
+        const io_space: mtt.MemorySpace = if (vmem_io) .vmem else .hbm;
+        if (has_layer_idx) {
+            const a = try b.declareArgsOpts(.{
+                .layer_idx = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+                .lhs = .{ .ref = .{ .shape = &.{ cfg.m, cfg.k }, .dtype = cfg.lhs_dtype, .memory_space = io_space } },
+                .rhs = .{ .ref = .{ .shape = &.{ cfg.rhs_layers, cfg.rhsKRows(), cfg.n }, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
+                .rhs_scale = .{ .ref = .{ .shape = &.{ cfg.rhs_layers, cfg.k_s_pad, cfg.n_s_pad }, .dtype = cfg.rhs_scale_dtype, .memory_space = .hbm } },
+                .out = .{ .ref = .{ .shape = &.{ cfg.m, cfg.n }, .dtype = cfg.out_dtype, .memory_space = io_space, .role = .output } },
+            }, &.{}, .{ .dimension_semantics = &.{}, .scalar_prefetch = 1 });
+            runLinearKStream(b, cfg, a.lhs, a.rhs, a.rhs_scale, a.out, vmem_io, a.layer_idx);
+            return;
+        }
+        const a = try b.declareArgsOpts(.{
+            .lhs = .{ .ref = .{ .shape = &.{ cfg.m, cfg.k }, .dtype = cfg.lhs_dtype, .memory_space = io_space } },
+            .rhs = .{ .ref = .{ .shape = &.{ cfg.rhsKRows(), cfg.n }, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
+            .rhs_scale = .{ .ref = .{ .shape = &.{ cfg.k_s_pad, cfg.n_s_pad }, .dtype = cfg.rhs_scale_dtype, .memory_space = .vmem } },
+            .out = .{ .ref = .{ .shape = &.{ cfg.m, cfg.n }, .dtype = cfg.out_dtype, .memory_space = io_space, .role = .output } },
+        }, &.{}, .{ .dimension_semantics = &.{} });
+        runLinearKStream(b, cfg, a.lhs, a.rhs, a.rhs_scale, a.out, vmem_io, null);
+        return;
+    }
 
     const a_arena = b.arena.allocator();
     const has_batch = cfg.batch_size > 1;
+    const rhs_has_outer = has_batch or has_layer_idx;
+    const rhs_outer_dim: i64 = if (has_layer_idx) cfg.rhs_layers else cfg.batch_size;
 
     const lhs_shape: []const i64 = if (cfg.batch_inner)
         &.{ cfg.m, cfg.batch_size * cfg.k }
@@ -1109,9 +1391,9 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
     else
         &.{ cfg.m, cfg.k };
     const rhs_shape: []const i64 = if (cfg.rhs_k_major)
-        (if (has_batch) &.{ cfg.batch_size, cfg.rhsKRows(), cfg.n } else &.{ cfg.rhsKRows(), cfg.n })
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.rhsKRows(), cfg.n } else &.{ cfg.rhsKRows(), cfg.n })
     else
-        (if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k } else &.{ cfg.n, cfg.k });
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.n, cfg.k } else &.{ cfg.n, cfg.k });
     const out_shape: []const i64 = if (cfg.batch_inner)
         &.{ cfg.m, cfg.batch_size * cfg.n }
     else if (has_batch)
@@ -1121,19 +1403,19 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
 
     const rhs_scale_shape: []const i64 = if (cfg.isKMajorMx4OrNvfp4())
         (if (cfg.nIn() > 1)
-            (if (has_batch) &.{ cfg.batch_size, cfg.nIn(), cfg.k_s_pad, cfg.n } else &.{ cfg.nIn(), cfg.k_s_pad, cfg.n })
-        else if (has_batch)
-            &.{ cfg.batch_size, cfg.k_s_pad, cfg.n }
+            (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.nIn(), cfg.k_s_pad, cfg.n } else &.{ cfg.nIn(), cfg.k_s_pad, cfg.n })
+        else if (rhs_has_outer)
+            &.{ rhs_outer_dim, cfg.k_s_pad, cfg.n }
         else
             &.{ cfg.k_s_pad, cfg.n })
     else if (cfg.rhs_k_major)
-        (if (has_batch) &.{ cfg.batch_size, cfg.k_s_pad, cfg.n_s_pad } else &.{ cfg.k_s_pad, cfg.n_s_pad })
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.k_s_pad, cfg.n_s_pad } else &.{ cfg.k_s_pad, cfg.n_s_pad })
     else if (cfg.block_n > 1)
-        (if (has_batch) &.{ cfg.batch_size, cfg.n_s_pad, cfg.k_s_pad } else &.{ cfg.n_s_pad, cfg.k_s_pad })
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.n_s_pad, cfg.k_s_pad } else &.{ cfg.n_s_pad, cfg.k_s_pad })
     else if (cfg.nIn() > 1)
-        (if (has_batch) &.{ cfg.batch_size, cfg.nIn(), cfg.n, cfg.k_s_pad } else &.{ cfg.nIn(), cfg.n, cfg.k_s_pad })
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.nIn(), cfg.n, cfg.k_s_pad } else &.{ cfg.nIn(), cfg.n, cfg.k_s_pad })
     else
-        (if (has_batch) &.{ cfg.batch_size, cfg.n, cfg.k_s_pad } else &.{ cfg.n, cfg.k_s_pad });
+        (if (rhs_has_outer) &.{ rhs_outer_dim, cfg.n, cfg.k_s_pad } else &.{ cfg.n, cfg.k_s_pad });
 
     const lhs_block_dims: []const pipeline.BlockDim = if (has_batch and !cfg.batch_inner)
         &.{ .squeezed, .{ .blocked = cfg.bm }, .{ .blocked = cfg.in_block_size } }
@@ -1141,25 +1423,25 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
         &.{ .{ .blocked = cfg.bm }, .{ .blocked = cfg.in_block_size } };
 
     const rhs_block_dims: []const pipeline.BlockDim = if (cfg.rhs_k_major)
-        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.rhsInBlockRows() }, .{ .blocked = cfg.bn } } else &.{ .{ .blocked = cfg.rhsInBlockRows() }, .{ .blocked = cfg.bn } })
+        (if (rhs_has_outer) &.{ .squeezed, .{ .blocked = cfg.rhsInBlockRows() }, .{ .blocked = cfg.bn } } else &.{ .{ .blocked = cfg.rhsInBlockRows() }, .{ .blocked = cfg.bn } })
     else
-        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } });
+        (if (rhs_has_outer) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.in_block_size } });
 
     const rhs_scale_block_dims: ?[]const pipeline.BlockDim = if (cfg.isKMajorMx4OrNvfp4())
         (if (cfg.nIn() > 1)
-            (if (has_batch) &.{ .squeezed, .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } } else &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } })
-        else if (has_batch)
+            (if (rhs_has_outer) &.{ .squeezed, .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } } else &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } })
+        else if (rhs_has_outer)
             &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } }
         else
             &.{ .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.bn } })
     else if (cfg.rhs_k_major)
-        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.n_s_pad } } else null)
+        (if (rhs_has_outer) &.{ .squeezed, .{ .blocked = cfg.k_s_pad }, .{ .blocked = cfg.n_s_pad } } else null)
     else if (cfg.block_n > 1)
-        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.n_s_pad }, .{ .blocked = cfg.k_s_pad } } else null)
+        (if (rhs_has_outer) &.{ .squeezed, .{ .blocked = cfg.n_s_pad }, .{ .blocked = cfg.k_s_pad } } else null)
     else if (cfg.nIn() > 1)
-        (if (has_batch) &.{ .squeezed, .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } })
+        (if (rhs_has_outer) &.{ .squeezed, .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } })
     else
-        (if (has_batch) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } });
+        (if (rhs_has_outer) &.{ .squeezed, .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } } else &.{ .{ .blocked = cfg.bn }, .{ .blocked = cfg.k_s_pad } });
 
     const out_block_dims: []const pipeline.BlockDim = if (has_batch and !cfg.batch_inner)
         &.{ .squeezed, .{ .blocked = cfg.bm }, .{ .blocked = cfg.bn } }
@@ -1189,9 +1471,19 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
         rhs_scale: mtt.Value,
         lhs_scale: ?mtt.Value = null,
         post_scale: ?mtt.Value = null,
+        layer_idx: ?mtt.Value = null,
         out: mtt.Value,
     };
-    const dargs: DeclaredArgs = if (has_lhs_scale) blk: {
+    const dargs: DeclaredArgs = if (has_layer_idx) blk: {
+        const a = try b.declareArgsOpts(.{
+            .layer_idx = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+            .lhs = .{ .ref = .{ .shape = lhs_shape, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
+            .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
+            .rhs_scale = .{ .ref = .{ .shape = rhs_scale_shape, .dtype = cfg.rhs_scale_dtype, .memory_space = .hbm } },
+            .out = .{ .ref = .{ .shape = out_shape, .dtype = cfg.out_dtype, .memory_space = .hbm, .role = .output } },
+        }, &.{}, .{ .dimension_semantics = &.{}, .scalar_prefetch = 1 });
+        break :blk .{ .lhs = a.lhs, .rhs = a.rhs, .rhs_scale = a.rhs_scale, .layer_idx = a.layer_idx, .out = a.out };
+    } else if (has_lhs_scale) blk: {
         std.debug.assert(ps_kind == .none);
         const a = try b.declareArgsOpts(.{
             .lhs = .{ .ref = .{ .shape = lhs_shape, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
@@ -1242,7 +1534,7 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
         b.memRefAlloca(&.{ 32, 256 * cfg.n_lane_mult }, .f32, .vmem)
     else
         null;
-    const predecoded_rhs_scale_in_prologue = (!has_batch and rhs_s_f32_scratch != null);
+    const predecoded_rhs_scale_in_prologue = (!rhs_has_outer and rhs_s_f32_scratch != null);
     const lhs_pad_scratch: ?mtt.Value = if (!has_batch and cfg.nBatch() == 1 and cfg.nIn() == 1 and cfg.bm < cfg.bmVec())
         b.memRefAlloca(&.{ cfg.bmVec(), cfg.in_block_size }, .bf16, .vmem)
     else
@@ -1257,6 +1549,7 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
         .mx4_s_f32_scratch = mx4_s_f32_scratch,
         .lhs_pad_scratch = lhs_pad_scratch,
         .predecoded_rhs_scale_in_prologue = predecoded_rhs_scale_in_prologue,
+        .layer_idx_ref = dargs.layer_idx,
     };
 
     var grid: stdx.BoundedArray(mtt.Value, 4) = .empty;
@@ -1320,6 +1613,18 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
         return;
     }
 
+    if (has_layer_idx) {
+        try pipeline.emitPipeline(b, &.{ dargs.lhs, dargs.rhs, dargs.rhs_scale, dargs.out }, &.{dargs.layer_idx.?}, .{
+            .body = body_fn,
+            .body_ctx = ctx,
+            .prologue = if (has_prologue) pipelinePrologue else null,
+            .grid = grid.constSlice(),
+            .in_specs = &.{ lhs_spec, rhs_spec, rhs_scale_spec },
+            .out_specs = &.{out_spec},
+        });
+        return;
+    }
+
     switch (ps_kind) {
         .none => try pipeline.emitPipeline(b, &.{ dargs.lhs, dargs.rhs, dargs.rhs_scale, dargs.out }, &.{}, .{
             .body = body_fn,
@@ -1359,19 +1664,23 @@ fn runImpl(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, b: *mt
 }
 
 pub fn run(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
-    return runImpl(false, .none, b, cfg);
+    return runImpl(false, .none, false, b, cfg);
+}
+
+pub fn runLayer(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
+    return runImpl(false, .none, true, b, cfg);
 }
 
 pub fn runPreQuant(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
-    return runImpl(true, .none, b, cfg);
+    return runImpl(true, .none, false, b, cfg);
 }
 
 pub fn runPostScaleScalar(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
-    return runImpl(false, .scalar, b, cfg);
+    return runImpl(false, .scalar, false, b, cfg);
 }
 
 pub fn runPostScaleChannel(b: *mtt.Builder, cfg: Cfg) mtt.FinishError!void {
-    return runImpl(false, .per_channel, b, cfg);
+    return runImpl(false, .per_channel, false, b, cfg);
 }
 
 pub const Kernel = mtt_kernel.Kernel(Cfg, .{
@@ -1379,6 +1688,13 @@ pub const Kernel = mtt_kernel.Kernel(Cfg, .{
     .inputs = &.{ "lhs", "rhs", "rhs_scale" },
     .outputs = &.{"out"},
     .run = run,
+});
+
+pub const LayerKernel = mtt_kernel.Kernel(Cfg, .{
+    .name = "weight_dequant_layer",
+    .inputs = &.{ "layer_idx", "lhs", "rhs", "rhs_scale" },
+    .outputs = &.{"out"},
+    .run = runLayer,
 });
 
 pub const PreQuantKernel = mtt_kernel.Kernel(Cfg, .{

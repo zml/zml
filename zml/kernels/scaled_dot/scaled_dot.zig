@@ -12,3 +12,9 @@ pub const CallOpts = mosaic_tpu.CallOpts;
 
 /// Lowers `zml.nn.scaledDot` on TPU via Mosaic TPU.
 pub const call = mosaic_tpu.call;
+
+/// Zero-copy layer-indexed TPU `scaled_dot` over stacked `[L, K, N]` weights.
+pub const callLayer = mosaic_tpu.callLayer;
+
+/// Zero-copy layer-indexed TPU RMSNorm and fused Residual-Add + RMSNorm.
+pub const rmsnorm = mosaic_tpu.rmsnorm;

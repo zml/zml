@@ -233,6 +233,19 @@ fn pickBnOrder(n: i64, k_aligned: i64, m_aligned: i64, rhs_k_major: bool) struct
     return .{ .items = out, .len = count };
 }
 
+pub fn linearKSlab(k: i64, n: i64) i64 {
+    // Target <= 3 MiB linear contiguous HBM slabs, dividing K in multiples of 256.
+    // Prefer 1024/2048 so slabs align with 8-row (1024-K) scale groups for 4x scale reuse.
+    const target_max: i64 = 3 * MiB;
+    var best: i64 = 256;
+    for ([_]i64{ 256, 512, 1024, 2048 }) |cand| {
+        if (cand <= k and @mod(k, cand) == 0 and cand * n <= target_max) {
+            best = cand;
+        }
+    }
+    return best;
+}
+
 pub fn selectPlan(
     capability: Capability,
     batch_size: i64,
@@ -291,6 +304,48 @@ pub fn selectPlan(
             if (cand >= min_bm and cand < m_aligned) {
                 bm_cands[bm_count] = cand;
                 bm_count += 1;
+            }
+        }
+    }
+
+    // Fast path for decode K-major `fp8_block128` with `.f32` scales and BF16 activations:
+    // keep whole `N` (`bn = n`) so inner-K streaming (`runLinearKStream`) issues 100% linear
+    // contiguous `[k_slab, N]` HBM DMAs into a 3-stage VMEM ring while keeping all MXU
+    // accumulators live across K (zero 2D striding, zero `saveAcc`, ~0.25 us prologue).
+    if (rhs_k_major and batch_size == 1 and block_k == 128 and block_n == 128 and
+        rhs_scale_dt == .f32 and lhs_dt == .bf16 and lhs_block_k == 0 and !packed_fp4 and
+        m_aligned <= 64 and n >= 512 and @mod(n, 256) == 0 and supportsDualMxu(capability, 2))
+    {
+        const m_est = if (unpadded_m) min_bm else m_aligned;
+        const total_steps = @divCeil(n, 512);
+        const acc_slots_per_step = @divExact(m_est, capability.numSublanes());
+        const max_acc_slots: i64 = @intCast(capability.numAccumulators().?);
+        const sp = computeScalePads(capability, n, k_aligned, k_aligned, block_n, block_k, rhs_scale_dt, true);
+        if (sp.n_s_pad == capability.numLanes() and total_steps * acc_slots_per_step <= max_acc_slots) {
+            const k_slab = linearKSlab(k_aligned, n);
+            const num_stages = @min(@as(i64, 3), @divExact(k_aligned, k_slab));
+            const v_need = vmemBytes(capability, m_est, k_aligned, .bf16) * (if (unpadded_m) @as(i64, 2) else @as(i64, 1)) +
+                num_stages * vmemBytes(capability, k_slab, n, .f8e4m3fn) +
+                vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, .f32) +
+                vmemBytes(capability, m_est, n, out_dt) +
+                2 * vmemBytes(capability, 256, 256, .bf16);
+            if (@divCeil(v_need * 5, 4) <= vmem_limit) {
+                return .{
+                    .impl = .dual_mxu,
+                    .m_pad = m_aligned,
+                    .n_pad = n,
+                    .k_pad = k_aligned,
+                    .bm = m_aligned,
+                    .bn = n,
+                    .in_block_size = k_aligned,
+                    .n_s_pad = sp.n_s_pad,
+                    .k_s_pad = sp.k_s_pad,
+                    .n_lane_mult = 2,
+                    .vmem_limit_bytes = if (v_need <= 4 * MiB)
+                        std.mem.alignForward(i64, @min(vmem_limit, @max(@min(8 * MiB, vmem_limit), @divCeil(v_need * 5, 4) + 2 * MiB)), MiB)
+                    else
+                        scopedVmemLimit(v_need, vmem_limit),
+                };
             }
         }
     }

@@ -38,12 +38,15 @@ pub const Cfg = struct {
     pub const FuseAct = enum {
         none,
         silu,
+        relu2,
     };
 
     size_m: i64,
     size_k: i64,
     size_n: i64,
     size_group: i64,
+    /// Total groups in `rhs` when indexing a sub-slice of stacked layers via `group_offset[1]` (0 => `size_group`).
+    rhs_num_groups: i64 = 0,
     size_lhs_group: i64,
     tile_m: i64,
     tile_k: i64,
@@ -81,7 +84,7 @@ pub const Cfg = struct {
 
     pub fn outSizeN(self: Cfg) i64 {
         return switch (self.fuse_act) {
-            .none => self.size_n,
+            .none, .relu2 => self.size_n,
             .silu => @divExact(self.size_n, 2),
         };
     }
@@ -89,16 +92,20 @@ pub const Cfg = struct {
     pub fn alignedN(self: Cfg) i64 {
         const lane_width = self.lanes();
         return switch (self.fuse_act) {
-            .none => @divCeil(self.outSizeN(), lane_width) * lane_width,
+            .none, .relu2 => @divCeil(self.outSizeN(), lane_width) * lane_width,
             .silu => self.outSizeN(),
         };
     }
 
     pub fn rhsTileN(self: Cfg) i64 {
         return switch (self.fuse_act) {
-            .none => self.tile_n,
+            .none, .relu2 => self.tile_n,
             .silu => self.tile_n * 2,
         };
+    }
+
+    pub fn rhsGroups(self: Cfg) i64 {
+        return if (self.rhs_num_groups != 0) self.rhs_num_groups else self.size_group;
     }
 
     pub fn maxNumGm(self: Cfg) i64 {
@@ -126,6 +133,7 @@ pub const Cfg = struct {
 
 fn validateConfig(cfg: Cfg) void {
     std.debug.assert(cfg.size_group <= cfg.size_lhs_group);
+    std.debug.assert(cfg.rhs_num_groups == 0 or cfg.rhs_num_groups >= cfg.size_group);
     std.debug.assert(cfg.size_m > 0);
     std.debug.assert(cfg.size_k > 0);
     std.debug.assert(cfg.size_n > 0);
@@ -156,6 +164,7 @@ const PipeCtx = struct {
     cfg: Cfg,
     meta: Meta,
     num_gm: mtt.Value,
+    group_offset: mtt.Value,
     global_scale: ?mtt.Value = null,
 };
 
@@ -191,7 +200,7 @@ fn lhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopa
     return out;
 }
 
-fn expertIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx: *PipeCtx, checkpoint_order: bool) []const pipeline.BlockIndex {
+fn expertIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx: *PipeCtx, checkpoint_order: bool) []pipeline.BlockIndex {
     const out = b.arena.allocator().alloc(pipeline.BlockIndex, 3) catch @panic("gmm_ep expertIndexMap OOM");
     const gm_id = gridGmId(ctx.cfg, indices);
     const n_id = gridNId(ctx.cfg, indices);
@@ -204,7 +213,12 @@ fn expertIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx: *PipeCtx, ch
 
 fn rhsIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
     const ctx: *PipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
-    return expertIndexMap(b, indices, ctx, !ctx.cfg.transposed_weights);
+    const out = expertIndexMap(b, indices, ctx, !ctx.cfg.transposed_weights);
+    if (ctx.cfg.rhs_num_groups != 0) {
+        const rhs_off = b.scalarLoad(ctx.group_offset, &.{b.constIndex(1)});
+        out[0] = .{ .scalar = b.addi(out[0].scalar, rhs_off) };
+    }
+    return out;
 }
 
 fn rhsUpIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyopaque) []const pipeline.BlockIndex {
@@ -215,7 +229,11 @@ fn rhsUpIndexMap(b: *mtt.Builder, indices: []const mtt.Value, ctx_opaque: ?*anyo
     const k_id = indices[2];
     const num_n = @divExact(ctx.cfg.outSizeN(), ctx.cfg.tile_n);
     const up_n_id = b.addi(n_id, b.constant(.i32, num_n));
-    out[0] = .{ .scalar = metaLoad(b, ctx.meta.group_id, gm_id) };
+    const gid = metaLoad(b, ctx.meta.group_id, gm_id);
+    out[0] = .{ .scalar = if (ctx.cfg.rhs_num_groups != 0)
+        b.addi(gid, b.scalarLoad(ctx.group_offset, &.{b.constIndex(1)}))
+    else
+        gid };
     out[1] = .{ .scalar = if (ctx.cfg.transposed_weights) k_id else up_n_id };
     out[2] = .{ .scalar = if (ctx.cfg.transposed_weights) up_n_id else k_id };
     return out;
@@ -343,6 +361,11 @@ fn matmulNN(b: *mtt.Builder, lhs: mtt.Value, rhs: mtt.Value, acc: mtt.Value) mtt
 /// Returns `acc + lhs @ rhs^T` for `[m, k] @ [n, k]^T` operands.
 fn matmulNT(b: *mtt.Builder, lhs: mtt.Value, rhs: mtt.Value, acc: mtt.Value) mtt.Value {
     return b.matmulOpts(lhs, rhs, acc, .{ .dimension_numbers = b.dotDimensionNumbers(&.{1}, &.{1}, &.{0}, &.{0}, &.{ 0, 0, 1, 0 }, &.{}, &.{}) });
+}
+
+/// Returns `acc + lhs^T @ rhs` for `[k, m]^T @ [k, n]` operands.
+fn matmulTN(b: *mtt.Builder, lhs: mtt.Value, rhs: mtt.Value, acc: mtt.Value) mtt.Value {
+    return b.matmulOpts(lhs, rhs, acc, .{ .dimension_numbers = b.dotDimensionNumbers(&.{0}, &.{0}, &.{1}, &.{1}, &.{ 0, 1, 1, 1 }, &.{}, &.{}) });
 }
 
 /// Concatenates column parts along the lanes, at most 16 operands per concatenate.
@@ -493,12 +516,12 @@ fn scaledMatmulMx4Bf16Store(
     const max_acc_m: i64 = @as(i64, cfg.capability.numAccumulators().?) * cfg.sublanes();
     const use_staged_mxu = switch (cfg.fuse_act) {
         .silu => true,
-        .none => @mod(n, 256) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m,
+        .none, .relu2 => @mod(n, 256) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m,
     };
     if (use_staged_mxu) {
         if (cfg.fuse_act == .silu) stdx.debug.assert(@mod(n, 256) == 0 and @mod(cfg.tile_m, 16) == 0 and cfg.tile_m <= max_acc_m, "Fused SwiGLU needs tile_n % 256 == 0 and tile_m % 16 == 0 within accumulator capacity {}, got {} and {}", .{ max_acc_m, n, cfg.tile_m });
         const num_dual: i64 = if (cfg.fuse_act == .silu) @divExact(n, 256) else @divFloor(n, 512);
-        const has_n_tail = cfg.fuse_act == .none and @mod(n, 512) == 256;
+        const has_n_tail = (cfg.fuse_act == .none or cfg.fuse_act == .relu2) and @mod(n, 512) == 256;
         const s_f32_scratch: ?mtt.Value = if (is_i8_scales) b.memRefAlloca(&.{ 32, 512 }, .f32, .vmem) else null;
         const tile_shape: []const i64 = &.{ cfg.tile_m, 256 };
         const n_blk_tile_base: mtt.Value = if (!is_fp8_b128)
@@ -627,9 +650,16 @@ fn scaledMatmulMx4Bf16Store(
                             const out_tile = if (c.out_dtype == .f32) act else act.to(c.out_dtype);
                             builder.vectorStoreAt(self.out_ref_2d, out_tile, &.{ builder.constIndex(0), builder.constIndex(self.n0) });
                         },
-                        .none => {
+                        .none, .relu2 => {
                             var r0 = if (gs_vec) |g| builder.mulf(res0, g) else res0;
                             var r1 = if (gs_vec) |g| builder.mulf(res1, g) else res1;
+                            if (c.fuse_act == .relu2) {
+                                const zero_v = builder.zeros(self.tile_shape, .f32);
+                                const p0 = builder.maximumf(r0, zero_v);
+                                const p1 = builder.maximumf(r1, zero_v);
+                                r0 = builder.mulf(p0, p0);
+                                r1 = builder.mulf(p1, p1);
+                            }
                             if (self.route_weights_vmem) |rw_vmem| {
                                 const rw = quant.scale.loadRowScaleTile256(builder, rw_vmem, self.m_start, c.tile_m);
                                 r0 = builder.mulf(r0, rw);
@@ -643,6 +673,11 @@ fn scaledMatmulMx4Bf16Store(
                     }
                 } else {
                     var r0 = if (gs_vec) |g| builder.mulf(res0, g) else res0;
+                    if (c.fuse_act == .relu2) {
+                        const zero_v = builder.zeros(self.tile_shape, .f32);
+                        const p0 = builder.maximumf(r0, zero_v);
+                        r0 = builder.mulf(p0, p0);
+                    }
                     if (self.route_weights_vmem) |rw_vmem| {
                         r0 = builder.mulf(r0, quant.scale.loadRowScaleTile256(builder, rw_vmem, self.m_start, c.tile_m));
                     }
@@ -974,16 +1009,17 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
     if (weighted) std.debug.assert(scaled and cfg.weight_rows > 0 and @mod(cfg.weight_rows, 8) == 0);
 
     const rhs_shape: []const i64 = if (cfg.transposed_weights)
-        &.{ cfg.size_group, @divExact(cfg.size_k, storage_factor), cfg.size_n }
+        &.{ cfg.rhsGroups(), @divExact(cfg.size_k, storage_factor), cfg.size_n }
     else
-        &.{ cfg.size_group, cfg.size_n, @divExact(cfg.size_k, storage_factor) };
+        &.{ cfg.rhsGroups(), cfg.size_n, @divExact(cfg.size_k, storage_factor) };
+    const group_offset_len: i64 = if (cfg.rhs_num_groups != 0) 2 else 1;
     const scale_shape: []const i64 = if (!scaled) &.{} else if (cfg.transposed_scales)
         &.{ cfg.size_group, cfg.scaleKRows(), cfg.scaleNCols() }
     else
         &.{ cfg.size_group, cfg.scaleNCols(), cfg.scaleKRows() };
     const a = if (weighted and has_global_scale) try b.declareArgsOpts(.{
         .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_lhs_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .group_offset = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .group_offset = .{ .ref = .{ .shape = &.{group_offset_len}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .global_scale = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .lhs = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_k }, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
         .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
@@ -998,7 +1034,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .scratch_operands = 2,
     }) else if (weighted) try b.declareArgsOpts(.{
         .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_lhs_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .group_offset = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .group_offset = .{ .ref = .{ .shape = &.{group_offset_len}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .lhs = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_k }, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
         .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
         .scales = .{ .ref = .{ .shape = scale_shape, .dtype = cfg.scale_dtype, .memory_space = .hbm } },
@@ -1012,7 +1048,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .scratch_operands = 2,
     }) else if (scaled and has_global_scale) try b.declareArgsOpts(.{
         .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_lhs_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .group_offset = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .group_offset = .{ .ref = .{ .shape = &.{group_offset_len}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .global_scale = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .lhs = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_k }, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
         .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
@@ -1026,7 +1062,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .scratch_operands = 2,
     }) else if (scaled) try b.declareArgsOpts(.{
         .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_lhs_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .group_offset = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .group_offset = .{ .ref = .{ .shape = &.{group_offset_len}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .lhs = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_k }, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
         .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
         .scales = .{ .ref = .{ .shape = scale_shape, .dtype = cfg.scale_dtype, .memory_space = .hbm } },
@@ -1039,7 +1075,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .scratch_operands = 2,
     }) else try b.declareArgsOpts(.{
         .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_lhs_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
-        .group_offset = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .group_offset = .{ .ref = .{ .shape = &.{group_offset_len}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
         .lhs = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_k }, .dtype = cfg.lhs_dtype, .memory_space = .hbm } },
         .rhs = .{ .ref = .{ .shape = rhs_shape, .dtype = cfg.rhs_dtype, .memory_space = .hbm } },
         .out = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.alignedN() }, .dtype = cfg.out_dtype, .memory_space = .hbm, .role = .output } },
@@ -1062,6 +1098,7 @@ fn runImpl(b: *mtt.Builder, cfg: Cfg, comptime scaled: bool, comptime weighted: 
         .cfg = cfg,
         .meta = .{ .group_id = a.metadata_group_id, .m_offset = a.metadata_m_offset },
         .num_gm = num_gm,
+        .group_offset = a.group_offset,
         .global_scale = if (has_global_scale) a.global_scale else null,
     };
 
@@ -1485,6 +1522,447 @@ pub const CombineTokensKernel = mtt_kernel.Kernel(CombineTokensCfg, .{
     .run = runCombineTokens,
 });
 
+pub const GatherTokensCfg = struct {
+    size_m: i64,
+    size_n: i64,
+    size_group: i64,
+    tokens: i64,
+    tokens_pad: i64,
+    tok_rows: i64,
+    tile_n: i64,
+    capability: Capability = .v7x,
+};
+
+const GatherPipeCtx = struct {
+    cfg: GatherTokensCfg,
+    total_rows: mtt.Value,
+    num_chunks: mtt.Value,
+};
+
+fn gatherInnerBody(
+    b: *mtt.Builder,
+    indices: []const mtt.Value,
+    refs: []const pipeline.RefWindow,
+    scratches: []const mtt.Value,
+    ctx_opaque: ?*anyopaque,
+) mtt.FinishError!void {
+    const ctx: *GatherPipeCtx = @ptrCast(@alignCast(ctx_opaque.?));
+    const cfg = ctx.cfg;
+    const c_id = indices[1];
+    const c8 = b.constant(.i32, 8);
+    const c128 = b.constant(.i32, 128);
+    const c0_idx = b.constIndex(0);
+
+    const rem = b.subi(ctx.total_rows, b.muli(c_id, c128));
+
+    // Extract row `c_id` (128 token IDs) from trivial VMEM ref `tok_vmem[tok_rows, 128]`.
+    const tok_vmem = refs[0].buf.?;
+    const blk_row = b.muli(b.divsi(c_id, c8), c8);
+    const sub_row = b.remsi(c_id, c8);
+    const tok_8 = b.vectorLoadShape(tok_vmem, &.{ b.toIndex(blk_row), c0_idx }, &.{ 8, 128 });
+    const rmask = b.cmpi(.eq, b.iota(&.{ 8, 128 }, .i32, &.{0}), b.broadcastTo(sub_row, &.{ 8, 128 }));
+    const tok_1x128 = b.shapeCast(
+        b.multiReduction(.add, b.select(rmask, tok_8, b.zeros(&.{ 8, 128 }, .i32)), b.zeros(&.{128}, .i32), &.{0}),
+        &.{ 1, 128 },
+    );
+
+    const src_ref = refs[1].view(b, &.{ cfg.tokens_pad, cfg.tile_n });
+    const out_ref = refs[2].view(b, &.{ 128, cfg.tile_n });
+    const sel_ref = scratches[0];
+
+    const m_step: i64 = if (@mod(cfg.tokens_pad, 128) == 0)
+        128
+    else if (@mod(cfg.tokens_pad, 64) == 0)
+        64
+    else if (@mod(cfg.tokens_pad, 32) == 0)
+        32
+    else
+        16;
+    std.debug.assert(@mod(cfg.tokens_pad, m_step) == 0);
+    const n_step: i64 = 256;
+    const sel_ones = b.splat(@as(f32, 1.0), &.{ m_step, 128 }, .bf16);
+    const sel_zeros = b.zeros(&.{ m_step, 128 }, .bf16);
+    const acc_zeros = b.zeros(&.{ 128, n_step }, .f32);
+    const tok_bc = b.broadcastTo(tok_1x128, &.{ m_step, 128 });
+    const tokens_v = b.splat(@as(i32, @intCast(cfg.tokens)), &.{ m_step, 128 }, .i32);
+    const rem_valid = b.cmpi(.slt, b.iota(&.{ m_step, 128 }, .i32, &.{1}), b.broadcastTo(rem, &.{ m_step, 128 }));
+
+    // Build `[tokens_pad, 128]` one-hot selection once per 128-row output chunk;
+    // every 256-column strip reuses it via `matmulTN` on the dual MXU.
+    {
+        var m0: i64 = 0;
+        while (m0 < cfg.tokens_pad) : (m0 += m_step) {
+            const row_ids = if (m0 == 0)
+                b.iota(&.{ m_step, 128 }, .i32, &.{0})
+            else
+                b.addi(b.iota(&.{ m_step, 128 }, .i32, &.{0}), b.splat(@as(i32, @intCast(m0)), &.{ m_step, 128 }, .i32));
+            const match = b.andi(b.cmpi(.eq, row_ids, tok_bc), b.andi(b.cmpi(.slt, row_ids, tokens_v), rem_valid));
+            const sel = b.select(match, sel_ones, sel_zeros);
+            b.vectorStoreAt(sel_ref, sel, &.{ b.constIndex(m0), c0_idx });
+        }
+    }
+
+    var col: i64 = 0;
+    while (col < cfg.tile_n) : (col += n_step) {
+        var acc = acc_zeros;
+        var m0: i64 = 0;
+        while (m0 < cfg.tokens_pad) : (m0 += m_step) {
+            const sel = b.vectorLoadShape(sel_ref, &.{ b.constIndex(m0), c0_idx }, &.{ m_step, 128 });
+            const src_sub = b.vectorLoadShape(src_ref, &.{ b.constIndex(m0), b.constIndex(col) }, &.{ m_step, n_step });
+            acc = matmulTN(b, sel, src_sub, acc);
+        }
+        b.vectorStoreAt(out_ref, acc.to(.bf16), &.{ c0_idx, b.constIndex(col) });
+    }
+}
+
+fn runGatherTokens(b: *mtt.Builder, cfg: GatherTokensCfg) mtt.FinishError!void {
+    stdx.debug.assert(supportsCombineTokens(cfg.capability), "GatherTokensTcKernel requires 8x128/256-col BF16 TPU geometry, got {}", .{cfg.capability});
+    const lanes: i64 = cfg.capability.numLanes();
+    const sublanes: i64 = cfg.capability.numSublanes();
+    const mxu_cols: i64 = cfg.capability.mxuColumnSize();
+    const bf16_tile: i64 = cfg.capability.sublaneTiling(.bf16);
+    std.debug.assert(@mod(cfg.size_m, lanes) == 0);
+    std.debug.assert(@mod(cfg.size_n, cfg.tile_n) == 0);
+    std.debug.assert(@mod(cfg.tile_n, mxu_cols) == 0);
+    std.debug.assert(cfg.tokens >= 1 and cfg.tokens <= cfg.tokens_pad);
+    std.debug.assert(@mod(cfg.tokens_pad, bf16_tile) == 0);
+    std.debug.assert(@mod(cfg.tok_rows, sublanes) == 0);
+    std.debug.assert(cfg.tok_rows >= @divExact(cfg.size_m, lanes));
+
+    const a = try b.declareArgsOpts(.{
+        .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .padded_token_ids = .{ .ref = .{ .shape = &.{ cfg.tok_rows, 128 }, .dtype = .i32, .memory_space = .hbm } },
+        .src = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.size_n }, .dtype = .bf16, .memory_space = .hbm } },
+        .out = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_n }, .dtype = .bf16, .memory_space = .hbm, .role = .output } },
+        .sel = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, 128 }, .dtype = .bf16, .role = .scratch } },
+    }, &.{}, .{
+        .dimension_semantics = &.{},
+        .scalar_prefetch = 1,
+        .scratch_operands = 1,
+    });
+
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c128 = b.constant(.i32, 128);
+    var sum_loop = b.openFor(c0, b.constant(.i32, cfg.size_group), c1, .{c0});
+    {
+        const g_sz = b.scalarLoad(a.group_sizes, &.{b.toIndex(sum_loop.iv)});
+        sum_loop.yield(.{b.addi(sum_loop.carried[0], g_sz)});
+    }
+    const total_rows = sum_loop.results[0];
+    const num_chunks = b.maxsi(c1, ceilDivPosI32(b, total_rows, c128));
+    const num_n = b.constant(.i32, @divExact(cfg.size_n, cfg.tile_n));
+
+    const ctx = b.arena.allocator().create(GatherPipeCtx) catch @panic("GatherPipeCtx OOM");
+    ctx.* = .{
+        .cfg = cfg,
+        .total_rows = total_rows,
+        .num_chunks = num_chunks,
+    };
+
+    const tok_spec: pipeline.PipeSpec = .{
+        .full_shape = &.{ cfg.tok_rows, 128 },
+        .dtype = .i32,
+        .block_shape = null,
+        .index_map = null,
+    };
+    const src_spec: pipeline.PipeSpec = .{
+        .full_shape = &.{ cfg.tokens_pad, cfg.size_n },
+        .dtype = .bf16,
+        .block_shape = &.{ .{ .blocked = cfg.tokens_pad }, .{ .blocked = cfg.tile_n } },
+        .index_map = combineOutIndexMap,
+        .index_map_ctx = ctx,
+    };
+    const out_spec: pipeline.PipeSpec = .{
+        .full_shape = &.{ @divExact(cfg.size_m, 128), 128, cfg.size_n },
+        .dtype = .bf16,
+        .source_reshape_shape = &.{ @divExact(cfg.size_m, 128), 128, cfg.size_n },
+        .block_shape = &.{ .squeezed, .{ .blocked = 128 }, .{ .blocked = cfg.tile_n } },
+        .index_map = combineSrcIndexMap,
+        .index_map_ctx = ctx,
+    };
+
+    try pipeline.emitPipeline(b, &.{ a.padded_token_ids, a.src, a.out }, &.{a.sel}, .{
+        .body = gatherInnerBody,
+        .body_ctx = ctx,
+        .grid = &.{ num_n, num_chunks },
+        .in_specs = &.{ tok_spec, src_spec },
+        .out_specs = &.{out_spec},
+    });
+}
+
+pub const GatherTokensTcKernel = mtt_kernel.Kernel(GatherTokensCfg, .{
+    .name = "moe_gather_tokens_tc",
+    .target_serde_version = mtt_kernel.serde_version,
+    .inputs = &.{ "group_sizes", "padded_token_ids", "src" },
+    .outputs = &.{"out"},
+    .run = runGatherTokens,
+});
+
+pub const CombineTokensRmsNormCfg = struct {
+    size_m: i64,
+    size_n: i64,
+    size_group: i64,
+    scale_rows: i64,
+    tokens: i64,
+    tokens_pad: i64,
+    eps_bits: u32,
+    has_scale: bool,
+    scale_per_expert: bool,
+    capability: Capability = .v7x,
+};
+
+/// Fused per-route RMSNorm + optional per-expert scale + BF16 round + F32 routing weight +
+/// token reduction directly over active `gmm_ep` aligned rows in HBM.
+/// Replaces `gatherRowsSc` + XLA `rmsNorm` + `gather(scale)` + `argsort` + `gather` + `sumRoutes`
+/// while matching `api.sumNormalizedRoutes` precision bit-for-bit.
+fn runCombineTokensRmsNorm(b: *mtt.Builder, cfg: CombineTokensRmsNormCfg) mtt.FinishError!void {
+    const lanes: i64 = cfg.capability.numLanes();
+    const sublanes: i64 = cfg.capability.numSublanes();
+    const bf16_tile: i64 = cfg.capability.sublaneTiling(.bf16);
+    std.debug.assert(lanes == 128 and sublanes == 8 and bf16_tile == 16);
+    std.debug.assert(@mod(cfg.size_m, 16) == 0 and cfg.size_m >= 16);
+    std.debug.assert(@mod(cfg.size_n, lanes) == 0 and cfg.size_n >= lanes);
+    std.debug.assert(cfg.tokens >= 1 and cfg.tokens <= cfg.tokens_pad and @mod(cfg.tokens_pad, 16) == 0 and cfg.tokens_pad >= 16);
+    std.debug.assert(@mod(cfg.scale_rows, sublanes) == 0 and cfg.scale_rows >= sublanes);
+
+    const max_blks: i64 = @divExact(cfg.size_m, 16);
+    const a = try b.declareArgsOpts(.{
+        .group_sizes = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .padded_token_ids = .{ .ref = .{ .shape = &.{cfg.size_m}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .aligned_weights = .{ .ref = .{ .shape = &.{cfg.size_m}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .src = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.size_n }, .dtype = .bf16, .memory_space = .hbm } },
+        .scale = .{ .ref = .{ .shape = &.{ cfg.scale_rows, cfg.size_n }, .dtype = .f32, .memory_space = .vmem } },
+        .out = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.size_n }, .dtype = .bf16, .memory_space = .vmem, .role = .output } },
+        .acc = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.size_n }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
+        .src_buf = .{ .ref = .{ .shape = &.{ 2, 16, cfg.size_n }, .dtype = .bf16, .memory_space = .vmem, .role = .scratch } },
+        .norm_buf = .{ .ref = .{ .shape = &.{ 16, cfg.size_n }, .dtype = .f32, .memory_space = .vmem, .role = .scratch } },
+        .blk_row_smem = .{ .ref = .{ .shape = &.{max_blks}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .blk_exp_smem = .{ .ref = .{ .shape = &.{max_blks}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .blk_cnt_smem = .{ .ref = .{ .shape = &.{max_blks}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .n_blks_smem = .{ .ref = .{ .shape = &.{1}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .dma_sem = .{ .sem_array = .{ .shape = &.{2}, .kind = .dma } },
+    }, &.{}, .{
+        .core_type = .tc,
+        .dimension_semantics = &.{},
+        .scalar_prefetch = 3,
+        .scratch_operands = 8,
+    });
+
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c8 = b.constant(.i32, 8);
+    const c16 = b.constant(.i32, 16);
+    const tokens_c = b.constant(.i32, cfg.tokens);
+    const c0_idx = b.constIndex(0);
+    const strip: i64 = if (@mod(cfg.size_n, 256) == 0) 256 else 128;
+    const num_strips: usize = @intCast(@divExact(cfg.size_n, strip));
+    const t_tiles: usize = @intCast(@divExact(cfg.tokens_pad, 16));
+
+    const eps: f32 = @bitCast(cfg.eps_bits);
+    const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(cfg.size_n));
+    const inv_d_vec = b.splat(inv_d, &.{ 16, strip }, .f32);
+    const eps_vec = b.splat(eps, &.{ 16, strip }, .f32);
+    const zero_16_s = b.zeros(&.{ 16, strip }, .f32);
+    const zero_16 = b.zeros(&.{16}, .f32);
+    const zero_8_i32 = b.zeros(&.{ 8, strip }, .i32);
+    const iota_8_r0 = b.iota(&.{ 8, strip }, .i32, &.{0});
+
+    // Step 1: Compact all active 16-row blocks into SMEM for double-buffered async DMA.
+    b.scalarStore(a.n_blks_smem, c0, &.{c0_idx});
+    var e_lp = b.openFor(c0, b.constant(.i32, cfg.size_group), c1, .{c0});
+    {
+        const e = e_lp.iv;
+        const row_base = e_lp.carried[0];
+        const gs_e = b.scalarLoad(a.group_sizes, &.{b.toIndex(e)});
+
+        var if_e = b.openIf(b.cmpi(.sgt, gs_e, c0));
+        {
+            var r_lp = b.openFor(c0, gs_e, c16, .{});
+            {
+                const row_start = b.addi(row_base, r_lp.iv);
+                var cnt_lp = b.openFor(c0, c16, c1, .{c0});
+                {
+                    const t_id = b.scalarLoad(a.padded_token_ids, &.{b.toIndex(b.addi(row_start, cnt_lp.iv))});
+                    const t_valid = b.andi(b.cmpi(.sge, t_id, c0), b.cmpi(.slt, t_id, tokens_c));
+                    cnt_lp.yield(.{b.addi(cnt_lp.carried[0], b.extui(t_valid, .i32))});
+                }
+                const active_cnt = cnt_lp.results[0];
+                var if_act = b.openIf(b.cmpi(.sgt, active_cnt, c0));
+                {
+                    const cur_n = b.scalarLoad(a.n_blks_smem, &.{c0_idx});
+                    const n_idx = b.toIndex(cur_n);
+                    b.scalarStore(a.blk_row_smem, row_start, &.{n_idx});
+                    b.scalarStore(a.blk_exp_smem, e, &.{n_idx});
+                    b.scalarStore(a.blk_cnt_smem, active_cnt, &.{n_idx});
+                    b.scalarStore(a.n_blks_smem, b.addi(cur_n, c1), &.{c0_idx});
+                }
+                if_act.close();
+                r_lp.close();
+            }
+        }
+        if_e.close();
+        e_lp.yield(.{b.addi(row_base, gs_e)});
+    }
+    const n_blks = b.scalarLoad(a.n_blks_smem, &.{c0_idx});
+
+    // Overlap block 0 prefetch with zeroing the FP32 token accumulator in VMEM!
+    var if_pref0 = b.openIf(b.cmpi(.sgt, n_blks, c0));
+    {
+        const row0 = b.assumeMultiple(b.scalarLoad(a.blk_row_smem, &.{c0_idx}), 16);
+        const src0 = b.memRefSlice(a.src, &.{ row0, c0 }, &.{ 16, cfg.size_n }, &.{});
+        const dst0 = b.memRefSqueeze(b.memRefSlice(a.src_buf, &.{ c0, c0, c0 }, &.{ 1, 16, cfg.size_n }, &.{}), &.{ 16, cfg.size_n });
+        b.enqueueDma(src0, dst0, b.semAt(a.dma_sem, &.{c0}), .{});
+    }
+    if_pref0.close();
+
+    // Zero the FP32 token accumulator in VMEM (hidden behind block 0 DMA).
+    for (0..t_tiles) |tt| {
+        const t0_idx = b.constIndex(@as(i64, @intCast(tt)) * 16);
+        for (0..num_strips) |ci| {
+            b.vectorStoreAt(a.acc, zero_16_s, &.{ t0_idx, b.constIndex(@as(i64, @intCast(ci)) * strip) });
+        }
+    }
+
+    // Step 2: Double-buffered async DMA + compute over active blocks only.
+    var bi_lp = b.openFor(c0, n_blks, c1, .{});
+    {
+        const bi = bi_lp.iv;
+        const cur = b.andi(bi, c1);
+        const nxt = b.subi(c1, cur);
+        const row_start = b.assumeMultiple(b.scalarLoad(a.blk_row_smem, &.{b.toIndex(bi)}), 16);
+        const e = b.scalarLoad(a.blk_exp_smem, &.{b.toIndex(bi)});
+        const active_cnt = b.scalarLoad(a.blk_cnt_smem, &.{b.toIndex(bi)});
+
+        // Issue next block's async DMA BEFORE waiting on current block.
+        const next_bi = b.addi(bi, c1);
+        var if_pref = b.openIf(b.cmpi(.slt, next_bi, n_blks));
+        {
+            const next_row = b.assumeMultiple(b.scalarLoad(a.blk_row_smem, &.{b.toIndex(next_bi)}), 16);
+            const next_src = b.memRefSlice(a.src, &.{ next_row, c0 }, &.{ 16, cfg.size_n }, &.{});
+            const next_dst = b.memRefSqueeze(b.memRefSlice(a.src_buf, &.{ nxt, c0, c0 }, &.{ 1, 16, cfg.size_n }, &.{}), &.{ 16, cfg.size_n });
+            b.enqueueDma(next_src, next_dst, b.semAt(a.dma_sem, &.{nxt}), .{});
+        }
+        if_pref.close();
+
+        const cur_src = b.memRefSlice(a.src, &.{ row_start, c0 }, &.{ 16, cfg.size_n }, &.{});
+        const cur_buf = b.memRefSqueeze(b.memRefSlice(a.src_buf, &.{ cur, c0, c0 }, &.{ 1, 16, cfg.size_n }, &.{}), &.{ 16, cfg.size_n });
+        b.waitDma2(b.semAt(a.dma_sem, &.{cur}), cur_src, cur_buf, .{});
+
+        const e_eff = if (cfg.scale_per_expert) e else c0;
+        const e_blk = b.assumeMultiple(b.muli(b.divsi(e_eff, c8), c8), 8);
+        const e_blk_idx = b.toIndex(e_blk);
+        const e_sub_v = b.splat(b.remsi(e_eff, c8), &.{ 8, strip }, .i32);
+
+        // Pass 1: vectorized sum-of-squares across all `size_n` columns for all 16 rows.
+        var sum_sq = zero_16_s;
+        for (0..num_strips) |ci| {
+            const c_idx = b.constIndex(@as(i64, @intCast(ci)) * strip);
+            const xf = b.vectorLoadShape(cur_buf, &.{ c0_idx, c_idx }, &.{ 16, strip }).to(.f32);
+            sum_sq = b.addf(sum_sq, b.mulf(xf, xf));
+        }
+        const sum_1d = b.multiReduction(.add, sum_sq, zero_16, &.{1});
+        const sum_s = b.broadcastTo(b.shapeCast(sum_1d, &.{ 16, 1 }), &.{ 16, strip });
+        const inv_rms = b.rsqrt(b.addf(b.mulf(sum_s, inv_d_vec), eps_vec));
+
+        // Fast path for `active_cnt == 1` (the common decode case): fuse norm, scale, BF16 round,
+        // routing weight, and token accumulate in ONE pass with zero `norm_buf` traffic.
+        var if_one = b.openIfElse(b.cmpi(.eq, active_cnt, c1), .{});
+        {
+            {
+                const row0_idx = b.toIndex(row_start);
+                const tok_id = b.scalarLoad(a.padded_token_ids, &.{row0_idx});
+                const w_i32 = b.scalarLoad(a.aligned_weights, &.{row0_idx});
+                const w_vec = b.bitCast(b.splat(w_i32, &.{ 8, strip }, .i32), .f32);
+
+                const tok_blk = b.assumeMultiple(b.muli(b.divsi(tok_id, c8), c8), 8);
+                const tok_blk_idx = b.toIndex(tok_blk);
+                const tok_mask = b.cmpi(.eq, iota_8_r0, b.splat(b.remsi(tok_id, c8), &.{ 8, strip }, .i32));
+
+                const inv_lo = b.vectorExtractStridedSlice(inv_rms, &.{ 0, 0 }, &.{ 8, strip }, &.{ 1, 1 });
+                const inv_row0 = b.dynamicGather(inv_lo, zero_8_i32, &.{0});
+
+                for (0..num_strips) |ci| {
+                    const c_idx = b.constIndex(@as(i64, @intCast(ci)) * strip);
+                    const xf16 = b.vectorLoadShape(cur_buf, &.{ c0_idx, c_idx }, &.{ 16, strip }).to(.f32);
+                    const xf_lo = b.vectorExtractStridedSlice(xf16, &.{ 0, 0 }, &.{ 8, strip }, &.{ 1, 1 });
+                    const x_row0 = b.dynamicGather(xf_lo, zero_8_i32, &.{0});
+                    var y = b.mulf(x_row0, inv_row0);
+                    if (cfg.has_scale) {
+                        const g8 = b.vectorLoadShape(a.scale, &.{ e_blk_idx, c_idx }, &.{ 8, strip });
+                        y = b.mulf(y, b.dynamicGather(g8, e_sub_v, &.{0}));
+                    }
+                    const weighted = b.mulf(y.to(.bf16).to(.f32), w_vec);
+                    const acc_8 = b.vectorLoadShape(a.acc, &.{ tok_blk_idx, c_idx }, &.{ 8, strip });
+                    b.vectorStoreAt(a.acc, b.select(tok_mask, b.addf(acc_8, weighted), acc_8), &.{ tok_blk_idx, c_idx });
+                }
+            }
+
+            if_one.elseBranch();
+            {
+                // Multi-route block (`active_cnt > 1`): normalize all 16 rows once, then scatter-add.
+                for (0..num_strips) |ci| {
+                    const c_idx = b.constIndex(@as(i64, @intCast(ci)) * strip);
+                    const xf = b.vectorLoadShape(cur_buf, &.{ c0_idx, c_idx }, &.{ 16, strip }).to(.f32);
+                    var y = b.mulf(xf, inv_rms);
+                    if (cfg.has_scale) {
+                        const g8 = b.vectorLoadShape(a.scale, &.{ e_blk_idx, c_idx }, &.{ 8, strip });
+                        const g_row8 = b.dynamicGather(g8, e_sub_v, &.{0});
+                        y = b.mulf(y, b.concatenate(&.{ g_row8, g_row8 }, 0));
+                    }
+                    b.vectorStoreAt(a.norm_buf, y.to(.bf16).to(.f32), &.{ c0_idx, c_idx });
+                }
+
+                var k_lp = b.openFor(c0, active_cnt, c1, .{});
+                {
+                    const r = k_lp.iv;
+                    const row_idx = b.toIndex(b.addi(row_start, r));
+                    const tok_id = b.scalarLoad(a.padded_token_ids, &.{row_idx});
+                    const w_i32 = b.scalarLoad(a.aligned_weights, &.{row_idx});
+                    const w_vec = b.bitCast(b.splat(w_i32, &.{ 8, strip }, .i32), .f32);
+
+                    const r_blk = b.assumeMultiple(b.muli(b.divsi(r, c8), c8), 8);
+                    const r_blk_idx = b.toIndex(r_blk);
+                    const r_sub_v = b.splat(b.remsi(r, c8), &.{ 8, strip }, .i32);
+
+                    const tok_blk = b.assumeMultiple(b.muli(b.divsi(tok_id, c8), c8), 8);
+                    const tok_blk_idx = b.toIndex(tok_blk);
+                    const tok_mask = b.cmpi(.eq, iota_8_r0, b.splat(b.remsi(tok_id, c8), &.{ 8, strip }, .i32));
+
+                    for (0..num_strips) |ci| {
+                        const c_idx = b.constIndex(@as(i64, @intCast(ci)) * strip);
+                        const y_8 = b.vectorLoadShape(a.norm_buf, &.{ r_blk_idx, c_idx }, &.{ 8, strip });
+                        const y_row8 = b.dynamicGather(y_8, r_sub_v, &.{0});
+                        const acc_8 = b.vectorLoadShape(a.acc, &.{ tok_blk_idx, c_idx }, &.{ 8, strip });
+                        b.vectorStoreAt(a.acc, b.select(tok_mask, b.addf(acc_8, b.mulf(y_row8, w_vec)), acc_8), &.{ tok_blk_idx, c_idx });
+                    }
+                    k_lp.close();
+                }
+            }
+            if_one.close();
+        }
+        bi_lp.close();
+    }
+
+    // Write final BF16 combined outputs.
+    for (0..t_tiles) |tt| {
+        const t0_idx = b.constIndex(@as(i64, @intCast(tt)) * 16);
+        for (0..num_strips) |ci| {
+            const c_idx = b.constIndex(@as(i64, @intCast(ci)) * strip);
+            const acc_val = b.vectorLoadShape(a.acc, &.{ t0_idx, c_idx }, &.{ 16, strip });
+            b.vectorStoreAt(a.out, acc_val.to(.bf16), &.{ t0_idx, c_idx });
+        }
+    }
+}
+
+pub const CombineTokensRmsNormKernel = mtt_kernel.Kernel(CombineTokensRmsNormCfg, .{
+    .name = "moe_combine_tokens_rmsnorm",
+    .target_serde_version = mtt_kernel.serde_version,
+    .inputs = &.{ "group_sizes", "padded_token_ids", "aligned_weights", "src", "scale" },
+    .outputs = &.{"out"},
+    .run = runCombineTokensRmsNorm,
+});
+
 pub const AlignedPositionsCfg = struct {
     routes_rows: i64,
     table_chunks: i64,
@@ -1660,7 +2138,7 @@ fn runGatherActiveRowsSc(b: *mtt.Builder, cfg: ActiveRowsScCfg) mtt.FinishError!
     const tokens_v = b.splat(@as(i32, @intCast(cfg.tokens)), &.{cfg.lanes}, .i32);
     const mask_ffff_s = b.constant(.i32, 0xFFFF);
 
-    const unit = b.addi(b.muli(a.core_idx, b.constant(.i32, cfg.num_subcores)), a.subcore_idx);
+    const unit = b.addi(b.muli(a.subcore_idx, b.constant(.i32, cfg.num_cores)), a.core_idx);
     // When fewer than `units` row blocks are active (decode bs=16..64), split columns across
     // subcores so all 32 subcores stay busy while preserving double-buffered pipelining.
     const stripes = if (num_col_blks >= 4 and @mod(num_col_blks, 4) == 0) blk: {
@@ -1677,10 +2155,22 @@ fn runGatherActiveRowsSc(b: *mtt.Builder, cfg: ActiveRowsScCfg) mtt.FinishError!
     const stripe_cols = b.divsi(num_col_blks_c, stripes);
     const col_start = b.muli(col_stripe, stripe_cols);
     const col_end = b.addi(col_start, stripe_cols);
+    const full_groups_end = if (units == 32) b.andi(num_blocks, b.constant(.i32, -32)) else c0;
+    const is_full_workers = if (units == 32) b.cmpi(.eq, row_workers, units_c) else undefined;
 
     var blk_loop = b.openFor(row_worker, num_blocks, row_workers, .{});
     {
-        const blk_idx = blk_loop.iv;
+        const raw_blk = blk_loop.iv;
+        // Rotate subcore assignment per 32-block group when all 32 workers run row-parallel
+        // so expert-start blocks (stride 2 at tile_m=32 or stride 4 at tile_m=64) spread
+        // evenly across all 32 subcores instead of colliding onto unit % 4 == 0.
+        const blk_idx = if (units == 32) blk_swz: {
+            const use_swz = b.andi(is_full_workers, b.cmpi(.slt, raw_blk, full_groups_end));
+            const group_base = b.andi(raw_blk, b.constant(.i32, -32));
+            const group_idx = b.shrui(raw_blk, b.constant(.i32, 5));
+            const swizzled = b.addi(group_base, b.andi(b.addi(row_worker, b.muli(group_idx, b.constant(.i32, 3))), b.constant(.i32, 31)));
+            break :blk_swz b.select(use_swz, swizzled, raw_blk);
+        } else raw_blk;
         const row_base = b.muli(blk_idx, c16);
         const out_row_base = b.muli(blk_idx, c8);
         const ids_hbm = b.memRefSlice(a.padded_token_ids, &.{row_base}, &.{cfg.lanes}, &.{});
@@ -1860,12 +2350,17 @@ fn runGatherActiveRowsSc(b: *mtt.Builder, cfg: ActiveRowsScCfg) mtt.FinishError!
                     }
                 }
                 const z_sem = b.semAt(a.wr_sem, &.{c0});
-                var z_loop = b.openFor(col_start, col_end, c1, .{});
+                var z_enq = b.openFor(col_start, col_end, c1, .{});
                 {
-                    const out_dst = b.memRefSlice(out_i32, &.{ out_row_base, b.muli(z_loop.iv, col_w_c) }, &.{ 8, col_width }, &.{});
+                    const out_dst = b.memRefSlice(out_i32, &.{ out_row_base, b.muli(z_enq.iv, col_w_c) }, &.{ 8, col_width }, &.{});
                     b.enqueueDma(z_out, out_dst, z_sem, .{});
+                    z_enq.close();
+                }
+                var z_wait = b.openFor(col_start, col_end, c1, .{});
+                {
+                    const out_dst = b.memRefSlice(out_i32, &.{ out_row_base, b.muli(z_wait.iv, col_w_c) }, &.{ 8, col_width }, &.{});
                     b.waitDma2(z_sem, z_out, out_dst, .{});
-                    z_loop.close();
+                    z_wait.close();
                 }
                 if_any_valid.close();
             }
@@ -1880,6 +2375,538 @@ pub const GatherActiveRowsScKernel = mtt_kernel.Kernel(ActiveRowsScCfg, .{
     .inputs = &.{ "group_sizes", "padded_token_ids", "src" },
     .outputs = &.{"out"},
     .run = runGatherActiveRowsSc,
+});
+
+pub const RouteAndGatherTcCfg = struct {
+    tokens: i64,
+    tokens_pad: i64,
+    topk: i64,
+    routes: i64,
+    size_m: i64,
+    tok_rows: i64,
+    hidden_dim: i64,
+    size_group: i64,
+    group_rows: i64,
+    tile_m: i64,
+    capability: Capability = .v7x,
+};
+
+/// Fused TensorCore small-batch MoE routing + active-row BF16 gather:
+/// Runs counting-sort + tile alignment in TC SMEM (~0.5 us), emits `(padded_group_sizes,
+/// padded_token_ids, aligned_weights)` directly in 2D `[rows, 128]` VMEM layout, and gathers
+/// only active `[0..total_rows)` BF16 rows via sublane `dynamicGather` into VMEM (zero SC sync,
+/// zero HBM->VMEM relayout copy).
+fn runRouteAndGatherTc(b: *mtt.Builder, cfg: RouteAndGatherTcCfg) mtt.FinishError!void {
+    const lanes: i64 = cfg.capability.numLanes();
+    const sublanes: i64 = cfg.capability.numSublanes();
+    const bf16_tile: i64 = cfg.capability.sublaneTiling(.bf16);
+    std.debug.assert(lanes == 128 and sublanes == 8 and bf16_tile == 16);
+    std.debug.assert(cfg.tokens >= 2 and cfg.tokens_pad >= cfg.tokens and @mod(cfg.tokens_pad, 16) == 0);
+    std.debug.assert(cfg.tokens_pad <= 128);
+    std.debug.assert(cfg.topk >= 1 and cfg.routes == cfg.tokens * cfg.topk);
+    std.debug.assert(@mod(cfg.tile_m, 16) == 0 and cfg.tile_m >= 16);
+    std.debug.assert(@mod(cfg.size_m, 128) == 0 and cfg.size_m >= 128);
+    std.debug.assert(@mod(cfg.tok_rows, sublanes) == 0 and cfg.tok_rows * lanes >= cfg.size_m);
+    std.debug.assert(@mod(cfg.group_rows, sublanes) == 0 and cfg.group_rows * lanes >= cfg.size_group);
+    std.debug.assert(@mod(cfg.hidden_dim, 128) == 0 and cfg.hidden_dim >= 128);
+
+    const max_blks = @divExact(cfg.size_m, 16);
+    const a = try b.declareArgsOpts(.{
+        .local_ids = .{ .ref = .{ .shape = &.{cfg.routes}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .flat_weights = .{ .ref = .{ .shape = &.{cfg.routes}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .src = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.hidden_dim }, .dtype = .bf16, .memory_space = .vmem } },
+        .padded_group_sizes = .{ .ref = .{ .shape = &.{ cfg.group_rows, lanes }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+        .padded_token_ids = .{ .ref = .{ .shape = &.{ cfg.tok_rows, lanes }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+        .aligned_weights = .{ .ref = .{ .shape = &.{ cfg.tok_rows, lanes }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+        .out = .{ .ref = .{ .shape = &.{ cfg.size_m, cfg.hidden_dim }, .dtype = .bf16, .memory_space = .vmem, .role = .output } },
+        .gs_smem = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .cursors_smem = .{ .ref = .{ .shape = &.{cfg.size_group}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .ptids_smem = .{ .ref = .{ .shape = &.{cfg.size_m}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .aw_smem = .{ .ref = .{ .shape = &.{cfg.size_m}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .blk_cnt_smem = .{ .ref = .{ .shape = &.{max_blks}, .dtype = .i32, .memory_space = .smem, .role = .scratch } },
+        .idx_buf = .{ .ref = .{ .shape = &.{ cfg.size_m, lanes }, .dtype = .i32, .memory_space = .vmem, .role = .scratch } },
+    }, &.{}, .{
+        .core_type = .tc,
+        .dimension_semantics = &.{},
+        .scalar_prefetch = 2,
+        .scratch_operands = 6,
+    });
+
+    const c0 = b.constant(.i32, 0);
+    const c1 = b.constant(.i32, 1);
+    const c4 = b.constant(.i32, 4);
+    const c8 = b.constant(.i32, 8);
+    const c16 = b.constant(.i32, 16);
+    const c128 = b.constant(.i32, 128);
+    const z_idx = b.constIndex(0);
+    const routes_c = b.constant(.i32, cfg.routes);
+    const size_group_c = b.constant(.i32, cfg.size_group);
+    const tile_m_c = b.constant(.i32, cfg.tile_m);
+    const tile_m_m1_c = b.constant(.i32, cfg.tile_m - 1);
+    const tile_m_pow2 = (cfg.tile_m & (cfg.tile_m - 1)) == 0;
+    const neg_tile_m_c = b.constant(.i32, -cfg.tile_m);
+    const tokens_c = b.constant(.i32, cfg.tokens);
+    const topk_pow2 = (cfg.topk & (cfg.topk - 1)) == 0;
+    const topk_shift_c = b.constant(.i32, if (topk_pow2) @ctz(@as(u64, @intCast(cfg.topk))) else 0);
+    const topk_c = b.constant(.i32, cfg.topk);
+
+    const tile_8x128: []const i64 = &.{ sublanes, lanes };
+    const zero_i32_v = b.zeros(tile_8x128, .i32);
+    const zero_f32_v = b.zeros(tile_8x128, .f32);
+    const tokens_i32_v = b.splat(@as(i32, @intCast(cfg.tokens)), tile_8x128, .i32);
+    const row_iota = b.iota(tile_8x128, .i32, &.{0});
+    const lane_iota = b.iota(tile_8x128, .i32, &.{1});
+    const flat_iota = b.addi(b.shli(row_iota, b.splat(@as(i32, 7), tile_8x128, .i32)), lane_iota);
+    const c7_v = b.splat(@as(i32, 7), tile_8x128, .i32);
+    const c8_v = b.splat(@as(i32, 8), tile_8x128, .i32);
+
+    const single_g_vec = cfg.group_rows == sublanes;
+    const single_t_vec = cfg.tok_rows == sublanes;
+
+    // 1. Zero counts[0..size_group).
+    var z_gs = b.openFor(c0, size_group_c, c1, .{});
+    {
+        b.scalarStore(a.gs_smem, c0, &.{b.toIndex(z_gs.iv)});
+        z_gs.close();
+    }
+
+    // 2. Histogram local routes into gs_smem[e].
+    var hist_loop = b.openFor(c0, routes_c, c1, .{});
+    {
+        const e = b.scalarLoad(a.local_ids, &.{b.toIndex(hist_loop.iv)});
+        const is_local = b.andi(b.cmpi(.sge, e, c0), b.cmpi(.slt, e, size_group_c));
+        var if_loc = b.openIf(is_local);
+        {
+            const e_idx = b.toIndex(e);
+            const cur = b.scalarLoad(a.gs_smem, &.{e_idx});
+            b.scalarStore(a.gs_smem, b.addi(cur, c1), &.{e_idx});
+            if_loc.close();
+        }
+        hist_loop.close();
+    }
+
+    // 3. Align counts to tile_m, compute per-expert cursors, per-16-row valid counts, max_cnt,
+    // and (when group_rows == 8) pack padded_group_sizes directly for active experts only.
+    var total_rows: mtt.Value = undefined;
+    var max_cnt: mtt.Value = undefined;
+    if (single_g_vec) {
+        var psum_loop = b.openFor(c0, size_group_c, c1, .{ c0, c0, zero_i32_v });
+        {
+            const e = psum_loop.iv;
+            const e_idx = b.toIndex(e);
+            const cur_total = psum_loop.carried[0];
+            const cur_max = psum_loop.carried[1];
+            const cur_g = psum_loop.carried[2];
+            const cnt = b.scalarLoad(a.gs_smem, &.{e_idx});
+            const padded = if (tile_m_pow2)
+                b.andi(b.addi(cnt, tile_m_m1_c), neg_tile_m_c)
+            else
+                b.muli(b.divsi(b.addi(cnt, tile_m_m1_c), tile_m_c), tile_m_c);
+            b.scalarStore(a.gs_smem, padded, &.{e_idx});
+            b.scalarStore(a.cursors_smem, cur_total, &.{e_idx});
+            var if_nz = b.openIfElse(b.cmpi(.sgt, cnt, c0), .{zero_i32_v});
+            {
+                const blk_start = b.shrui(cur_total, c4);
+                const e_blks = b.shrui(padded, c4);
+                var blk_j = b.openFor(c0, e_blks, c1, .{});
+                {
+                    const rem = b.subi(cnt, b.shli(blk_j.iv, c4));
+                    const bv = b.minsi(c16, b.maxsi(c0, rem));
+                    b.scalarStore(a.blk_cnt_smem, bv, &.{b.toIndex(b.addi(blk_start, blk_j.iv))});
+                    blk_j.close();
+                }
+                const gm = b.cmpi(.eq, flat_iota, b.splat(e, tile_8x128, .i32));
+                if_nz.yieldThen(.{b.select(gm, b.splat(padded, tile_8x128, .i32), cur_g)});
+            }
+            {
+                if_nz.yieldElse(.{cur_g});
+            }
+            psum_loop.yield(.{ b.addi(cur_total, padded), b.maxsi(cur_max, cnt), if_nz.results[0] });
+        }
+        total_rows = psum_loop.results[0];
+        max_cnt = psum_loop.results[1];
+        b.vectorStoreAt(a.padded_group_sizes, psum_loop.results[2], &.{ z_idx, z_idx });
+    } else {
+        var psum_loop = b.openFor(c0, size_group_c, c1, .{ c0, c0 });
+        {
+            const e_idx = b.toIndex(psum_loop.iv);
+            const cur_total = psum_loop.carried[0];
+            const cur_max = psum_loop.carried[1];
+            const cnt = b.scalarLoad(a.gs_smem, &.{e_idx});
+            const padded = if (tile_m_pow2)
+                b.andi(b.addi(cnt, tile_m_m1_c), neg_tile_m_c)
+            else
+                b.muli(b.divsi(b.addi(cnt, tile_m_m1_c), tile_m_c), tile_m_c);
+            b.scalarStore(a.gs_smem, padded, &.{e_idx});
+            b.scalarStore(a.cursors_smem, cur_total, &.{e_idx});
+            var if_nz = b.openIf(b.cmpi(.sgt, cnt, c0));
+            {
+                const blk_start = b.shrui(cur_total, c4);
+                const e_blks = b.shrui(padded, c4);
+                var blk_j = b.openFor(c0, e_blks, c1, .{});
+                {
+                    const rem = b.subi(cnt, b.shli(blk_j.iv, c4));
+                    const bv = b.minsi(c16, b.maxsi(c0, rem));
+                    b.scalarStore(a.blk_cnt_smem, bv, &.{b.toIndex(b.addi(blk_start, blk_j.iv))});
+                    blk_j.close();
+                }
+                if_nz.close();
+            }
+            psum_loop.yield(.{ b.addi(cur_total, padded), b.maxsi(cur_max, cnt) });
+        }
+        total_rows = psum_loop.results[0];
+        max_cnt = psum_loop.results[1];
+    }
+
+    // 4 & 5. Counting-sort local routes directly into aligned SMEM slots and (when tok_rows == 8)
+    // directly into the single [8, 128] padded_token_ids / aligned_weights vector registers.
+    if (single_t_vec) {
+        var scatter_loop = b.openFor(c0, routes_c, c1, .{ tokens_i32_v, zero_i32_v });
+        {
+            const r = scatter_loop.iv;
+            const r_idx = b.toIndex(r);
+            const cur_t = scatter_loop.carried[0];
+            const cur_w = scatter_loop.carried[1];
+            const e = b.scalarLoad(a.local_ids, &.{r_idx});
+            const is_local = b.andi(b.cmpi(.sge, e, c0), b.cmpi(.slt, e, size_group_c));
+            var if_loc = b.openIfElse(is_local, .{ zero_i32_v, zero_i32_v });
+            {
+                const e_idx = b.toIndex(e);
+                const pos = b.scalarLoad(a.cursors_smem, &.{e_idx});
+                b.scalarStore(a.cursors_smem, b.addi(pos, c1), &.{e_idx});
+                const tok = if (topk_pow2) b.shrui(r, topk_shift_c) else b.divsi(r, topk_c);
+                const w_i32 = b.scalarLoad(a.flat_weights, &.{r_idx});
+                b.scalarStore(a.ptids_smem, tok, &.{b.toIndex(pos)});
+                const pm = b.cmpi(.eq, flat_iota, b.splat(pos, tile_8x128, .i32));
+                if_loc.yieldThen(.{
+                    b.select(pm, b.splat(tok, tile_8x128, .i32), cur_t),
+                    b.select(pm, b.splat(w_i32, tile_8x128, .i32), cur_w),
+                });
+            }
+            {
+                if_loc.yieldElse(.{ cur_t, cur_w });
+            }
+            scatter_loop.yield(.{ if_loc.results[0], if_loc.results[1] });
+        }
+        b.vectorStoreAt(a.padded_token_ids, scatter_loop.results[0], &.{ z_idx, z_idx });
+        b.vectorStoreAt(a.aligned_weights, scatter_loop.results[1], &.{ z_idx, z_idx });
+    } else {
+        var init_loop = b.openFor(c0, total_rows, c1, .{});
+        {
+            const idx = b.toIndex(init_loop.iv);
+            b.scalarStore(a.ptids_smem, tokens_c, &.{idx});
+            b.scalarStore(a.aw_smem, c0, &.{idx});
+            init_loop.close();
+        }
+        var scatter_loop = b.openFor(c0, routes_c, c1, .{});
+        {
+            const r = scatter_loop.iv;
+            const r_idx = b.toIndex(r);
+            const e = b.scalarLoad(a.local_ids, &.{r_idx});
+            const is_local = b.andi(b.cmpi(.sge, e, c0), b.cmpi(.slt, e, size_group_c));
+            var if_loc = b.openIf(is_local);
+            {
+                const e_idx = b.toIndex(e);
+                const pos = b.scalarLoad(a.cursors_smem, &.{e_idx});
+                b.scalarStore(a.cursors_smem, b.addi(pos, c1), &.{e_idx});
+                const tok = if (topk_pow2) b.shrui(r, topk_shift_c) else b.divsi(r, topk_c);
+                const w_i32 = b.scalarLoad(a.flat_weights, &.{r_idx});
+                const p_idx = b.toIndex(pos);
+                b.scalarStore(a.ptids_smem, tok, &.{p_idx});
+                b.scalarStore(a.aw_smem, w_i32, &.{p_idx});
+                if_loc.close();
+            }
+            scatter_loop.close();
+        }
+    }
+
+    // 6 & 7 fallback when group_rows > 8 or tok_rows > 8.
+    if (!single_g_vec or !single_t_vec) {
+        const row_eq = blk: {
+            var masks: [8]mtt.Value = undefined;
+            inline for (0..8) |r| {
+                masks[r] = b.cmpi(.eq, row_iota, b.splat(@as(i32, @intCast(r)), tile_8x128, .i32));
+            }
+            break :blk masks;
+        };
+        if (!single_g_vec) {
+            var g_blk: i64 = 0;
+            while (g_blk < cfg.group_rows) : (g_blk += sublanes) {
+                var g_vec = zero_i32_v;
+                inline for (0..8) |sr| {
+                    const flat_base = (g_blk + @as(i64, @intCast(sr))) * lanes;
+                    if (flat_base < cfg.size_group) {
+                        const n_valid = @min(lanes, cfg.size_group - flat_base);
+                        const flat_base_c = b.constant(.i32, flat_base);
+                        var lane_loop = b.openFor(c0, b.constant(.i32, n_valid), c1, .{g_vec});
+                        {
+                            const v = b.scalarLoad(a.gs_smem, &.{b.toIndex(b.addi(flat_base_c, lane_loop.iv))});
+                            const m = b.andi(row_eq[sr], b.cmpi(.eq, lane_iota, b.splat(lane_loop.iv, tile_8x128, .i32)));
+                            lane_loop.yield(.{b.select(m, b.splat(v, tile_8x128, .i32), lane_loop.carried[0])});
+                        }
+                        g_vec = lane_loop.results[0];
+                    }
+                }
+                b.vectorStoreAt(a.padded_group_sizes, g_vec, &.{ b.constIndex(g_blk), z_idx });
+            }
+        }
+        if (!single_t_vec) {
+            var t_blk = b.openFor(c0, b.constant(.i32, cfg.tok_rows), c8, .{});
+            {
+                const blk_base = b.muli(t_blk.iv, c128);
+                var if_active_blk = b.openIfElse(b.cmpi(.slt, blk_base, total_rows), .{});
+                {
+                    var t_vec = tokens_i32_v;
+                    var w_vec = zero_i32_v;
+                    inline for (0..8) |sr| {
+                        const sr_base = if (sr == 0) blk_base else b.addi(blk_base, b.constant(.i32, @as(i64, @intCast(sr)) * lanes));
+                        const rem = b.subi(total_rows, sr_base);
+                        const n_valid = b.minsi(c128, b.maxsi(c0, rem));
+                        var lane_loop = b.openFor(c0, n_valid, c1, .{ t_vec, w_vec });
+                        {
+                            const idx = b.toIndex(b.addi(sr_base, lane_loop.iv));
+                            const tv = b.scalarLoad(a.ptids_smem, &.{idx});
+                            const wv = b.scalarLoad(a.aw_smem, &.{idx});
+                            const m = b.andi(row_eq[sr], b.cmpi(.eq, lane_iota, b.splat(lane_loop.iv, tile_8x128, .i32)));
+                            lane_loop.yield(.{
+                                b.select(m, b.splat(tv, tile_8x128, .i32), lane_loop.carried[0]),
+                                b.select(m, b.splat(wv, tile_8x128, .i32), lane_loop.carried[1]),
+                            });
+                        }
+                        t_vec = lane_loop.results[0];
+                        w_vec = lane_loop.results[1];
+                    }
+                    const t_blk_idx = b.toIndex(t_blk.iv);
+                    b.vectorStoreAt(a.padded_token_ids, t_vec, &.{ t_blk_idx, z_idx });
+                    b.vectorStoreAt(a.aligned_weights, w_vec, &.{ t_blk_idx, z_idx });
+                    if_active_blk.elseBranch();
+                    const t_blk_else_idx = b.toIndex(t_blk.iv);
+                    b.vectorStoreAt(a.padded_token_ids, tokens_i32_v, &.{ t_blk_else_idx, z_idx });
+                    b.vectorStoreAt(a.aligned_weights, zero_i32_v, &.{ t_blk_else_idx, z_idx });
+                    if_active_blk.close();
+                }
+                t_blk.close();
+            }
+        }
+    }
+
+    // 8a. Precompute per-16-row gather index vectors into VMEM `idx_buf [size_m, 128]` iterating
+    // only over active slots (0..blk_valid) so the gather loop below can put `col_loop` outer and
+    // load + convert `src` only ONCE per column block instead of once per active output block.
+    const any_hi = b.cmpi(.sgt, max_cnt, c8);
+    var idx_fill = b.openFor(c0, total_rows, c16, .{});
+    {
+        const row_base = idx_fill.iv;
+        const row_idx = b.toIndex(row_base);
+        const b_idx = b.toIndex(b.shrui(row_base, c4));
+        const blk_valid = b.scalarLoad(a.blk_cnt_smem, &.{b_idx});
+        const n_lo = b.minsi(c8, blk_valid);
+        var lo_lp = b.openFor(c0, n_lo, c1, .{tokens_i32_v});
+        {
+            const r = lo_lp.iv;
+            const id = b.scalarLoad(a.ptids_smem, &.{b.toIndex(b.addi(row_base, r))});
+            const m = b.cmpi(.eq, row_iota, b.splat(r, tile_8x128, .i32));
+            lo_lp.yield(.{b.select(m, b.splat(id, tile_8x128, .i32), lo_lp.carried[0])});
+        }
+        b.vectorStoreAt(a.idx_buf, lo_lp.results[0], &.{ row_idx, z_idx });
+        var if_fill_hi = b.openIf(any_hi);
+        {
+            const n_hi = b.maxsi(c0, b.subi(blk_valid, c8));
+            const row_hi = b.addi(row_base, c8);
+            var hi_lp = b.openFor(c0, n_hi, c1, .{tokens_i32_v});
+            {
+                const r = hi_lp.iv;
+                const id = b.scalarLoad(a.ptids_smem, &.{b.toIndex(b.addi(row_hi, r))});
+                const m = b.cmpi(.eq, row_iota, b.splat(r, tile_8x128, .i32));
+                hi_lp.yield(.{b.select(m, b.splat(id, tile_8x128, .i32), hi_lp.carried[0])});
+            }
+            b.vectorStoreAt(a.idx_buf, hi_lp.results[0], &.{ b.toIndex(row_hi), z_idx });
+            if_fill_hi.close();
+        }
+        idx_fill.close();
+    }
+
+    // 8b. Gather active [0..total_rows) BF16 rows with `col_loop` outer (`src` loaded & converted
+    // once per 128-col strip) and a branch-free `lo_only` fast path when every expert has <= 8 routes.
+    const num_src_chunks: usize = @intCast(@divExact(cfg.tokens_pad, 16));
+    const hidden_dim_c = b.constant(.i32, cfg.hidden_dim);
+    const emitGatherHalf = struct {
+        fn call(
+            bb: *mtt.Builder,
+            idx_v: mtt.Value,
+            s_lo_arr: []const mtt.Value,
+            s_hi_arr: []const mtt.Value,
+            tok_v: mtt.Value,
+            z_f32: mtt.Value,
+            c7v: mtt.Value,
+            c8v: mtt.Value,
+            tokens_n: i64,
+            n_chunks: usize,
+            sh: []const i64,
+        ) mtt.Value {
+            const val = bb.cmpi(.slt, idx_v, tok_v);
+            const mod = bb.andi(idx_v, c7v);
+            if (n_chunks == 1) {
+                if (tokens_n <= 8) {
+                    return bb.select(val, bb.dynamicGather(s_lo_arr[0], mod, &.{0}), z_f32);
+                }
+                const g0 = bb.dynamicGather(s_lo_arr[0], mod, &.{0});
+                const g1 = bb.dynamicGather(s_hi_arr[0], mod, &.{0});
+                const use_hi = bb.cmpi(.sge, idx_v, c8v);
+                return bb.select(val, bb.select(use_hi, g1, g0), z_f32);
+            }
+            var out_v = z_f32;
+            for (0..n_chunks) |ch| {
+                const g0 = bb.dynamicGather(s_lo_arr[ch], mod, &.{0});
+                const g1 = bb.dynamicGather(s_hi_arr[ch], mod, &.{0});
+                const ch0_v = bb.splat(@as(i32, @intCast(ch * 16)), sh, .i32);
+                const ch8_v = bb.splat(@as(i32, @intCast(ch * 16 + 8)), sh, .i32);
+                const ch16_v = bb.splat(@as(i32, @intCast((ch + 1) * 16)), sh, .i32);
+                const in0 = bb.andi(val, bb.andi(bb.cmpi(.sge, idx_v, ch0_v), bb.cmpi(.slt, idx_v, ch8_v)));
+                const in1 = bb.andi(val, bb.andi(bb.cmpi(.sge, idx_v, ch8_v), bb.cmpi(.slt, idx_v, ch16_v)));
+                out_v = bb.select(in0, g0, bb.select(in1, g1, out_v));
+            }
+            return out_v;
+        }
+    }.call;
+
+    const emitColGather = struct {
+        fn call(
+            bb: *mtt.Builder,
+            args_: anytype,
+            c_cfg: RouteAndGatherTcCfg,
+            total_rows_v: mtt.Value,
+            hidden_c: mtt.Value,
+            tok_v: mtt.Value,
+            z_f32: mtt.Value,
+            c7v: mtt.Value,
+            c8v: mtt.Value,
+            sh: []const i64,
+            n_chunks: usize,
+            comptime with_hi: bool,
+        ) void {
+            const c0_ = bb.constant(.i32, 0);
+            const c16_ = bb.constant(.i32, 16);
+            const c128_ = bb.constant(.i32, 128);
+            const zi = bb.constIndex(0);
+
+            // Fast 4x column-unrolled path for small decode batches (tokens_pad == 16, hidden_dim % 512 == 0):
+            // loads `idx_buf` and computes `(val, mod, use_hi)` once per 512 columns (4x fewer index loads/masks, 4x XLU ILP).
+            if (n_chunks == 1 and @mod(c_cfg.hidden_dim, 512) == 0) {
+                const c512_ = bb.constant(.i32, 512);
+                const has_src_hi = c_cfg.tokens > 8;
+                var col_loop = bb.openFor(c0_, hidden_c, c512_, .{});
+                {
+                    var s_lo_u: [4]mtt.Value = undefined;
+                    var s_hi_u: [4]mtt.Value = undefined;
+                    inline for (0..4) |u| {
+                        const c_off = if (u == 0) col_loop.iv else bb.addi(col_loop.iv, bb.constant(.i32, @as(i64, @intCast(u * 128))));
+                        const src16 = bb.vectorLoadShape(args_.src, &.{ zi, bb.toIndex(c_off) }, &.{ 16, 128 }).to(.f32);
+                        s_lo_u[u] = bb.vectorExtractStridedSlice(src16, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                        if (has_src_hi) {
+                            s_hi_u[u] = bb.vectorExtractStridedSlice(src16, &.{ 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                        }
+                    }
+                    var row_loop = bb.openFor(c0_, total_rows_v, c16_, .{});
+                    {
+                        const row_idx = bb.toIndex(row_loop.iv);
+                        if (with_hi) {
+                            const idx16 = bb.vectorLoadShape(args_.idx_buf, &.{ row_idx, zi }, &.{ 16, 128 });
+                            const idx_lo = bb.vectorExtractStridedSlice(idx16, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                            const idx_hi = bb.vectorExtractStridedSlice(idx16, &.{ 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                            const val_lo = bb.cmpi(.slt, idx_lo, tok_v);
+                            const mod_lo = bb.andi(idx_lo, c7v);
+                            const use_hi_lo = if (has_src_hi) bb.cmpi(.sge, idx_lo, c8v) else undefined;
+                            const val_hi = bb.cmpi(.slt, idx_hi, tok_v);
+                            const mod_hi = bb.andi(idx_hi, c7v);
+                            const use_hi_hi = if (has_src_hi) bb.cmpi(.sge, idx_hi, c8v) else undefined;
+                            inline for (0..4) |u| {
+                                const c_off = if (u == 0) col_loop.iv else bb.addi(col_loop.iv, bb.constant(.i32, @as(i64, @intCast(u * 128))));
+                                const out_lo = if (!has_src_hi)
+                                    bb.select(val_lo, bb.dynamicGather(s_lo_u[u], mod_lo, &.{0}), z_f32)
+                                else
+                                    bb.select(val_lo, bb.select(use_hi_lo, bb.dynamicGather(s_hi_u[u], mod_lo, &.{0}), bb.dynamicGather(s_lo_u[u], mod_lo, &.{0})), z_f32);
+                                const out_hi = if (!has_src_hi)
+                                    bb.select(val_hi, bb.dynamicGather(s_lo_u[u], mod_hi, &.{0}), z_f32)
+                                else
+                                    bb.select(val_hi, bb.select(use_hi_hi, bb.dynamicGather(s_hi_u[u], mod_hi, &.{0}), bb.dynamicGather(s_lo_u[u], mod_hi, &.{0})), z_f32);
+                                bb.vectorStoreAt(args_.out, bb.concatenate(&.{ out_lo, out_hi }, 0).to(.bf16), &.{ row_idx, bb.toIndex(c_off) });
+                            }
+                        } else {
+                            const idx_lo = bb.vectorLoadShape(args_.idx_buf, &.{ row_idx, zi }, &.{ 8, 128 });
+                            const val_lo = bb.cmpi(.slt, idx_lo, tok_v);
+                            const mod_lo = bb.andi(idx_lo, c7v);
+                            const use_hi_lo = if (has_src_hi) bb.cmpi(.sge, idx_lo, c8v) else undefined;
+                            inline for (0..4) |u| {
+                                const c_off = if (u == 0) col_loop.iv else bb.addi(col_loop.iv, bb.constant(.i32, @as(i64, @intCast(u * 128))));
+                                const out_lo = if (!has_src_hi)
+                                    bb.select(val_lo, bb.dynamicGather(s_lo_u[u], mod_lo, &.{0}), z_f32)
+                                else
+                                    bb.select(val_lo, bb.select(use_hi_lo, bb.dynamicGather(s_hi_u[u], mod_lo, &.{0}), bb.dynamicGather(s_lo_u[u], mod_lo, &.{0})), z_f32);
+                                bb.vectorStoreAt(args_.out, bb.concatenate(&.{ out_lo, z_f32 }, 0).to(.bf16), &.{ row_idx, bb.toIndex(c_off) });
+                            }
+                        }
+                        row_loop.close();
+                    }
+                    col_loop.close();
+                }
+                return;
+            }
+
+            var col_loop = bb.openFor(c0_, hidden_c, c128_, .{});
+            {
+                const col_idx = bb.toIndex(col_loop.iv);
+                var s_lo_arr: [8]mtt.Value = undefined;
+                var s_hi_arr: [8]mtt.Value = undefined;
+                for (0..n_chunks) |ch| {
+                    const src16 = bb.vectorLoadShape(args_.src, &.{ bb.constIndex(@as(i64, @intCast(ch)) * 16), col_idx }, &.{ 16, 128 }).to(.f32);
+                    s_lo_arr[ch] = bb.vectorExtractStridedSlice(src16, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                    if (n_chunks > 1 or c_cfg.tokens > 8) {
+                        s_hi_arr[ch] = bb.vectorExtractStridedSlice(src16, &.{ 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                    }
+                }
+                var row_loop = bb.openFor(c0_, total_rows_v, c16_, .{});
+                {
+                    const row_idx = bb.toIndex(row_loop.iv);
+                    const out_lo, const out_hi = if (with_hi) blk_h: {
+                        const idx16 = bb.vectorLoadShape(args_.idx_buf, &.{ row_idx, zi }, &.{ 16, 128 });
+                        const idx_lo = bb.vectorExtractStridedSlice(idx16, &.{ 0, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                        const idx_hi = bb.vectorExtractStridedSlice(idx16, &.{ 8, 0 }, &.{ 8, 128 }, &.{ 1, 1 });
+                        break :blk_h .{
+                            emitGatherHalf(bb, idx_lo, s_lo_arr[0..n_chunks], s_hi_arr[0..n_chunks], tok_v, z_f32, c7v, c8v, c_cfg.tokens, n_chunks, sh),
+                            emitGatherHalf(bb, idx_hi, s_lo_arr[0..n_chunks], s_hi_arr[0..n_chunks], tok_v, z_f32, c7v, c8v, c_cfg.tokens, n_chunks, sh),
+                        };
+                    } else blk_l: {
+                        const idx_lo = bb.vectorLoadShape(args_.idx_buf, &.{ row_idx, zi }, &.{ 8, 128 });
+                        break :blk_l .{
+                            emitGatherHalf(bb, idx_lo, s_lo_arr[0..n_chunks], s_hi_arr[0..n_chunks], tok_v, z_f32, c7v, c8v, c_cfg.tokens, n_chunks, sh),
+                            z_f32,
+                        };
+                    };
+                    const out16 = bb.concatenate(&.{ out_lo, out_hi }, 0).to(.bf16);
+                    bb.vectorStoreAt(args_.out, out16, &.{ row_idx, col_idx });
+                    row_loop.close();
+                }
+                col_loop.close();
+            }
+        }
+    }.call;
+
+    var if_any_hi = b.openIfElse(any_hi, .{});
+    {
+        emitColGather(b, a, cfg, total_rows, hidden_dim_c, tokens_i32_v, zero_f32_v, c7_v, c8_v, tile_8x128, num_src_chunks, true);
+        if_any_hi.elseBranch();
+        emitColGather(b, a, cfg, total_rows, hidden_dim_c, tokens_i32_v, zero_f32_v, c7_v, c8_v, tile_8x128, num_src_chunks, false);
+        if_any_hi.close();
+    }
+}
+
+pub const RouteAndGatherTcKernel = mtt_kernel.Kernel(RouteAndGatherTcCfg, .{
+    .name = "moe_route_and_gather_tc",
+    .target_serde_version = mtt_kernel.serde_version,
+    .inputs = &.{ "local_ids", "flat_weights", "src" },
+    .outputs = &.{ "padded_group_sizes", "padded_token_ids", "aligned_weights", "out" },
+    .run = runRouteAndGatherTc,
 });
 
 pub const CombineActiveRowsScCfg = struct {
@@ -2103,11 +3130,25 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
     const hi16_mask_v = b.splat(@as(i32, @bitCast(@as(u32, 0xFFFF0000))), &.{cfg.lanes}, .i32);
 
     const dma_sem = b.semAt(a.dma_sem, &.{c0});
-    const unit = b.addi(b.muli(a.core_idx, b.constant(.i32, cfg.num_subcores)), a.subcore_idx);
+    // Interleave consecutive blocks across SparseCore 0 and 1 so contiguous active runs
+    // (e.g. a single prefilling DP shard's 16 blocks) split 50/50 across both SparseCores.
+    const unit = b.addi(b.muli(a.subcore_idx, b.constant(.i32, cfg.num_cores)), a.core_idx);
+    const full_groups_end = @divFloor(num_blocks, units) * units;
 
     var blk_loop = b.openFor(unit, b.constant(.i32, num_blocks), b.constant(.i32, units), .{});
     {
-        const blk_idx = blk_loop.iv;
+        const raw_blk = blk_loop.iv;
+        // Rotate subcore assignment per 32-block group so power-of-2 DP shard starts
+        // (stride 16/24/32 blocks) spread across distinct subcores instead of colliding on unit 0/16.
+        const blk_idx = if (units == 32 and full_groups_end >= 64) blk_swz: {
+            const group_base = b.andi(raw_blk, b.constant(.i32, -32));
+            const group_idx = b.shrui(raw_blk, b.constant(.i32, 5));
+            const swizzled = b.addi(group_base, b.andi(b.addi(unit, b.muli(group_idx, c3)), b.constant(.i32, 31)));
+            break :blk_swz if (full_groups_end == num_blocks)
+                swizzled
+            else
+                b.select(b.cmpi(.slt, raw_blk, b.constant(.i32, full_groups_end)), swizzled, raw_blk);
+        } else raw_blk;
         const out_row_base = b.muli(blk_idx, c8);
         const pos_base = b.muli(blk_idx, max_routes_c);
         const pos_hbm = b.memRefSlice(a.route_pos, &.{pos_base}, &.{max_routes_per_blk}, &.{});
@@ -2117,29 +3158,52 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
         }
         b.waitDma2(dma_sem, pos_hbm, a.pos_buf, .{});
 
+        // Fast vectorized pre-check: on DP-sharded prefill or sparse EP shards, most 16-token
+        // blocks have zero local routes (all entries == -1). Check all `max_routes_per_blk`
+        // entries in 16-lane vector loads before running the scalar compaction loop.
+        var any_v = b.splat(neg1, &.{cfg.lanes}, .i32);
+        var scan_loop = b.openFor(c0, max_routes_c, c16, .{any_v});
+        {
+            const pv = b.tpuVectorLoadShape(a.pos_buf, &.{b.toIndex(scan_loop.iv)}, &.{cfg.lanes}, .{});
+            scan_loop.yield(.{b.maxsi(scan_loop.carried[0], pv)});
+        }
+        any_v = scan_loop.results[0];
+        inline for (.{ 8, 4, 2, 1 }) |d| {
+            const partner = b.dynamicGather(any_v, b.xori(lane_iota, b.splat(@as(i32, d), &.{cfg.lanes}, .i32)), &.{0});
+            any_v = b.maxsi(any_v, partner);
+        }
+        const blk_has_any = b.cmpi(.sge, b.vectorExtract(any_v, &.{0}), c0);
+
         // Compact valid local routes (>= 0) for this 16-token block into [0..count)
         // and record per-token route indices for the direct 0/1-route and register-sum paths.
-        var compact_loop = b.openFor(c0, max_routes_c, c1, .{c0});
+        var if_scan = b.openIfElse(blk_has_any, .{.i32});
         {
-            const idx = compact_loop.iv;
-            const cnt = compact_loop.carried[0];
-            const pos = b.scalarLoad(a.pos_buf, &.{b.toIndex(idx)});
-            const is_valid = b.cmpi(.sge, pos, c0);
-            var if_val = b.openIf(is_valid);
+            var compact_loop = b.openFor(c0, max_routes_c, c1, .{c0});
             {
-                const tok = if (cfg.topk_stride == 8) b.shrui(idx, c3) else b.divsi(idx, topk_stride_c);
-                const tc = b.scalarLoad(a.tok_cnt, &.{b.toIndex(tok)});
-                const tr_idx = if (cfg.topk_stride == 8) b.addi(b.shli(tok, c3), tc) else b.addi(b.muli(tok, topk_stride_c), tc);
-                b.scalarStore(a.tok_routes, cnt, &.{b.toIndex(tr_idx)});
-                b.scalarStore(a.tok_cnt, b.addi(tc, c1), &.{b.toIndex(tok)});
-                b.scalarStore(a.v_toks, tok, &.{b.toIndex(cnt)});
-                b.scalarStore(a.v_words, b.shrui(pos, c1), &.{b.toIndex(cnt)});
-                b.scalarStore(a.v_shifts, b.shli(b.andi(pos, c1), c4), &.{b.toIndex(cnt)});
-                if_val.close();
+                const idx = compact_loop.iv;
+                const cnt = compact_loop.carried[0];
+                const pos = b.scalarLoad(a.pos_buf, &.{b.toIndex(idx)});
+                const is_valid = b.cmpi(.sge, pos, c0);
+                var if_val = b.openIf(is_valid);
+                {
+                    const tok = if (cfg.topk_stride == 8) b.shrui(idx, c3) else b.divsi(idx, topk_stride_c);
+                    const tc = b.scalarLoad(a.tok_cnt, &.{b.toIndex(tok)});
+                    const tr_idx = if (cfg.topk_stride == 8) b.addi(b.shli(tok, c3), tc) else b.addi(b.muli(tok, topk_stride_c), tc);
+                    b.scalarStore(a.tok_routes, cnt, &.{b.toIndex(tr_idx)});
+                    b.scalarStore(a.tok_cnt, b.addi(tc, c1), &.{b.toIndex(tok)});
+                    b.scalarStore(a.v_toks, tok, &.{b.toIndex(cnt)});
+                    b.scalarStore(a.v_words, b.shrui(pos, c1), &.{b.toIndex(cnt)});
+                    b.scalarStore(a.v_shifts, b.shli(b.andi(pos, c1), c4), &.{b.toIndex(cnt)});
+                    if_val.close();
+                }
+                compact_loop.yield(.{b.select(is_valid, b.addi(cnt, c1), cnt)});
             }
-            compact_loop.yield(.{b.select(is_valid, b.addi(cnt, c1), cnt)});
+            if_scan.yieldThen(.{compact_loop.results[0]});
         }
-        const count = compact_loop.results[0];
+        {
+            if_scan.yieldElse(.{c0});
+        }
+        const count = if_scan.results[0];
         const chunks = b.divsi(b.addi(count, c15), c16);
         const padded_count = b.muli(chunks, c16);
 
@@ -2495,13 +3559,19 @@ fn runCombineActiveRowsSc(b: *mtt.Builder, cfg: CombineActiveRowsScCfg) mtt.Fini
                     }
                 }
                 const z_sem = b.semAt(a.wr_sem, &.{c0});
-                var z_loop = b.openFor(c0, num_col_blks_c, c1, .{});
+                var z_enq = b.openFor(c0, num_col_blks_c, c1, .{});
                 {
-                    const col_off = b.muli(z_loop.iv, col_w_c);
+                    const col_off = b.muli(z_enq.iv, col_w_c);
                     const out_dst = b.memRefSlice(out_i32, &.{ out_row_base, col_off }, &.{ out_rows_blk, col_width }, &.{});
                     b.enqueueDma(z_out, out_dst, z_sem, .{});
+                    z_enq.close();
+                }
+                var z_wait = b.openFor(c0, num_col_blks_c, c1, .{});
+                {
+                    const col_off = b.muli(z_wait.iv, col_w_c);
+                    const out_dst = b.memRefSlice(out_i32, &.{ out_row_base, col_off }, &.{ out_rows_blk, col_width }, &.{});
                     b.waitDma2(z_sem, z_out, out_dst, .{});
-                    z_loop.close();
+                    z_wait.close();
                 }
                 if_has.close();
             }
@@ -2663,4 +3733,167 @@ pub const ScatterRouteMetaScKernel = mtt_kernel.Kernel(ScatterRouteMetaScCfg, .{
     .inputs = &.{ "raw_group_sizes", "positions", "sorted_route", "router_weights", "padded_token_ids_in", "aligned_weights_in", "route_pos_in" },
     .outputs = &.{ "padded_token_ids", "aligned_weights", "route_pos" },
     .run = runScatterRouteMetaSc,
+});
+
+pub const TopKRouterCfg = struct {
+    tokens_pad: i64,
+    num_experts: i64,
+    topk: i64,
+    norm_topk_prob: bool,
+    routed_scaling_factor_bits: u32,
+    softmax_topk: bool = false,
+    capability: Capability = .v7x,
+};
+
+/// Fused VMEM-resident TensorCore top-K router for sigmoid/biased MoE routing:
+/// replaces XLA `sort_prefixfusion` + SparseCore `gather_fusion` + normalize/scale/mask
+/// with `topk` vectorized `[8, 128]` argmax-and-gather passes (combining chunks before a
+/// single `maximumf` reduction) and SMEM scalar-prefetched `positions`.
+fn runTopKRouter(b: *mtt.Builder, cfg: TopKRouterCfg) mtt.FinishError!void {
+    const lanes: i64 = cfg.capability.numLanes();
+    const sublanes: i64 = cfg.capability.numSublanes();
+    std.debug.assert(lanes == 128 and sublanes == 8);
+    std.debug.assert(@mod(cfg.tokens_pad, sublanes) == 0 and cfg.tokens_pad >= sublanes);
+    std.debug.assert(@mod(cfg.num_experts, lanes) == 0 and cfg.num_experts >= lanes and cfg.num_experts <= 512);
+    std.debug.assert(cfg.topk >= 1 and cfg.topk <= 16);
+
+    const a = try b.declareArgsOpts(.{
+        .positions = .{ .ref = .{ .shape = &.{cfg.tokens_pad}, .dtype = .i32, .memory_space = .smem, .role = .scalar_prefetch } },
+        .scores = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.num_experts }, .dtype = .f32, .memory_space = .vmem } },
+        .biased = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, cfg.num_experts }, .dtype = .f32, .memory_space = .vmem } },
+        .weights = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, lanes }, .dtype = .f32, .memory_space = .vmem, .role = .output } },
+        .ids = .{ .ref = .{ .shape = &.{ cfg.tokens_pad, lanes }, .dtype = .i32, .memory_space = .vmem, .role = .output } },
+    }, &.{}, .{
+        .core_type = .tc,
+        .dimension_semantics = &.{},
+        .scalar_prefetch = 1,
+    });
+
+    const n_chunks: usize = @intCast(@divExact(cfg.num_experts, lanes));
+    const topk_u: usize = @intCast(cfg.topk);
+    const tile_8x128: []const i64 = &.{ sublanes, lanes };
+    const zero_f32 = b.zeros(tile_8x128, .f32);
+    const zero_i32 = b.zeros(tile_8x128, .i32);
+    const neg1_i32 = b.splat(@as(i32, -1), tile_8x128, .i32);
+    const neg_inf_v = b.splat(-std.math.inf(f32), tile_8x128, .f32);
+    const neg_inf_8 = b.splat(-std.math.inf(f32), &.{sublanes}, .f32);
+    const zero_8 = b.zeros(&.{sublanes}, .f32);
+    const big_f32: f32 = 1e9;
+    const big_v = b.splat(big_f32, tile_8x128, .f32);
+    const big_8 = b.splat(big_f32, &.{sublanes}, .f32);
+    const scale_f32: f32 = @bitCast(cfg.routed_scaling_factor_bits);
+    const scale_f_v = b.splat(scale_f32, tile_8x128, .f32);
+    const eps_v = b.splat(@as(f32, 1e-20), tile_8x128, .f32);
+
+    const row_iota = b.iota(tile_8x128, .i32, &.{0});
+    const lane_iota0 = b.iota(tile_8x128, .i32, &.{1});
+    var lane_i32: [4]mtt.Value = undefined;
+    var lane_f32: [4]mtt.Value = undefined;
+    for (0..n_chunks) |c| {
+        lane_i32[c] = if (c == 0)
+            lane_iota0
+        else
+            b.addi(lane_iota0, b.splat(@as(i32, @intCast(c * 128)), tile_8x128, .i32));
+        lane_f32[c] = b.arithSitofp(lane_i32[c], .f32);
+    }
+
+    const c0 = b.constant(.i32, 0);
+    const c8 = b.constant(.i32, sublanes);
+    const z_idx = b.constIndex(0);
+    var row_lp = b.openFor(c0, b.constant(.i32, cfg.tokens_pad), c8, .{});
+    {
+        const r_base = row_lp.iv;
+        const r_idx = b.toIndex(r_base);
+        var s_chunks: [4]mtt.Value = undefined;
+        var b_chunks: [4]mtt.Value = undefined;
+        for (0..n_chunks) |c| {
+            const col_idx = b.constIndex(@as(i64, @intCast(c * 128)));
+            s_chunks[c] = b.vectorLoadShape(a.scores, &.{ r_idx, col_idx }, tile_8x128);
+            b_chunks[c] = b.vectorLoadShape(a.biased, &.{ r_idx, col_idx }, tile_8x128);
+        }
+
+        var out_ids_v = zero_i32;
+        var out_w_v = zero_f32;
+        var sum_w_v = zero_f32;
+
+        for (0..topk_u) |k| {
+            // Combine chunks in VPU before one single cross-lane maximumf reduction.
+            var b_max = b_chunks[0];
+            for (1..n_chunks) |c| b_max = b.maximumf(b_max, b_chunks[c]);
+            const m_v = b.broadcastTo(b.shapeCast(b.multiReduction(.maximumf, b_max, neg_inf_8, &.{1}), &.{ sublanes, 1 }), tile_8x128);
+
+            // Deterministic tie-break: smallest expert index matching `m_v` (exact in f32 for E <= 512).
+            var cand_min = b.select(b.cmpf(.oeq, b_chunks[0], m_v), lane_f32[0], big_v);
+            for (1..n_chunks) |c| {
+                cand_min = b.minimumf(cand_min, b.select(b.cmpf(.oeq, b_chunks[c], m_v), lane_f32[c], big_v));
+            }
+            const win_f32_v = b.broadcastTo(b.shapeCast(b.multiReduction(.minimumf, cand_min, big_8, &.{1}), &.{ sublanes, 1 }), tile_8x128);
+            const win_v = b.arithFptosi(win_f32_v, .i32);
+
+            // Mask winner to -inf and gather its raw score in the same pass.
+            var score_hit = zero_f32;
+            for (0..n_chunks) |c| {
+                const hit = b.cmpi(.eq, lane_i32[c], win_v);
+                b_chunks[c] = b.select(hit, neg_inf_v, b_chunks[c]);
+                score_hit = b.addf(score_hit, b.select(hit, s_chunks[c], zero_f32));
+            }
+            const win_score_v = b.broadcastTo(b.shapeCast(b.multiReduction(.add, score_hit, zero_8, &.{1}), &.{ sublanes, 1 }), tile_8x128);
+            sum_w_v = b.addf(sum_w_v, win_score_v);
+
+            const k_mask = b.cmpi(.eq, lane_iota0, b.splat(@as(i32, @intCast(k)), tile_8x128, .i32));
+            out_ids_v = b.select(k_mask, win_v, out_ids_v);
+            out_w_v = b.select(k_mask, win_score_v, out_w_v);
+        }
+
+        const scaled_w = if (cfg.softmax_topk) blk: {
+            const k_valid = b.cmpi(.slt, lane_iota0, b.splat(@as(i32, @intCast(cfg.topk)), tile_8x128, .i32));
+            const masked_w = b.select(k_valid, out_w_v, neg_inf_v);
+            const max_w_v = b.broadcastTo(b.shapeCast(b.multiReduction(.maximumf, masked_w, neg_inf_8, &.{1}), &.{ sublanes, 1 }), tile_8x128);
+            const exp_in = b.select(k_valid, b.subf(out_w_v, max_w_v), zero_f32);
+            const exp_w = b.select(k_valid, b.exp(exp_in), zero_f32);
+            const sum_exp_v = b.broadcastTo(b.shapeCast(b.multiReduction(.add, exp_w, zero_8, &.{1}), &.{ sublanes, 1 }), tile_8x128);
+            break :blk b.mulf(exp_w, b.divf(scale_f_v, sum_exp_v));
+        } else blk: {
+            const scale_v = if (cfg.norm_topk_prob)
+                b.divf(scale_f_v, b.addf(sum_w_v, eps_v))
+            else
+                scale_f_v;
+            break :blk b.mulf(out_w_v, scale_v);
+        };
+
+        // Fast check in SMEM: when all 8 rows have `position >= 0` (full batch), skip masking.
+        var p_s: [8]mtt.Value = undefined;
+        var min_p: mtt.Value = undefined;
+        inline for (0..8) |dr| {
+            const r_dr = if (dr == 0) r_base else b.addi(r_base, b.constant(.i32, @as(i64, @intCast(dr))));
+            p_s[dr] = b.scalarLoad(a.positions, &.{b.toIndex(r_dr)});
+            min_p = if (dr == 0) p_s[dr] else b.minsi(min_p, p_s[dr]);
+        }
+        var if_all_act = b.openIfElse(b.cmpi(.sge, min_p, c0), .{});
+        {
+            b.vectorStoreAt(a.weights, scaled_w, &.{ r_idx, z_idx });
+            b.vectorStoreAt(a.ids, out_ids_v, &.{ r_idx, z_idx });
+            if_all_act.elseBranch();
+            {
+                var pos_v = zero_i32;
+                inline for (0..8) |dr| {
+                    const rm = b.cmpi(.eq, row_iota, b.splat(@as(i32, @intCast(dr)), tile_8x128, .i32));
+                    pos_v = b.select(rm, b.splat(p_s[dr], tile_8x128, .i32), pos_v);
+                }
+                const is_act = b.cmpi(.sge, pos_v, zero_i32);
+                b.vectorStoreAt(a.weights, b.select(is_act, scaled_w, zero_f32), &.{ r_idx, z_idx });
+                b.vectorStoreAt(a.ids, b.select(is_act, out_ids_v, neg1_i32), &.{ r_idx, z_idx });
+            }
+            if_all_act.close();
+        }
+        row_lp.close();
+    }
+}
+
+pub const TopKRouterKernel = mtt_kernel.Kernel(TopKRouterCfg, .{
+    .name = "moe_topk_router_tc",
+    .target_serde_version = mtt_kernel.serde_version,
+    .inputs = &.{ "positions", "scores", "biased" },
+    .outputs = &.{ "weights", "ids" },
+    .run = runTopKRouter,
 });

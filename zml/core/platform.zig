@@ -95,12 +95,17 @@ pub const Memory = struct {
     }
 
     pub fn isOfKind(self: Memory, kind_: Kind) bool {
+        if (std.mem.eql(u8, self.kind(), "vmem")) {
+            return false;
+        }
+
         switch (self.platform.target) {
             .cuda, .rocm, .oneapi, .tpu, .furiosa => {
                 const zml_kind: Memory.Kind = switch (self.kind().len) {
                     "device".len => .device,
                     "pinned_host".len => .host_pinned,
                     "unpinned_host".len => .host_unpinned,
+                    "vmem".len => .device,
                     else => std.debug.panic("unknown memory {s}", .{self.kind()}),
                 };
                 return zml_kind == kind_;

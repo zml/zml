@@ -60,6 +60,62 @@ pub const Linear = struct {
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
 
+    /// Applies one layer `layer_idx` of a per-layer stacked Linear (`weight` has leading `.layer`
+    /// axis `[L, ...]`). On TPU quantized weights, indexes layer `layer_idx` zero-copy inside the
+    /// Mosaic kernel instead of emitting an HBM `slice` copy before `custom-call`.
+    pub fn forwardLayer(self: Linear, x: Tensor, out_dtype: DataType, layer_idx: usize) Tensor {
+        const li: i64 = @intCast(layer_idx);
+        const platform = zml.Compiler.current().platform;
+        if (platform.target == .tpu) {
+            if (self.quantization) |q| {
+                if (self.bias == null and q.global_scale == null and q.input_scale == null and !q.swizzled_scales and self.weight.rank() == 3 and q.scales.rank() == 3) {
+                    const rhs_2d = self.weight.shape().remove(0);
+                    const lhs_k = x.axis(self.tag);
+                    const rhs_k = rhs_2d.axis(self.tag);
+                    const rhs_n: i64 = 1 - @as(i64, rhs_k);
+                    const res_shape = x.shape().setDim(lhs_k, rhs_2d.dim(rhs_n)).setTag(lhs_k, rhs_2d.tag(@as(usize, @intCast(rhs_n)))).withDtype(out_dtype);
+                    const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
+                    return scaled_dot.callLayer(
+                        x,
+                        self.weight,
+                        scales,
+                        li,
+                        res_shape,
+                        .{
+                            .lhs_batching = &.{},
+                            .rhs_batching = &.{},
+                            .lhs_contracting = &.{@intCast(lhs_k)},
+                            .rhs_contracting = &.{@intCast(rhs_k)},
+                        },
+                        .{ .scheme = q.scheme },
+                    );
+                }
+            }
+        }
+        const slicePreserve = struct {
+            fn call(t: Tensor, idx: i64) Tensor {
+                const s = t.slice(0, .single(idx));
+                if (t.shape()._sharding.mesh) |mesh| {
+                    return s.withPartitioning(mesh, t.shape().remove(0)._sharding.partition);
+                }
+                return s;
+            }
+        }.call;
+        const sliced: Linear = .{
+            .weight = slicePreserve(self.weight, li),
+            .bias = if (self.bias) |b| slicePreserve(b, li) else null,
+            .tag = self.tag,
+            .quantization = if (self.quantization) |q| .{
+                .scales = slicePreserve(q.scales, li),
+                .scheme = q.scheme,
+                .global_scale = q.global_scale,
+                .input_scale = q.input_scale,
+                .swizzled_scales = q.swizzled_scales,
+            } else null,
+        };
+        return sliced.forward(x, out_dtype);
+    }
+
     /// Apply this layer to reusable quantized activation values and scales.
     /// Convert to output_dtype before adding bias.
     pub fn forwardQuantized(self: Linear, input: quantization.QuantizedInput, output_dtype: DataType) Tensor {
@@ -358,6 +414,48 @@ test "block128 scaled dot layouts" {
             }
         }
     }
+    // Exercise TPU inner-K linear streaming (`runLinearKStream`: VMEM I/O for m=8,16, HBM I/O for m=1,
+    // scale-group caching across k_slab=512/1024/2048, and odd-256 tail).
+    if (platform.target == .tpu) {
+        inline for (.{
+            .{ .{ .m = 1, .k = 2048 }, .{ .k = 2048, .n = 512 } },
+            .{ .{ .m = 8, .k = 2048 }, .{ .k = 2048, .n = 768 } },
+            .{ .{ .m = 16, .k = 4096 }, .{ .k = 4096, .n = 512 } },
+            .{ .{ .m = 16, .k = 2048 }, .{ .k = 2048, .n = 2048 } },
+            .{ .{ .m = 16, .k = 1024 }, .{ .k = 1024, .n = 4096 } },
+        }) |layout| {
+            const x: Tensor = .init(layout[0], .bf16);
+            const w: Tensor = .init(layout[1], .bf16);
+            const scales: Tensor = .init(w.shape().setDim(.n, @divExact(w.dim(.n), 128)).setDim(.k, @divExact(w.dim(.k), 128)).withDtype(.f32), .f32);
+            var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales, dtype, false }, .{});
+            defer exe.deinit();
+            var buffers: [3]zml.Buffer = undefined;
+            var initialized: usize = 0;
+            defer for (buffers[0..initialized]) |*buffer| buffer.deinit();
+            for ([_]Shape{ x.shape(), w.shape(), scales.shape() }, 0..) |shape, i| {
+                const slice = try Slice.alloc(allocator, shape);
+                defer slice.free(allocator);
+                for (0..shape.count()) |j| {
+                    const value: f32 = if (i == 2) @as(f32, @floatFromInt(1 + (j * 3 + j / 4) % 7)) / 16 else @as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + j / 256) % 13)) - 6)) / 8;
+                    if (shape.dtype() == .f32) {
+                        slice.items(f32)[j] = value;
+                    } else {
+                        slice.items(zml.floats.BFloat16)[j] = .fromF32(value);
+                    }
+                }
+                buffers[i] = try zml.Buffer.fromSlice(io, platform, slice);
+                initialized += 1;
+            }
+            var output: zml.Bufferized(Local.Outputs) = undefined;
+            var runner = try exe.runner(allocator);
+            defer runner.deinit(allocator);
+            runner.run(io, .{ buffers[0], buffers[1], buffers[2] }, .{&output}, .{ .wait = true });
+            defer zml.Buffer.deinitAll(Local.Outputs, &output);
+            var expected = try output.expected.toSliceAlloc(allocator, io);
+            defer expected.free(allocator);
+            try zml.testing.expectClose(io, expected, output.actual, .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.02 });
+        }
+    }
 }
 
 /// `shape` with every dimension collapsed to 1
@@ -471,6 +569,17 @@ pub fn rmsNorm(x_: Tensor, axis: anytype, eps: f32) Tensor {
     const variance = x.powByConst(2).mean(ax);
     const rsqrt = Tensor.rsqrt(variance.addConstant(eps));
     return x.mul(rsqrt.broad(x.shape())).convert(x_.dtype());
+}
+
+/// Zero-copy layer-indexed RMSNorm over stacked `gamma: f32[L_pad, D]`, using a fused single-pass
+/// Mosaic TPU kernel when eligible and falling back to standard `rmsNorm` otherwise.
+pub fn rmsNormLayer(x: Tensor, gamma_stacked: Tensor, layer_idx: usize, eps: f32) Tensor {
+    return scaled_dot.rmsnorm.forwardLayer(x, gamma_stacked, layer_idx, eps);
+}
+
+/// Fused zero-copy layer-indexed `res = residual + delta; norm = rmsNorm(res) * gamma[layer_idx]`.
+pub fn addRmsNormLayer(residual: Tensor, delta: Tensor, gamma_stacked: Tensor, layer_idx: usize, eps: f32) struct { Tensor, Tensor } {
+    return scaled_dot.rmsnorm.forwardAddLayer(residual, delta, gamma_stacked, layer_idx, eps);
 }
 
 /// Center and scale by the variance.
