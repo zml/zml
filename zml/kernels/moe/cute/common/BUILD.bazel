@@ -5,6 +5,7 @@ filegroup(
     srcs = [
         "launch.zig",
         "moe.zig",
+        "mxfp8.zig",
         "nvfp4.zig",
         "reduce.zig",
     ],

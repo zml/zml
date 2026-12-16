@@ -16,7 +16,7 @@ const isDirect = common.isDirect;
 const persistentCtas = common.persistentCtas;
 const reduce = common.reduce;
 const route = common.route;
-pub const mxfp4 = @import("mxfp4.zig");
+const mxfp8 = common.mxfp8;
 pub const mxfp4_persistent = @import("persistent_mxfp4.zig");
 pub const nvfp4_persistent = @import("persistent_nvfp4.zig");
 
@@ -33,23 +33,7 @@ pub fn validateOptions(opts: Options) void {
     }
 }
 
-pub const Mxfp4Inputs = struct {
-    /// `[tokens, hidden]` BF16.
-    x: zml.Tensor,
-    /// `[tokens, topk]` FP32.
-    routing_weights: zml.Tensor,
-    /// `[experts, 2 * intermediate, hidden / 2]` packed FP4, gate/up rows interleaved by 8.
-    w1: zml.Tensor,
-    /// `[experts, hidden / 128, 2 * intermediate]` i32 words of four E8M0 scales,
-    /// in MN-major 128x4 atoms, with rows interleaved like `w1`.
-    s1: zml.Tensor,
-    /// `[experts, hidden, intermediate / 2]` packed FP4.
-    w2: zml.Tensor,
-    /// `[experts, intermediate / 128, hidden]` i32 words in MN-major 128x4 atoms.
-    s2: zml.Tensor,
-    /// `[tokens, topk]` local expert ids.
-    ids: zml.Tensor,
-};
+pub const Mxfp4Inputs = common.Mxfp4Inputs;
 
 /// The boundary quantizer handles four 128-column tiles per CTA. The GEMMs
 /// support 128-column tiles and a fixed set of reduction tile counts.
@@ -110,7 +94,7 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
     down_cfg.k = intermediate;
     down_cfg.epilogue = .route_rows;
 
-    const q1 = mxfp4.groupedQuantize(a.x, routing.route_map orelse routing.schedule, .{
+    const q1 = mxfp8.groupedQuantize(a.x, routing.route_map orelse routing.schedule, .{
         .tokens = tokens,
         .hidden = hidden,
         .topk = topk,
@@ -141,7 +125,6 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
 }
 
 test {
-    _ = mxfp4;
     _ = mxfp4_persistent;
     _ = nvfp4_persistent;
 }
