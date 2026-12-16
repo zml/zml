@@ -26,6 +26,14 @@ jobs:
               - runs-on=${{ github.run_id }}-${{ github.run_attempt }}-ci-cpu-amd64
               - runner=large-runner-amd64
 
+          - target: cpu
+            arch: arm64
+            bazel_common_opts: ""
+            run_tests: true
+            runner_labels:
+              - runs-on=${{ github.run_id }}-${{ github.run_attempt }}-ci-cpu-arm64
+              - runner=large-runner-arm64
+
           - target: neuron
             arch: amd64
             bazel_common_opts: "--@zml//platforms:neuron=true --@zml//platforms:cpu=false"
