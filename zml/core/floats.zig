@@ -14,12 +14,13 @@ fn FloatConversionHelpers(Float: type) type {
         }
     }
 
-    const zero = FloatHelpers(Float).zero;
+    const Helpers = FloatHelpers(Float);
+    const zero = Helpers.zero;
 
     return struct {
         const mantissa_bits: u8 = @typeInfo(@FieldType(Float, "mantissa")).int.bits;
         const f32_mantissa_bits: u8 = @typeInfo(@FieldType(Float32, "mantissa")).int.bits;
-        const exp_off: u8 = Float32.exp_bias - Float.exp_bias;
+        const exp_off: u8 = FloatHelpers(Float32).exp_bias - Helpers.exp_bias;
 
         /// Lossy conversion from f32 with round-to-nearest, ties-to-even.
         pub fn fromF32(f: f32) Float {
@@ -44,7 +45,7 @@ fn FloatConversionHelpers(Float: type) type {
                     std.debug.panic("{} doesn't have infinite representations", .{Float});
             }
 
-            if (Float.unsigned_zero and exponent_with_carry == 0 and rounded_mantissa == 0) return zero;
+            if (Helpers.unsigned_zero and exponent_with_carry == 0 and rounded_mantissa == 0) return zero;
 
             return .{
                 .sign = vf32.sign,
@@ -130,10 +131,16 @@ fn FloatHelpers(Float: type) type {
     }
 
     return struct {
+        const exp_bias: i16 = if (@hasDecl(Float, "exp_bias"))
+            Float.exp_bias
+        else
+            std.math.maxInt(@Int(.unsigned, @bitSizeOf(@FieldType(Float, "exponent")) - 1));
+        const unsigned_zero = @hasDecl(Float, "unsigned_zero") and Float.unsigned_zero;
+
         pub const zero: Float = .{ .sign = 0, .exponent = 0, .mantissa = 0 };
 
         pub fn neg(x: Float) Float {
-            if (Float.unsigned_zero and x.exponent == 0 and x.mantissa == 0) return x;
+            if (unsigned_zero and x.exponent == 0 and x.mantissa == 0) return x;
 
             return .{
                 .sign = x.sign ^ 1,
@@ -156,8 +163,6 @@ pub const Float32 = packed struct(u32) {
     exponent: u8,
     sign: u1,
 
-    const exp_bias: i16 = 127;
-    const unsigned_zero = false;
     pub const nan: Float32 = .{ .sign = 0, .exponent = std.math.maxInt(u8), .mantissa = 1 };
     pub const max: Float32 = .{ .sign = 0, .exponent = std.math.maxInt(u8) - 1, .mantissa = std.math.maxInt(u23) };
     pub const min: Float32 = neg(max);
@@ -188,8 +193,6 @@ pub const Float64 = packed struct(u64) {
     exponent: u11,
     sign: u1,
 
-    const exp_bias: i16 = 1023;
-    const unsigned_zero = false;
     pub const nan: Float64 = .{ .sign = 0, .exponent = std.math.maxInt(u11), .mantissa = 1 };
     pub const max: Float64 = .{ .sign = 0, .exponent = std.math.maxInt(u11) - 1, .mantissa = std.math.maxInt(u32) };
     pub const min: Float64 = neg(max);
@@ -219,8 +222,8 @@ pub const Float8E4M3B11FNUZ = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
-    const exp_bias: i16 = 11;
-    const unsigned_zero = true;
+    pub const exp_bias: i16 = 11;
+    pub const unsigned_zero = true;
     pub const nan: Float8E4M3B11FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E4M3B11FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3B11FNUZ = neg(max);
@@ -242,8 +245,6 @@ pub const Float8E4M3FN = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
-    const exp_bias: i16 = 7;
-    const unsigned_zero = false;
     pub const nan: Float8E4M3FN = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const max: Float8E4M3FN = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = 0b110 };
     pub const min: Float8E4M3FN = neg(max);
@@ -265,8 +266,8 @@ pub const Float8E4M3FNUZ = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
-    const exp_bias: i16 = 8;
-    const unsigned_zero = true;
+    pub const exp_bias: i16 = 8;
+    pub const unsigned_zero = true;
     pub const nan: Float8E4M3FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E4M3FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3FNUZ = neg(max);
@@ -326,8 +327,6 @@ pub const Float8E5M2 = packed struct(u8) {
     exponent: u5,
     sign: u1,
 
-    const exp_bias: i16 = 15;
-    const unsigned_zero = false;
     pub const nan: Float8E5M2 = .{ .sign = 0, .exponent = std.math.maxInt(u5), .mantissa = 0b01 };
     pub const max: Float8E5M2 = .{ .sign = 0, .exponent = 0b11110, .mantissa = std.math.maxInt(u2) };
     pub const min: Float8E5M2 = neg(max);
@@ -351,8 +350,8 @@ pub const Float8E5M2FNUZ = packed struct(u8) {
     exponent: u5,
     sign: u1,
 
-    const exp_bias: i16 = 16;
-    const unsigned_zero = true;
+    pub const exp_bias: i16 = 16;
+    pub const unsigned_zero = true;
     pub const nan: Float8E5M2FNUZ = .{ .sign = 1, .exponent = 0, .mantissa = 0 };
     pub const max: Float8E5M2FNUZ = .{ .sign = 0, .exponent = std.math.maxInt(u5), .mantissa = std.math.maxInt(u2) };
     pub const min: Float8E5M2FNUZ = neg(max);
@@ -395,8 +394,6 @@ pub const BFloat16 = packed struct(u16) {
     exponent: u8,
     sign: u1,
 
-    const exp_bias: i16 = 127;
-    const unsigned_zero = false;
     pub const nan: BFloat16 = .{ .sign = 0, .exponent = std.math.maxInt(u8), .mantissa = 1 };
     pub const max: BFloat16 = .{ .sign = 0, .exponent = 0b11111110, .mantissa = std.math.maxInt(u7) };
     pub const min: BFloat16 = neg(max);
@@ -457,8 +454,6 @@ pub const Float8E4M3 = packed struct(u8) {
     exponent: u4,
     sign: u1,
 
-    const exp_bias: i16 = 7;
-    const unsigned_zero = false;
     pub const nan: Float8E4M3 = .{ .sign = 0, .exponent = std.math.maxInt(u4), .mantissa = 1 };
     pub const max: Float8E4M3 = .{ .sign = 0, .exponent = 0b1110, .mantissa = std.math.maxInt(u3) };
     pub const min: Float8E4M3 = neg(max);
@@ -482,8 +477,6 @@ pub const Float8E3M4 = packed struct(u8) {
     exponent: u3,
     sign: u1,
 
-    const exp_bias: i16 = 3;
-    const unsigned_zero = false;
     pub const nan: Float8E3M4 = .{ .sign = 0, .exponent = std.math.maxInt(u3), .mantissa = 1 };
     pub const max: Float8E3M4 = .{ .sign = 0, .exponent = 0b110, .mantissa = std.math.maxInt(u4) };
     pub const min: Float8E3M4 = neg(max);
@@ -507,8 +500,6 @@ pub const Float8E8M0 = packed struct(u8) {
     exponent: u8,
     sign: u0 = 0,
 
-    const exp_bias: i16 = 127;
-    const unsigned_zero = false;
     pub const max: Float8E8M0 = .{ .exponent = std.math.maxInt(u8) };
     pub const min: Float8E8M0 = .{ .exponent = 0 };
     pub const min_scale: f32 = @bitCast(Float32{ .sign = 0, .exponent = 0, .mantissa = 0b1 << 22 });
@@ -549,8 +540,6 @@ pub const Float4E2M1 = packed struct(u4) {
     exponent: u2,
     sign: u1,
 
-    const exp_bias: i16 = 1;
-    const unsigned_zero = false;
     pub const max: Float4E2M1 = .{ .sign = 0, .exponent = std.math.maxInt(u2), .mantissa = std.math.maxInt(u1) };
     pub const min: Float4E2M1 = neg(max);
     const Helpers = FloatHelpers(@This());
