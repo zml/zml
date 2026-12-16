@@ -26,6 +26,7 @@ pub const GlobalScale = struct {
 pub const QuantMode = enum {
     none,
     fp8_block128,
+    fp8_per_tensor,
     mxfp8,
     nvfp4,
 };

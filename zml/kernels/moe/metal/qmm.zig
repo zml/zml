@@ -95,12 +95,12 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const row_w_bytes = switch (mode) {
                 .none => k_u64.mul(@as(u64, act_scalar.size())),
                 .nvfp4 => k_u64.div(@as(u64, 2)),
-                .fp8_block128, .mxfp8 => k_u64,
+                .fp8_block128, .fp8_per_tensor, .mxfp8 => k_u64,
             };
             const kk0_w_bytes = switch (mode) {
                 .none => kk0.to(.ulong).mul(@as(u64, act_scalar.size())),
                 .nvfp4 => kk0.shr(1).to(.ulong),
-                .fp8_block128, .mxfp8 => kk0.to(.ulong),
+                .fp8_block128, .fp8_per_tensor, .mxfp8 => kk0.to(.ulong),
             };
 
             const k_aligned_vec = switch (mode) {
@@ -115,6 +115,7 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
             const w_row = w_base.add(en.mul(row_w_bytes).add(kk0_w_bytes));
             const s_row = switch (mode) {
                 .fp8_block128 => s_base.add(e_u64.mul(nb_u64).add(safe_n.shr(7).to(.ulong)).mul(kb_u64).mul(@as(u64, if (act_cfg.scale_f32) 4 else 2))),
+                .fp8_per_tensor => s_base.add(e_u64.mul(@as(u64, if (act_cfg.scale_f32) 4 else 2))),
                 .mxfp8 => s_base.add(en.mul(k_u64.div(@as(u64, 32)))),
                 .nvfp4 => s_base.add(en.mul(k_u64.div(@as(u64, 16)))),
                 .none => s_base,
@@ -214,10 +215,11 @@ fn MoeWsLoader(comptime act_scalar: Scalar, comptime bk: usize, comptime bn: usi
                             if_vec.close();
                         }
                     },
-                    .fp8_block128, .mxfp8 => {
+                    .fp8_block128, .fp8_per_tensor, .mxfp8 => {
                         const w_ptr = self.w_row.add(k_base.to(.ulong));
                         const sc = switch (self.mode) {
                             .fp8_block128 => common.loadF8Scale(self.act_cfg, self.s_row, k0.shr(7)).mul(256.0),
+                            .fp8_per_tensor => common.loadF8Scale(self.act_cfg, self.s_row, b.constant(.int, 0)).mul(256.0),
                             .mxfp8 => common.decE8m0Scale(b, self.s_row.load(k0.shr(5)), 256.0),
                             else => unreachable,
                         };
@@ -675,6 +677,7 @@ test "qmm NAX and Steel kernels emit verified AIR across formats and BMs" {
         .{ QuantMode.none, Scalar.half },
         .{ QuantMode.none, Scalar.float },
         .{ QuantMode.fp8_block128, Scalar.bfloat },
+        .{ QuantMode.fp8_per_tensor, Scalar.bfloat },
         .{ QuantMode.mxfp8, Scalar.bfloat },
         .{ QuantMode.nvfp4, Scalar.bfloat },
     }) |entry| {
