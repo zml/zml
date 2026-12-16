@@ -148,6 +148,8 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
     k = k.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
     v = v.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
 
+    if (model.flash_attention) return attnBackwardFlash(attn, x, gradOut, q, k, v);
+
     const hd: f32 = @floatFromInt(k.dim(.hd));
     const s = model.mm(q, k, .hd).scale(1.0 / @sqrt(hd));
     const mask = zml.nn.causalAttnMask(.{ .q = s.dim(.q), .k = s.dim(.k) }, s.dtype(), null);
@@ -185,6 +187,33 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
         .n_embd = attn.n_embd,
     } };
 }
+/// `attnBackward` with the FlashAttention-2 kernels: P and dS are recomputed per tile from the
+/// forward logsumexp instead of materializing {b, h, q, k}.
+fn attnBackwardFlash(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor, q: zml.Tensor, k: zml.Tensor, v: zml.Tensor) Backward(model.Attn) {
+    const fwd = model.flashForward(q, k, v); // out {b, q, h, hd}
+    const y2 = fwd.out.convert(.f32).merge(.{ .dout = .{ .h, .hd } }); // {b, q, dout}
+
+    const proj = linearBackward(attn.c_proj, y2, gradOut);
+    const dy = proj.dx
+        .rename(.{ .t = .q })
+        .splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }); // {b, q, h, hd}
+    const g = model.flashBackward(q, k, v, fwd, dy);
+
+    const dq_ = g.dq.convert(.f32).transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .q = .t });
+    const dk_ = g.dk.convert(.f32).transpose(.{ .b, .k, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .k = .t });
+    const dv_ = g.dv.convert(.f32).transpose(.{ .b, .k, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .k = .t });
+    const dqkv = zml.Tensor.concatenate(&.{ dq_, dk_, dv_ }, .dout); // {b, t, 3 * d}
+
+    const fc = linearBackward(attn.c_attn, x, dqkv);
+
+    return .{ .dx = fc.dx, .grad = .{
+        .c_attn = fc.grad,
+        .c_proj = proj.grad,
+        .n_head = attn.n_head,
+        .n_embd = attn.n_embd,
+    } };
+}
+
 pub fn blockBackward(block: model.Block, input: zml.Tensor, dout: zml.Tensor) Backward(model.Block) {
     // forward
     // a   = ln_1(x)

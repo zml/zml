@@ -159,3 +159,11 @@ zig_binary(
 #        "@zml//zml",
 #    ],
 #)
+
+zig_binary(
+    visibility = ["//visibility:public"],
+    name = "flash-check",
+    main = "flash_check.zig",
+    srcs = SRCS,
+    deps = ["@zml//zml"],
+)

@@ -26,6 +26,59 @@ pub fn mmIn(x: zml.Tensor) zml.Tensor {
     return x.convert(matmul_dtype);
 }
 
+/// Causal attention through the CuTe FlashAttention-2 kernels (CUDA, bf16) instead of the
+/// materialized {b, h, q, k} scores: forward returns the logsumexp the backward needs.
+pub var flash_attention: bool = false;
+
+const flash = zml.flash_attention.cute;
+
+/// Kernels run on the local batch shard of the "dp" mesh.
+fn batchSpec() zml.Sharding.Partitioning.Logical {
+    return .parse(.{ .b = .data });
+}
+
+const FlashForward = struct {
+    q: zml.Tensor,
+    k: zml.Tensor,
+    v: zml.Tensor,
+
+    fn body(args: FlashForward, _: struct { out: zml.Shape, lse: zml.Shape }) flash.TrainOutput {
+        return flash.attentionTrain(args.q, args.k, args.v);
+    }
+};
+
+/// q: {b, q, h, hd}, k, v: {b, k, h, hd} -> out: {b, q, h, hd} bf16, lse: {b, h, q} f32.
+pub fn flashForward(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor) flash.TrainOutput {
+    const args: FlashForward = .{ .q = q.convert(.bf16), .k = k.convert(.bf16), .v = v.convert(.bf16) };
+    const lse = zml.Shape.init(.{ .b = q.dim(.b), .h = q.dim(.h), .q = q.dim(.q) }, .f32);
+    return zml.ops.manualComputation(FlashForward.body, args, .{ .out = args.q.shape(), .lse = lse }, zml.Compiler.current().mesh(.dp), .{
+        .in_specs = .{ .q = batchSpec(), .k = batchSpec(), .v = batchSpec() },
+        .out_specs = .{ .out = batchSpec(), .lse = batchSpec() },
+    });
+}
+
+const FlashBackward = struct {
+    q: zml.Tensor,
+    k: zml.Tensor,
+    v: zml.Tensor,
+    out: zml.Tensor,
+    lse: zml.Tensor,
+    dout: zml.Tensor,
+
+    fn body(args: FlashBackward, _: struct { dq: zml.Shape, dk: zml.Shape, dv: zml.Shape }) flash.Gradients {
+        return flash.attentionBackward(args.q, args.k, args.v, args.out, args.lse, args.dout);
+    }
+};
+
+/// Gradients of `flashForward` with respect to q, k, v (bf16), given its result and dout {b, q, h, hd}.
+pub fn flashBackward(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, fwd: flash.TrainOutput, dout: zml.Tensor) flash.Gradients {
+    const args: FlashBackward = .{ .q = q.convert(.bf16), .k = k.convert(.bf16), .v = v.convert(.bf16), .out = fwd.out, .lse = fwd.lse, .dout = dout.convert(.bf16) };
+    return zml.ops.manualComputation(FlashBackward.body, args, .{ .dq = args.q.shape(), .dk = args.k.shape(), .dv = args.v.shape() }, zml.Compiler.current().mesh(.dp), .{
+        .in_specs = .{ .q = batchSpec(), .k = batchSpec(), .v = batchSpec(), .out = batchSpec(), .lse = batchSpec(), .dout = batchSpec() },
+        .out_specs = .{ .dq = batchSpec(), .dk = batchSpec(), .dv = batchSpec() },
+    });
+}
+
 pub const Mlp = struct {
     c_fc: zml.nn.Linear,
     c_proj: zml.nn.Linear,
@@ -93,13 +146,15 @@ pub const Attn = struct {
         v = v.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .k }); // Same axis as k
 
         // Self-attention
-        var att = mm(q, k, .hd);
-        const hd: f32 = @floatFromInt(k.dim(.hd));
-        att = att.scale(1.0 / @sqrt(hd));
-        const mask = zml.nn.causalAttnMask(.{ .q = att.dim(.q), .k = att.dim(.k) }, att.dtype(), null);
-        att = att.add(mask.broad(att.shape()));
-        att = att.softmax(.k);
-        var y = mm(att, v, .k);
+        var y = if (flash_attention) flashForward(q, k, v).out.convert(.f32) else blk: {
+            var att = mm(q, k, .hd);
+            const hd: f32 = @floatFromInt(k.dim(.hd));
+            att = att.scale(1.0 / @sqrt(hd));
+            const mask = zml.nn.causalAttnMask(.{ .q = att.dim(.q), .k = att.dim(.k) }, att.dtype(), null);
+            att = att.add(mask.broad(att.shape()));
+            att = att.softmax(.k);
+            break :blk mm(att, v, .k);
+        };
         y = y.transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } });
 
         return self.c_proj.forward(mmIn(y), .f32).rename(.{ .q = .t });

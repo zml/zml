@@ -8,8 +8,8 @@ const common = @import("common.zig");
 const model = @import("model.zig");
 const optim = @import("optim.zig");
 
-/// Profile the training step
-const profile = false;
+/// Profile steps 5-7 of the training into this directory (optional last CLI argument).
+var profile_dir: ?[]const u8 = null;
 
 const Batch = struct { x: zml.Buffer, y: zml.Buffer };
 
@@ -86,8 +86,8 @@ pub fn trainBatch(
     const warmup = 10;
     var t0: std.Io.Timestamp = .now(io, .awake);
 
-    var profiler: ?zml.Platform.Profiler = if (profile)
-        try platform.profiler(allocator, io, .{ .session_id = "nanogpt" })
+    var profiler: ?zml.Platform.Profiler = if (profile_dir) |dir|
+        try platform.profiler(allocator, io, .{ .session_id = "nanogpt", .repository_path = dir })
     else
         null;
     defer if (profiler) |*p| p.deinit();
@@ -103,7 +103,8 @@ pub fn trainBatch(
         exe.call(io, args, &res, .{});
 
         if (step == 7) if (profiler) |*p| {
-            _ = try p.stop(); // profile steps 5-7
+            // profile steps 5-7
+            if (try p.stop()) |profile| log.info("profile: {s}, {s}", .{ profile.protobuf_path, profile.perfetto_path });
         };
 
         // previous step's weights no longer needed
@@ -145,12 +146,15 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
-    if (args.len != 8) {
-        log.err("Usage: {s} config.json train.bin init.safetensors out.safetensors steps batch_size f32|bf16", .{args[0]});
+    if (args.len != 8 and args.len != 9) {
+        log.err("Usage: {s} config.json train.bin init.safetensors out.safetensors steps batch_size f32|bf16|bf16-flash [profile_dir]", .{args[0]});
         return error.InvalidArguments;
     }
     const config_path, const train_path, const init_path, const out_path, const steps_arg, const b_arg, const precision = args[1..8].*;
-    model.matmul_dtype = std.meta.stringToEnum(zml.DataType, precision) orelse return error.InvalidArguments;
+    if (args.len == 9) profile_dir = args[8];
+    // bf16-flash: bf16 matmuls and the CuTe FlashAttention-2 forward/backward kernels (CUDA).
+    model.flash_attention = std.mem.eql(u8, precision, "bf16-flash");
+    model.matmul_dtype = if (model.flash_attention) .bf16 else std.meta.stringToEnum(zml.DataType, precision) orelse return error.InvalidArguments;
     const steps = try std.fmt.parseInt(usize, steps_arg, 10);
     const batch_size = try std.fmt.parseInt(usize, b_arg, 10);
     const config = try model.parseConfig(allocator, io, config_path);
