@@ -16,11 +16,13 @@ fn FloatConversionHelpers(Float: type) type {
 
     const Helpers = FloatHelpers(Float);
     const zero = Helpers.zero;
+    const unsigned_zero = Helpers.unsigned_zero;
+    const exp_bias = Helpers.exp_bias;
 
     return struct {
         const mantissa_bits: u8 = @typeInfo(@FieldType(Float, "mantissa")).int.bits;
         const f32_mantissa_bits: u8 = @typeInfo(@FieldType(Float32, "mantissa")).int.bits;
-        const exp_off: u8 = FloatHelpers(Float32).exp_bias - Helpers.exp_bias;
+        const exp_off: u8 = FloatHelpers(Float32).exp_bias - exp_bias;
 
         /// Lossy conversion from f32 with round-to-nearest, ties-to-even.
         pub fn fromF32(f: f32) Float {
@@ -45,7 +47,7 @@ fn FloatConversionHelpers(Float: type) type {
                     std.debug.panic("{} doesn't have infinite representations", .{Float});
             }
 
-            if (Helpers.unsigned_zero and exponent_with_carry == 0 and rounded_mantissa == 0) return zero;
+            if (unsigned_zero and exponent_with_carry == 0 and rounded_mantissa == 0) return zero;
 
             return .{
                 .sign = vf32.sign,
