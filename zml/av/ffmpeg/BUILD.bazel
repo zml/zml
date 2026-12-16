@@ -1,0 +1,30 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+load(":ffmpeg.bzl", "ffmpeg_library")
+
+ffmpeg_library(
+    name = "libffmpeg",
+    hdrs = ["ffmpeg.h"],
+    tags = ["manual"],
+    deps = [
+        "@ffmpeg//:avcodec",
+        "@ffmpeg//:avformat",
+        "@ffmpeg//:avutil",
+        # The opus decoder resamples through it.
+        "@ffmpeg//:swresample",
+    ],
+)
+
+zig_library(
+    name = "ffmpeg",
+    import_name = "zml/av/ffmpeg",
+    main = "ffmpeg.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [":libffmpeg"],
+)
+
+zig_test(
+    name = "test",
+    main = "ffmpeg_test.zig",
+    deps = [":ffmpeg"],
+)

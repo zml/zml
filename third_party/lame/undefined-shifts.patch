@@ -1,0 +1,33 @@
+diff -ru a/libmp3lame/bitstream.c b/libmp3lame/bitstream.c
+--- a/libmp3lame/bitstream.c	2026-12-03 17:11:09
++++ b/libmp3lame/bitstream.c	2026-12-03 17:11:30
+@@ -178,7 +178,7 @@
+         assert(j < MAX_LENGTH); /* 32 too large on 32 bit machines */
+         assert(bs->buf_bit_idx < MAX_LENGTH);
+ 
+-        bs->buf[bs->buf_byte_idx] |= ((val >> j) << bs->buf_bit_idx);
++        bs->buf[bs->buf_byte_idx] |= ((unsigned int) (val >> j) << bs->buf_bit_idx);
+         bs->totbit += k;
+     }
+ }
+@@ -209,7 +209,7 @@
+         assert(j < MAX_LENGTH); /* 32 too large on 32 bit machines */
+         assert(bs->buf_bit_idx < MAX_LENGTH);
+ 
+-        bs->buf[bs->buf_byte_idx] |= ((val >> j) << bs->buf_bit_idx);
++        bs->buf[bs->buf_byte_idx] |= ((unsigned int) (val >> j) << bs->buf_bit_idx);
+         bs->totbit += k;
+     }
+ }
+diff -ru a/libmp3lame/quantize.c b/libmp3lame/quantize.c
+--- a/libmp3lame/quantize.c	2026-12-03 17:11:09
++++ b/libmp3lame/quantize.c	2026-12-03 17:11:09
+@@ -895,7 +895,7 @@
+ 
+             scalefac[sfb] = 0;
+             {
+-                int const gain = 210 + (s << (cod_info->scalefac_scale + 1));
++                int const gain = 210 + s * (1 << (cod_info->scalefac_scale + 1));
+                 amp = IPOW20(gain);
+             }
+             j += width * (window + 1);
