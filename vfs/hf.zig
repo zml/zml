@@ -469,7 +469,7 @@ pub const HF = struct {
             defer self.allocator.free(url);
 
             const uri = try std.Uri.parse(url);
-            log.info("Fetching from HF: {s}", .{url});
+            log.debug("Fetching from HF: {s}", .{url});
 
             var req = try self.client.request(.GET, uri, .{
                 .headers = .{
@@ -762,21 +762,38 @@ pub const HF = struct {
         if (reader.state == .finished) return 0;
 
         if (reader.state == .reset) {
-            _ = self.dir_read_states.remove(reader);
+            {
+                self.mutex.lockUncancelable(self.base.inner);
+                defer self.mutex.unlock(self.base.inner);
+
+                _ = self.dir_read_states.remove(reader);
+            }
 
             const handle = self.getDirHandle(reader.dir);
             const repo = Repo.parse(handle.uri) catch return std.Io.Dir.Reader.Error.Unexpected;
             const tree = self.getOrFetchTree(repo) catch return std.Io.Dir.Reader.Error.Unexpected;
             const children = findDirChildren(tree, repo.path) orelse return std.Io.Dir.Reader.Error.Unexpected;
 
-            self.dir_read_states.put(self.allocator, reader, .{
-                .children = children,
-                .index = 0,
-            }) catch return std.Io.Dir.Reader.Error.Unexpected;
+            if (children.len == 0) {
+                reader.state = .finished;
+                return 0;
+            }
 
-            reader.state = if (children.len > 0) .reading else .finished;
-            if (children.len == 0) return 0;
+            {
+                self.mutex.lockUncancelable(self.base.inner);
+                defer self.mutex.unlock(self.base.inner);
+
+                self.dir_read_states.put(self.allocator, reader, .{
+                    .children = children,
+                    .index = 0,
+                }) catch return std.Io.Dir.Reader.Error.Unexpected;
+            }
+
+            reader.state = .reading;
         }
+
+        self.mutex.lockUncancelable(self.base.inner);
+        defer self.mutex.unlock(self.base.inner);
 
         const state = self.dir_read_states.getPtr(reader) orelse return std.Io.Dir.Reader.Error.Unexpected;
 
@@ -911,9 +928,7 @@ pub const HF = struct {
             };
         }
 
-        try self.read_pool.job_queue.putAll(self.base.inner, jobs);
-        batch.state.waitUncancelable(self.base.inner);
-        if (batch.state.anyError()) |err| return err;
+        try self.read_pool.runBatch(self.base.inner, &batch.state, jobs);
 
         return read_size;
     }

@@ -1012,9 +1012,7 @@ pub const S3 = struct {
             };
         }
 
-        try self.read_pool.job_queue.putAll(self.base.inner, jobs);
-        batch.state.waitUncancelable(self.base.inner);
-        if (batch.state.anyError()) |err| return err;
+        try self.read_pool.runBatch(self.base.inner, &batch.state, jobs);
 
         return read_size;
     }

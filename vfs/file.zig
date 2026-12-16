@@ -328,7 +328,12 @@ pub const File = struct {
 
     fn dirRealPathFile(userdata: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8, out_buffer: []u8) std.Io.Dir.RealPathFileError!usize {
         const self: *File = @fieldParentPtr("base", VFSBase.as(userdata));
-        return self.base.inner.vtable.dirRealPathFile(self.base.inner.userdata, dir, path_name, out_buffer);
+
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try self.base.inner.vtable.dirRealPathFile(self.base.inner.userdata, dir, path_name, &tmp_buf);
+        if (len > out_buffer.len) return std.Io.Dir.RealPathFileError.NameTooLong;
+        @memcpy(out_buffer[0..len], tmp_buf[0..len]);
+        return len;
     }
 
     fn fileStat(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {

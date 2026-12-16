@@ -36,7 +36,7 @@ const CliArgs = union(enum) {
         \\  ls          --path=<path>                                        List directory entries.
         \\  cp          --source=<source> --destination=<path>               Copy a file.
         \\  stat        --path=<path>                                        Print file or directory size and kind.
-        \\  realpath    --path=<path>                                        Resolve a directory's absolute path.
+        \\  realpath    --path=<path>                                        Resolve a file or directory's absolute path.
         \\  safetensors --path=<path>                                        Print the tensor tree of a safetensors registry.
         \\  load        --path=<path> --mesh-type=<replicated|sharded>       Load tensors; mode is replicated or sharded.
         \\
@@ -153,11 +153,16 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.print("{s}: {B:.2} ({s})\n", .{ args.path, stat.size, @tagName(stat.kind) });
         },
         .realpath => |args| {
-            var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{});
-            defer dir.close(io);
+            var real_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const len = std.Io.Dir.realPathFile(.cwd(), io, args.path, &real_path_buf) catch |err| blk: {
+                if (err == error.IsDir) {
+                    var dir = try std.Io.Dir.openDir(.cwd(), io, args.path, .{});
+                    defer dir.close(io);
 
-            var real_path_buf: [256]u8 = undefined;
-            const len = try dir.realPath(io, &real_path_buf);
+                    break :blk try dir.realPath(io, &real_path_buf);
+                }
+                return err;
+            };
 
             try stdout_writer.interface.print("{s}\n", .{real_path_buf[0..len]});
         },
