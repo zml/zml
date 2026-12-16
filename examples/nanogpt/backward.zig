@@ -27,7 +27,7 @@ pub fn geluBackward(x: zml.Tensor, dy: zml.Tensor) zml.Tensor {
 pub fn mlpBackward(mlp: model.Mlp, input: zml.Tensor, dy: zml.Tensor) Backward(model.Mlp) {
     // dx <─c_fc── dh <─gelu── dg <─c_proj── dy
     const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
-    const h = mlp.c_fc.forward(x, x.dtype());
+    const h = mlp.c_fc.forward(model.mmIn(x), .f32);
     const g = model.geluExact(h);
 
     const dg = linearBackward(mlp.c_proj, g, dy);
@@ -81,8 +81,8 @@ pub fn linearBackward(linear: zml.nn.Linear, x: zml.Tensor, dy: zml.Tensor) Back
     const x_ = x.withTags(.{ b, t, linear.tag });
     const dy_ = dy.withTags(.{ b, t, out_tag });
 
-    const dx = dy_.dot(linear.weight, out_tag); // {b, t, d}
-    const dw = dy_.dot(x_, .{ .b, .t }).transpose(linear.weight.shape()); // same axis order as the weight
+    const dx = model.mm(dy_, linear.weight, out_tag); // {b, t, d}
+    const dw = model.mm(dy_, x_, .{ .b, .t }).transpose(linear.weight.shape()); // same axis order as the weight
     const db: ?zml.Tensor = if (linear.bias != null) dy_.sum(.b).sum(.t).squeeze(.b).squeeze(.t) else null;
 
     return .{
@@ -142,17 +142,17 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
     // out  = c_proj(y2)                        {b, q, d}
 
     const x_ = x.withTags(.{ .b, .t, .d });
-    const qkv = attn.c_attn.forward(x_, x_.dtype());
+    const qkv = attn.c_attn.forward(model.mmIn(x_), .f32);
     var q, var k, var v = qkv.chunkExact(.dout, 3);
     q = q.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .q });
     k = k.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
     v = v.splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }).rename(.{ .t = .k });
 
     const hd: f32 = @floatFromInt(k.dim(.hd));
-    const s = q.dot(k, .hd).scale(1.0 / @sqrt(hd));
+    const s = model.mm(q, k, .hd).scale(1.0 / @sqrt(hd));
     const mask = zml.nn.causalAttnMask(.{ .q = s.dim(.q), .k = s.dim(.k) }, s.dtype(), null);
     const p = s.add(mask.broad(s.shape())).softmax(.k); // {b, h, q, k}
-    const y2 = p.dot(v, .k).transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }); // {b, q, dout}
+    const y2 = model.mm(p, v, .k).transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }); // {b, q, dout}
 
     // backward
     const proj = linearBackward(attn.c_proj, y2, gradOut); //  {b, t, dout=384}
@@ -160,15 +160,15 @@ pub fn attnBackward(attn: model.Attn, x: zml.Tensor, gradOut: zml.Tensor) Backwa
     const dy = proj.dx
         .rename(.{ .t = .q })
         .splitAxis(.dout, .{ .h = attn.n_head, .hd = .auto }); // {b, q, h, hd}
-    const dp = dy.dot(v, .hd); // {b, h, q, k}
-    const dv = dy.dot(p, .q); // {b, h, hd, k}
+    const dp = model.mm(dy, v, .hd); // {b, h, q, k}
+    const dv = model.mm(dy, p, .q); // {b, h, hd, k}
     const dpp = dp.mul(p); // {b, h, q, k}
     const ds3 = dpp.sub(p.mul(dpp.sum(.k).broad(p.shape()))); // {b, h, q, k}
     const ds = ds3.scale(1.0 / @sqrt(hd)); // {b, h, q, k}
 
     // s = q.dot(k, .hd)
-    const dq = ds.dot(k, .k); // {b, h, q, hd}
-    const dk = ds.dot(q, .q); // {b, h, k, hd}
+    const dq = model.mm(ds, k, .k); // {b, h, q, hd}
+    const dk = model.mm(ds, q, .q); // {b, h, k, hd}
 
     const dq_ = dq.transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .q = .t });
     const dk_ = dk.transpose(.{ .b, .k, .h, .hd }).merge(.{ .dout = .{ .h, .hd } }).rename(.{ .k = .t });
@@ -242,7 +242,7 @@ pub fn gptBackward(gpt: model.Gpt, idx: zml.Tensor, targets: zml.Tensor) GptBack
 
     const xf = tr.ln_f.forward(xs[n]); // {b, t, d}
     const wte_w = tr.wte.weight.withTags(.{ .voc, .d });
-    const logits = xf.dot(wte_w, .d); // {b, t, voc}
+    const logits = model.mm(xf, wte_w, .d); // {b, t, voc}
 
     // backward
     // dlogits = (softmax(logits) - onehot(y)) / N            {b, t, voc}, N = B*T  loss

@@ -13,6 +13,19 @@ fn linearWeight(view: zml.io.TensorStore.View, name: []const u8, config: Config,
     };
 }
 
+// .f32 to validate against PyTorch. .bf16 for mixed training
+pub var matmul_dtype: zml.DataType = .f32;
+
+// Mixed matmul: matmul_dtype input, f32 output
+pub fn mm(a: zml.Tensor, b: zml.Tensor, axes: anytype) zml.Tensor {
+    return a.convert(matmul_dtype).dot(b.convert(matmul_dtype), axes).convert(.f32);
+}
+
+/// Input of a zml.nn.Linear: Linear.forward converts its weight to the input dtype.
+pub fn mmIn(x: zml.Tensor) zml.Tensor {
+    return x.convert(matmul_dtype);
+}
+
 pub const Mlp = struct {
     c_fc: zml.nn.Linear,
     c_proj: zml.nn.Linear,
@@ -37,11 +50,11 @@ pub const Mlp = struct {
     pub fn forward(self: Mlp, input: zml.Tensor) zml.Tensor {
         // x ──c_fc──> h ──gelu──> g ──c_proj──> y
         const x = if (input.shape().isFullyTagged()) input else input.withPartialTags(.{.d});
-        const fc = self.c_fc.forward(x, x.dtype());
+        const fc = self.c_fc.forward(mmIn(x), .f32);
         const output = if (self.gelu_tanh) fc.gelu() else geluExact(fc);
         //const output = fc.gelu();
         // Omit dropout as it doesn't exist in ZML
-        return self.c_proj.forward(output, output.dtype());
+        return self.c_proj.forward(mmIn(output), .f32);
     }
 };
 
@@ -73,23 +86,23 @@ pub const Attn = struct {
         const x = input.withTags(.{ .b, .t, .d });
 
         // Q, K, V
-        const qkv = self.c_attn.forward(x, zml.Tensor.dtype(x));
+        const qkv = self.c_attn.forward(mmIn(x), .f32);
         var q, var k, var v = qkv.chunkExact(.dout, 3);
         q = q.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .q });
         k = k.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .k });
         v = v.splitAxis(.dout, .{ .h = self.n_head, .hd = .auto }).rename(.{ .t = .k }); // Same axis as k
 
         // Self-attention
-        var att = q.dot(k, .hd);
+        var att = mm(q, k, .hd);
         const hd: f32 = @floatFromInt(k.dim(.hd));
         att = att.scale(1.0 / @sqrt(hd));
         const mask = zml.nn.causalAttnMask(.{ .q = att.dim(.q), .k = att.dim(.k) }, att.dtype(), null);
         att = att.add(mask.broad(att.shape()));
         att = att.softmax(.k);
-        var y = att.dot(v, .k);
+        var y = mm(att, v, .k);
         y = y.transpose(.{ .b, .q, .h, .hd }).merge(.{ .dout = .{ .h, .hd } });
 
-        return self.c_proj.forward(y, y.dtype()).rename(.{ .q = .t });
+        return self.c_proj.forward(mmIn(y), .f32).rename(.{ .q = .t });
     }
 };
 
@@ -171,7 +184,7 @@ pub const Gpt = struct {
     }
 
     fn head(self: Gpt, x: zml.Tensor) zml.Tensor {
-        return x.dot(self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
+        return mm(x, self.transformer.wte.weight.withTags(.{ .voc, .d }), .d);
     }
 
     /// Logits at every position: {b, t} -> {b, t, voc}.

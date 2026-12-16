@@ -10,7 +10,16 @@ const model = @import("model.zig");
 
 const Batch = struct { x: zml.Buffer, y: zml.Buffer };
 
-pub fn getBatch(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.Platform, rand: std.Random, data: []align(1) const u16, b: usize, t: usize) !Batch {
+pub fn getBatch(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    rand: std.Random,
+    data: []align(1) const u16,
+    b: usize,
+    t: usize,
+    mesh: ?*const zml.Mesh,
+) !Batch {
     const x = try allocator.alloc(i64, b * t);
     defer allocator.free(x);
     const y = try allocator.alloc(i64, b * t);
@@ -23,7 +32,9 @@ pub fn getBatch(allocator: std.mem.Allocator, io: std.Io, platform: *const zml.P
             y[i * t + j] = data[off + j + 1]; // next character
         }
     }
-    const shape = zml.Shape.init(.{ .b = b, .t = t }, .i64);
+
+    var shape = zml.Shape.init(.{ .b = b, .t = t }, .i64);
+    if (mesh) |m| shape = shape.withPartitioning(m, .{ .b = .data }); // one batch slice per GPU
     return .{
         .x = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(x)),
         .y = try zml.Buffer.fromBytes(io, platform, shape, std.mem.sliceAsBytes(y)),
