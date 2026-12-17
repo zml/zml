@@ -76,8 +76,8 @@ const Case = struct {
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
         var tolerance: zml.testing.CompareOpts = .{
-            // Share the NVFP4 comparison budget across CUDA backends.
-            .absolute_tolerance = if (c.scheme == .nvfp4) 0.078125 else 0.015625,
+            // Share the FP4 comparison budget across backends.
+            .absolute_tolerance = if (c.scheme == .nvfp4 or c.scheme == .mxfp4) 0.078125 else 0.015625,
             .relative_tolerance = 0.02,
             .minimum_close_fraction = 1,
         };
@@ -113,8 +113,8 @@ fn forward(input: Tensor, c: Case) Outputs {
     // unweighted down projection in BF16.
     const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
     const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
-        // Metal quantizes activations only when asked.
-        .metal => if (c.quantize_input) .automatic else .none,
+        // Metal quantizes activations only when asked, rounding the intermediate activation to BF16 first.
+        .metal => if (c.quantize_input) (if (c.scheme == .mxfp4) .mxfp8_bf16 else .automatic) else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
         else => .automatic,
@@ -877,6 +877,7 @@ test "Metal compatibility matrix" {
             .{ .activation_dtype = .f16 },
             .{ .activation_dtype = .f32 },
             .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
             .{ .scheme = .mxfp8 },
             .{ .scheme = .fp8_block128 },
         },
@@ -885,7 +886,7 @@ test "Metal compatibility matrix" {
 
     // Emulated NVFP4 and MXFP8 activations, routing before down, and routes without an expert.
     try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
-        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp8 } },
+        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp4 }, .{ .scheme = .mxfp8 } },
         .activations = &.{
             .{ .swiglu = .{} },
             .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } },
@@ -907,6 +908,7 @@ test "Metal compatibility matrix" {
             .{ .activation_dtype = .f16 },
             .{ .activation_dtype = .f32 },
             .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
             .{ .scheme = .mxfp8 },
             .{ .scheme = .fp8_block128 },
         },
@@ -954,6 +956,24 @@ test "Metal compatibility matrix" {
             .{ .tokens = 17, .topk = 2 },
             .{ .tokens = 16, .topk = 8 },
             .{ .tokens = 48, .topk = 8 },
+        },
+    }, .{});
+
+    // MXFP4 with plain and clamped ReLU² (Mistral 5 / NemoChonk configuration) across decode, grouped, and tiled paths.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{
+            .{ .relu2 = .{} },
+            .{ .relu2 = .{ .clamp = 16.0 } },
+            .{ .relu2 = .{ .clamp = 0.5 } },
+        },
+        .placements = &.{.after_down},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 128 },
+            .{ .tokens = 6, .topk = 2, .width = 160, .intermediate = 128 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 128, .unrouted = true },
+            .{ .tokens = 16, .topk = 8, .width = 160, .intermediate = 128 },
+            .{ .tokens = 48, .topk = 8, .width = 160, .intermediate = 128 },
         },
     }, .{});
 

@@ -28,6 +28,7 @@ pub const QuantMode = enum {
     fp8_block128,
     fp8_per_tensor,
     mxfp8,
+    mxfp4,
     nvfp4,
 };
 
