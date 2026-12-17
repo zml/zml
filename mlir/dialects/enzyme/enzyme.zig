@@ -8,12 +8,18 @@ pub fn registerDialect(registry: *mlir.DialectRegistry) void {
     registry.registerDialect("enzyme");
 }
 
-/// Registers Enzyme's derivative rules for the core MLIR dialects (arith, func, scf, ...).
 pub fn registerDialectExtensions(registry: *mlir.DialectRegistry) void {
     c.enzymeRegisterDialectExtensions(registry.ptr());
 }
 
-/// Registers Enzyme's passes by name ("enzyme", "remove-unnecessary-enzyme-ops", ...).
+pub fn registerStablehloExtensions(registry: *mlir.DialectRegistry) void {
+    c.mlirEnzymeRegisterStablehloExtensions(registry.ptr());
+}
+
 pub fn registerPasses() void {
     c.mlirRegisterEnzymePasses();
+}
+
+pub fn createArithRaisingPass() *mlir.Pass {
+    return @ptrCast(c.mlirEnzymeCreateArithRaisingPass().ptr);
 }

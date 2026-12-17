@@ -1,4 +1,31 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+cc_library(
+    name = "capi",
+    srcs = [
+        "arith_raising.cc",
+        "arith_raising.h",
+        "capi.cc",
+    ],
+    hdrs = ["capi.h"],
+    tags = ["manual"],
+    deps = [
+        "@enzyme//:EnzymeMLIR",
+        "@enzyme_jax//src/enzyme_ad/jax:EnzymeXLADialect",
+        "@enzyme_jax//src/enzyme_ad/jax:StableHLODerivatives",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:CAPIIR",
+        "@llvm-project//mlir:ComplexDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:MathDialect",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TransformUtils",
+        "@stablehlo//:chlo_ops",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
 
 zig_library(
     name = "enzyme",
@@ -7,6 +34,7 @@ zig_library(
     tags = ["manual"],
     visibility = ["//visibility:public"],
     deps = [
+        ":capi",
         "//mlir",
         "@enzyme//:CInterface",
     ],
@@ -20,5 +48,6 @@ zig_test(
         "//mlir",
         "//mlir/dialects/arith",
         "//mlir/dialects/func",
+        "//mlir/dialects/stablehlo",
     ],
 )
