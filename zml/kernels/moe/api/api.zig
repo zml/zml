@@ -92,7 +92,10 @@ pub const ActivationKind = enum {
 pub const Activation = union(ActivationKind) {
     gelu: void,
     relu: void,
-    relu2: void,
+    relu2: struct {
+        /// Optional tanh soft-cap applied before ReLU: `relu(cap * tanh(x / cap))²`.
+        clamp: ?f32 = null,
+    },
     silu: void,
     swiglu: struct {
         limit: ?f32 = null,
@@ -124,8 +127,9 @@ pub const Activation = union(ActivationKind) {
         return switch (self) {
             .gelu => x.gelu(),
             .relu => x.relu(),
-            .relu2 => b: {
-                const relu = x.relu();
+            .relu2 => |parameters| b: {
+                const clamped = if (parameters.clamp) |cap| x.softcap(cap) else x;
+                const relu = clamped.relu();
                 break :b relu.mul(relu);
             },
             .silu => x.silu(),

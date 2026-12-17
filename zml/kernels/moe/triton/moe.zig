@@ -1557,8 +1557,9 @@ pub fn activate(b: *Builder, activation: Activation, x: Projected) Value {
         .up => |up| return switch (activation) {
             .gelu => gelu(b, up),
             .relu => up.maximum(0.0),
-            .relu2 => relu2: {
-                const r = up.maximum(0.0);
+            .relu2 => |params| relu2: {
+                const clamped = if (params.clamp) |cap| softcap(b, up, cap) else up;
+                const r = clamped.maximum(0.0);
                 break :relu2 r.mul(r);
             },
             .silu => silu(b, up),

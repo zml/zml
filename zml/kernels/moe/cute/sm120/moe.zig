@@ -22,7 +22,7 @@ pub const nvfp4_persistent = @import("persistent_nvfp4.zig");
 
 pub fn validateOptions(opts: ApiOptions) void {
     switch (opts.activation) {
-        .relu2 => {},
+        .relu2 => |params| if (params.clamp) |cap| stdx.debug.assert(std.math.isFinite(cap) and cap > 0, "cute SM120 relu2 clamp must be finite and positive, got {}", .{cap}),
         .swiglu => |swiglu| {
             stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
             stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});

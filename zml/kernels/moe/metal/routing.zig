@@ -320,7 +320,8 @@ test "routing kernels emit verified AIR" {
         .silu,
         .gelu,
         .relu,
-        .relu2,
+        .{ .relu2 = .{} },
+        .{ .relu2 = .{ .clamp = 16.0 } },
     };
     for (activations) |activation| {
         var act: ActCfg = .{ .activation = activation, .rw = .before_down };

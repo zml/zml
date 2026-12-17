@@ -1219,7 +1219,13 @@ pub const Config = struct {
                     !std.math.isFinite(caps.up_cap) or caps.up_cap <= 0) return error.InvalidCap;
                 return;
             },
-            .gelu, .relu, .relu2, .silu, .geglu, .geglu_tanh => null,
+            .relu2 => |params| {
+                if (params.clamp) |cap| {
+                    if (!std.math.isFinite(cap) or cap <= 0) return error.InvalidCap;
+                }
+                return;
+            },
+            .gelu, .relu, .silu, .geglu, .geglu_tanh => null,
         };
         if (limit) |l| if (!std.math.isFinite(l) or l < 0) return error.InvalidLimit;
     }
@@ -1469,4 +1475,89 @@ pub fn fusedExpertsMxfp4(
         .{ .cfg = combine_cfg, .grid = grid, .num_warps = num_warps, .num_stages = 1 },
     ).y;
     return y.reshape(input.shape().dims()).withTags(input.shape());
+}
+
+test "MXFP4 clamped relu2 matches base activation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    if (platform.target != .cuda) return error.SkipZigTest;
+
+    const Local = struct {
+        const Outputs = struct { actual: Tensor, expected: Tensor };
+
+        fn forward(x: Tensor, w1: Tensor, s1: Tensor, w2: Tensor, s2: Tensor, ids: Tensor, weights: Tensor, clamp: f32) Outputs {
+            const activation: Activation = .{ .relu2 = .{ .clamp = clamp } };
+            const gate_up: nn.Linear = .{
+                .weight = w1,
+                .tag = Shape.toTag(.in),
+                .quantization = .{ .scheme = .mxfp4, .scales = s1 },
+            };
+            const down: nn.Linear = .{
+                .weight = w2,
+                .tag = Shape.toTag(.mid),
+                .quantization = .{ .scheme = .mxfp4, .scales = s2 },
+            };
+            const routing: LocalRouting = .{
+                .ids = ids,
+                .weights = weights,
+                .global_num_experts = @intCast(w1.dim(.expert)),
+                .local_num_experts = @intCast(w1.dim(.expert)),
+            };
+            const actual = fusedExpertsMxfp4(x, routing, gate_up, down, .{
+                .activation = activation,
+                .routing_weight_placement = .after_down,
+                .norm = null,
+            });
+            const expected = fusedExpertsBase(x, routing, gate_up, down, .concatenated, .{
+                .activation = activation,
+                .quantize_input = false,
+                .routing_weight_placement = .after_down,
+            });
+            return .{ .actual = actual, .expected = expected };
+        }
+    };
+
+    const tokens: i64 = 17;
+    const hidden: i64 = 256;
+    const intermediate: i64 = 256;
+    const experts: i64 = 4;
+    const x: Tensor = .init(.{ .t = tokens, .d = hidden }, .bf16);
+    const w1: Tensor = .init(.{ .expert = experts, .out = intermediate, .in = @divExact(hidden, 2) }, .u8);
+    const s1: Tensor = .init(.{ .expert = experts, .out = intermediate, .sc = @divExact(hidden, 32) }, .f8e8m0);
+    const w2: Tensor = .init(.{ .expert = experts, .out = hidden, .mid = @divExact(intermediate, 2) }, .u8);
+    const s2: Tensor = .init(.{ .expert = experts, .out = hidden, .sc = @divExact(intermediate, 32) }, .f8e8m0);
+    const ids: Tensor = .init(.{ .t = tokens, .topk = 1 }, .i32);
+    const weights: Tensor = .init(.{ .t = tokens, .topk = 1 }, .f32);
+
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w1, s1, w2, s2, ids, weights, @as(f32, 0.5) }, .{});
+    defer exe.deinit();
+
+    var bufs: [7]zml.Buffer = undefined;
+    var init_n: usize = 0;
+    defer for (bufs[0..init_n]) |*b| b.deinit();
+    const shapes = [_]Shape{ x.shape(), w1.shape(), s1.shape(), w2.shape(), s2.shape(), ids.shape(), weights.shape() };
+    for (shapes, 0..) |shape, i| {
+        const slice = try zml.Slice.alloc(allocator, shape);
+        defer slice.free(allocator);
+        for (0..shape.count()) |j| {
+            switch (i) {
+                0 => slice.items(zml.floats.BFloat16)[j] = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + 3) % 13)) - 6)) / 4.0),
+                1, 3 => slice.items(u8)[j] = @intCast(((j * 5 + 1) % 7) | (((j * 3 + 2) % 7) << 4)),
+                2, 4 => slice.items(u8)[j] = 125, // 2^-2 = 0.25
+                5 => slice.items(i32)[j] = @intCast(j % @as(usize, @intCast(experts))),
+                6 => slice.items(f32)[j] = 0.75,
+                else => unreachable,
+            }
+        }
+        bufs[i] = try zml.Buffer.fromSlice(io, platform, slice);
+        init_n += 1;
+    }
+
+    var output: zml.Bufferized(Local.Outputs) = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6] }, .{&output}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Local.Outputs, &output);
+    try zml.testing.expectClose(io, output.expected, output.actual, .{ .absolute_tolerance = 0.1, .relative_tolerance = 0.05 });
 }

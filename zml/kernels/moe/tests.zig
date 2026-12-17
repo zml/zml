@@ -498,7 +498,7 @@ test "per-route RMS norm" {
     const platform = zml.testing.env();
     const pipeline: Pipeline = .{ .platform = platform };
     const shapes = [_]FixtureShape{ .{}, .{ .tokens = 17, .topk = 2, .unrouted = true }, .{ .tokens = 34, .topk = 3 } };
-    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .relu2 };
+    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .{ .relu2 = .{} } };
     // eps is comparable to mean(x²) for the SwiGLU fixtures, so that a wrong eps or a routing
     // weight applied before the norm shows. Don't shrink it.
     const norms = [_]?NormCase{
@@ -531,7 +531,7 @@ test "per-route RMS norm" {
             .shapes = &shapes,
         }, .{});
         try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = &.{eps_free},
             .shapes = shapes[1..2],
         }, .{});
@@ -559,14 +559,14 @@ test "per-route RMS norm" {
         }, .{});
         try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = &.{eps_free},
             .shapes = &.{ shapes[1], fused_shapes[0] },
         }, .{});
         // The fused Combine reads per-expert scales by local expert id.
         if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = norms[2..3],
             .shapes = &(shapes ++ [_]FixtureShape{ fused_shapes[0], fused_shapes[2] }),
         }, .{ .expert_mesh = mesh });
@@ -583,7 +583,7 @@ test "Triton MXFP4 compatibility matrix" {
     // are always MXFP8, so quantize_input has no effect.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .relu2 }),
+        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } }),
         .placements = &.{ .before_down, .after_down },
     }, .{});
 
@@ -592,7 +592,7 @@ test "Triton MXFP4 compatibility matrix" {
     // up projection. Besides clipped SwiGLU and ReLU², GELU and GeGLU cover the tanh.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(clipped_swiglu ++ [_]Activation{ .relu2, .gelu, .geglu_tanh }),
+        .activations = &(clipped_swiglu ++ [_]Activation{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } }, .gelu, .geglu_tanh }),
         .placements = &.{ .before_down, .after_down },
         .shapes = &specialized_shapes,
     }, .{});
@@ -662,7 +662,7 @@ test "specialized CuTe MXFP4 compatibility matrix" {
     const rms: NormCase = .{ .scale = .per_expert, .eps = 1e-12 };
     var relu2: Matrix = .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &.{.relu2},
+        .activations = &.{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } },
         .norms = &.{ null, rms },
         .shapes = &.{
             .{ .width = 2048, .intermediate = 768, .tokens = 1, .topk = 2 },
@@ -975,7 +975,7 @@ test "Mosaic TPU compatibility matrix" {
 
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
         .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
-        .activations = &(all_activations ++ [_]Activation{.relu2}),
+        .activations = &(all_activations ++ [_]Activation{.{ .relu2 = .{} }}),
         .biases = &.{ false, true },
     }, .{});
 }
@@ -985,7 +985,7 @@ test "Mosaic TPU square projections use standard Linear weight layout" {
     const pipeline: Pipeline = .{ .platform = platform };
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
         .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
-        .activations = &.{ .{ .swiglu = .{} }, .relu2, .gelu },
+        .activations = &.{ .{ .swiglu = .{} }, .{ .relu2 = .{} }, .gelu },
         .biases = &.{ false, true },
         .shapes = &.{
             .{ .width = 256, .intermediate = 128, .tokens = 17, .topk = 2 },
