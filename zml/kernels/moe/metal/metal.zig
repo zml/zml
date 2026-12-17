@@ -1,5 +1,5 @@
-//! Metal MoE backend written with `zml.kernel.metal`, for BF16/F16/F32, FP8 block-128, MXFP8
-//! and NVFP4 experts. One token, few routes, or more than 512 experts run a per-route GEMV.
+//! Metal MoE backend written with `zml.kernel.metal`, for BF16/F16/F32, FP8 block-128, MXFP8,
+//! MXFP4 and NVFP4 experts. One token, few routes, or more than 512 experts run a per-route GEMV.
 //! Otherwise a single-threadgroup argsort (at most 512 experts) groups the routes by expert for
 //! a grouped GEMV, or for a tiled matmul (NAX on M5 and later, Steel before) from 128 routes
 //! once each expert averages 4.
@@ -33,10 +33,11 @@ fn quantMode(scheme: ?Quantization.Scheme) QuantMode {
     const s = scheme orelse return .none;
     return switch (s) {
         .nvfp4 => .nvfp4,
+        .mxfp4 => .mxfp4,
         .mxfp8 => .mxfp8,
         .fp8_block128 => .fp8_block128,
         .fp8_per_tensor => .fp8_per_tensor,
-        .mxfp4, .fp8_per_channel, .fp8_block32 => stdx.debug.panic("metal backend does not support {s} experts", .{@tagName(s)}),
+        .fp8_per_channel, .fp8_block32 => stdx.debug.panic("metal backend does not support {s} experts", .{@tagName(s)}),
     };
 }
 
@@ -44,7 +45,7 @@ fn unsortedSimdgroups(mode: QuantMode, act_dtype: zml.DataType) u32 {
     return switch (mode) {
         .none => if (act_dtype == .f32) 4 else 8,
         .fp8_block128, .fp8_per_tensor, .mxfp8 => 8,
-        .nvfp4 => 4,
+        .nvfp4, .mxfp4 => 4,
     };
 }
 
@@ -62,10 +63,12 @@ fn prepareWeightBytes(linear: nn.Linear, mode: QuantMode) Tensor {
             stdx.debug.assert(w.dtype() == .f8e4m3fn, "metal moe fp8 expected f8e4m3fn weight, got {}", .{w.dtype()});
             break :blk w.bitCast(.u8);
         },
-        .nvfp4 => if (w.dtype() == .u8)
+        .nvfp4, .mxfp4 => if (w.dtype() == .u8)
             w
+        else if (w.dtype() == .i8)
+            w.bitCast(.u8)
         else blk: {
-            stdx.debug.assert(w.dtype() == .f4e2m1, "metal moe fp4 expected u8 or f4e2m1 weight, got {}", .{w.dtype()});
+            stdx.debug.assert(w.dtype() == .f4e2m1, "metal moe fp4 expected u8, i8 or f4e2m1 weight, got {}", .{w.dtype()});
             break :blk w.reshape(.{ w.dim(0), w.dim(1), @divExact(w.dim(2), 2), 2 }).bitCast(.u8);
         },
     };
@@ -81,10 +84,10 @@ fn prepareScale(linear: nn.Linear, mode: QuantMode, k: i64) PreparedScale {
     const s = q.scales;
     return switch (mode) {
         .none => .{ .tensor = null, .is_f32 = false },
-        .nvfp4, .mxfp8 => blk: {
+        .nvfp4, .mxfp8, .mxfp4 => blk: {
             const group: i64 = if (mode == .nvfp4) 16 else 32;
             stdx.debug.assert(s.dim(2) * group == k, "metal moe expected one {s} scale per {} of {} columns, got {f}", .{ @tagName(mode), group, k, s.shape() });
-            break :blk .{ .tensor = s.bitCast(.u8), .is_f32 = false };
+            break :blk .{ .tensor = if (s.dtype() == .u8) s else s.bitCast(.u8), .is_f32 = false };
         },
         .fp8_block128 => switch (s.dtype()) {
             .bf16 => .{ .tensor = s, .is_f32 = false },
@@ -156,7 +159,7 @@ fn emulateInput(x: Tensor, axis: anytype, mode: QuantMode, linear: nn.Linear, op
     const rows = (if (x.dtype() == .bf16) x else x.convert(.bf16).optimizationBarrier()).convert(.f32);
     const values = switch (mode) {
         .nvfp4 => emulateNvfp4(rows, axis, if (linear.quantization) |q| q.input_scale else null, opts.nvfp4_input_scale),
-        .mxfp8 => emulateMxfp8(rows, axis),
+        .mxfp8, .mxfp4 => emulateMxfp8(rows, axis),
         else => unreachable,
     };
     return values.convert(.bf16);
@@ -465,7 +468,7 @@ pub fn fusedExperts(
             };
             stdx.debug.assert(is_valid, "metal backend expected hidden_states dtype bf16/f16/f32, got {}", .{hidden_states.dtype()});
         },
-        .fp8_block128, .fp8_per_tensor, .mxfp8, .nvfp4 => {
+        .fp8_block128, .fp8_per_tensor, .mxfp8, .mxfp4, .nvfp4 => {
             stdx.debug.assert(gate_up_scale.tensor != null and down_scale.tensor != null, "metal backend expected quantized weight scales to be non-null", .{});
             stdx.debug.assert(hidden_states.dtype() == .bf16, "metal backend expected bf16 hidden_states for quantized experts, got {}", .{hidden_states.dtype()});
         },
@@ -483,7 +486,7 @@ pub fn fusedExperts(
         else => .bf16,
     };
     const quantize_input = opts.quantize_input and switch (mode) {
-        .nvfp4, .mxfp8 => true,
+        .nvfp4, .mxfp8, .mxfp4 => true,
         else => false,
     };
 

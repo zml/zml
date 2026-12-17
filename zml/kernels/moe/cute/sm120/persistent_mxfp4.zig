@@ -530,7 +530,8 @@ fn storeActivations(b: *B, cfg: Config, comptime n: usize, comptime width: usize
                 const x = acc[4 * j + 2 * half + h].to(.bf16).to(.f32);
                 const activation = if (width == 128) row.add(8 * half) else row.div(16).mul(8).add(row.rem(8));
                 var result = if (width == 128) relu2: {
-                    const positive = x.maximum(0.0);
+                    const clamped = if (cfg.activation.?.relu2.clamp) |cap| common.softcap(b, x, cap) else x;
+                    const positive = clamped.maximum(0.0);
                     break :relu2 positive.mul(positive);
                 } else common.activate(b, cfg.activation.?, x, acc[4 * j + 2 + h].to(.bf16).to(.f32));
                 if (weights) |w| result = result.mul(common.columnWeight(b, n, w, t, j, h));

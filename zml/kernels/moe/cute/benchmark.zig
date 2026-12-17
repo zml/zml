@@ -21,7 +21,7 @@ const Model = struct {
 const models = [_]Model{
     .{ .name = "qwen3_5_35b_a3b", .activation = .{ .swiglu = .{} }, .hidden = 2048, .intermediate = 512, .experts = 256, .topk = 8 },
     .{ .name = "deepseek_v4_1", .activation = .{ .swiglu = .{} }, .hidden = 5120, .intermediate = 2304, .experts = 384, .topk = 6 },
-    .{ .name = "ergo", .activation = .relu2, .hidden = 8192, .intermediate = 4096, .experts = 256, .topk = 8 },
+    .{ .name = "ergo", .activation = .{ .relu2 = .{} }, .hidden = 8192, .intermediate = 4096, .experts = 256, .topk = 8 },
 };
 
 /// Decode batches, then prefill chunks: a decode, a small batch and two prefill

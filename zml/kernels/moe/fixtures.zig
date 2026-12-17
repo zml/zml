@@ -191,9 +191,9 @@ pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row
             .triton => if (scheme == .mxfp4) {
                 projection.weight = packFp4Bytes(projection.weight);
             },
-            // Checkpoints store NVFP4 weights in bytes.
+            // Checkpoints store FP4 weights in bytes.
             .metal => if (projection.quantization) |q| switch (q.scheme) {
-                .nvfp4 => projection.weight = packFp4Bytes(projection.weight),
+                .nvfp4, .mxfp4 => projection.weight = packFp4Bytes(projection.weight),
                 else => {},
             },
             else => {},

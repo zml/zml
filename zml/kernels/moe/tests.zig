@@ -76,8 +76,8 @@ const Case = struct {
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
         var tolerance: zml.testing.CompareOpts = .{
-            // Share the NVFP4 comparison budget across CUDA backends.
-            .absolute_tolerance = if (c.scheme == .nvfp4) 0.078125 else 0.015625,
+            // Share the FP4 comparison budget across backends.
+            .absolute_tolerance = if (c.scheme == .nvfp4 or c.scheme == .mxfp4) 0.078125 else 0.015625,
             .relative_tolerance = 0.02,
             .minimum_close_fraction = 1,
         };
@@ -113,8 +113,8 @@ fn forward(input: Tensor, c: Case) Outputs {
     // unweighted down projection in BF16.
     const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
     const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
-        // Metal quantizes activations only when asked.
-        .metal => if (c.quantize_input) .automatic else .none,
+        // Metal quantizes activations only when asked, rounding the intermediate activation to BF16 first.
+        .metal => if (c.quantize_input) (if (c.scheme == .mxfp4) .mxfp8_bf16 else .automatic) else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
         else => .automatic,
@@ -498,7 +498,7 @@ test "per-route RMS norm" {
     const platform = zml.testing.env();
     const pipeline: Pipeline = .{ .platform = platform };
     const shapes = [_]FixtureShape{ .{}, .{ .tokens = 17, .topk = 2, .unrouted = true }, .{ .tokens = 34, .topk = 3 } };
-    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .relu2 };
+    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .{ .relu2 = .{} } };
     // eps is comparable to mean(x²) for the SwiGLU fixtures, so that a wrong eps or a routing
     // weight applied before the norm shows. Don't shrink it.
     const norms = [_]?NormCase{
@@ -531,7 +531,7 @@ test "per-route RMS norm" {
             .shapes = &shapes,
         }, .{});
         try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = &.{eps_free},
             .shapes = shapes[1..2],
         }, .{});
@@ -559,14 +559,14 @@ test "per-route RMS norm" {
         }, .{});
         try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = &.{eps_free},
             .shapes = &.{ shapes[1], fused_shapes[0] },
         }, .{});
         // The fused Combine reads per-expert scales by local expert id.
         if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
             .formats = &.{.{ .scheme = .mxfp4 }},
-            .activations = &.{.relu2},
+            .activations = &.{.{ .relu2 = .{} }},
             .norms = norms[2..3],
             .shapes = &(shapes ++ [_]FixtureShape{ fused_shapes[0], fused_shapes[2] }),
         }, .{ .expert_mesh = mesh });
@@ -583,7 +583,7 @@ test "Triton MXFP4 compatibility matrix" {
     // are always MXFP8, so quantize_input has no effect.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .relu2 }),
+        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } }),
         .placements = &.{ .before_down, .after_down },
     }, .{});
 
@@ -592,7 +592,7 @@ test "Triton MXFP4 compatibility matrix" {
     // up projection. Besides clipped SwiGLU and ReLU², GELU and GeGLU cover the tanh.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &(clipped_swiglu ++ [_]Activation{ .relu2, .gelu, .geglu_tanh }),
+        .activations = &(clipped_swiglu ++ [_]Activation{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } }, .gelu, .geglu_tanh }),
         .placements = &.{ .before_down, .after_down },
         .shapes = &specialized_shapes,
     }, .{});
@@ -662,7 +662,7 @@ test "specialized CuTe MXFP4 compatibility matrix" {
     const rms: NormCase = .{ .scale = .per_expert, .eps = 1e-12 };
     var relu2: Matrix = .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &.{.relu2},
+        .activations = &.{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } },
         .norms = &.{ null, rms },
         .shapes = &.{
             .{ .width = 2048, .intermediate = 768, .tokens = 1, .topk = 2 },
@@ -877,6 +877,7 @@ test "Metal compatibility matrix" {
             .{ .activation_dtype = .f16 },
             .{ .activation_dtype = .f32 },
             .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
             .{ .scheme = .mxfp8 },
             .{ .scheme = .fp8_block128 },
         },
@@ -885,7 +886,7 @@ test "Metal compatibility matrix" {
 
     // Emulated NVFP4 and MXFP8 activations, routing before down, and routes without an expert.
     try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
-        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp8 } },
+        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp4 }, .{ .scheme = .mxfp8 } },
         .activations = &.{
             .{ .swiglu = .{} },
             .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } },
@@ -907,6 +908,7 @@ test "Metal compatibility matrix" {
             .{ .activation_dtype = .f16 },
             .{ .activation_dtype = .f32 },
             .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
             .{ .scheme = .mxfp8 },
             .{ .scheme = .fp8_block128 },
         },
@@ -957,6 +959,24 @@ test "Metal compatibility matrix" {
         },
     }, .{});
 
+    // MXFP4 with plain and clamped ReLU² (Mistral 5 / NemoChonk configuration) across decode, grouped, and tiled paths.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{
+            .{ .relu2 = .{} },
+            .{ .relu2 = .{ .clamp = 16.0 } },
+            .{ .relu2 = .{ .clamp = 0.5 } },
+        },
+        .placements = &.{.after_down},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 128 },
+            .{ .tokens = 6, .topk = 2, .width = 160, .intermediate = 128 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 128, .unrouted = true },
+            .{ .tokens = 16, .topk = 8, .width = 160, .intermediate = 128 },
+            .{ .tokens = 48, .topk = 8, .width = 160, .intermediate = 128 },
+        },
+    }, .{});
+
     // Gates past the tanh GELU clamp, which keeps fast-math exp finite, in the decode GEMV and in moe_activate.
     try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
         .formats = &.{.{ .scheme = .nvfp4 }},
@@ -975,7 +995,7 @@ test "Mosaic TPU compatibility matrix" {
 
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
         .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
-        .activations = &(all_activations ++ [_]Activation{.relu2}),
+        .activations = &(all_activations ++ [_]Activation{.{ .relu2 = .{} }}),
         .biases = &.{ false, true },
     }, .{});
 }
@@ -985,7 +1005,7 @@ test "Mosaic TPU square projections use standard Linear weight layout" {
     const pipeline: Pipeline = .{ .platform = platform };
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
         .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
-        .activations = &.{ .{ .swiglu = .{} }, .relu2, .gelu },
+        .activations = &.{ .{ .swiglu = .{} }, .{ .relu2 = .{} }, .gelu },
         .biases = &.{ false, true },
         .shapes = &.{
             .{ .width = 256, .intermediate = 128, .tokens = 17, .topk = 2 },

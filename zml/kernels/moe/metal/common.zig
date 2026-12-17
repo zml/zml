@@ -28,6 +28,7 @@ pub const QuantMode = enum {
     fp8_block128,
     fp8_per_tensor,
     mxfp8,
+    mxfp4,
     nvfp4,
 };
 
@@ -174,8 +175,9 @@ fn activate4(b: *Builder, act: api.Activation, g: Value, u: Value) Value {
         .silu => silu4(b, g),
         .gelu => geluTanh4(b, g),
         .relu => b.max(g, b.constant(.float4, 0.0)),
-        .relu2 => blk: {
-            const r = b.max(g, b.constant(.float4, 0.0));
+        .relu2 => |p| blk: {
+            const clamped = if (p.clamp) |cap| softcap4(b, g, b.lift(cap)) else g;
+            const r = b.max(clamped, b.constant(.float4, 0.0));
             break :blk r.mul(r);
         },
     };

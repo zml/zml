@@ -91,7 +91,11 @@ const GemvCtx = struct {
                         s[r] = if (wi == 0) d else s[r].add(d);
                     }
                 }
-                const sc = common.decE4m3ScaleX2p22(b, scol[c].load(k.shr(4)));
+                const sc = switch (self.mode) {
+                    .nvfp4 => common.decE4m3ScaleX2p22(b, scol[c].load(k.shr(4))),
+                    .mxfp4 => common.decE8m0Scale(b, scol[c].load(k.shr(5)), 16384.0),
+                    else => unreachable,
+                };
                 inline for (0..k_rows) |r| acc[r][c].assign(b.fma(sc, s[r], acc[r][c]));
             }
             k_loop.close();
@@ -277,9 +281,9 @@ const GemvCtx = struct {
                 }
             },
 
-            .nvfp4 => {
+            .nvfp4, .mxfp4 => {
                 const kw = k_u64.div(@as(u64, 2));
-                const kg = k_u64.div(@as(u64, 16));
+                const kg = k_u64.div(@as(u64, if (self.mode == .nvfp4) 16 else 32));
                 var wcol: [kCOLS]Value = undefined;
                 var scol: [kCOLS]Value = undefined;
                 inline for (0..kCOLS) |c| {
@@ -531,6 +535,7 @@ test "gemv kernels emit verified AIR across all formats" {
         .{ QuantMode.fp8_block128, Scalar.bfloat },
         .{ QuantMode.fp8_per_tensor, Scalar.bfloat },
         .{ QuantMode.mxfp8, Scalar.bfloat },
+        .{ QuantMode.mxfp4, Scalar.bfloat },
         .{ QuantMode.nvfp4, Scalar.bfloat },
     }) |entry| {
         const mode, const act_scalar = entry;
