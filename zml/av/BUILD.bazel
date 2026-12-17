@@ -4,7 +4,10 @@ zig_library(
     name = "av",
     import_name = "zml/av",
     main = "av.zig",
-    srcs = ["FileAdapter.zig"],
+    srcs = [
+        "FileAdapter.zig",
+        "HardwarePool.zig",
+    ],
     tags = [
         "manual",
         "multimodal",
