@@ -102,21 +102,25 @@ FFMPEG_COMPONENTS = [
     "extract_extradata_bsf",
 ]
 
-# Hardware decoding of the decoders above, each vendor only on the OS it builds for.
+# Hardware decoding and encoding, each vendor only on the OS it builds for.
 FFMPEG_VIDEOTOOLBOX_COMPONENTS = [
     "h264_videotoolbox_hwaccel",
     "hevc_videotoolbox_hwaccel",
     "vp9_videotoolbox_hwaccel",
     "mpeg4_videotoolbox_hwaccel",
+    "h264_videotoolbox_encoder",
+    "hevc_videotoolbox_encoder",
 ]
 
-# NVDEC loads libcuda and libnvcuvid at runtime, so this links on any Linux host.
-FFMPEG_NVDEC_COMPONENTS = [
+# NVDEC and NVENC load libcuda, libnvcuvid and libnvidia-encode at runtime, so this links on any Linux host.
+FFMPEG_NVIDIA_COMPONENTS = [
     "h264_nvdec_hwaccel",
     "hevc_nvdec_hwaccel",
     "vp9_nvdec_hwaccel",
     "mjpeg_nvdec_hwaccel",
     "mpeg4_nvdec_hwaccel",
+    "h264_nvenc_encoder",
+    "hevc_nvenc_encoder",
 ]
 
 def _enable_components(builder):
@@ -128,7 +132,7 @@ def _enable_components(builder):
             "@platforms//os:macos": True,
             "//conditions:default": False,
         }))
-    for component in FFMPEG_NVDEC_COMPONENTS:
+    for component in FFMPEG_NVIDIA_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
             "@platforms//os:linux": True,
             "//conditions:default": False,
