@@ -1061,19 +1061,33 @@ pub const Builder = struct {
         return self.loadOpts(ptr, .{});
     }
 
-    pub fn loadOpts(self: *Builder, ptr: Value, opts: LoadOpts) Value {
-        var mask_v = opts.mask;
-        var other_v = opts.other;
-        if (ptr.isTensor()) {
-            if (mask_v) |m| {
-                _, mask_v = self.broadcast(ptr, m);
-            }
-            if (other_v) |o| {
-                _, other_v = self.broadcast(ptr, o);
-            }
+    fn canBroadcastTo(src: []const i64, dst: []const i64) bool {
+        if (src.len > dst.len) return false;
+        for (src, dst[dst.len - src.len ..]) |from, to| {
+            if (from != 1 and from != to) return false;
         }
-        const mask_inner: ?*const mlir.Value = if (mask_v) |m| m.inner else null;
-        const other_inner: ?*const mlir.Value = if (other_v) |o| o.inner else null;
+        return true;
+    }
+
+    // The pointer fixes the shape of the memory operation.
+    fn broadcastToPtr(self: *Builder, ptr: Value, value: Value) *const mlir.Value {
+        // If not tensor, broadcastLike to handle scalar
+        if (!value.isTensor()) return self.broadcastLike(value, ptr).inner;
+        const src = value.shape();
+        const dst = ptr.shape();
+        if (!ptr.isTensor() or !canBroadcastTo(src.constSlice(), dst.constSlice()))
+            std.debug.panic("cannot broadcast memory operand {any} to pointer shape {any}", .{ src.constSlice(), dst.constSlice() });
+
+        var v = value;
+        for (src.len..dst.len) |_| v = self.expandDims(v, 0);
+        if (std.mem.eql(i64, v.shape().constSlice(), dst.constSlice())) return v.inner;
+        return self.broadcastTo(v, dst.constSlice()).inner;
+    }
+
+    pub fn loadOpts(self: *Builder, ptr: Value, opts: LoadOpts) Value {
+        // Unidirectionnal broadcast: only broadcast the mask and other to match the pointer shape
+        const mask_inner = if (opts.mask) |m| self.broadcastToPtr(ptr, m) else null;
+        const other_inner = if (opts.other) |o| self.broadcastToPtr(ptr, o) else null;
         return self.emit(ttir.load(
             self.ctx,
             ptr.inner,
@@ -1091,14 +1105,9 @@ pub const Builder = struct {
     }
 
     pub fn storeOpts(self: *Builder, ptr: Value, value: Value, opts: StoreOpts) void {
-        var mask_v = opts.mask;
-        if (ptr.isTensor()) {
-            if (mask_v) |m| {
-                _, mask_v = self.broadcast(ptr, m);
-            }
-        }
-        const mask_inner: ?*const mlir.Value = if (mask_v) |m| m.inner else null;
-        _ = ttir.store(self.ctx, ptr.inner, value.inner, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
+        const mask_inner = if (opts.mask) |m| self.broadcastToPtr(ptr, m) else null;
+        const stored = self.broadcastToPtr(ptr, value);
+        _ = ttir.store(self.ctx, ptr.inner, stored, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
     }
 
     // ==================== arith: binary ====================
@@ -2150,4 +2159,33 @@ test "parallel emits a verified loop with index bounds" {
     }.body, .{}, {});
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
+}
+
+test "load and store broadcast operands to the pointer shape" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "masked_io", &.{
+        .{ .name = "p", .kind = .{ .ptr = .f32 } },
+    });
+    defer b.deinit();
+
+    const ptr = b.splat(b.arg(0), &.{ 4, 8 });
+    const mask = b.full(&.{ 4, 1 }, 1, .i1);
+    const row = b.full(&.{8}, 0, .f32);
+    const scalar = b.constant(.f32, 0);
+    const enabled = b.constant(.i1, 1);
+    const loaded = b.loadOpts(ptr, .{ .mask = mask, .other = row });
+    b.storeOpts(ptr, loaded, .{ .mask = enabled });
+    _ = b.loadOpts(ptr, .{ .mask = enabled, .other = scalar });
+    b.storeOpts(ptr, scalar, .{ .mask = mask });
+    b.store(ptr, row);
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+
+    try std.testing.expect(!Builder.canBroadcastTo(&.{ 4, 8 }, &.{ 4, 1 }));
+    try std.testing.expect(!Builder.canBroadcastTo(&.{ 4, 8 }, &.{8}));
 }
