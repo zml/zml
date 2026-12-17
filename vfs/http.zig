@@ -395,16 +395,7 @@ pub const HTTP = struct {
             return error.RequestFailed;
         }
 
-        var content_range: ?parallel_read.ContentRange = null;
-        {
-            var it = res.head.iterateHeaders();
-            while (it.next()) |header| {
-                if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
-                    content_range = parallel_read.parseContentRange(header.value) orelse return error.InvalidContentRange;
-                    break;
-                }
-            }
-        }
+        const content_range = try parallel_read.contentRangeFromHead(&res.head);
 
         const reader = res.reader(&.{});
 
@@ -421,7 +412,10 @@ pub const HTTP = struct {
 
         var total_read: usize = 0;
         for (data) |buf| {
-            const n = try reader.readSliceShort(buf);
+            const n = reader.readSliceShort(buf) catch |err| {
+                if (total_read > 0) return total_read;
+                return err;
+            };
             total_read += n;
             if (n < buf.len) break;
         }

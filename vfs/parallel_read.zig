@@ -158,11 +158,17 @@ pub const ContentRange = struct {
     total: u64,
 };
 
+/// Content-Range syntax:
+/// - <unit> <range>/<size>
+/// - <unit> <range>/*
+/// - <unit> */<size>
+///
+/// A range has the format <range-start>-<range-end>.
 pub fn parseContentRange(value: []const u8) ?ContentRange {
-    const unit, const range = std.mem.cutScalar(u8, value, ' ') orelse return null;
+    const unit, const rest = std.mem.cutScalar(u8, value, ' ') orelse return null;
     if (!std.ascii.eqlIgnoreCase(unit, "bytes")) return null;
-    const bounds, const total_str = std.mem.cutScalar(u8, range, '/') orelse return null;
-    const start_str, const end_str = std.mem.cutScalar(u8, bounds, '-') orelse return null;
+    const range, const total_str = std.mem.cutScalar(u8, rest, '/') orelse return null;
+    const start_str, const end_str = std.mem.cutScalar(u8, range, '-') orelse return null;
 
     const start = std.fmt.parseInt(u64, start_str, 10) catch return null;
     const end = std.fmt.parseInt(u64, end_str, 10) catch return null;
@@ -170,6 +176,16 @@ pub fn parseContentRange(value: []const u8) ?ContentRange {
     if (start > end or end >= total) return null;
 
     return .{ .start = start, .end = end, .total = total };
+}
+
+pub fn contentRangeFromHead(head: *const std.http.Client.Response.Head) error{InvalidContentRange}!?ContentRange {
+    var it = head.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
+            return parseContentRange(header.value) orelse error.InvalidContentRange;
+        }
+    }
+    return null;
 }
 
 pub fn readSize(file_size: u64, offset: u64, data: []const []u8) usize {
@@ -223,4 +239,5 @@ test parseContentRange {
     try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes 10-0/100"));
     try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes 0-100/100"));
     try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange(""));
+    try std.testing.expectEqual(@as(?ContentRange, null), parseContentRange("bytes0-15/60"));
 }
