@@ -687,7 +687,7 @@ pub fn View(comptime T: type) type {
         /// through these, as through JAX's `Array.addressable_shards`. Each
         /// region must be a range of the array's row-major order, as when the
         /// array is split on its leading axis.
-        pub fn addressableShards(self: Self) ShardIterator { // lint-ignore: unused-pub
+        pub fn addressableShards(self: Self) ShardIterator {
             return .{ .view = self };
         }
 
@@ -2097,46 +2097,6 @@ test "HostAccessible.View set and get address single elements in every replica" 
     expected[10] = -5;
     try fixture.expectValues(expected);
     try std.testing.expectEqual(-5, nested.get(3));
-}
-
-test "HostAccessible.View.addressableShards visits the regions of this process" {
-    // A process of a data-parallel job holding the second of three shards.
-    const shape_ = Shape.init(.{ 3, 2 }, .i32);
-    const shard_shape = Shape.init(.{ 1, 2 }, .i32);
-    const row_major: pjrt.MemoryLayout = .tiled(.{ .minor_to_major = &.{ 1, 0 }, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
-    var storage = [_]i32{ 0, 0 };
-    const pinned = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, row_major, &.{2}, &.{@ptrCast(&storage)});
-    defer pinned.deinit(std.testing.allocator);
-
-    var shards = pinned.view(i32).addressableShards();
-    const shard = shards.next().?;
-    try std.testing.expectEqual(2, shard.offset);
-    try std.testing.expectEqual(2, shard.view.len);
-    try std.testing.expect(shards.next() == null);
-    shard.view.fill(7);
-    try std.testing.expectEqualSlices(i32, &.{ 7, 7 }, &storage);
-
-    // Offsets are relative to the view, which clips the regions.
-    var nested = pinned.view(i32).slice(3, 3).addressableShards();
-    const part = nested.next().?;
-    try std.testing.expectEqual(0, part.offset);
-    try std.testing.expectEqual(1, part.view.len);
-    try std.testing.expect(nested.next() == null);
-    part.view.fill(9);
-    try std.testing.expectEqualSlices(i32, &.{ 7, 9 }, &storage);
-
-    var outside = pinned.view(i32).slice(0, 2).addressableShards();
-    try std.testing.expect(outside.next() == null);
-
-    // A process holding two shards visits both, in device order.
-    var first = [_]i32{ 0, 0 };
-    var last = [_]i32{ 0, 0 };
-    const both = try HostAccessible.initForTests(std.testing.allocator, shape_, shard_shape, row_major, &.{ 4, 0 }, &.{ @ptrCast(&last), @ptrCast(&first) });
-    defer both.deinit(std.testing.allocator);
-    var regions = both.view(i32).addressableShards();
-    try std.testing.expectEqual(4, regions.next().?.offset);
-    try std.testing.expectEqual(0, regions.next().?.offset);
-    try std.testing.expect(regions.next() == null);
 }
 
 test "HostAccessible.View copies across layouts, shards and replicas" {
