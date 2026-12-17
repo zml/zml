@@ -1,0 +1,92 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 982fa67..d59555d 100755
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -920,6 +920,32 @@ selects.config_setting_group(
+     ],
+ )
+ 
++selects.config_setting_group(
++    name = "nvdec_hwaccel_is_used",
++    match_any = [
++        "//:enable_av1_nvdec_hwaccel_is_true",
++        "//:enable_h264_nvdec_hwaccel_is_true",
++        "//:enable_hevc_nvdec_hwaccel_is_true",
++        "//:enable_mjpeg_nvdec_hwaccel_is_true",
++        "//:enable_mpeg1_nvdec_hwaccel_is_true",
++        "//:enable_mpeg2_nvdec_hwaccel_is_true",
++        "//:enable_mpeg4_nvdec_hwaccel_is_true",
++        "//:enable_vc1_nvdec_hwaccel_is_true",
++        "//:enable_vp8_nvdec_hwaccel_is_true",
++        "//:enable_vp9_nvdec_hwaccel_is_true",
++        "//:enable_wmv3_nvdec_hwaccel_is_true",
++    ],
++)
++
++# NVDEC needs ffnvcodec and the CUDA device context as much as NVENC does.
++selects.config_setting_group(
++    name = "cuda_is_used",
++    match_any = [
++        ":nvenc_encoder_is_used",
++        ":nvdec_hwaccel_is_used",
++    ],
++)
++
+ filegroup(
+     name = "_avutil_aarch64_srcs",
+     srcs = _AVUTIL_AARCH64_SRCS,
+@@ -928,7 +954,7 @@ filegroup(
+ cc_variant_library(
+     name = "avutil",
+     srcs = _AVUTIL_SRCS + select({
+-        ":nvenc_encoder_is_used": ["libavutil/hwcontext_cuda.c"],
++        ":cuda_is_used": ["libavutil/hwcontext_cuda.c"],
+         "//conditions:default": [],
+     }) + select({
+         "@platforms//cpu:aarch64": [":_avutil_aarch64_srcs"],
+@@ -985,7 +1011,7 @@ cc_variant_library(
+     }),
+     visibility = ["//visibility:public"],
+     deps = select({
+-        ":nvenc_encoder_is_used": ["@ffnvcodec"],
++        ":cuda_is_used": ["@ffnvcodec"],
+         "//conditions:default": [],
+     }) + select({
+         "//:enable_boringssl_is_true": ["@boringssl//:crypto"],
+@@ -1246,6 +1272,10 @@ cc_variant_library(
+     srcs = _AVCODEC_BASE_SRCS + AVCODEC_EXTRA_SRCS +
+            component_select_srcs(AVCODEC_EXCLUSIVE_SRCS, AVCODEC_SHARED_SRCS) +
+            component_select_srcs(AVCODEC_EXTRA_EXCLUSIVE_SRCS, AVCODEC_EXTRA_SHARED_SRCS) +
++           select({
++               ":nvdec_hwaccel_is_used": ["libavcodec/nvdec.c"],
++               "//conditions:default": [],
++           }) +
+            select({
+                "@platforms//cpu:aarch64": _AVCODEC_AARCH64_SRCS + [":_avcodec_aarch64_component_srcs"],
+                "//conditions:default": _AVCODEC_X86_SRCS + AVCODEC_X86_COMPONENT_SRCS + [
+@@ -1298,7 +1328,7 @@ cc_variant_library(
+         ":avutil",
+         "@zlib",
+     ] + select({
+-        ":nvenc_encoder_is_used": ["@ffnvcodec"],
++        ":cuda_is_used": ["@ffnvcodec"],
+         "//conditions:default": [],
+     }) + select({
+         "//:enable_libx264_encoder_is_true": ["@x264"],
+diff --git a/component_config.bzl b/component_config.bzl
+index 8e853a6..981fbbc 100755
+--- a/component_config.bzl
++++ b/component_config.bzl
+@@ -206,8 +206,10 @@ def _gen_config_extra(state):
+         "h264_nvenc_encoder",
+         "hevc_nvenc_encoder",
+     )])
+-    for comp in ("cuda", "ffnvcodec", "nvenc"):
+-        lines.append("#define CONFIG_{} {}".format(comp.upper(), int(nvenc)))
++    nvdec = any([state.get(comp, False) for comp in state.keys() if comp.endswith("_nvdec_hwaccel")])
++    for comp in ("cuda", "ffnvcodec"):
++        lines.append("#define CONFIG_{} {}".format(comp.upper(), int(nvenc or nvdec)))
++    lines.append("#define CONFIG_NVENC {}".format(int(nvenc)))
+     for comp in ("libxcb", "libxcb_shape", "libxcb_shm", "libxcb_xfixes"):
+         lines.append("#define CONFIG_{} {}".format(comp.upper(), int(state.get("libxcb", False))))
+     for comp in _LIBRARY_KEYS:
