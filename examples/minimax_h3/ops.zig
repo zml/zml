@@ -10,6 +10,16 @@ pub const loader_opts: zml.io.Loader.Opts = .{
     .parallelism = 8,
 };
 
+/// Both Pi-H3 stages require dense non-causal native attention.
+pub fn piAttentionBackend(platform: *const zml.Platform) error{PiRequiresNativeAttention}!zml.attention.Backend {
+    const backend: zml.attention.Backend = .auto(platform);
+    if (backend == .flash_attention) switch (backend.flash_attention) {
+        .cute, .tcl => return backend,
+        else => {},
+    };
+    return error.PiRequiresNativeAttention;
+}
+
 /// Allocator, IO, platform, mesh, and progress for one generation.
 pub const Run = struct {
     allocator: std.mem.Allocator,
@@ -81,6 +91,35 @@ pub const RmsNorm = struct {
         );
     }
 };
+
+/// With bias, compute the dot product and add the bias in FP32 so the dot
+/// result is not rounded to BF16 before the addition. Convert to BF16 afterward.
+/// Without bias, use BF16 operands for the dot product.
+pub fn bf16Linear(layer: zml.nn.Linear, x: zml.Tensor) zml.Tensor {
+    if (layer.bias) |b| {
+        // Pi's biased projections are replicated. TCC needs bounded columns for wide FP32 dots.
+        if (zml.Compiler.current().platform.target == .furiosa and @mod(layer.weight.dim(.dout), 256) == 0) {
+            return tiledF32Linear(x, layer.weight, b, .replicated).convert(.bf16);
+        }
+        const acc = x.convert(.f32).dot(layer.weight.convert(.f32), .d);
+        return acc.add(b.convert(.f32).broad(acc.shape())).convert(.bf16);
+    }
+    return x.convert(.bf16).dot(layer.weight.convert(.bf16), .d);
+}
+
+/// Furiosa FP32 projection with full-width reductions and 256-column output tiles.
+/// The caller supplies the output-column placement also used by weight and bias.
+pub fn tiledF32Linear(x: zml.Tensor, weight: zml.Tensor, bias: zml.Tensor, placement: zml.Sharding.Partitioning.Logical) zml.Tensor {
+    const output = x.shape().setDim(.d, weight.dim(.dout)).rename(.{ .d = .dout }).withDtype(.f32);
+    return zml.ops.manualComputation2(zml.linear.tcl.forwardBatchF32, .{
+        .x = x.convert(.f32),
+        .weight = weight.convert(.f32),
+        .bias = bias.convert(.f32),
+    }, output, zml.Compiler.current().mesh(.model), .{
+        .in_specs = .{ .x = .replicated, .weight = placement, .bias = placement },
+        .out_specs = placement,
+    });
+}
 
 // Split half prefix RoPE. x has an even width final .hd axis
 // cos and sin have identical shapes and duplicated coeficcient halfs

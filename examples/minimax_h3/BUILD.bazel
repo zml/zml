@@ -1,18 +1,67 @@
-load("@rules_zig//zig:defs.bzl", "zig_binary")
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_test")
 
 zig_binary(
     name = "minimax_h3",
     srcs = [
+        "adapter.zig",
         "audio.zig",
         "config.zig",
         "dit.zig",
+        "dit_pi.zig",
+        "dwd.zig",
+        "dwd_plan.zig",
         "encoder.zig",
-        "main.zig",
         "ops.zig",
         "pack.zig",
+        "test_support.zig",
         "vae.zig",
     ],
     main = "main.zig",
     visibility = ["//visibility:public"],
     deps = ["//zml"],
+)
+
+# Compile each stage independently so it can be exercised on a chosen RNGD mesh.
+[
+    zig_test(
+        name = "furiosa_" + stage + "_test",
+        size = "large" if stage == "dwd" else "medium",
+        srcs = [
+            "config.zig",
+            "ops.zig",
+            "test_support.zig",
+        ] + extra,
+        main = stage + ".zig",
+        tags = [
+            "exclusive",
+            "manual",
+        ],
+        target_compatible_with = select({
+            "//platforms:furiosa.enabled": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = ["//zml"],
+    )
+    for stage, extra in [
+        (
+            "dit",
+            [
+                "dit_pi.zig",
+                "pack.zig",
+            ],
+        ),
+        (
+            "dwd",
+            ["dwd_plan.zig"],
+        ),
+    ]
+]
+
+test_suite(
+    name = "furiosa_test",
+    tags = ["manual"],
+    tests = [
+        ":furiosa_dit_test",
+        ":furiosa_dwd_test",
+    ],
 )

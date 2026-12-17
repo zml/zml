@@ -31,9 +31,14 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor) Tensor {
     const queries = @max(queryBlock, @divTrunc(maxPairs / maxKeys, batches));
     const count: usize = @intCast(std.math.divCeil(i64, q.dim(.q), queries) catch unreachable);
     const outputs = zml.Compiler.current().alloc(Tensor, count);
+
+    // Fusing a row gather with per-batch tail padding can fail TCC's DRAM ownership check.
+    const separate_padding = q.dim(.b) > 1 and @mod(k.dim(.k), keyBlock) != 0;
+    const keys = if (separate_padding) k.optimizationBarrier() else k;
+    const values = if (separate_padding) v.optimizationBarrier() else v;
     for (outputs, 0..) |*output, i| {
         const start = @as(i64, @intCast(i)) * queries;
-        output.* = attentionChunk(q.slice(.q, .{ .start = start, .end = @min(start + queries, q.dim(.q)) }), k, v, batches);
+        output.* = attentionChunk(q.slice(.q, .{ .start = start, .end = @min(start + queries, q.dim(.q)) }), keys, values, batches);
     }
     return if (count == 1) outputs[0] else Tensor.concatenate(outputs, .q);
 }

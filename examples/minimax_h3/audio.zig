@@ -353,10 +353,14 @@ fn decode(input: DecodeInput) DecodeOutput {
     x = ops.denorm(x, &self.cfg.latents_mean, &self.cfg.latents_std);
     x = projectIn(self, x);
     x = self.conv_pre.forward(x);
+    // Bound TCC's schedule search before and after the first transposed convolution.
+    const furiosa = zml.Compiler.current().platform.target == .furiosa;
+    if (furiosa) x = x.optimizationBarrier();
     const n_up = self.ups.len;
     const n_k = self.cfg.resblock_kernel_sizes.len;
     for (0..n_up) |i| {
         x = self.ups[i].forward(x);
+        if (furiosa and i == 0) x = x.optimizationBarrier();
         const blocks = self.resblocks[i * n_k ..][0..n_k];
         var acc = blocks[0].forward(x);
         for (blocks[1..]) |block| acc = acc.add(block.forward(x));
