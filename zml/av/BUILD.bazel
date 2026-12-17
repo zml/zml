@@ -3,7 +3,8 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 zig_library(
     name = "av",
     import_name = "zml/av",
-    main = "FileAdapter.zig",
+    main = "av.zig",
+    srcs = ["FileAdapter.zig"],
     tags = [
         "manual",
         "multimodal",
