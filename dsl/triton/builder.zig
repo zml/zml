@@ -1094,16 +1094,50 @@ pub const Builder = struct {
         self.storeOpts(ptr, value, .{});
     }
 
-    pub fn storeOpts(self: *Builder, ptr: Value, value: Value, opts: StoreOpts) void {
-        var ptr_v, const stored = self.broadcast(ptr, value);
-        var mask_v = opts.mask;
-        if (mask_v) |m| {
-            ptr_v, mask_v = self.broadcast(ptr_v, m);
+    fn broadcastTensors(self: *Builder, inputs: anytype) [inputs.len]Value {
+        var tensors: [inputs.len]Value = inputs;
+        if (inputs.len < 2) return tensors;
+
+        for (tensors[1..]) |*v| {
+            tensors[0], v.* = self.broadcast(tensors[0], v.*);
         }
-        if (!ptr_v.type_().eql(ptr.type_())) @panic("store operands cannot expand the pointer shape");
+        // Earlier operands may need to grow to match the final shape.
+        for (tensors[1 .. tensors.len - 1]) |*v| {
+            tensors[0], v.* = self.broadcast(tensors[0], v.*);
+        }
+        return tensors;
+    }
+
+    fn broadcastPtrValMask(self: *Builder, ptr: Value, val: Value, mask: ?Value) struct { Value, Value, ?Value } {
+        const original = ptr.shape();
+        var ptr_v: Value = undefined;
+        var stored: Value = undefined;
+        var mask_v: ?Value = null;
+        if (mask) |m| {
+            ptr_v, stored, mask_v = self.broadcastTensors(.{ ptr, val, m });
+        } else {
+            ptr_v, stored = self.broadcastTensors(.{ ptr, val });
+        }
+        if (!std.mem.eql(i64, original.constSlice(), ptr_v.shape().constSlice()))
+            @panic("store operands cannot expand the pointer shape");
+        return .{ ptr_v, stored, mask_v };
+    }
+
+    pub fn storeOpts(self: *Builder, ptr: Value, value: Value, opts: StoreOpts) void {
+        var ptr_v = ptr;
+        var stored = value;
+        var mask_v = opts.mask;
+        if (ptr.isTensor()) {
+            ptr_v, stored, mask_v = self.broadcastPtrValMask(ptr, value, mask_v);
+        } else {
+            if (value.isTensor()) @panic("scalar pointer stores require a scalar value");
+            if (mask_v) |m| {
+                if (m.isTensor()) @panic("scalar pointer stores require a scalar mask");
+            }
+        }
 
         const mask_inner = if (mask_v) |m| m.inner else null;
-        _ = ttir.store(self.ctx, ptr.inner, stored.inner, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
+        _ = ttir.store(self.ctx, ptr_v.inner, stored.inner, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
     }
 
     // ==================== arith: binary ====================
@@ -2178,6 +2212,8 @@ test "loads can expand pointer tensors while stores preserve their shape" {
     b.storeOpts(ptr, loaded, .{ .mask = enabled });
     _ = b.loadOpts(ptr, .{ .mask = enabled, .other = scalar });
     b.storeOpts(ptr, scalar, .{ .mask = mask });
+    b.storeOpts(ptr, row, .{ .mask = mask });
+    b.storeOpts(b.arg(0), scalar, .{ .mask = enabled });
     b.store(ptr, row);
 
     const narrow = b.splat(b.arg(0), &.{ 1, 1 });
