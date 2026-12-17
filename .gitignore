@@ -1,7 +1,5 @@
-# Bazel
+# Bazel symlinks
 bazel-*
-bazel-build-grpc.log
-bazel-build-execution-log.binpb.zst
 
 # macOS
 .DS_Store
