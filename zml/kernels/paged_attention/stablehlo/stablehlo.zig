@@ -208,14 +208,14 @@ const AttentionLoop = struct {
         };
 
         const scale: f32 = self.opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(active_q.dim(.hd)))));
-        var attn_weights = active_q.dot(active_k, .hd).scale(scale);
+        var attn_weights = active_q.dot(active_k, .hd, .{}).scale(scale);
         attn_weights = attn_weights.add(attn_mask.broad(attn_weights.shape()));
 
         const og_softmax = if (q_chunk == 1) state.partial_softmax_decode else state.partial_softmax_prefill;
         // Note: we compute q * k using q and k dtype, but the partial softmax is in f32.
         const precise_dt = og_softmax.values.dtype();
         var partial = partialSoftmax(attn_weights.convert(precise_dt), .k_chunk);
-        partial.values = partial.values.dot(active_v.convert(precise_dt), .k_chunk).transpose(og_softmax.values.shape());
+        partial.values = partial.values.dot(active_v.convert(precise_dt), .k_chunk, .{}).transpose(og_softmax.values.shape());
         partial.max_value = partial.max_value.transpose(og_softmax.max_value.shape());
         partial.exp_sum = partial.exp_sum.transpose(og_softmax.exp_sum.shape());
 

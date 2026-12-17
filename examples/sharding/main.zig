@@ -33,7 +33,7 @@ const DemoModel = struct {
         const compiler = zml.Compiler.current();
 
         const x = input.convert(.f32);
-        var y = x.dot(self.w, .feature);
+        var y = x.dot(self.w, .feature, .{});
         y = y.add(self.b.broad(y.shape()));
         y = y.withPartitioning(.dp_mp, .{ .batch = .data, .hidden = .model });
         y.print("dense_out");

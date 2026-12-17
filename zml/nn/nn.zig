@@ -51,7 +51,7 @@ pub const Linear = struct {
             }
             return self.forwardScaled(x.convert(.bf16), null, null, out_dtype);
         }
-        const y = x.dot(self.weight.convert(x.dtype()), self.tag).convert(out_dtype);
+        const y = x.dot(self.weight.convert(x.dtype()), self.tag, .{ .result = out_dtype });
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
 
@@ -67,7 +67,15 @@ pub const Linear = struct {
         const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
         const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
         const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
-        const acc = scaledDot(lhs, weight, lhs_scale, scales, output_dtype, self.tag, .{ .rhs_scale_swizzled = q.swizzled_scales });
+        const acc = scaledDot(
+            lhs,
+            weight,
+            lhs_scale,
+            scales,
+            output_dtype,
+            self.tag,
+            .{ .rhs_scale_swizzled = q.swizzled_scales },
+        );
         const y = applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
@@ -249,13 +257,13 @@ test "block128 scaled dot layouts" {
             const linear: Linear = .{ .weight = weight, .tag = Shape.toTag(.k), .quantization = .{ .scheme = .fp8_block128, .scales = scales } };
             return .{
                 .linear = linear.forward(x, .bf16),
-                .linear_expected = dequantize(input.values, input.scales).dot(dequantize(weight, scales), .k),
+                .linear_expected = dequantize(input.values, input.scales).dot(dequantize(weight, scales), .k, .{}),
                 .actual = if (prequantized)
                     scaledDot(input.values, weight, input.scales.convert(scales.dtype()), scales, .bf16, .k, .{})
                 else
                     scaledDot(x, weight, null, scales, .bf16, .k, .{}),
                 .expected = (if (prequantized) dequantize(input.values, input.scales.convert(scales.dtype())) else x)
-                    .dot(dequantize(weight, scales), .k),
+                    .dot(dequantize(weight, scales), .k, .{}),
             };
         }
     };
@@ -1566,8 +1574,8 @@ pub fn resizeCubic1d(image: Tensor, axis: i8, new_len: u63, opt: ResizeOpts) Ten
     // actually do the interpolation.
     // Note: ideally this matmul should be inlined with the gather, but that's currently not the case.
     // TODO: not being able to use dot here is a bit annoying.
-    var res = values.dotGeneral(weights, &.{.{ values.axis(._neighbors), weights.axis(._neighbors) }}, &.{});
-    res = pos.dotGeneral(res, &.{.{ pos.axis(._interpolated), res.axis(._interpolated) }}, &.{.{ 0, 0 }});
+    var res = values.dotGeneral(weights, &.{.{ values.axis(._neighbors), weights.axis(._neighbors) }}, &.{}, .{});
+    res = pos.dotGeneral(res, &.{.{ pos.axis(._interpolated), res.axis(._interpolated) }}, &.{.{ 0, 0 }}, .{});
 
     // the current axis is outputted in first position because it's a batching dim, put it back in place.
     if (axis != 0) {
@@ -1656,7 +1664,7 @@ pub fn sdpa(q_: Tensor, k_: Tensor, v_: Tensor, opts: SdpaOpts) Tensor {
     const head_scaling = if (opts.scale) |s| s else Tensor.scalar(sqrtHeadDim, k.dtype());
     k = k.mul(head_scaling.convert(k.dtype()));
 
-    var attn_weights = q.dot(k, .hd);
+    var attn_weights = q.dot(k, .hd, .{});
     if (attn_mask) |mask| attn_weights = attn_weights.add(mask.broad(attn_weights.shape()));
     attn_weights = attn_weights.convert(.f32);
     attn_weights = if (opts.softmax_bias) |softmax_bias| attn: {
@@ -1666,7 +1674,7 @@ pub fn sdpa(q_: Tensor, k_: Tensor, v_: Tensor, opts: SdpaOpts) Tensor {
         break :attn attn_weights.convert(.f32).softmaxBiased(.k, bias).convert(q.dtype());
     } else attn_weights.convert(.f32).softmax(.k).convert(q.dtype());
 
-    var attn = attn_weights.dot(v, .k);
+    var attn = attn_weights.dot(v, .k, .{});
     return attn.transpose(q.shape()).merge(.{ .h = .{ .h, .hq } });
 }
 
@@ -1727,11 +1735,11 @@ pub const GatedDeltaNet = struct {
         const hvk = state.s.shape();
         const hv = hvk.drop(.k);
 
-        const v_hat = state.s.dot(k, .k).mul(alpha.broad(hv));
+        const v_hat = state.s.dot(k, .k, .{}).mul(alpha.broad(hv));
         const delta = v.sub(v_hat).mul(beta.broad(hv));
         const delta_k = delta.broad(hvk).mul(k.broad(hvk));
         const s_new = state.s.mul(alpha.broad(hvk)).add(delta_k);
-        const y = s_new.dot(q, .k);
+        const y = s_new.dot(q, .k, .{});
 
         return .{
             .s = s_new,

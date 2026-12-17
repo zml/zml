@@ -286,7 +286,7 @@ pub const TokenEmbedding = struct {
 
     pub fn unembed(self: TokenEmbedding, embeds: zml.Tensor) zml.Tensor {
         stdx.debug.assert(embeds.shape().hasTags(.{.d}), "TokenEmbedding expects the input embeds to have a .d tag, got {f}", .{embeds.shape()});
-        return self.weight.dot(embeds, .d);
+        return self.weight.dot(embeds, .d, .{});
     }
 };
 
@@ -712,7 +712,7 @@ pub const Linear = struct {
     }
 
     pub fn forward(self: Linear, x: zml.Tensor) zml.Tensor {
-        var y = x.dot(self.weight, self.in_tag).renameTag(self.out_tag, self.in_tag);
+        var y = x.dot(self.weight, self.in_tag, .{}).renameTag(self.out_tag, self.in_tag);
         return if (self.bias) |bias| y.add(bias.broad(y.shape())).reuseBuffer(x) else y;
     }
 };

@@ -117,7 +117,7 @@ fn ceilPowerOfTwo(x: Tensor) Tensor {
 fn project(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, dtype: zml.DataType) Tensor {
     const weight = dequantize(linear).withTags(.{ .expert, .out, .in });
     const selected = weight.gather(.{ .expert = ids }, .{});
-    var result = roundedInput(x, linear, opts, dtype).dot(selected, .in);
+    var result = roundedInput(x, linear, opts, dtype).dot(selected, .in, .{});
     if (linear.bias) |bias| {
         const selected_bias = if (bias.rank() == 2)
             bias.withTags(.{ .expert, .out }).gather(.{ .expert = ids }, .{})
