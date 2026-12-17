@@ -102,10 +102,23 @@ FFMPEG_COMPONENTS = [
     "extract_extradata_bsf",
 ]
 
+# Hardware decoding of the decoders above. VideoToolbox only builds on macOS.
+FFMPEG_VIDEOTOOLBOX_COMPONENTS = [
+    "h264_videotoolbox_hwaccel",
+    "hevc_videotoolbox_hwaccel",
+    "vp9_videotoolbox_hwaccel",
+    "mpeg4_videotoolbox_hwaccel",
+]
+
 def _enable_components(builder):
     builder = builder.set(Label("@ffmpeg//:enable_openssl"), False)
     for component in FFMPEG_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), True)
+    for component in FFMPEG_VIDEOTOOLBOX_COMPONENTS:
+        builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
+            "@platforms//os:macos": True,
+            "//conditions:default": False,
+        }))
     return builder
 
 ffmpeg_library, _ffmpeg_library_internal = _enable_components(with_cfg(cc_library)).build()
