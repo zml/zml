@@ -199,7 +199,7 @@ pub const Tensor = struct {
             return res;
         };
 
-        const attr = ctx.tensorShardingAttr(ctx.allocator, partitioned_shape) catch @panic("OOM");
+        const attr = ctx.tensorShardingAttr(partitioned_shape);
 
         const op_result = switch (ctx.partitioner) {
             .shardy => blk: {

@@ -289,19 +289,14 @@ noinline fn manualComputationInternal(
             // Shardy creates a sdy.manual_computation block.
             _ = shardy.return_(mlir_ctx, local_output_values, compiler.location).appendTo(manual_block);
 
-            const out_mesh_attrs = try arena.alloc(*const shardy.TensorShardingAttr, global_output_shapes.len);
-            for (out_mesh_attrs, global_output_shapes) |*attr, shape| {
-                attr.* = try mesh.sdyShardingAttrForShape(arena, mlir_ctx, shape);
-            }
-
             break :op shardy.manual_computation(
                 mlir_ctx,
                 input_values,
                 global_output_types,
                 manual_block,
                 try Sharding.sdyPerValueShardingAttr(arena, mlir_ctx, global_input_shapes, mesh),
-                .get(mlir_ctx, out_mesh_attrs),
-                try Sharding.sdyManualAxesAttr(arena, mlir_ctx, global_input_shapes, global_output_shapes, mesh),
+                try Sharding.sdyPerValueShardingAttr(arena, mlir_ctx, global_output_shapes, mesh),
+                Sharding.sdyManualAxesAttr(mlir_ctx, global_input_shapes, global_output_shapes, mesh),
                 compiler.location,
             ).appendTo(global_scope.block);
         },
@@ -313,7 +308,7 @@ noinline fn manualComputationInternal(
             const global_values = try arena.alloc(*const mlir.Value, global_output_shapes.len);
             const global_types = try arena.alloc(*const mlir.Type, global_output_shapes.len);
             for (global_output_shapes, 0..) |global_shape, i| {
-                global_values[i], global_types[i] = try gspmd.localToGlobal(compiler, arena, global_scope, local_output_values[i], global_shape);
+                global_values[i], global_types[i] = gspmd.localToGlobal(compiler, global_scope, local_output_values[i], global_shape);
             }
 
             break :op stablehlo.optimizationBarrier(
@@ -353,8 +348,8 @@ const gspmd = struct {
         return Tensor._result(local_shape, full_to_shard.result(0));
     }
 
-    fn localToGlobal(compiler: *Compiler, arena: std.mem.Allocator, scope: *Compiler.Scope, local_value: *const mlir.Value, global_shape: Shape) !struct { *const mlir.Value, *const mlir.Type } {
-        const gspmd_attr = try compiler.tensorShardingAttr(arena, global_shape);
+    fn localToGlobal(compiler: *Compiler, scope: *Compiler.Scope, local_value: *const mlir.Value, global_shape: Shape) struct { *const mlir.Value, *const mlir.Type } {
+        const gspmd_attr = compiler.tensorShardingAttr(global_shape);
         const global_type = mlirx.Type.rankedTensor(compiler.mlir_ctx, global_shape);
 
         const shard_to_full = stablehlo.custom_call(

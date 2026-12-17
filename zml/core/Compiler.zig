@@ -599,11 +599,11 @@ pub const TensorInfo = struct {
     // Only used for input tensors, stores which output tensor ends up with their buffer
     aliasing_output: ?u32 = null,
 
-    pub fn attributes(info: TensorInfo, arena: std.mem.Allocator, compiler: *const Compiler, scope: *const Scope) error{OutOfMemory}!AttributeList {
+    pub fn attributes(info: TensorInfo, compiler: *const Compiler, scope: *const Scope) AttributeList {
         var attrs: AttributeList = .empty;
 
         const mlir_ctx = compiler.mlir_ctx;
-        const mesh_attr = try compiler.tensorShardingAttr(arena, info.shape);
+        const mesh_attr = compiler.tensorShardingAttr(info.shape);
         attrs.appendAssumeCapacity(switch (compiler.partitioner) {
             .gspmd => .named(mlir_ctx, "mhlo.sharding", mesh_attr),
             .shardy => shardy.shardingNamedAttr(mlir_ctx, mesh_attr.isA(shardy.TensorShardingAttr).?),
@@ -778,14 +778,14 @@ fn finalizeMlirFunc(compiler: *Compiler, fn_scope: *Scope, input_info: std.Multi
     // Input mesh/memory/aliasing attributes
     const input_attributes = try arena.alloc(*const mlir.Attribute, input_info.len);
     for (0.., input_attributes) |i, *input_attrs| {
-        const attrs_list = try input_info.get(i).attributes(arena, compiler, fn_scope);
+        const attrs_list = input_info.get(i).attributes(compiler, fn_scope);
         input_attrs.* = .dict(mlir_ctx, attrs_list.constSlice());
     }
 
     // Output mesh/memory attributes
     const output_attributes = try arena.alloc(*const mlir.Attribute, output_info.len);
     for (0.., output_attributes) |i, *output_attrs| {
-        const attrs_list = try output_info.get(i).attributes(arena, compiler, fn_scope);
+        const attrs_list = output_info.get(i).attributes(compiler, fn_scope);
         output_attrs.* = .dict(mlir_ctx, attrs_list.constSlice());
     }
 
@@ -887,17 +887,12 @@ fn validateMeshes(meshes: []const *const Sharding.Mesh) !void {
 
 pub fn tensorShardingAttr(
     compiler: *const Compiler,
-    allocator: std.mem.Allocator,
     shape: Shape,
-) error{OutOfMemory}!*const mlir.Attribute {
+) *const mlir.Attribute {
     const mesh_ = shape._sharding.mesh orelse compiler.platform.replicated_mesh;
     return switch (compiler.partitioner) {
-        .shardy => (try mesh_.sdyShardingAttrForShape(allocator, compiler.mlir_ctx, shape)).attribute(),
-        .gspmd => mesh_.gspmdShardingAttrForShape(allocator, compiler.mlir_ctx, shape) catch |err| switch (err) {
-            error.WriteFailed => error.OutOfMemory, // We're writing to memory
-            error.OutOfMemory => error.OutOfMemory,
-            error.IncompatibleSharding => @panic("Shape dimensions must be divisible by their mesh partitions"),
-        },
+        .shardy => mesh_.sdyShardingAttrForShape(compiler.mlir_ctx, shape).attribute(),
+        .gspmd => mesh_.gspmdShardingAttrForShape(compiler.mlir_ctx, shape) catch @panic("Shape dimensions must be divisible by their mesh partitions"),
     };
 }
 
