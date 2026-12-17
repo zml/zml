@@ -1,7 +1,7 @@
 # Bazel
 bazel-*
-bazel-remote-grpc.log
-execution_log.binpb.zst
+bazel-build-grpc.log
+bazel-build-execution-log.binpb.zst
 
 # macOS
 .DS_Store
