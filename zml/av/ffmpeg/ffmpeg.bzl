@@ -102,12 +102,21 @@ FFMPEG_COMPONENTS = [
     "extract_extradata_bsf",
 ]
 
-# Hardware decoding of the decoders above. VideoToolbox only builds on macOS.
+# Hardware decoding of the decoders above, each vendor only on the OS it builds for.
 FFMPEG_VIDEOTOOLBOX_COMPONENTS = [
     "h264_videotoolbox_hwaccel",
     "hevc_videotoolbox_hwaccel",
     "vp9_videotoolbox_hwaccel",
     "mpeg4_videotoolbox_hwaccel",
+]
+
+# NVDEC loads libcuda and libnvcuvid at runtime, so this links on any Linux host.
+FFMPEG_NVDEC_COMPONENTS = [
+    "h264_nvdec_hwaccel",
+    "hevc_nvdec_hwaccel",
+    "vp9_nvdec_hwaccel",
+    "mjpeg_nvdec_hwaccel",
+    "mpeg4_nvdec_hwaccel",
 ]
 
 def _enable_components(builder):
@@ -117,6 +126,11 @@ def _enable_components(builder):
     for component in FFMPEG_VIDEOTOOLBOX_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
             "@platforms//os:macos": True,
+            "//conditions:default": False,
+        }))
+    for component in FFMPEG_NVDEC_COMPONENTS:
+        builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
+            "@platforms//os:linux": True,
             "//conditions:default": False,
         }))
     return builder

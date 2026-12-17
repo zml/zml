@@ -19,6 +19,14 @@ bazel_dep(name = "aspect_rules_py", version = "1.8.4")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 bazel_dep(name = "ffmpeg", version = "9.0.1.beta.bcr.6")
 
+# The registry module never compiles libavcodec/nvdec.c and only links ffnvcodec for NVENC,
+# so enabling an NVDEC hwaccel fails to link without this.
+single_version_override(
+    module_name = "ffmpeg",
+    patch_strip = 1,
+    patches = ["//:third_party/ffmpeg/nvdec.patch"],
+)
+
 # LAME shifts negative values left, which is undefined behaviour: it traps where C is
 # built with -fsanitize=undefined, as Zig does in safe modes.
 single_version_override(
