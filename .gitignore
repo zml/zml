@@ -1,5 +1,6 @@
 # Bazel
 bazel-*
+bazel-remote-grpc.log
 execution_log.binpb.zst
 
 # macOS
