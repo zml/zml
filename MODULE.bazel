@@ -377,6 +377,8 @@ use_repo(
     "com_google_sentencepiece",
     "cuda_tile",
     "cute_ir",
+    "enzyme",
+    "enzyme_jax",
     "flydsl",
     "iree",
     "libvaxis",

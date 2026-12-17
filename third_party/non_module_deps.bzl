@@ -3,6 +3,7 @@ load("//third_party/cloud_accelerator_diagnostics:repo.bzl", cloud_accelerator_d
 load("//third_party/com_google_sentencepiece:repo.bzl", com_google_sentencepiece = "repo")
 load("//third_party/cuda_tile:repo.bzl", cuda_tile = "repo")
 load("//third_party/cute_ir:repo.bzl", cute_ir = "repo")
+load("//third_party/enzyme:repo.bzl", enzyme = "repo")
 load("//third_party/flydsl:repo.bzl", flydsl = "repo")
 load("//third_party/iree:repo.bzl", iree = "repo")
 load("//third_party/libvaxis:repo.bzl", libvaxis = "repo")
@@ -31,6 +32,7 @@ def _non_module_deps_impl(mctx):
     cuda_tile()
     flydsl()
     cute_ir()
+    enzyme()
     zio()
 
     return mctx.extension_metadata(

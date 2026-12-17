@@ -229,6 +229,10 @@ pub const OpPassManager = opaque {
         }
     }
 
+    pub fn nestedUnder(self: *OpPassManager, op_name: []const u8) *OpPassManager {
+        return @ptrCast(c.mlirOpPassManagerGetNestedUnder(self.ptr(), stringRef(op_name)).ptr);
+    }
+
     pub fn addPipeline(self: *OpPassManager, pipeline_name: []const u8) !void {
         var buffer: [1024]u8 = undefined;
         const result = stringFromStream(&buffer, c.mlirOpPassManagerAddPipeline, .{ self.ptr(), stringRef(pipeline_name) });

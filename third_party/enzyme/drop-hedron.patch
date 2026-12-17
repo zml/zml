@@ -1,0 +1,18 @@
+--- a/BUILD
++++ b/BUILD
+@@ -1,7 +1,5 @@
+ load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
+ 
+-# generate compilation commands for enzymemlir - opt
+-load("@hedron_compile_commands//:refresh_compile_commands.bzl", "refresh_compile_commands")
+ load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
+ 
+ licenses(["notice"])
+@@ -1136,7 +1134,3 @@
+ 
+ exports_files(["run_lit.sh"])
+ 
+-refresh_compile_commands(
+-    name = "refresh_compile_commands",
+-    targets = [":enzymemlir-opt"],
+-)
