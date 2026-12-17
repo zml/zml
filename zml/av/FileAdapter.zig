@@ -5,7 +5,7 @@ const Io = std.Io;
 
 const c = @import("zml/av/ffmpeg").c;
 
-pub const FileAdapter = @This();
+const FileAdapter = @This();
 
 io: std.Io,
 inner: std.Io.File,
@@ -27,7 +27,7 @@ pub fn create(allocator: mem.Allocator, io: std.Io, file: Io.File, mode: FileAda
     const ffmpeg_rw_buffer: [*]u8 = @ptrCast(c.av_malloc(io_buffer_size) orelse return error.OutOfMemory);
     errdefer c.av_free(ffmpeg_rw_buffer);
 
-    const maybe_avio_context: ?*c.AVIOContext = c.avio_alloc_context(ffmpeg_rw_buffer, io_buffer_size, @intFromBool(mode == .write), result, null, null, null);
+    const maybe_avio_context: ?*c.AVIOContext = c.avio_alloc_context(ffmpeg_rw_buffer, io_buffer_size, @intFromBool(mode == .write), result, &readPositionalAdapted, &writePositionalAdapted, &seek);
 
     result.* = .{
         .io = io,
@@ -51,7 +51,7 @@ pub fn destroy(file: *FileAdapter, allocator: mem.Allocator) void {
     allocator.destroy(file);
 }
 
-fn readPositionalAdapated(opaque_file: ?*anyopaque, buffer: [*c]u8, size: c_int) callconv(.c) c_int {
+fn readPositionalAdapted(opaque_file: ?*anyopaque, buffer: [*c]u8, size: c_int) callconv(.c) c_int {
     const file: *FileAdapter = @ptrCast(@alignCast(opaque_file));
     const read_size = file.inner.readPositional(file.io, &.{buffer[0..@intCast(size)]}, file.position) catch |err| {
         return file.fail(err);
@@ -65,7 +65,7 @@ fn readPositionalAdapated(opaque_file: ?*anyopaque, buffer: [*c]u8, size: c_int)
     return @intCast(read_size);
 }
 
-fn writePositionalAdapted(opaque_file: ?*anyopaque, buffer: [*c]u8, size: c_int) callconv(.c) c_int {
+fn writePositionalAdapted(opaque_file: ?*anyopaque, buffer: [*c]const u8, size: c_int) callconv(.c) c_int {
     const file: *FileAdapter = @ptrCast(@alignCast(opaque_file));
     file.inner.writePositionalAll(file.io, buffer[0..@intCast(size)], file.position) catch |err| {
         return file.fail(err);
@@ -79,13 +79,13 @@ fn writePositionalAdapted(opaque_file: ?*anyopaque, buffer: [*c]u8, size: c_int)
 fn seek(opaque_file: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
     const file: *FileAdapter = @ptrCast(@alignCast(opaque_file));
 
-    // https://www.ffmpeg.org/doxygen/0.6/avio_8h.html
+    // https://ffmpeg.org/doxygen/trunk/avio_8h.html
     // for reference AVSEEK_FORCE is a bitflag in avio, that basically instructs
     // to provide the seek functionnality by any means possible, regardless of if
     // this is stupid or slow, like reopening a file, or redownloading something etc.
     // but for now since everything will go through a file like interface, this is
     // safe to ignore at least i think so (famous last word).
-    const whence_forced_mask = whence & c.AVSEEK_FORCE;
+    const whence_forced_mask = whence & ~@as(c_int, c.AVSEEK_FORCE);
 
     switch (whence_forced_mask) {
         c.SEEK_SET => {
@@ -100,6 +100,13 @@ fn seek(opaque_file: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
             };
 
             file.position = @intCast(@as(i64, @intCast(length)) + offset);
+        },
+        c.AVSEEK_SIZE => {
+            const length = file.inner.length(file.io) catch |err| {
+                return file.fail(err);
+            };
+
+            return @intCast(length);
         },
         else => {
             return c.AVERROR(c.EINVAL);
