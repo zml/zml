@@ -169,11 +169,14 @@ pub const Api = struct {
         };
     }
 
-    inline fn innerCall(self: *const Api, comptime method: Funcs, arg: *PJRTFnArg(method)) ?*Error {
-        if (@offsetOf(c.PJRT_Api, @tagName(method)) > self.inner.struct_size) {
-            std.debug.panic("PJRT Api method {s} not available in this plugin", .{@tagName(method)});
-        }
-        const fn_ptr = @field(&self.inner, @tagName(method)).?;
+    inline fn funcPtr(self: *const Api, comptime func: Funcs) ?@typeInfo(@FieldType(c.PJRT_Api, @tagName(func))).optional.child {
+        const field_end = @offsetOf(c.PJRT_Api, @tagName(func)) + @sizeOf(@FieldType(c.PJRT_Api, @tagName(func)));
+        if (field_end > self.inner.struct_size) return null;
+        return @field(&self.inner, @tagName(func));
+    }
+
+    inline fn innerCall(self: *const Api, comptime method: Funcs, arg: *PJRTFnArg(method)) error{Unimplemented}!?*Error {
+        const fn_ptr = self.funcPtr(method) orelse return error.Unimplemented;
         const result = fn_ptr(arg);
         if (@TypeOf(result) == void) {
             return null;
@@ -187,14 +190,14 @@ pub const Api = struct {
 
     inline fn call(self: *const Api, comptime method: Funcs, arg: PJRTFnArgWithDefault(method)) ApiError!PJRTFnArgWithDefault(method) {
         var ret = arg;
-        const pjrt_error = innerCall(self, method, @ptrCast(&ret));
+        const pjrt_error = try innerCall(self, method, @ptrCast(&ret));
         if (pjrt_error) |err| return interpretPjrtError(self, err, @tagName(method), .warn);
         return ret;
     }
 
     inline fn callSilent(self: *const Api, comptime method: Funcs, arg: PJRTFnArgWithDefault(method)) ApiError!PJRTFnArgWithDefault(method) {
         var ret = arg;
-        const pjrt_error = innerCall(self, method, @ptrCast(&ret));
+        const pjrt_error = try innerCall(self, method, @ptrCast(&ret));
         if (pjrt_error) |err| return interpretPjrtError(self, err, @tagName(method), .debug);
         return ret;
     }
@@ -265,23 +268,16 @@ pub const Api = struct {
         };
     }
 
-    pub fn stablehloCurrentVersion(self: *const Api) ?[]const u8 {
-        const state = struct {
-            var buf: [32]u8 = undefined;
-            var str: ?[]const u8 = null;
+    pub fn stablehloCurrentVersion(self: *const Api) ?std.SemanticVersion {
+        const nv = self.pluginAttribute("stablehlo_current_version") orelse return null;
+        return switch (nv.value()) {
+            .int64list => |v| if (v.len >= 3) .{
+                .major = std.math.cast(usize, v[0]) orelse return null,
+                .minor = std.math.cast(usize, v[1]) orelse return null,
+                .patch = std.math.cast(usize, v[2]) orelse return null,
+            } else null,
+            else => null,
         };
-        if (state.str) |str| {
-            return str;
-        }
-        if (self.pluginAttribute("stablehlo_current_version")) |nv| {
-            switch (nv.value()) {
-                .int64list => |v| {
-                    state.str = std.mem.print(&state.buf, "{d}.{d}.{d}", .{ v[0], v[1], v[2] }) catch unreachable;
-                },
-                else => unreachable,
-            }
-        }
-        return state.str;
     }
 
     pub fn createExecuteContext(api: *const Api) ApiError!*ExecuteContext {
@@ -317,7 +313,7 @@ pub const Api = struct {
     pub fn pluginAttributes(api: *const Api) []const NamedValue {
         const ret = api.call(.PJRT_Plugin_Attributes, .{
             .extension_start = null,
-        }) catch unreachable;
+        }) catch return &.{};
 
         if (ret.attributes == null) return &.{};
 
@@ -1523,6 +1519,13 @@ pub const Memory = opaque {
         host_pinned,
         host_unpinned,
 
+        pub fn fromPjrtName(name: []const u8) ?Kind {
+            if (std.mem.eql(u8, name, "device")) return .device;
+            if (std.mem.eql(u8, name, "pinned_host")) return .host_pinned;
+            if (std.mem.eql(u8, name, "unpinned_host")) return .host_unpinned;
+            return null;
+        }
+
         pub fn pjrtName(k: Kind) []const u8 {
             return switch (k) {
                 .device => "device",
@@ -1539,18 +1542,13 @@ pub const Memory = opaque {
         return @intCast(ret.id);
     }
 
-    pub fn kind(self: *const Memory, api: *const Api) Kind {
-        const ret = api.call(.PJRT_Memory_Kind, .{ .memory = self.inner() }) catch unreachable;
-        return switch (ret.kind_size) {
-            "device".len => .device,
-            "pinned_host".len => .host_pinned,
-            "unpinned_host".len => .host_unpinned,
-            else => @panic("Memory kind not supported"),
-        };
+    pub fn kind(self: *const Memory, api: *const Api) ?Kind {
+        return Kind.fromPjrtName(self.kind_(api));
     }
 
     pub fn kind_(self: *const Memory, api: *const Api) []const u8 {
         const ret = api.call(.PJRT_Memory_Kind, .{ .memory = self.inner() }) catch unreachable;
+        if (ret.kind == null or ret.kind_size == 0) return &.{};
         return ret.kind[0..ret.kind_size];
     }
 
