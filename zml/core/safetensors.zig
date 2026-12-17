@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const Buffer = @import("buffer.zig").Buffer;
 const DataType = @import("dtype.zig").DataType;
 const Shape = @import("shape.zig").Shape;
 
@@ -612,6 +613,144 @@ pub fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionE
     return error.FileNotFound;
 }
 
+pub const Entry = struct {
+    name: []const u8,
+    buffer: *const Buffer,
+};
+
+pub fn write(allocator: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, entries: []const Entry, metadata: []const [2][]const u8) !void {
+    try writeHeader(allocator, w, entries, metadata);
+    for (entries) |entry| {
+        const slice = try entry.buffer.toSliceAlloc(allocator, io);
+        defer slice.free(allocator);
+        try w.writeAll(slice.constData());
+    }
+}
+
+pub const WriteRepoOpts = struct {
+    max_shard_bytes: u64 = 5 << 30,
+    prefix: []const u8 = "model",
+};
+
+/// Hugging Face layout: `{prefix}-0000k-of-0000N.safetensors` + `{prefix}.safetensors.index.json`,
+/// or a single `{prefix}.safetensors` if everything fits in one shard.
+/// `metadata` is copied into each shard's `__metadata__`.
+pub fn writeRepo(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo: std.Io.Dir,
+    entries: []const Entry,
+    metadata: []const [2][]const u8,
+    opts: WriteRepoOpts,
+) !void {
+    var shard_starts: std.ArrayList(usize) = .empty;
+    defer shard_starts.deinit(allocator);
+    try shard_starts.append(allocator, 0);
+    var shard_bytes: u64 = 0;
+    var total_size: u64 = 0;
+
+    for (entries, 0..) |entry, i| {
+        const size = entry.buffer.shape().byteSize();
+        if (i > shard_starts.getLast() and shard_bytes + size > opts.max_shard_bytes) {
+            try shard_starts.append(allocator, i);
+            shard_bytes = 0;
+        }
+        shard_bytes += size;
+        total_size += size;
+    }
+    try shard_starts.append(allocator, entries.len);
+    const num_shards = shard_starts.items.len - 1;
+
+    const file_buf = try allocator.alloc(u8, 1 << 20);
+    defer allocator.free(file_buf);
+
+    if (num_shards == 1) {
+        const name = try std.fmt.allocPrint(allocator, "{s}.safetensors", .{opts.prefix});
+        defer allocator.free(name);
+        try writeFile(allocator, io, repo, name, file_buf, entries, metadata);
+        return;
+    }
+
+    var shard_names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (shard_names.items) |name| allocator.free(name);
+        shard_names.deinit(allocator);
+    }
+    for (0..num_shards) |k| {
+        const name = try std.fmt.allocPrint(allocator, "{s}-{d:0>5}-of-{d:0>5}.safetensors", .{ opts.prefix, k + 1, num_shards });
+        try shard_names.append(allocator, name);
+        const shard_entries = entries[shard_starts.items[k]..shard_starts.items[k + 1]];
+        try writeFile(allocator, io, repo, name, file_buf, shard_entries, metadata);
+    }
+
+    const index_name = try std.fmt.allocPrint(allocator, "{s}.safetensors.index.json", .{opts.prefix});
+    defer allocator.free(index_name);
+    const index_file = try repo.createFile(io, index_name, .{});
+    defer index_file.close(io);
+    var fw = index_file.writer(io, file_buf);
+    const w = &fw.interface;
+    try w.print("{{\n  \"metadata\": {{\"total_size\": {d}}},\n  \"weight_map\": {{", .{total_size});
+    for (0..num_shards) |k| {
+        for (entries[shard_starts.items[k]..shard_starts.items[k + 1]], shard_starts.items[k]..) |entry, i| {
+            const sep = if (i == 0) "" else ",";
+            try w.print("{s}\n    {f}: {f}", .{ sep, std.json.fmt(entry.name, .{}), std.json.fmt(shard_names.items[k], .{}) });
+        }
+    }
+    try w.writeAll("\n  }\n}\n");
+    try w.flush();
+}
+
+fn writeFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo: std.Io.Dir,
+    name: []const u8,
+    file_buf: []u8,
+    entries: []const Entry,
+    metadata: []const [2][]const u8,
+) !void {
+    const file = try repo.createFile(io, name, .{});
+    defer file.close(io);
+    var fw = file.writer(io, file_buf);
+    try write(allocator, io, &fw.interface, entries, metadata);
+    try fw.interface.flush();
+}
+
+fn writeHeader(allocator: std.mem.Allocator, w: *std.Io.Writer, entries: []const Entry, metadata: []const [2][]const u8) !void {
+    var json: std.Io.Writer.Allocating = .init(allocator);
+    defer json.deinit();
+
+    try json.writer.writeAll("{\n");
+    var sep: []const u8 = "";
+    if (metadata.len > 0) {
+        try json.writer.writeAll("  \"__metadata__\": {");
+        for (0.., metadata) |i, kv| {
+            if (i > 0) try json.writer.writeAll(",");
+            try json.writer.print("{f}:{f}", .{ std.json.fmt(kv[0], .{}), std.json.fmt(kv[1], .{}) });
+        }
+        try json.writer.writeAll("}");
+        sep = ",\n";
+    }
+    var offset: u64 = 0;
+    for (entries) |entry| {
+        const shape = entry.buffer.shape();
+        const end_offset = offset + shape.byteSize();
+        const safetensors_dtype = dtypeToString(shape.dtype());
+        try json.writer.writeAll(sep);
+        try json.writer.print(
+            \\  {f}: {{"dtype":"{s}","shape":{f},"data_offsets":[{d},{d}]}}
+        , .{ std.json.fmt(entry.name, .{}), safetensors_dtype, std.json.fmt(shape.dims(), .{ .whitespace = .minified }), offset, end_offset });
+        sep = ",\n";
+        offset = end_offset;
+    }
+    try json.writer.writeAll("\n}");
+    const pad = (8 - json.written().len % 8) % 8;
+    for (0..pad) |_| try json.writer.writeByte(' ');
+
+    try w.writeInt(u64, json.written().len, .little);
+    try w.writeAll(json.written());
+}
+
 const safetensors_dtype_to_zml_dtype = std.StaticStringMap(DataType).initComptime(.{
     .{ "F64", .f64 },
     .{ "F32", .f32 },
@@ -643,4 +782,57 @@ fn dtypeToString(dtype: DataType) []const u8 {
         if (zml_dt == dtype) return st_dt;
     }
     std.debug.panic("Safetensors doesn't support data type {}", .{dtype});
+}
+
+test "writeRepo: single file when everything fits" {
+    try expectWriteRepoRoundTrip(1 << 20, "model.safetensors");
+}
+
+test "writeRepo: shards and index" {
+    // 32 bytes splits tensors across two shards
+    try expectWriteRepoRoundTrip(32, "model-00002-of-00002.safetensors");
+}
+
+fn expectWriteRepoRoundTrip(max_shard_bytes: u64, expected_file: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const b = [_]f32{ -1, -2, -3, -4 };
+    const c = [_]f32{ 7, 8 };
+    const tricky = "we\"ird\\name";
+
+    const platform = @import("testing.zig").env();
+    var a_d: Buffer = try .fromBytes(io, platform, .init(.{ 2, 3 }, .f32), std.mem.sliceAsBytes(&a));
+    defer a_d.deinit();
+    var b_d: Buffer = try .fromBytes(io, platform, .init(.{4}, .f32), std.mem.sliceAsBytes(&b));
+    defer b_d.deinit();
+    var c_d: Buffer = try .fromBytes(io, platform, .init(.{2}, .f32), std.mem.sliceAsBytes(&c));
+    defer c_d.deinit();
+    try writeRepo(allocator, io, tmp.dir, &.{
+        .{ .name = "a", .buffer = &a_d },
+        .{ .name = "b", .buffer = &b_d },
+        .{ .name = tricky, .buffer = &c_d },
+    }, &.{.{ "format", "pt" }}, .{ .max_shard_bytes = max_shard_bytes });
+
+    (try tmp.dir.openFile(io, expected_file, .{})).close(io);
+
+    var registry: TensorRegistry = try .fromRepo(allocator, io, tmp.dir);
+    defer registry.deinit();
+    try std.testing.expectEqual(3, registry.tensors.count());
+    try std.testing.expect(registry.tensors.get("a").?.shape.eql(.init(.{ 2, 3 }, .f32)));
+    try std.testing.expect(registry.tensors.get("b").?.shape.eql(.init(.{4}, .f32)));
+    try std.testing.expect(registry.tensors.get(tricky).?.shape.eql(.init(.{2}, .f32)));
+    try std.testing.expectEqualStrings("{\"format\":\"pt\"}", registry.metadata);
+
+    var buf: [4096]u8 = undefined;
+    inline for (.{ .{ "a", &a }, .{ "b", &b }, .{ tricky, &c } }) |expected| {
+        var back: @TypeOf(expected[1].*) = undefined;
+        var r = try registry.reader(io, expected[0], &buf);
+        defer r.deinit();
+        try r.interface.readSliceAll(std.mem.sliceAsBytes(&back));
+        try std.testing.expectEqualSlices(f32, expected[1], &back);
+    }
 }
