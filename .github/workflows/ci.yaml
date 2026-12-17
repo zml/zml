@@ -88,7 +88,7 @@ jobs:
               - runner=large-runner-amd64
 
     runs-on: ${{ matrix.runner_labels }}
-    timeout-minutes: 60 # safety gate
+    timeout-minutes: 40 # safety gate
     steps:
       - uses: runs-on/action@17b59092eb37ebfdbb034460892887c09100eaa3 # v2.5.0
       - name: Checkout
@@ -115,8 +115,6 @@ jobs:
             common --strategy=TestRunner=local
             build --remote_grpc_log="${{ runner.temp }}/bazel-build-grpc.log"
             build --execution_log_compact_file="${{ runner.temp }}/bazel-build-execution-log.binpb.zst"
-            test --remote_grpc_log="${{ runner.temp }}/bazel-test-grpc.log"
-            test --execution_log_compact_file="${{ runner.temp }}/bazel-test-execution-log.binpb.zst"
             ${{ format('common:remote --remote_header=x-buildbuddy-api-key={0}', secrets.BUILDBUDDY_CI_API_KEY) || '' }}
 
       - name: Capture self hosted storage usage before
@@ -180,8 +178,6 @@ jobs:
           path: |
             ${{ runner.temp }}/bazel-build-grpc.log
             ${{ runner.temp }}/bazel-build-execution-log.binpb.zst
-            ${{ runner.temp }}/bazel-test-grpc.log
-            ${{ runner.temp }}/bazel-test-execution-log.binpb.zst
           if-no-files-found: ignore
           retention-days: 2
 
