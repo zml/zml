@@ -110,35 +110,64 @@ fn runImpl(comptime has_delta: bool, b: *mtt.Builder, cfg: Cfg) mtt.FinishError!
     const sub_idx_8x128 = b.splat(sub, &.{ 8, 128 }, .i32);
     const src2 = if (has_delta) a.res_out.? else a.x;
 
-    for (0..t_tiles) |tt| {
-        const t0_idx = b.constIndex(@as(i64, @intCast(tt)) * 16);
-        var sum_sq = b.zeros(&.{ 16, 128 }, .f32);
-        for (0..cols_128) |ci| {
-            const c_idx = b.constIndex(@as(i64, @intCast(ci)) * 128);
-            var xv = b.vectorLoadShape(a.x, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
-            if (has_delta) {
-                const dv = b.vectorLoadShape(a.delta.?, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
-                xv = b.addf(xv, dv);
-                b.vectorStoreAt(a.res_out.?, xv.to(.bf16), &.{ t0_idx, c_idx });
+    const emitTile = struct {
+        fn run(
+            bb: *mtt.Builder,
+            args: Args,
+            t0_idx: mtt.Value,
+            cols: usize,
+            inv_d_v: mtt.Value,
+            eps_v: mtt.Value,
+            sub_idx: mtt.Value,
+            src2_ref: mtt.Value,
+            c0_i: mtt.Value,
+            wait_gamma: bool,
+            g_sem_v: mtt.Value,
+            g_src_v: mtt.Value,
+        ) void {
+            var sum_sq = bb.zeros(&.{ 16, 128 }, .f32);
+            for (0..cols) |ci| {
+                const c_idx = bb.constIndex(@as(i64, @intCast(ci)) * 128);
+                var xv = bb.vectorLoadShape(args.x, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
+                if (has_delta) {
+                    const dv = bb.vectorLoadShape(args.delta.?, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
+                    xv = bb.addf(xv, dv);
+                    bb.vectorStoreAt(args.res_out.?, xv.to(.bf16), &.{ t0_idx, c_idx });
+                }
+                sum_sq = bb.addf(sum_sq, bb.mulf(xv, xv));
             }
-            sum_sq = b.addf(sum_sq, b.mulf(xv, xv));
-        }
-        const sum_1d = b.multiReduction(.add, sum_sq, b.zeros(&.{16}, .f32), &.{1});
-        const sum_128 = b.broadcastTo(b.shapeCast(sum_1d, &.{ 16, 1 }), &.{ 16, 128 });
-        const inv_rms = b.rsqrt(b.addf(b.mulf(sum_128, inv_d_vec), eps_vec));
+            const sum_1d = bb.multiReduction(.add, sum_sq, bb.zeros(&.{16}, .f32), &.{1});
+            const sum_128 = bb.broadcastTo(bb.shapeCast(sum_1d, &.{ 16, 1 }), &.{ 16, 128 });
+            const inv_rms = bb.rsqrt(bb.addf(bb.mulf(sum_128, inv_d_v), eps_v));
 
-        if (tt == 0) {
-            b.waitDma2(g_sem0, g_src, a.g_buf, .{});
-        }
+            if (wait_gamma) {
+                bb.waitDma2(g_sem_v, g_src_v, args.g_buf, .{});
+            }
 
-        for (0..cols_128) |ci| {
-            const c_idx = b.constIndex(@as(i64, @intCast(ci)) * 128);
-            const xv = b.vectorLoadShape(src2, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
-            const g8 = b.vectorLoadShape(a.g_buf, &.{ c0_idx, c_idx }, &.{ 8, 128 });
-            const g_row8 = b.dynamicGather(g8, sub_idx_8x128, &.{0});
-            const g_16 = b.concatenate(&.{ g_row8, g_row8 }, 0);
-            const normed = b.mulf(b.mulf(xv, inv_rms), g_16).to(.bf16);
-            b.vectorStoreAt(a.norm_out, normed, &.{ t0_idx, c_idx });
+            for (0..cols) |ci| {
+                const c_idx = bb.constIndex(@as(i64, @intCast(ci)) * 128);
+                const xv = bb.vectorLoadShape(src2_ref, &.{ t0_idx, c_idx }, &.{ 16, 128 }).to(.f32);
+                const g8 = bb.vectorLoadShape(args.g_buf, &.{ c0_i, c_idx }, &.{ 8, 128 });
+                const g_row8 = bb.dynamicGather(g8, sub_idx, &.{0});
+                const g_16 = bb.concatenate(&.{ g_row8, g_row8 }, 0);
+                const normed = bb.mulf(bb.mulf(xv, inv_rms), g_16).to(.bf16);
+                bb.vectorStoreAt(args.norm_out, normed, &.{ t0_idx, c_idx });
+            }
+        }
+    }.run;
+
+    if (t_tiles <= 4) {
+        for (0..t_tiles) |tt| {
+            const t0_idx = b.constIndex(@as(i64, @intCast(tt)) * 16);
+            emitTile(b, a, t0_idx, cols_128, inv_d_vec, eps_vec, sub_idx_8x128, src2, c0_idx, tt == 0, g_sem0, g_src);
+        }
+    } else {
+        // Tile 0 overlaps Pass 1 with the gamma DMA, then remaining tiles loop dynamically.
+        emitTile(b, a, c0_idx, cols_128, inv_d_vec, eps_vec, sub_idx_8x128, src2, c0_idx, true, g_sem0, g_src);
+        var t_lp = b.openFor(b.constant(.i32, 16), b.constant(.i32, cfg.rows_pad), b.constant(.i32, 16), .{});
+        {
+            emitTile(b, a, b.toIndex(t_lp.iv), cols_128, inv_d_vec, eps_vec, sub_idx_8x128, src2, c0_idx, false, g_sem0, g_src);
+            t_lp.close();
         }
     }
 }
@@ -183,7 +212,7 @@ fn canUseKernel(x: Tensor, gamma_stacked: Tensor) bool {
     if (compiler.platform.target != .tpu) return false;
     if (x.rank() != 2 or gamma_stacked.rank() != 2) return false;
     if (x.dtype() != .bf16 or gamma_stacked.dtype() != .f32) return false;
-    if (x.dim(0) < 1 or x.dim(0) > 64) return false;
+    if (x.dim(0) < 1 or x.dim(0) > 256) return false;
     if (x.dim(1) < 128 or @mod(x.dim(1), 128) != 0) return false;
     if (gamma_stacked.dim(1) != x.dim(1)) return false;
     if (gamma_stacked.dim(0) < 8 or @mod(gamma_stacked.dim(0), 8) != 0) return false;

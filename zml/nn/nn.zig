@@ -458,6 +458,84 @@ test "block128 scaled dot layouts" {
     }
 }
 
+test "block32 scaled dot TPU linear K-stream" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    if (platform.target != .tpu) return error.SkipZigTest;
+    const Local = struct {
+        const Outputs = struct { actual: Tensor, expected: Tensor };
+
+        fn dequantize(values: Tensor, scales: Tensor) Tensor {
+            var expanded = scales.convert(.f32);
+            for (0..values.rank()) |axis| {
+                const factor = @divExact(values.dim(axis), scales.dim(axis));
+                const shape = expanded.shape().insert(axis + 1, .{factor});
+                const axes = Shape.range(shape.rank(), .i64).remove(axis + 1);
+                expanded = expanded.broadcast(shape, axes.dims()).reshape(expanded.shape().setDim(axis, values.dim(axis)));
+            }
+            return values.convert(.f32).mul(expanded).convert(.bf16);
+        }
+
+        fn forward(x: Tensor, w: Tensor, scales: Tensor) Outputs {
+            const weight = w.convert(.f8e4m3fn);
+            return .{
+                .actual = scaledDot(x, weight, null, scales, .bf16, .k, .{ .scheme = .fp8_block32 }),
+                .expected = x.dot(dequantize(weight, scales), .k),
+            };
+        }
+    };
+    inline for (.{
+        .{ .{ .m = 2, .k = 1024 }, .{ .k = 1024, .n = 768 }, DataType.f8e8m0 },
+        .{ .{ .m = 2, .k = 2304 }, .{ .k = 2304, .n = 5120 }, DataType.f8e8m0 },
+        .{ .{ .m = 16, .k = 1536 }, .{ .k = 1536, .n = 4096 }, DataType.f8e8m0 },
+        .{ .{ .m = 16, .k = 1024 }, .{ .k = 1024, .n = 4608 }, DataType.f32 },
+    }) |tc| {
+        const scale_dt = tc[2];
+        const x: Tensor = .init(tc[0], .bf16);
+        const w: Tensor = .init(tc[1], .bf16);
+        const scales: Tensor = .init(
+            w.shape().setDim(.n, @divExact(w.dim(.n), 32)).setDim(.k, @divExact(w.dim(.k), 32)).withDtype(scale_dt),
+            scale_dt,
+        );
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales }, .{});
+        defer exe.deinit();
+        var buffers: [3]zml.Buffer = undefined;
+        var initialized: usize = 0;
+        defer for (buffers[0..initialized]) |*buffer| buffer.deinit();
+        for ([_]Shape{ x.shape(), w.shape(), scales.shape() }, 0..) |shape, i| {
+            const slice = try Slice.alloc(allocator, shape);
+            defer slice.free(allocator);
+            for (0..shape.count()) |j| {
+                if (i == 2 and shape.dtype() == .f8e8m0) {
+                    // Valid UE8M0 exponents around 2^-3 .. 2^1 (biased 124..128)
+                    slice.items(u8)[j] = @intCast(124 + (j * 3 + j / 8) % 5);
+                } else {
+                    const value: f32 = if (i == 2)
+                        @as(f32, @floatFromInt(1 + (j * 3 + j / 4) % 7)) / 16
+                    else
+                        @as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + j / 256) % 13)) - 6)) / 8;
+                    if (shape.dtype() == .f32) {
+                        slice.items(f32)[j] = value;
+                    } else {
+                        slice.items(zml.floats.BFloat16)[j] = .fromF32(value);
+                    }
+                }
+            }
+            buffers[i] = try zml.Buffer.fromSlice(io, platform, slice);
+            initialized += 1;
+        }
+        var output: zml.Bufferized(Local.Outputs) = undefined;
+        var runner = try exe.runner(allocator);
+        defer runner.deinit(allocator);
+        runner.run(io, .{ buffers[0], buffers[1], buffers[2] }, .{&output}, .{ .wait = true });
+        defer zml.Buffer.deinitAll(Local.Outputs, &output);
+        var expected = try output.expected.toSliceAlloc(allocator, io);
+        defer expected.free(allocator);
+        try zml.testing.expectClose(io, expected, output.actual, .{ .absolute_tolerance = 0.25, .relative_tolerance = 0.02 });
+    }
+}
+
 /// `shape` with every dimension collapsed to 1
 fn onesGrid(shape: Shape, dt: DataType) Shape {
     var res = shape.withDtype(dt);

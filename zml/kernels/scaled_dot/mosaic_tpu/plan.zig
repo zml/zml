@@ -308,12 +308,14 @@ pub fn selectPlan(
         }
     }
 
-    // Fast path for decode K-major `fp8_block128` with `.f32` scales and BF16 activations:
-    // keep whole `N` (`bn = n`) so inner-K streaming (`runLinearKStream`) issues 100% linear
-    // contiguous `[k_slab, N]` HBM DMAs into a 3-stage VMEM ring while keeping all MXU
-    // accumulators live across K (zero 2D striding, zero `saveAcc`, ~0.25 us prologue).
-    if (rhs_k_major and batch_size == 1 and block_k == 128 and block_n == 128 and
-        rhs_scale_dt == .f32 and lhs_dt == .bf16 and lhs_block_k == 0 and !packed_fp4 and
+    // Fast path for decode K-major `fp8_block128` (`.f32` scales) and `fp8_block32` (`.i8`/`.f8e8m0`/`.f32` scales)
+    // with BF16 activations: keep whole `N` (`bn = n`) so inner-K streaming (`runLinearKStream`) issues 100% linear
+    // contiguous `[k_slab, N]` HBM DMAs into a 3-stage VMEM ring while keeping all MXU accumulators live across K
+    // (zero 2D striding, zero `saveAcc`, ~0.25 us prologue).
+    const is_b128_lk = (block_k == 128 and block_n == 128 and rhs_scale_dt == .f32);
+    const is_b32_lk = (block_k == 32 and block_n == 32 and (rhs_scale_dt == .i8 or rhs_scale_dt == .f8e8m0 or rhs_scale_dt == .f32));
+    if (rhs_k_major and batch_size == 1 and (is_b128_lk or is_b32_lk) and
+        lhs_dt == .bf16 and lhs_block_k == 0 and !packed_fp4 and
         m_aligned <= 64 and n >= 512 and @mod(n, 256) == 0 and supportsDualMxu(capability, 2))
     {
         const m_est = if (unpadded_m) min_bm else m_aligned;
@@ -321,12 +323,14 @@ pub fn selectPlan(
         const acc_slots_per_step = @divExact(m_est, capability.numSublanes());
         const max_acc_slots: i64 = @intCast(capability.numAccumulators().?);
         const sp = computeScalePads(capability, n, k_aligned, k_aligned, block_n, block_k, rhs_scale_dt, true);
-        if (sp.n_s_pad == capability.numLanes() and total_steps * acc_slots_per_step <= max_acc_slots) {
+        const max_n_s_pad = if (is_b32_lk) capability.numLanes() * 2 else capability.numLanes();
+        if (sp.n_s_pad <= max_n_s_pad and total_steps <= 16 and total_steps * acc_slots_per_step <= max_acc_slots) {
             const k_slab = linearKSlab(k_aligned, n);
             const num_stages = @min(@as(i64, 3), @divExact(k_aligned, k_slab));
+            const scale_f32_bytes: i64 = if (rhs_scale_dt != .f32) vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, .f32) else 0;
             const v_need = vmemBytes(capability, m_est, k_aligned, .bf16) * (if (unpadded_m) @as(i64, 2) else @as(i64, 1)) +
                 num_stages * vmemBytes(capability, k_slab, n, .f8e4m3fn) +
-                vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, .f32) +
+                vmemBytes(capability, sp.k_s_pad, sp.n_s_pad, rhs_scale_dt) + scale_f32_bytes +
                 vmemBytes(capability, m_est, n, out_dt) +
                 2 * vmemBytes(capability, 256, 256, .bf16);
             if (@divCeil(v_need * 5, 4) <= vmem_limit) {

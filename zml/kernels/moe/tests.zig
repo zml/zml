@@ -1376,11 +1376,11 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
     };
     const shards: i64 = @intCast(mesh.numPartitionsForLogicalAxis(.model));
 
-    for ([_]struct { tokens: i64, experts: i64, topk: i64, d: i64, local_mid: i64, unrouted: bool, stacked: bool }{
-        .{ .tokens = 1, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = false, .stacked = false },
-        .{ .tokens = 8, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = false },
-        .{ .tokens = 16, .experts = 32, .topk = 8, .d = 1024, .local_mid = 256, .unrouted = true, .stacked = true },
-        .{ .tokens = 32, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = true },
+    for ([_]struct { tokens: i64, experts: i64, topk: i64, d: i64, local_mid: i64, unrouted: bool, stacked: bool, fused_shared: bool }{
+        .{ .tokens = 1, .experts = 16, .topk = 4, .d = 512, .local_mid = 256, .unrouted = false, .stacked = false, .fused_shared = false },
+        .{ .tokens = 8, .experts = 17, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = true, .fused_shared = true },
+        .{ .tokens = 16, .experts = 33, .topk = 8, .d = 1024, .local_mid = 256, .unrouted = true, .stacked = true, .fused_shared = true },
+        .{ .tokens = 32, .experts = 17, .topk = 4, .d = 512, .local_mid = 256, .unrouted = true, .stacked = true, .fused_shared = true },
     }) |tc| {
         const TpFn = struct {
             tokens: i64,
@@ -1391,6 +1391,7 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
             shards: i64,
             unrouted: bool,
             stacked: bool,
+            fused_shared: bool,
             mesh: *const zml.Mesh,
 
             pub fn forward(self: @This()) Outputs {
@@ -1398,6 +1399,8 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
                 const d_blks = @divExact(self.d, 128);
                 const m_loc_blks = @divExact(self.local_mid, 128);
                 const m_glob_blks = @divExact(mid_global, 128);
+                const routed_experts = if (self.fused_shared) self.experts - 1 else self.experts;
+                const sh_idx: ?i64 = if (self.fused_shared) routed_experts else null;
 
                 // Deterministic BF16 activations.
                 const x_sh = Shape.init(.{ .t = self.tokens, .d = self.d }, .bf16);
@@ -1409,7 +1412,7 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
                 // Routing IDs (with optional unrouted -1 padding tokens and duplicate-free topk).
                 const r_sh = Shape.init(.{ .t = self.tokens, .topk = self.topk }, .i32);
                 const r_i = Tensor.arange(.{ .end = @intCast(r_sh.count()) }, .i32).reshape(r_sh);
-                const raw_ids = r_i.mul(Tensor.scalar(5, .i32)).addConstant(1).remainder(Tensor.scalar(self.experts, .i32));
+                const raw_ids = r_i.mul(Tensor.scalar(5, .i32)).addConstant(1).remainder(Tensor.scalar(routed_experts, .i32));
                 const tok_idx = Tensor.arange(.{ .end = @intCast(self.tokens) }, .i32).withTags(.{.t});
                 const active = tok_idx.remainder(Tensor.scalar(4, .i32)).cmp(.NE, Tensor.scalar(3, .i32)).broad(r_sh.withDtype(.bool));
                 const ids = (if (self.unrouted) raw_ids.mask(active, -1) else raw_ids)
@@ -1447,20 +1450,32 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
                     .merge(.{ .dout = .{ .sh, .loc } })
                     .withPartitioning(self.mesh, .{ .expert = .replicated, .d = .replicated, .dout = .model });
 
-                // gu_s: per-shard [E, d_blks, 2*m_loc_blks] flattened -> [shards * E * d_blks * 2 * m_loc_blks] sharded on dim 0!
+                // gu_s: per-shard [E, align128(d_blks * 2 * m_loc_blks)] flattened -> [shards * E * gu_s_pad] sharded on dim 0!
+                const gu_s_per_e = d_blks * 2 * m_loc_blks;
+                const gu_s_pad = std.mem.alignForward(i64, gu_s_per_e, 128);
                 const gs_split = gate_s.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks });
                 const us_split = up_s.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks });
-                const gu_s_1d = Tensor.concatenate(&.{ gs_split, us_split }, .loc)
+                var gu_s_pe = Tensor.concatenate(&.{ gs_split, us_split }, .loc)
                     .transpose(.{ .sh, .expert, .dk, .loc })
-                    .flatten().withTags(.{.sc})
+                    .merge(.{ .sp = .{ .dk, .loc } });
+                if (gu_s_pad > gu_s_per_e) {
+                    gu_s_pe = gu_s_pe.pad(0, .{ .sp = Tensor.Pad{ .high = gu_s_pad - gu_s_per_e } });
+                }
+                const gu_s_1d = gu_s_pe.flatten().withTags(.{.sc})
                     .withPartitioning(self.mesh, .{ .sc = .model });
 
                 // dn_w: [E, M_global, D] sharded on .mid (.model)
                 const dn_w_3d = dn_w_glob.withPartitioning(self.mesh, .{ .expert = .replicated, .mid = .model, .d = .replicated });
-                // dn_s: per-shard [E, m_loc_blks, d_blks] flattened -> [shards * E * m_loc_blks * d_blks] sharded on dim 0!
-                const dn_s_1d = dn_s_glob.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks })
+                // dn_s: per-shard [E, align128(m_loc_blks * d_blks)] flattened -> [shards * E * dn_s_pad] sharded on dim 0!
+                const dn_s_per_e = m_loc_blks * d_blks;
+                const dn_s_pad = std.mem.alignForward(i64, dn_s_per_e, 128);
+                var dn_s_pe = dn_s_glob.splitAxis(.dm, .{ .sh = self.shards, .loc = m_loc_blks })
                     .transpose(.{ .sh, .expert, .loc, .dk })
-                    .flatten().withTags(.{.sc})
+                    .merge(.{ .sp = .{ .loc, .dk } });
+                if (dn_s_pad > dn_s_per_e) {
+                    dn_s_pe = dn_s_pe.pad(0, .{ .sp = Tensor.Pad{ .high = dn_s_pad - dn_s_per_e } });
+                }
+                const dn_s_1d = dn_s_pe.flatten().withTags(.{.sc})
                     .withPartitioning(self.mesh, .{ .sc = .model });
 
                 const actual = if (self.stacked) blk_st: {
@@ -1468,8 +1483,22 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
                         .withPartitioning(self.mesh, .{ .layer = .replicated, .expert = .replicated, .d = .replicated, .dout = .model });
                     const dn_w_4d = Tensor.stack(&.{ dn_w_3d.scale(0), dn_w_3d }, 0, .layer)
                         .withPartitioning(self.mesh, .{ .layer = .replicated, .expert = .replicated, .mid = .model, .d = .replicated });
-                    break :blk_st zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_4d, gu_s_1d, dn_w_4d, dn_s_1d, 1, self.mesh, .model);
-                } else zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_3d, gu_s_1d, dn_w_3d, dn_s_1d, null, self.mesh, .model);
+                    // Stack scales across 3 layers (testing w_layer_idx=1, s_layer_idx=2 independently!).
+                    const gu_s_st = Tensor.stack(&.{ gu_s_pe.scale(0), gu_s_pe.scale(0), gu_s_pe }, 1, .layer)
+                        .flatten().withTags(.{.sc})
+                        .withPartitioning(self.mesh, .{ .sc = .model });
+                    const dn_s_st = Tensor.stack(&.{ dn_s_pe.scale(0), dn_s_pe.scale(0), dn_s_pe }, 1, .layer)
+                        .flatten().withTags(.{.sc})
+                        .withPartitioning(self.mesh, .{ .sc = .model });
+                    break :blk_st zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_4d, gu_s_st, dn_w_4d, dn_s_st, .{
+                        .w_layer_idx = 1,
+                        .s_layer_idx = 2,
+                        .scale_num_layers = 3,
+                        .shared_expert_idx = sh_idx,
+                    }, self.mesh, .model);
+                } else zml.moe.mosaic_tpu.forwardTpFp8Block128(x, ids, weights, gu_w_3d, gu_s_1d, dn_w_3d, dn_s_1d, .{
+                    .shared_expert_idx = sh_idx,
+                }, self.mesh, .model);
 
                 // Exact FP32 reference: dequantize full block-128 weights and compute standard MoE.
                 const expandB128 = struct {
@@ -1484,10 +1513,19 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
                 const gu_ref = Tensor.concatenate(&.{ gate_f32, up_f32 }, .mid).transpose(.{ .expert, .mid, .d }).withTags(.{ .expert, .dout, .d });
                 const dn_ref = dn_w_glob.convert(.f32).mul(expandB128(dn_s_glob, mid_global, self.d).withTags(.{ .expert, .mid, .d }))
                     .transpose(.{ .expert, .d, .mid }).withTags(.{ .expert, .d, .dout });
+                const ref_ids, const ref_weights = if (sh_idx) |si| blk_r: {
+                    const act_col = ids.slice(.topk, .{ .end = 1 }).cmp(.GE, Tensor.scalar(0, .i32));
+                    const sh_id_col = Tensor.scalar(@as(i32, @intCast(si)), .i32).broad(act_col.shape().withDtype(.i32)).mask(act_col, -1);
+                    const sh_w_col = Tensor.scalar(@as(f32, 1.0), .f32).broad(act_col.shape().withDtype(.f32)).mask(act_col, 0);
+                    break :blk_r .{
+                        Tensor.concatenate(&.{ ids, sh_id_col }, .topk),
+                        Tensor.concatenate(&.{ weights, sh_w_col }, .topk),
+                    };
+                } else .{ ids, weights };
                 const ref = reference.reference(
                     x.convert(.f32),
-                    ids,
-                    weights,
+                    ref_ids,
+                    ref_weights,
                     zml.nn.Linear.init(gu_ref, null, .d),
                     zml.nn.Linear.init(dn_ref, null, .dout),
                     .{ .activation = .{ .swiglu = .{} }, .routing_weight_placement = .after_down, .input_quantization = .none },
@@ -1505,6 +1543,7 @@ test "TPU TP=8 fused FP8 block-128 MoE matches FP32 reference (decode, layer-sta
             .shards = shards,
             .unrouted = tc.unrouted,
             .stacked = tc.stacked,
+            .fused_shared = tc.fused_shared,
             .mesh = mesh,
         };
         const exe = try platform.compileFn(std.testing.allocator, std.testing.io, TpFn.forward, .{tfn}, .{ .meshes = &.{mesh} });

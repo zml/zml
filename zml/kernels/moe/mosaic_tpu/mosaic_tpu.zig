@@ -1499,7 +1499,7 @@ pub fn canTopKRouter(scores: Tensor, topk: u32) bool {
     if (scores.dtype() != .f32 or scores.rank() != 2) return false;
     const tokens = scores.dim(0);
     const num_experts = scores.dim(1);
-    return tokens >= 1 and tokens <= 64 and
+    return tokens >= 1 and tokens <= 256 and
         num_experts >= 128 and num_experts <= 512 and @mod(num_experts, 128) == 0 and
         topk >= 1 and topk <= 16;
 }
@@ -1570,20 +1570,32 @@ pub fn topKRouter(scores: Tensor, biased: Tensor, positions: Tensor, opts: TopKR
     };
 }
 
-/// Tensor-parallel FP8 block-128 MoE (`SwiGLU`, routing weights `.after_down`).
+pub const TpFp8Opts = struct {
+    /// Layer index into chunked 4D `[L_w, E, ...]` weights (null for unstacked 3D weights).
+    w_layer_idx: ?i64 = null,
+    /// Layer index into stacked 1D `[L_s * E * s_pad]` scales (null for unstacked 1D scales).
+    s_layer_idx: ?i64 = null,
+    /// Number of layers stacked into `gu_s` / `dn_s` (required when `s_layer_idx != null`).
+    scale_num_layers: i64 = 0,
+    /// Optional always-active shared expert index (`0 <= idx < E`) fused into the same pass.
+    shared_expert_idx: ?i64 = null,
+};
+
+/// Tensor-parallel FP8 block-128 MoE (`SwiGLU`).
 ///
 /// Every TP shard holds all `E` experts sharded along the intermediate (`mid`) dimension:
-/// - `gu_w`: `[L?, E, D, 2*M_global]` `.f8e4m3fn` sharded on last dim (`.model`) so local shard holds
-///   `[L?, E, D, 2*M_loc]` (`gate` in `0..M_loc`, `up` in `M_loc..2*M_loc`).
-/// - `gu_s`: 1D `[shards * E * (D/128) * (2*M_loc/128)]` `.f32` sharded on dim 0 (`.model`).
-/// - `dn_w`: `[L?, E, M_global, D]` `.f8e4m3fn` sharded on dim `-2` (`.model`) so local shard holds
-///   `[L?, E, M_loc, D]`.
-/// - `dn_s`: 1D `[shards * E * (M_loc/128) * (D/128)]` `.f32` sharded on dim 0 (`.model`).
+/// - `gu_w`: `[L_w?, E, D, 2*M_global]` `.f8e4m3fn` sharded on last dim (`.model`) so local shard holds
+///   `[L_w?, E, D, 2*M_loc]` (`gate` in `0..M_loc`, `up` in `M_loc..2*M_loc`).
+/// - `gu_s`: 1D `[shards * L_s? * E * align128((D/128) * (2*M_loc/128))]` `.f32` sharded on dim 0 (`.model`).
+/// - `dn_w`: `[L_w?, E, M_global, D]` `.f8e4m3fn` sharded on dim `-2` (`.model`) so local shard holds
+///   `[L_w?, E, M_loc, D]`.
+/// - `dn_s`: 1D `[shards * L_s? * E * align128((M_loc/128) * (D/128))]` `.f32` sharded on dim 0 (`.model`).
 ///
 /// Decode batches (`tokens <= 16`) execute in one fused VMEM kernel (`tp_fused.Kernel` /
-/// `tp_fused.LayerKernel`) with zero straggler imbalance, zero RouteAndGather, and zero CombineTokens.
-/// Larger batches (`tokens > 16`, e.g. prefill) unpack the tiny 1D scales and execute through `gmm_ep`,
-/// followed by one `allReduce(.sum)` across `mesh`'s `model` axis.
+/// `tp_fused.LayerKernel`) with zero straggler imbalance, zero RouteAndGather, zero CombineTokens,
+/// and active-expert-only async HBM->SMEM scale DMA. Larger batches (`tokens > 16`, e.g. prefill)
+/// unpack the current layer's scales and execute through `gmm_ep`, followed by one
+/// `allReduce(.sum)` across `mesh`'s `model` axis.
 pub fn forwardTpFp8Block128(
     hidden_states: Tensor,
     ids: Tensor,
@@ -1592,21 +1604,21 @@ pub fn forwardTpFp8Block128(
     gu_s: Tensor,
     dn_w: Tensor,
     dn_s: Tensor,
-    layer_idx: ?i64,
+    opts: TpFp8Opts,
     mesh: *const zml.Mesh,
     comptime model_axis: @EnumLiteral(),
 ) Tensor {
     const compiler = zml.Compiler.current();
     const cap = zml.platform.tpu.computeCapability(compiler.platform);
-    const has_layer = layer_idx != null;
-    if (has_layer) {
+    const has_w_layer = opts.w_layer_idx != null;
+    if (has_w_layer) {
         stdx.debug.assert(gu_w.rank() == 4 and dn_w.rank() == 4, "forwardTpFp8Block128(layer) expects rank-4 weights", .{});
     } else {
         stdx.debug.assert(gu_w.rank() == 3 and dn_w.rank() == 3, "forwardTpFp8Block128 expects rank-3 weights", .{});
     }
 
-    const gu_w_t = if (has_layer) gu_w.withTags(.{ .layer, .expert, .d, .dout }) else gu_w.withTags(.{ .expert, .d, .dout });
-    const dn_w_t = if (has_layer) dn_w.withTags(.{ .layer, .expert, .dout, .d }) else dn_w.withTags(.{ .expert, .dout, .d });
+    const gu_w_t = if (has_w_layer) gu_w.withTags(.{ .layer, .expert, .d, .dout }) else gu_w.withTags(.{ .expert, .d, .dout });
+    const dn_w_t = if (has_w_layer) dn_w.withTags(.{ .layer, .expert, .dout, .d }) else dn_w.withTags(.{ .expert, .dout, .d });
     const gu_s_t = gu_s.withTags(.{.sc});
     const dn_s_t = dn_s.withTags(.{.sc});
     const gu_spec: zml.Sharding.Partitioning.Logical = .parse(.{ .dout = model_axis });
@@ -1623,7 +1635,7 @@ pub fn forwardTpFp8Block128(
         dn_s: Tensor,
         ctx: struct {
             cap: Capability,
-            layer_idx: ?i64,
+            opts: TpFp8Opts,
             mesh: *const zml.Mesh,
         },
 
@@ -1633,10 +1645,13 @@ pub fn forwardTpFp8Block128(
             const hidden_dim = in.x.dim(.d);
             const topk = in.ids.dim(.topk);
             const x_bf16 = if (in.x.dtype() == .bf16) in.x else in.x.convert(.bf16);
-            const has_l = ctx.layer_idx != null;
-            const num_layers: i64 = if (has_l) in.gu_w.dim(0) else 0;
-            const num_experts: i64 = in.gu_w.dim(if (has_l) @as(usize, 1) else 0);
-            const local_mid: i64 = in.dn_w.dim(if (has_l) @as(usize, 2) else 1);
+            const has_wl = ctx.opts.w_layer_idx != null;
+            const has_sl = ctx.opts.s_layer_idx != null;
+            const has_any_l = has_wl or has_sl;
+            const num_layers: i64 = if (has_wl) in.gu_w.dim(0) else 0;
+            const scale_num_layers: i64 = if (has_sl) ctx.opts.scale_num_layers else 0;
+            const num_experts: i64 = in.gu_w.dim(if (has_wl) @as(usize, 1) else 0);
+            const local_mid: i64 = in.dn_w.dim(if (has_wl) @as(usize, 2) else 1);
 
             const local_out: Tensor = if (tokens <= 16 and @mod(hidden_dim, 512) == 0 and @mod(local_mid, 256) == 0 and in.gu_w.dtype() == .f8e4m3fn and in.dn_w.dtype() == .f8e4m3fn) blk_fused: {
                 const tokens_pad: i64 = 16;
@@ -1659,60 +1674,83 @@ pub fn forwardTpFp8Block128(
                     .tokens_pad = tokens_pad,
                     .topk = topk,
                     .num_layers = num_layers,
+                    .scale_num_layers = scale_num_layers,
+                    .shared_expert_idx = ctx.opts.shared_expert_idx orelse -1,
                     .capability = ctx.cap,
                 };
-                const raw_out = if (ctx.layer_idx) |li|
-                    tp_fused.LayerKernel.call(.{
-                        .layer_idx = Tensor.scalar(@as(i32, @intCast(li)), .i32).reshape(.{1}),
+                const raw_out = if (has_any_l) blk_l: {
+                    const w_li_t = Tensor.scalar(@as(i32, @intCast(ctx.opts.w_layer_idx orelse 0)), .i32).reshape(.{1});
+                    const s_li_t = Tensor.scalar(@as(i32, @intCast(ctx.opts.s_layer_idx orelse 0)), .i32).reshape(.{1});
+                    break :blk_l tp_fused.LayerKernel.call(.{
+                        .layer_idx = Tensor.concatenate(&.{ w_li_t, s_li_t }, 0),
                         .flat_ids = flat_ids,
                         .flat_weights = flat_weights,
-                        .gu_s = gu_s_i32,
-                        .dn_s = dn_s_i32,
                         .x = x_pad,
                         .gu_w = in.gu_w,
+                        .gu_s = gu_s_i32,
                         .dn_w = in.dn_w,
+                        .dn_s = dn_s_i32,
                     }, .{
                         .out = zml.Shape.init(.{ .t = tokens_pad, .d = hidden_dim }, .bf16),
                     }, .{
                         .cfg = cfg,
                         .extras = .{
                             .vmem_limit_bytes = vmem_lim,
-                            .input_memory_spaces = &.{ null, null, null, null, null, null, .hbm, .hbm },
-                            .output_memory_spaces = &.{},
-                            .disable_bounds_checks = true,
-                        },
-                    }).out
-                else
-                    tp_fused.Kernel.call(.{
-                        .flat_ids = flat_ids,
-                        .flat_weights = flat_weights,
-                        .gu_s = gu_s_i32,
-                        .dn_s = dn_s_i32,
-                        .x = x_pad,
-                        .gu_w = in.gu_w,
-                        .dn_w = in.dn_w,
-                    }, .{
-                        .out = zml.Shape.init(.{ .t = tokens_pad, .d = hidden_dim }, .bf16),
-                    }, .{
-                        .cfg = cfg,
-                        .extras = .{
-                            .vmem_limit_bytes = vmem_lim,
-                            .input_memory_spaces = &.{ null, null, null, null, null, .hbm, .hbm },
+                            .input_memory_spaces = &.{ null, null, null, null, .hbm, .hbm, .hbm, .hbm },
                             .output_memory_spaces = &.{},
                             .disable_bounds_checks = true,
                         },
                     }).out;
+                } else tp_fused.Kernel.call(.{
+                    .flat_ids = flat_ids,
+                    .flat_weights = flat_weights,
+                    .x = x_pad,
+                    .gu_w = in.gu_w,
+                    .gu_s = gu_s_i32,
+                    .dn_w = in.dn_w,
+                    .dn_s = dn_s_i32,
+                }, .{
+                    .out = zml.Shape.init(.{ .t = tokens_pad, .d = hidden_dim }, .bf16),
+                }, .{
+                    .cfg = cfg,
+                    .extras = .{
+                        .vmem_limit_bytes = vmem_lim,
+                        .input_memory_spaces = &.{ null, null, null, .hbm, .hbm, .hbm, .hbm },
+                        .output_memory_spaces = &.{},
+                        .disable_bounds_checks = true,
+                    },
+                }).out;
                 break :blk_fused if (tokens < tokens_pad) raw_out.slice(.t, .{ .end = tokens }) else raw_out;
             } else blk_prefill: {
-                const gu_w_3d = if (ctx.layer_idx != null) in.gu_w.merge(.{ .expert = .{ .layer, .expert } }) else in.gu_w;
-                const dn_w_3d = if (ctx.layer_idx != null) in.dn_w.merge(.{ .expert = .{ .layer, .expert } }) else in.dn_w;
-                const rhs_group_offset: i64 = if (ctx.layer_idx) |li| li * num_experts else 0;
-                const gu_s_3d = in.gu_s.convert(.f32).reshape(.{
+                const gu_w_3d = if (has_wl) in.gu_w.merge(.{ .expert = .{ .layer, .expert } }) else in.gu_w;
+                const dn_w_3d = if (has_wl) in.dn_w.merge(.{ .expert = .{ .layer, .expert } }) else in.dn_w;
+                const rhs_group_offset: i64 = if (ctx.opts.w_layer_idx) |li| li * num_experts else 0;
+                const gu_s_per_e = @divExact(hidden_dim, 128) * @divExact(2 * local_mid, 128);
+                const dn_s_per_e = @divExact(local_mid, 128) * @divExact(hidden_dim, 128);
+                const gu_s_pad = std.mem.alignForward(i64, gu_s_per_e, 128);
+                const dn_s_pad = std.mem.alignForward(i64, dn_s_per_e, 128);
+                const gu_s_layer = if (ctx.opts.s_layer_idx) |sli|
+                    in.gu_s.slice(0, .{ .start = sli * num_experts * gu_s_pad, .end = (sli + 1) * num_experts * gu_s_pad })
+                else
+                    in.gu_s;
+                const dn_s_layer = if (ctx.opts.s_layer_idx) |sli|
+                    in.dn_s.slice(0, .{ .start = sli * num_experts * dn_s_pad, .end = (sli + 1) * num_experts * dn_s_pad })
+                else
+                    in.dn_s;
+                const gu_s_unpad = if (gu_s_pad > gu_s_per_e)
+                    gu_s_layer.reshape(.{ .expert = num_experts, .sp = gu_s_pad }).slice(.sp, .{ .end = gu_s_per_e })
+                else
+                    gu_s_layer;
+                const dn_s_unpad = if (dn_s_pad > dn_s_per_e)
+                    dn_s_layer.reshape(.{ .expert = num_experts, .sp = dn_s_pad }).slice(.sp, .{ .end = dn_s_per_e })
+                else
+                    dn_s_layer;
+                const gu_s_3d = gu_s_unpad.convert(.f32).reshape(.{
                     .expert = num_experts,
                     .d = @divExact(hidden_dim, 128),
                     .dout = @divExact(2 * local_mid, 128),
                 });
-                const dn_s_3d = in.dn_s.convert(.f32).reshape(.{
+                const dn_s_3d = dn_s_unpad.convert(.f32).reshape(.{
                     .expert = num_experts,
                     .dout = @divExact(local_mid, 128),
                     .d = @divExact(hidden_dim, 128),
@@ -1727,9 +1765,23 @@ pub fn forwardTpFp8Block128(
                     .tag = zml.Shape.toTag(.dout),
                     .quantization = .{ .scales = dn_s_3d, .scheme = .fp8_block128 },
                 };
+                const eff_ids, const eff_weights = if (ctx.opts.shared_expert_idx) |sh_idx| blk_sh: {
+                    const active_col = in.ids.slice(.topk, .{ .end = 1 }).cmp(.GE, .scalar(0, .i32));
+                    const sh_id_col = Tensor.scalar(@as(i32, @intCast(sh_idx)), .i32)
+                        .broad(active_col.shape().withDtype(in.ids.dtype()))
+                        .mask(active_col, -1);
+                    const sh_w_col = Tensor.scalar(@as(f32, 1.0), .f32)
+                        .convert(in.weights.dtype())
+                        .broad(active_col.shape().withDtype(in.weights.dtype()))
+                        .mask(active_col, 0);
+                    break :blk_sh .{
+                        Tensor.concatenate(&.{ in.ids, sh_id_col }, .topk),
+                        Tensor.concatenate(&.{ in.weights, sh_w_col }, .topk),
+                    };
+                } else .{ in.ids, in.weights };
                 const routing: LocalRouting = .{
-                    .ids = in.ids,
-                    .weights = in.weights,
+                    .ids = eff_ids,
+                    .weights = eff_weights,
                     .global_num_experts = @intCast(num_experts),
                     .local_num_experts = @intCast(num_experts),
                     .expert_start = null,
@@ -1737,7 +1789,7 @@ pub fn forwardTpFp8Block128(
                 break :blk_prefill fusedExpertsImpl(x_bf16, routing, gu_lin, dn_lin, .{
                     .activation = .{ .swiglu = .{} },
                     .quantize_input = false,
-                    .routing_weight_placement = .after_down,
+                    .routing_weight_placement = .before_down,
                 }, num_experts, rhs_group_offset);
             };
 
@@ -1757,7 +1809,7 @@ pub fn forwardTpFp8Block128(
             .gu_s = gu_s_t,
             .dn_w = dn_w_t,
             .dn_s = dn_s_t,
-            .ctx = .{ .cap = cap, .layer_idx = layer_idx, .mesh = mesh },
+            .ctx = .{ .cap = cap, .opts = opts, .mesh = mesh },
         },
         res_shape,
         mesh,

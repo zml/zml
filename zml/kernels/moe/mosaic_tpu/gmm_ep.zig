@@ -688,6 +688,162 @@ fn scaledMatmulMx4Bf16Store(
         };
 
         const transpose_rhs = !cfg.transposed_weights;
+        if (cfg.fuse_act != .silu and (num_dual + @intFromBool(has_n_tail)) > 1) {
+            // Fuse all N-steps (+ optional 256-col tail) into ONE `tpu.region`, pipelining
+            // `k_step = 0` of step `j + 1` across the final `matmulAccLhs` of step `j` (huge
+            // win for `down_proj` when `steps_k == 1` or small, where separate regions drain
+            // the MXU pipeline on every 512-col strip).
+            const CachedLhsLoader = struct {
+                inner: @TypeOf(lhs_loader),
+                lhs_single: ?mtt.Value,
+                pub fn load(self: @This(), builder: *mtt.Builder, k_step: usize) mtt.Value {
+                    if (self.lhs_single) |v| return v;
+                    return self.inner.load(builder, k_step);
+                }
+            };
+            const cached_lhs: CachedLhsLoader = .{
+                .inner = lhs_loader,
+                .lhs_single = if (steps_k == 1) lhs_loader.load(b, 0) else null,
+            };
+            const DirectRhsLoader = struct {
+                cfg: Cfg,
+                rhs_v: Vmem2D,
+                scales_v: Vmem2D,
+                n_blk_tile_base: mtt.Value,
+                s_f32_scratch: ?mtt.Value,
+                fp8_state: [2]quant.loaders.Fp8Block128KMajor.State = .{ .{}, .{} },
+                fp8_n_state: [2]quant.loaders.Fp8Block128NMajor.State = .{ .{}, .{} },
+                nvfp4_state: [2]quant.loaders.Nvfp4.State = .{ .{}, .{} },
+
+                pub fn resetForNStep(self: *@This(), _: usize) void {
+                    self.fp8_state = .{ .{}, .{} };
+                    self.fp8_n_state = .{ .{}, .{} };
+                    self.nvfp4_state = .{ .{}, .{} };
+                }
+
+                pub fn load(self: *@This(), builder: *mtt.Builder, n_off: i64, lane: usize, k_step: usize) mtt.Value {
+                    const c = self.cfg;
+                    const k0: i64 = @intCast(k_step * 256);
+                    if (isFp8Block128(c)) {
+                        const n_blk = builder.addi(self.n_blk_tile_base, builder.constant(.i32, @divExact(n_off, 128)));
+                        if (c.transposed_weights) {
+                            const b128_cfg: quant.loaders.Fp8Block128KMajor.Config = .{
+                                .size_k = c.size_k,
+                                .scale_n_cols = c.scaleNCols(),
+                                .scale_dtype = c.scale_dtype,
+                                .capability = c.capability,
+                            };
+                            return quant.loaders.Fp8Block128KMajor.loadTile256x256(
+                                builder,
+                                b128_cfg,
+                                .{ .rhs = self.rhs_v, .scales = self.scales_v, .rhs_n0 = n_off, .n_blk_start = n_blk },
+                                &self.fp8_state[lane],
+                                null,
+                                k_step,
+                                k0,
+                            );
+                        }
+                        const b128_n_cfg: quant.loaders.Fp8Block128NMajor.Config = .{
+                            .size_k = c.size_k,
+                            .scale_dtype = c.scale_dtype,
+                            .capability = c.capability,
+                        };
+                        return quant.loaders.Fp8Block128NMajor.loadTile256x256(
+                            builder,
+                            b128_n_cfg,
+                            .{ .rhs = self.rhs_v, .scales = self.scales_v, .rhs_n0 = n_off, .n_blk_start = n_blk },
+                            &self.fp8_n_state[lane],
+                            k_step,
+                            k0,
+                        );
+                    }
+                    if (c.block_k == 16) {
+                        const nv_cfg: quant.loaders.Nvfp4.Config = .{
+                            .size_k = c.size_k,
+                            .scale_dtype = c.scale_dtype,
+                            .capability = c.capability,
+                        };
+                        return quant.loaders.Nvfp4.loadTile256x256(
+                            builder,
+                            nv_cfg,
+                            .{ .rhs = self.rhs_v, .scales = self.scales_v, .rhs_n0 = n_off },
+                            &self.nvfp4_state[lane],
+                            k_step,
+                            k0,
+                        );
+                    }
+                    const mx_cfg: quant.loaders.Mx4.Config = .{
+                        .size_k = c.size_k,
+                        .scale_k_rows = c.scaleKRows(),
+                        .packed_fp4 = c.packed_fp4,
+                        .scale_dtype = c.scale_dtype,
+                        .capability = c.capability,
+                    };
+                    const k_blk = @divExact(k0, 32);
+                    const s_off = @mod(k_blk, 32);
+                    const scratch_n0: i64 = @as(i64, @intCast(lane)) * 256;
+                    if (s_off == 0) {
+                        quant.loaders.Mx4.refreshScratch256(builder, mx_cfg, self.scales_v, self.s_f32_scratch.?, k_blk, n_off, scratch_n0);
+                    }
+                    return quant.loaders.Mx4.loadTile256x256(
+                        builder,
+                        mx_cfg,
+                        .{ .rhs = self.rhs_v, .scales = self.scales_v, .rhs_n0 = n_off, .scratch_n0 = scratch_n0 },
+                        self.s_f32_scratch.?,
+                        k0,
+                        s_off,
+                    );
+                }
+            };
+            const DirectEpilogue = struct {
+                cfg: Cfg,
+                tile_shape: []const i64,
+                route_weights_vmem: ?mtt.Value,
+                global_scale_f32: ?mtt.Value,
+                m_start: mtt.Value,
+                out_ref_2d: mtt.Value,
+                pub fn store(self: @This(), builder: *mtt.Builder, n_off: i64, mult: i64, res0: mtt.Value, res1_opt: ?mtt.Value) void {
+                    const ep: PassEpilogue = .{
+                        .cfg = self.cfg,
+                        .tile_shape = self.tile_shape,
+                        .route_weights_vmem = self.route_weights_vmem,
+                        .global_scale_f32 = self.global_scale_f32,
+                        .m_start = self.m_start,
+                        .out_ref_2d = self.out_ref_2d,
+                        .n0 = n_off,
+                        .n1 = if (mult == 2) n_off + 256 else 0,
+                    };
+                    ep.apply(builder, res0, if (mult == 2) res1_opt else null);
+                }
+            };
+            var direct_rhs: DirectRhsLoader = .{
+                .cfg = cfg,
+                .rhs_v = Vmem2D.fromWindow(rhs_ref),
+                .scales_v = Vmem2D.fromWindow(scales_ref),
+                .n_blk_tile_base = n_blk_tile_base,
+                .s_f32_scratch = s_f32_scratch,
+            };
+            quant.mxu.stagedDirectAllN(
+                b,
+                steps_k,
+                @intCast(num_dual),
+                has_n_tail,
+                2,
+                cfg.tile_m,
+                transpose_rhs,
+                cached_lhs,
+                &direct_rhs,
+                DirectEpilogue{
+                    .cfg = cfg,
+                    .tile_shape = tile_shape,
+                    .route_weights_vmem = route_weights_vmem,
+                    .global_scale_f32 = global_scale_f32,
+                    .m_start = m_start,
+                    .out_ref_2d = out_ref_2d,
+                },
+            );
+            return;
+        }
         var pass: i64 = 0;
         while (pass < num_dual) : (pass += 1) {
             const n0 = pass * (if (cfg.fuse_act == .silu) @as(i64, 256) else @as(i64, 512));

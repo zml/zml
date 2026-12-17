@@ -543,7 +543,7 @@ fn callDecode(
     const chunks_per_head = @divExact(head_dim, LANES);
     const sc_gather_slots: i64 = if (chunks_per_head <= 2) 3 else 2;
     const sc_gather_vmem_words = sc_gather_slots * chunks_per_head * 4 * 16 * LANES + 2 * topk_pad + pages_per_seq_pad + seqs_pad + qsl_pad + LANES;
-    const wave_size: i64 = if (num_q_tokens >= 32) 16 else 8;
+    const wave_size: i64 = if (num_q_tokens >= 32) 16 else if (num_q_tokens >= 16) 8 else 4;
     const n_waves_i64 = @divCeil(num_q_tokens, wave_size);
     const max_tiles_per_q = @divCeil(topk, kv_tile);
     const max_wave_tiles = wave_size * max_tiles_per_q;
@@ -552,7 +552,7 @@ fn callDecode(
         (kv_dtype == .bf16 or kv_dtype == .f16) and
         (num_kv_heads == 1) and
         (chunks_per_head <= 4) and
-        (num_q_tokens >= 16) and
+        (num_q_tokens >= 8) and
         (topk >= 256) and
         (n_waves_i64 <= 8) and
         (sc_gather_vmem_words <= 112 * 1024) and

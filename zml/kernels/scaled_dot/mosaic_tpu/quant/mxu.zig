@@ -86,6 +86,17 @@ pub fn stagedDirectAllN(
 
     const region = b.openRegion();
     {
+        const acc_cap = b.target.num_accumulators.?;
+        const entries: i32 = @intCast(@divExact(rows, b.target.num_sublanes));
+        const acc_slots: usize = if (total_steps > 1 and entries * 2 <= acc_cap) 2 else 1;
+        var acc0_ring: [2]mtt.AccRef = undefined;
+        var acc1_ring: [2]mtt.AccRef = undefined;
+        for (0..acc_slots) |s| {
+            acc0_ring[s] = b.allocAcc(.{ rows, 256 }, .f32, 0);
+            if (steps_n > 0 and n_lane_mult == 2) {
+                acc1_ring[s] = b.allocAcc(.{ rows, 256 }, .f32, 1);
+            }
+        }
         var reg_toggle: usize = 0;
 
         // Pre-stage j = 0, k_step = 0 into staging register 0.
@@ -102,8 +113,8 @@ pub fn stagedDirectAllN(
             const is_tail = has_tail and j == steps_n;
             const n_off: i64 = @as(i64, @intCast(j)) * compute_tile_n;
             const cur_mult: i64 = if (is_tail) 1 else n_lane_mult;
-            const acc0 = b.allocAcc(.{ rows, 256 }, .f32, 0);
-            const acc1 = if (cur_mult == 2) b.allocAcc(.{ rows, 256 }, .f32, 1) else undefined;
+            const acc0 = acc0_ring[j % acc_slots];
+            const acc1 = if (cur_mult == 2) acc1_ring[j % acc_slots] else undefined;
 
             for (0..steps_k) |k_step| {
                 const reg_cur: i32 = @intCast(reg_toggle % 2);

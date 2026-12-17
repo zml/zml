@@ -1103,10 +1103,15 @@ fn makeBody(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind) pipel
 pub fn canUseLinearKStream(comptime has_lhs_scale: bool, comptime ps_kind: PostScaleKind, cfg: Cfg) bool {
     if (has_lhs_scale or ps_kind != .none) return false;
     if (cfg.impl != .dual_mxu or cfg.batch_size != 1 or cfg.packed_4bit) return false;
-    if (!cfg.rhs_k_major or cfg.block_k != 128 or cfg.block_n != 128) return false;
-    if (cfg.rhs_scale_dtype != .f32 or cfg.lhs_dtype != .bf16) return false;
+    if (!cfg.rhs_k_major or cfg.lhs_dtype != .bf16) return false;
+    const lanes = cfg.capability.numLanes();
+    const is_b128 = cfg.block_k == 128 and cfg.block_n == 128 and cfg.rhs_scale_dtype == .f32 and cfg.n_s_pad == lanes;
+    const is_b32 = cfg.block_k == 32 and cfg.block_n == 32 and
+        (cfg.rhs_scale_dtype == .i8 or cfg.rhs_scale_dtype == .f8e8m0 or cfg.rhs_scale_dtype == .f32) and
+        cfg.n_s_pad <= lanes * 2;
+    if (!is_b128 and !is_b32) return false;
     if (cfg.nBatch() != 1 or cfg.nOut() != 1 or cfg.nIn() != 1) return false;
-    if (cfg.n_s_pad != cfg.capability.numLanes() or cfg.n < 512 or @mod(cfg.n, 256) != 0) return false;
+    if (cfg.n < 512 or @mod(cfg.n, 256) != 0) return false;
     if (cfg.n_lane_mult != 2) return false;
     const max_acc_slots: i64 = if (cfg.capability.numAccumulators()) |acc| @intCast(acc) else return false;
     const total_steps = cfg.stepsN() + @intFromBool(cfg.hasTail256());
@@ -1120,17 +1125,18 @@ pub fn linearKUsesVmemIo(cfg: Cfg) bool {
     return @mod(cfg.m, cfg.capability.numSublanes()) == 0;
 }
 
-/// Inner-K 3-stage linear HBM streaming kernel for decode K-major `fp8_block128` (`.f32` scales):
+/// Inner-K 3-stage linear HBM streaming kernel for decode K-major `fp8_block128` and `fp8_block32`:
 /// Streams `[k_slab, N]` weight slabs linearly (zero 2D HBM striding) into 3 VMEM ring buffers,
 /// keeps `rhs_scale` (and `lhs`/`out` when sublane-aligned) directly in VMEM (zero DMA stall),
-/// and caches `expandScaleCols128To256` across up to 4 K-steps per 1024-K scale group while
-/// keeping all `total_steps` dual-MXU accumulators live across K.
+/// pre-decodes byte E8M0 scales overlapped with initial weight slab prefetch, and keeps all
+/// `total_steps` dual-MXU accumulators live across K.
 fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.Value, rhs_scale_arg: mtt.Value, out_arg: mtt.Value, vmem_io: bool, layer_idx_smem: ?mtt.Value) void {
+    const is_b32 = cfg.block_k == 32;
     const k_slab = plan.linearKSlab(cfg.k, cfg.n);
     const k_slab_u: usize = @intCast(k_slab);
     const num_k_slabs: usize = @intCast(@divExact(cfg.k, k_slab));
     const slab_k_steps: usize = @intCast(@divExact(k_slab, 256));
-    const grp_steps: usize = @min(slab_k_steps, @as(usize, 4));
+    const grp_steps: usize = if (is_b32) 1 else @min(slab_k_steps, @as(usize, 4));
     const num_stages: usize = @min(@as(usize, 3), num_k_slabs);
     const pre_slabs: usize = @min(@as(usize, 2), num_k_slabs);
 
@@ -1178,6 +1184,13 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
     if (lhs_sem) |sem| b.waitDma2(sem, lhs_arg, lhs_buf, .{});
     if (scale_sem) |sem| b.waitDma2(sem, scale_src, rhs_scale_vmem, .{});
 
+    // Decode compact byte scales to F32 in VMEM while the initial weight slabs are in flight.
+    const eff_scale_f32: mtt.Value = if (is_b32 and cfg.rhs_scale_dtype != .f32) blk_dec: {
+        const f32_buf = b.memRefAlloca(&.{ cfg.k_s_pad, cfg.n_s_pad }, .f32, .vmem);
+        decodeRhsScaleMemrefToF32(b, cfg, rhs_scale_vmem, f32_buf);
+        break :blk_dec f32_buf;
+    } else rhs_scale_vmem;
+
     const eff_lhs_ref: mtt.Value = if (unpadded_m) blk_pad: {
         const pad_buf = b.memRefAlloca(&.{ rows, cfg.k }, .bf16, .vmem);
         const pad_zeros = b.zeros(&.{ rows - cfg.bm, 256 }, .bf16);
@@ -1210,8 +1223,21 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
         }
     }.call;
 
+    const dequant256B32 = struct {
+        fn call(builder: *mtt.Builder, slab_ref: mtt.Value, s_8x256: mtt.Value, local_k0: i64, n_off: i64) mtt.Value {
+            const w_bf16 = builder.vectorLoadShape(slab_ref, &.{ builder.constIndex(local_k0), builder.constIndex(n_off) }, &.{ 256, 256 }).to(.bf16);
+            return builder.mulf(w_bf16, broadcast8RowsBy32Bf16(builder, s_8x256));
+        }
+    }.call;
+
+    const hoist_grp_32: ?mtt.Value = if (is_b32)
+        b.shrsi(b.iota(&.{ 8, 128 }, .i32, &.{1}), b.splat(@as(i32, 5), &.{ 8, 128 }, .i32))
+    else
+        null;
+
     const ScaleCache = struct {
         loaded_kg: ?usize = null,
+        loaded_col_base: ?usize = null,
         cur_s_8x128: mtt.Value = undefined,
         cached_kg: ?usize = null,
         cached_j: ?usize = null,
@@ -1228,7 +1254,28 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
             j: usize,
             is_tail: bool,
             reg: i32,
+            is_b32_: bool,
+            grp_32_: ?mtt.Value,
         ) void {
+            const local_k0: i64 = @intCast(lk * 256);
+            const n_off: i64 = @as(i64, @intCast(j)) * 512;
+            if (is_b32_) {
+                const n_blk0: i64 = @as(i64, @intCast(j)) * 16;
+                const col_base: usize = @intCast(@divFloor(n_blk0, 128) * 128);
+                const col_off: i64 = @mod(n_blk0, 128);
+                if (self.loaded_kg == null or self.loaded_kg.? != gk or self.loaded_col_base == null or self.loaded_col_base.? != col_base) {
+                    self.cur_s_8x128 = builder.vectorLoadShape(s_vmem, &.{ builder.constIndex(@intCast(gk * 8)), builder.constIndex(@intCast(col_base)) }, &.{ 8, 128 });
+                    self.loaded_kg = gk;
+                    self.loaded_col_base = col_base;
+                }
+                const s0_8x256 = quant.scale.expandScaleCols128To256(builder, self.cur_s_8x128, 8, builder.constant(.i32, col_off), 32, grp_32_);
+                builder.matmulPushRhs(dequant256B32(builder, slab_ref, s0_8x256, local_k0, n_off), 0, .{ .staging_register = reg });
+                if (!is_tail) {
+                    const s1_8x256 = quant.scale.expandScaleCols128To256(builder, self.cur_s_8x128, 8, builder.constant(.i32, col_off + 8), 32, grp_32_);
+                    builder.matmulPushRhs(dequant256B32(builder, slab_ref, s1_8x256, local_k0, n_off + 256), 1, .{ .staging_register = reg });
+                }
+                return;
+            }
             const kg = gk / 4;
             if (self.loaded_kg == null or self.loaded_kg.? != kg) {
                 self.cur_s_8x128 = builder.vectorLoadShape(s_vmem, &.{ builder.constIndex(@intCast(kg * 8)), builder.constIndex(0) }, &.{ 8, 128 });
@@ -1244,8 +1291,6 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
                 self.cached_j = j;
             }
             const r0: i64 = @intCast((gk % 4) * 2);
-            const local_k0: i64 = @intCast(lk * 256);
-            const n_off: i64 = @as(i64, @intCast(j)) * 512;
             builder.matmulPushRhs(dequant256Cached(builder, slab_ref, self.s0_8x256, local_k0, r0, n_off), 0, .{ .staging_register = reg });
             if (!is_tail) {
                 builder.matmulPushRhs(dequant256Cached(builder, slab_ref, self.s1_8x256, local_k0, r0, n_off + 256), 1, .{ .staging_register = reg });
@@ -1292,7 +1337,7 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
                 const op0 = decodeOp(0, total_steps, grp_steps);
                 const gk0 = s * slab_k_steps + op0.lk;
                 const is_tail0 = has_tail and op0.j == steps_n;
-                sc.push(b, rhs_scale_vmem, slab_ref, gk0, op0.lk, op0.j, is_tail0, @intCast(reg_toggle % 2));
+                sc.push(b, eff_scale_f32, slab_ref, gk0, op0.lk, op0.j, is_tail0, @intCast(reg_toggle % 2), is_b32, hoist_grp_32);
             }
 
             for (0..total_slab_ops) |op| {
@@ -1307,7 +1352,7 @@ fn runLinearKStream(b: *mtt.Builder, cfg: Cfg, lhs_arg: mtt.Value, rhs_hbm: mtt.
                     const nxt = decodeOp(op + 1, total_steps, grp_steps);
                     const n_is_tail = has_tail and nxt.j == steps_n;
                     const n_gk = s * slab_k_steps + nxt.lk;
-                    sc.push(b, rhs_scale_vmem, slab_ref, n_gk, nxt.lk, nxt.j, n_is_tail, reg_next);
+                    sc.push(b, eff_scale_f32, slab_ref, n_gk, nxt.lk, nxt.j, n_is_tail, reg_next, is_b32, hoist_grp_32);
                 }
 
                 const cur_lhs_k = b.vectorLoadShape(eff_lhs_ref, &.{ c0_idx, b.constIndex(@intCast(gk * 256)) }, &.{ rows, 256 });
