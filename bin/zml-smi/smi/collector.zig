@@ -207,9 +207,12 @@ pub const Collector = struct {
                 var kept: usize = 0;
 
                 for (rows.items) |row| {
-                    if (row.device_idx >= platform.devices.len) continue;
-                    rows.items[kept] = row;
-                    rows.items[kept].device_idx += source.first;
+                    var global = row;
+                    if (row.device_idx) |index| {
+                        if (index >= platform.devices.len) continue;
+                        global.device_idx = index + source.first;
+                    }
+                    rows.items[kept] = global;
                     kept += 1;
                 }
 

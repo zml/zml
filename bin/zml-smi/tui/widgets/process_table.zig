@@ -38,8 +38,9 @@ pub fn prepare(self: *ProcessTable, state: *data.SystemState, device_id: ?u16, f
     defer state.collector.processes.unlock(state.io);
     for (merged.rows.items) |entry| {
         if (device_id) |did| {
-            if (entry.device_idx != did) {
-                continue;
+            // A process whose device is unknown is listed on every device.
+            if (entry.device_idx) |index| {
+                if (index != did) continue;
             }
         }
         var row = entry;
@@ -169,7 +170,10 @@ fn drawProcessRow(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const segs = try ctx.arena.alloc(Segment, 8);
     segs[0] = .{ .style = val, .text = try col(ctx.arena, col_fmt.pid, "{d}", .{info.pid}) };
     segs[1] = .{ .style = val, .text = try col(ctx.arena, col_fmt.user, "{s}", .{info.username[0..@min(info.username.len, 10)]}) };
-    segs[2] = .{ .style = val, .text = try col(ctx.arena, col_fmt.dev, "{d}", .{info.device_idx}) };
+    segs[2] = if (info.device_idx) |index|
+        .{ .style = val, .text = try col(ctx.arena, col_fmt.dev, "{d}", .{index}) }
+    else
+        .{ .style = dim, .text = try col(ctx.arena, col_fmt.dev, "-", .{}) };
     segs[3] = if (info.dev_util_percent) |util|
         .{ .style = val, .text = try col(ctx.arena, col_fmt.util, "{d}%", .{util}) }
     else
