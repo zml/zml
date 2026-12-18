@@ -19,6 +19,13 @@ pub fn link(dir: sysfs.Dir, comptime which: enum { current, max }) Link {
     };
 }
 
+/// The device's IOMMU group, which names its `/dev/vfio/<group>` under vfio-pci.
+pub fn iommuGroup(dir: sysfs.Dir) ?u32 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const group = dir.readLink("iommu_group", &buffer) catch return null;
+    return std.fmt.parseInt(u32, std.Io.Dir.path.basename(group), 10) catch null;
+}
+
 pub fn generation(speed: []const u8) ?u64 {
     const transfers = std.fmt.parseFloat(f32, std.mem.sliceTo(speed, ' ')) catch return null;
     if (!(transfers > 0 and transfers < 100)) return null;

@@ -8,7 +8,7 @@ pub const Platform = struct {
 
     pub const VTable = struct {
         poll: *const fn (platform: *Platform, scratch: std.mem.Allocator, samples: []smi.Sample) void,
-        /// Called right after `poll`, with the samples it just filled. A row's device is its position in `devices`.
+        /// Called right after `poll`, with the samples it just filled. A row's device is its position in `devices`, or null when unknown.
         processes: ?*const fn (platform: *Platform, scratch: std.mem.Allocator, samples: []const smi.Sample, out: *ProcessList) ProcessList.Error!void = null,
         deinit: ?*const fn (platform: *Platform) void = null,
     };
@@ -207,9 +207,12 @@ pub const Collector = struct {
                 var kept: usize = 0;
 
                 for (rows.items) |row| {
-                    if (row.device_idx >= platform.devices.len) continue;
-                    rows.items[kept] = row;
-                    rows.items[kept].device_idx += source.first;
+                    var global = row;
+                    if (row.device_idx) |index| {
+                        if (index >= platform.devices.len) continue;
+                        global.device_idx = index + source.first;
+                    }
+                    rows.items[kept] = global;
                     kept += 1;
                 }
 

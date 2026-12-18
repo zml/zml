@@ -435,7 +435,7 @@ fn scan(self: *OneApi, scratch: std.mem.Allocator, samples: []smi.Sample) void {
         if (fields.mem_used_bytes != null) continue;
         var mem_kib: u64 = 0;
         for (rows) |row| {
-            if (row.device_idx == index) mem_kib += row.dev_mem_kib orelse 0;
+            if (row.device_idx.? == index) mem_kib += row.dev_mem_kib orelse 0;
         }
 
         fields.mem_used_bytes = mem_kib * 1024;

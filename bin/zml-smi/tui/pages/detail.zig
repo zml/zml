@@ -25,7 +25,7 @@ pub fn draw(self: *const Detail, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
     return switch (self.state.sample(id)) {
         .cuda, .rocm, .oneapi => |gpu| try gpu_detail.draw(self.state, self.process_table, ctx, w, id, device, gpu, wgt),
         .neuron => |core| try neuron_detail.draw(self.state, self.process_table, ctx, w, id, device, core, wgt),
-        .tpu => |chip| try tpu_detail.draw(self.state, self.process_table, ctx, w, id, device, chip, wgt),
+        .tpu => |chip| try tpu_detail.draw(self.state, ctx, w, id, device, chip, wgt),
         .furiosa => |chip| try furiosa_detail.draw(self.state, self.process_table, ctx, w, id, device, chip, wgt),
         .metal => |gpu| try metal_detail.draw(self.state, self.process_table, ctx, w, id, device, gpu, wgt),
     };

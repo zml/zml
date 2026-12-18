@@ -159,7 +159,7 @@ fn processes(platform: *smi.Platform, scratch: std.mem.Allocator, samples: []con
 
     const device = samples[0].metal.util_percent;
     for (clients.keys(), clients.values()) |pid, client| {
-        try out.append(.{ .pid = pid, .dev_util_percent = if (client.delta) |delta| share(delta, total, elapsed, device) else null });
+        try out.append(.{ .pid = pid, .device_idx = 0, .dev_util_percent = if (client.delta) |delta| share(delta, total, elapsed, device) else null });
     }
 }
 

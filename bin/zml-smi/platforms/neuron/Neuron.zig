@@ -142,7 +142,7 @@ fn processes(platform: *smi.Platform, _: std.mem.Allocator, samples: []const smi
 
     for (self.rows orelse return error.Unavailable) |row| {
         var copy = row;
-        if (samples[row.device_idx].neuron.util_percent) |util| copy.dev_util_percent = @intCast(util);
+        if (samples[row.device_idx.?].neuron.util_percent) |util| copy.dev_util_percent = @intCast(util);
         try out.append(copy);
     }
 }

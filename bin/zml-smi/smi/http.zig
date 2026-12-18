@@ -115,7 +115,9 @@ pub const Client = struct {
         const self: *Client = @alignCast(@fieldParentPtr("platform", platform));
 
         for (self.rows orelse return error.Unavailable) |process| {
-            if (process.device_idx >= self.platform.devices.len) continue;
+            if (process.device_idx) |index| {
+                if (index >= self.platform.devices.len) continue;
+            }
             var row = process;
             row.remote = true;
             row.username = try out.dupe(row.username);
