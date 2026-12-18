@@ -1062,22 +1062,26 @@ pub const Builder = struct {
     }
 
     pub fn loadOpts(self: *Builder, ptr: Value, opts: LoadOpts) Value {
+        if (opts.mask == null and opts.other != null) @panic("load requires a mask when other is provided");
+        var ptr_v = ptr;
         var mask_v = opts.mask;
         var other_v = opts.other;
         if (ptr.isTensor()) {
             if (mask_v) |m| {
-                _, mask_v = self.broadcast(ptr, m);
+                ptr_v, mask_v = self.broadcast(ptr_v, m);
             }
             if (other_v) |o| {
-                _, other_v = self.broadcast(ptr, o);
+                ptr_v, other_v = self.broadcast(ptr_v, o);
             }
+        } else if ((mask_v != null and mask_v.?.isTensor()) or (other_v != null and other_v.?.isTensor())) {
+            @panic("scalar pointer loads require scalar mask and fallback");
         }
-        const mask_inner: ?*const mlir.Value = if (mask_v) |m| m.inner else null;
-        const other_inner: ?*const mlir.Value = if (other_v) |o| o.inner else null;
+        const mask_inner = if (mask_v) |m| m.inner else null;
+        const other_inner = if (other_v) |o| o.inner else null;
         return self.emit(ttir.load(
             self.ctx,
-            ptr.inner,
-            self.loadResultType(ptr),
+            ptr_v.inner,
+            self.loadResultType(ptr_v),
             opts.cache_modifier,
             opts.eviction_policy,
             opts.@"volatile",
@@ -1090,15 +1094,50 @@ pub const Builder = struct {
         self.storeOpts(ptr, value, .{});
     }
 
+    fn broadcastTensors(self: *Builder, inputs: anytype) [inputs.len]Value {
+        var tensors: [inputs.len]Value = inputs;
+        if (inputs.len < 2) return tensors;
+
+        for (tensors[1..]) |*v| {
+            tensors[0], v.* = self.broadcast(tensors[0], v.*);
+        }
+        // Earlier operands may need to grow to match the final shape.
+        for (tensors[1 .. tensors.len - 1]) |*v| {
+            tensors[0], v.* = self.broadcast(tensors[0], v.*);
+        }
+        return tensors;
+    }
+
+    fn broadcastPtrValMask(self: *Builder, ptr: Value, val: Value, mask: ?Value) struct { Value, Value, ?Value } {
+        const original = ptr.shape();
+        var ptr_v: Value = undefined;
+        var stored: Value = undefined;
+        var mask_v: ?Value = null;
+        if (mask) |m| {
+            ptr_v, stored, mask_v = self.broadcastTensors(.{ ptr, val, m });
+        } else {
+            ptr_v, stored = self.broadcastTensors(.{ ptr, val });
+        }
+        if (!std.mem.eql(i64, original.constSlice(), ptr_v.shape().constSlice()))
+            @panic("store operands cannot expand the pointer shape");
+        return .{ ptr_v, stored, mask_v };
+    }
+
     pub fn storeOpts(self: *Builder, ptr: Value, value: Value, opts: StoreOpts) void {
+        var ptr_v = ptr;
+        var stored = value;
         var mask_v = opts.mask;
         if (ptr.isTensor()) {
+            ptr_v, stored, mask_v = self.broadcastPtrValMask(ptr, value, mask_v);
+        } else {
+            if (value.isTensor()) @panic("scalar pointer stores require a scalar value");
             if (mask_v) |m| {
-                _, mask_v = self.broadcast(ptr, m);
+                if (m.isTensor()) @panic("scalar pointer stores require a scalar mask");
             }
         }
-        const mask_inner: ?*const mlir.Value = if (mask_v) |m| m.inner else null;
-        _ = ttir.store(self.ctx, ptr.inner, value.inner, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
+
+        const mask_inner = if (mask_v) |m| m.inner else null;
+        _ = ttir.store(self.ctx, ptr_v.inner, stored.inner, opts.cache_modifier, opts.eviction_policy, .{ .mask = mask_inner }, self.loc()).appendTo(self.currentBlock());
     }
 
     // ==================== arith: binary ====================
@@ -2148,6 +2187,43 @@ test "parallel emits a verified loop with index bounds" {
             return &.{};
         }
     }.body, .{}, {});
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+}
+
+test "loads can expand pointer tensors while stores preserve their shape" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "masked_io", &.{
+        .{ .name = "p", .kind = .{ .ptr = .f32 } },
+    });
+    defer b.deinit();
+
+    const ptr = b.splat(b.arg(0), &.{ 4, 8 });
+    const mask = b.full(&.{ 4, 1 }, 1, .i1);
+    const row = b.full(&.{8}, 0, .f32);
+    const scalar = b.constant(.f32, 0);
+    const enabled = b.constant(.i1, 1);
+    const loaded = b.loadOpts(ptr, .{ .mask = mask, .other = row });
+    b.storeOpts(ptr, loaded, .{ .mask = enabled });
+    _ = b.loadOpts(ptr, .{ .mask = enabled, .other = scalar });
+    b.storeOpts(ptr, scalar, .{ .mask = mask });
+    b.storeOpts(ptr, row, .{ .mask = mask });
+    b.storeOpts(b.arg(0), scalar, .{ .mask = enabled });
+    b.store(ptr, row);
+
+    const narrow = b.splat(b.arg(0), &.{ 1, 1 });
+    const masked = b.loadOpts(narrow, .{ .mask = mask });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 1 }, masked.shape().constSlice());
+    const wide_mask = b.full(&.{ 4, 8 }, 1, .i1);
+    const expanded = b.loadOpts(narrow, .{ .mask = wide_mask, .other = row });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, expanded.shape().constSlice());
+    b.storeOpts(narrow, scalar, .{ .mask = enabled });
+
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
 }
