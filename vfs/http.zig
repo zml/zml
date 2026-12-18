@@ -2,6 +2,7 @@ const std = @import("std");
 
 const stdx = @import("stdx");
 
+const parallel_read = @import("parallel_read.zig");
 const VFSBase = @import("base.zig").VFSBase;
 
 const log = std.log.scoped(.@"zml/vfs/http");
@@ -36,6 +37,8 @@ pub const HTTP = struct {
     };
 
     const Protocol = enum { http, https };
+
+    const max_redirects: usize = 10;
 
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
@@ -143,6 +146,10 @@ pub const HTTP = struct {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
         switch (operation) {
             .file_read_streaming => |o| {
+                var requested: usize = 0;
+                for (o.data) |buf| requested += buf.len;
+                if (requested == 0) return .{ .file_read_streaming = 0 };
+
                 const handle = self.getFileHandle(o.file);
                 const total = self.performRead(handle, o.data, handle.pos) catch |err| {
                     log.err("Failed to perform read for file {s} at pos {d}: {any}", .{ handle.uri, handle.pos, err });
@@ -313,37 +320,46 @@ pub const HTTP = struct {
 
     fn fetchSize(self: *HTTP, dir: std.Io.Dir, sub_path: []const u8) !u64 {
         var path_buffer: [8 * 1024]u8 = undefined;
+        var url_buffer: [8 * 1024]u8 = undefined;
         var redirect_buffer: [8 * 1024]u8 = undefined;
         var aux_buffer: []u8 = &redirect_buffer;
 
         const scheme = @tagName(self.protocol);
         const url = try self.resolvePath(dir, sub_path, &path_buffer);
-        const full_url = try std.fmt.bufPrint(aux_buffer, "{s}://{s}", .{ scheme, url });
+        const full_url = try std.fmt.bufPrint(&url_buffer, "{s}://{s}", .{ scheme, url });
 
         var uri = std.Uri.parse(full_url) catch return std.Io.File.OpenError.BadPathName;
+        var remaining_redirects: usize = max_redirects;
         while (true) {
             var req = try self.client.request(.HEAD, uri, .{
-                .redirect_behavior = .not_allowed,
+                .redirect_behavior = .unhandled,
                 .headers = .{ .accept_encoding = .{ .override = "identity" } },
             });
             defer req.deinit();
 
             try req.sendBodiless();
 
-            var res = try req.receiveHead(&redirect_buffer);
+            const res = try req.receiveHead(&.{});
 
             switch (res.head.status.class()) {
                 .server_error, .client_error => {
-                    log.err("Failed to fetch tree size for {s}", .{url});
+                    log.err("Failed to fetch size for {s}", .{url});
                     log.err("{s}", .{res.head.bytes});
                     return error.ServerError;
                 },
                 .informational => return error.UnexpectedStatus,
-                .success => return res.head.content_length.?,
+                .success => return res.head.content_length orelse return error.MissingContentLength,
                 .redirect => {
-                    const location = res.head.location.?;
+                    if (remaining_redirects == 0) return error.TooManyHttpRedirects;
+                    remaining_redirects -= 1;
+
+                    const location = res.head.location orelse return error.HttpRedirectLocationMissing;
+                    if (location.len > aux_buffer.len) return error.HttpRedirectLocationOversize;
                     @memcpy(aux_buffer[0..location.len], location);
-                    uri = uri.resolveInPlace(location.len, &aux_buffer) catch unreachable;
+                    uri = uri.resolveInPlace(location.len, &aux_buffer) catch |err| switch (err) {
+                        error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
+                        else => return error.HttpRedirectLocationInvalid,
+                    };
                     continue;
                 },
             }
@@ -351,25 +367,18 @@ pub const HTTP = struct {
     }
 
     fn performRead(self: *HTTP, handle: *Handle, data: []const []u8, offset: u64) !usize {
-        if (offset >= handle.size) return 0;
+        const take = parallel_read.readSize(handle.size, offset, data);
+        if (take == 0) return 0;
 
         var range_buf: [64]u8 = undefined;
-        const range_header = blk: {
-            var total_bytes: u64 = 0;
-            for (data) |buf| {
-                total_bytes += @as(u64, buf.len);
-            }
-            const remaining = handle.size - offset;
-            const take = @min(remaining, total_bytes);
-            const end = offset + take - 1;
-            break :blk std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ offset, end }) catch unreachable;
-        };
+        const range_header = std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ offset, offset + take - 1 }) catch unreachable;
 
         var url_buffer: [8 * 1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "{s}://{s}", .{ @tagName(self.protocol), handle.uri });
         const uri: std.Uri = try .parse(url);
 
         var req = try self.client.request(.GET, uri, .{
+            .redirect_behavior = @fromBackingInt(@intCast(max_redirects)),
             .headers = .{ .accept_encoding = .{ .override = "identity" } },
             .extra_headers = &.{.{ .name = "Range", .value = range_header }},
         });
@@ -386,42 +395,30 @@ pub const HTTP = struct {
             return error.RequestFailed;
         }
 
-        const content_range = blk: {
-            var it = res.head.iterateHeaders();
-            while (it.next()) |header| {
-                if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
-                    break :blk parseContentRange(header.value);
-                }
-            }
-            break :blk null;
-        };
+        const content_range = try parallel_read.contentRangeFromHead(&res.head);
 
         const reader = res.reader(&.{});
 
         if (content_range) |cr| {
+            if (cr.start > offset) return error.InvalidContentRange;
             if (cr.start < offset) {
-                try reader.discardAll(offset - cr.start);
+                try reader.discardAll64(offset - cr.start);
+            }
+        } else if (res.head.status == .ok) {
+            if (offset > 0) {
+                try reader.discardAll64(offset);
             }
         }
 
-        return try reader.readSliceShort(data[0]);
-    }
-
-    const ContentRange = struct {
-        start: u64,
-        end: u64,
-        total: u64,
-    };
-
-    fn parseContentRange(value: []const u8) ?ContentRange {
-        const space = std.mem.indexOfScalar(u8, value, ' ') orelse return null;
-        const dash = std.mem.indexOfScalar(u8, value, '-') orelse return null;
-        const slash = std.mem.indexOfScalar(u8, value, '/') orelse return null;
-
-        return .{
-            .start = std.fmt.parseInt(u64, value[space + 1 .. dash], 10) catch return null,
-            .end = std.fmt.parseInt(u64, value[dash + 1 .. slash], 10) catch return null,
-            .total = std.fmt.parseInt(u64, value[slash + 1 ..], 10) catch return null,
-        };
+        var total_read: usize = 0;
+        for (data) |buf| {
+            const n = reader.readSliceShort(buf) catch |err| {
+                if (total_read > 0) return total_read;
+                return err;
+            };
+            total_read += n;
+            if (n < buf.len) break;
+        }
+        return total_read;
     }
 };

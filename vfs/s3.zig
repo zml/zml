@@ -271,15 +271,7 @@ pub const S3 = struct {
                     return status;
                 }
 
-                const content_range = blk: {
-                    var it = res.head.iterateHeaders();
-                    while (it.next()) |header| {
-                        if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
-                            break :blk parallel_read.parseContentRange(header.value);
-                        }
-                    }
-                    break :blk null;
-                };
+                const content_range = try parallel_read.contentRangeFromHead(&res.head);
 
                 const reader = res.reader(&.{});
                 parallel_read.readChunk(reader, content_range, job.file_offset, job.data, job.chunk_offset, job.chunk_len) catch |err| {
