@@ -8,6 +8,7 @@ const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
 const V = cute.Value;
+
 const launchBoundary = @import("launch.zig").launchBoundary;
 
 /// The E8M0 scale of an MX block whose largest magnitude is `maximum`: the
@@ -61,7 +62,6 @@ const GroupedQuantize = cute.Program(GroupedQuantConfig, .{
 });
 
 const quantize_kernel_name = "mxfp8_cute_grouped_quantize_kernel";
-const values_per_cta = 4 * 128;
 
 /// Quantize each token once, then scatter it to the physical rows assigned by
 /// the routing. Scale bytes use the 128x4 layout of the block-scaled MMAs.
@@ -95,14 +95,14 @@ fn groupedQuantizeProgram(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void 
         .q = .{ .ptr = cute.DType.f8e4m3fn },
         .s = .{ .ptr = cute.DType.i8 },
     });
-    try launchBoundary(b, quantize_kernel_name, .{ @intCast(@divTrunc(cfg.hidden + values_per_cta - 1, values_per_cta)), @intCast(cfg.tokens), 1 }, .{
+    try launchBoundary(b, quantize_kernel_name, .{ @intCast(@divCeil(cfg.hidden, 4 * 128)), @intCast(cfg.tokens), 1 }, .{
         host.x, host.route_map, b.recastPointer(host.q, .i32, .gmem, 16), host.s,
     });
     b.endFunction(null);
 }
 
 fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
-    std.debug.assert(cfg.hidden > 0 and @rem(cfg.hidden, 128) == 0);
+    std.debug.assert(@rem(cfg.hidden, 128) == 0);
     const a = try b.declareArgs(.{
         .x = .{ .tensor = .{ .dtype = .bf16, .shape = &.{ cfg.tokens, cfg.hidden } } },
         .route_map = .{ .tensor = .{ .dtype = .i32, .shape = &.{cfg.tokens * cfg.topk} } },
@@ -117,7 +117,7 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
     const token = b.blockIdx().y;
     const word = b.blockIdx().x.mul(128).add(tid);
     // Each warp covers 128 values, so the tail skips whole warps before the shuffles.
-    var active = if (@rem(cfg.hidden, values_per_cta) != 0) b.openIf(word.lt(@divExact(cfg.hidden, 4))) else null;
+    var active = if (@rem(cfg.hidden, 4 * 128) != 0) b.openIf(word.lt(@divExact(cfg.hidden, 4))) else null;
     var x: [4]V = undefined;
     for (&x, 0..) |*value, i| value.* = a.x.get(.{ token, word.mul(4).add(@as(i32, @intCast(i))) }).to(.f32);
 
