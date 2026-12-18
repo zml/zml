@@ -196,16 +196,36 @@ fn select3dConfig(options: paged.PagedAttentionOptions) Config3D {
     var num_segments = std.math.divCeil(usize, options.target_num_prgms, options.num_2d_prgms) catch unreachable;
     num_segments = std.math.ceilPowerOfTwoAssert(usize, num_segments);
     num_segments = @min(num_segments, 128);
-    if (options.all_decode and !isOneapiTarget()) {
-        // Keep the number of segments small to then limit reduce cost
-        // Didn't change the computation of Intel decode at the momment
-        // Need to be tested
-        num_segments = @min(num_segments, 16);
-    }
-    const min_segments: usize = if (tile_size <= 16) 16 else 8;
-    num_segments = @max(num_segments, min_segments);
-    if (num_segments == min_segments) {
-        reduce_num_warps = 1;
+    if (options.all_decode and isOneapiTarget()) {
+        // On Intel Xe2 (.oneapi), each 3D decode segment launches 8 warps (256 threads).
+        // Uncapped 64..128 segments saturate workgroup dispatch and force ReduceSegmentsPtr
+        // to stream up to 128 f32 partial head vectors per token/head from VRAM.
+        // Scale the segment cap inversely with 2D (q_block * kv_head) parallelism so we
+        // keep all Xe2 cores busy at b1..b4 while slashing global reduction traffic at b8..b16.
+        const max_oneapi_segments: usize = if (options.num_2d_prgms >= 2 * options.cu_count)
+            4
+        else if (options.num_2d_prgms >= options.cu_count / 2)
+            8
+        else
+            16;
+        const min_oneapi_segments: usize = if (options.num_2d_prgms >= options.cu_count)
+            4
+        else
+            8;
+        num_segments = std.math.clamp(num_segments, min_oneapi_segments, max_oneapi_segments);
+        if (num_segments <= 8) {
+            reduce_num_warps = 1;
+        }
+    } else {
+        if (options.all_decode) {
+            // Keep the number of segments small to then limit reduce cost.
+            num_segments = @min(num_segments, 16);
+        }
+        const min_segments: usize = if (tile_size <= 16) 16 else 8;
+        num_segments = @max(num_segments, min_segments);
+        if (num_segments == min_segments) {
+            reduce_num_warps = 1;
+        }
     }
 
     return .{
@@ -240,8 +260,27 @@ fn selectSparseConfig(count: usize, batch_size: usize, num_kv_heads: usize, cu_c
 
     const target_num_prgms = cu_count * 4;
     const occupancy_splits = std.math.ceilPowerOfTwoAssert(usize, std.math.divCeil(usize, target_num_prgms * 4, batch_size * num_kv_heads) catch unreachable);
-    const tile: usize = if (occupancy_splits > 128) 16 else 32;
+    const tile: usize = if (isOneapiTarget()) 32 else if (occupancy_splits > 128) 16 else 32;
     const tile_splits = std.math.ceilPowerOfTwoAssert(usize, std.math.divCeil(usize, count, tile) catch unreachable);
+
+    if (isOneapiTarget()) {
+        // On Intel Xe2 (.oneapi), sparse decode launches 8 warps per segment; capping
+        // segment fan-out to <= 16 (<= 8 at medium batch, <= 4 at high batch) avoids
+        // launching 64..256 under-utilized segments and slashes SparseReducePtr VRAM traffic.
+        const num_2d_prgms = batch_size * num_kv_heads;
+        const max_oneapi_segments: usize = if (num_2d_prgms >= 2 * cu_count)
+            4
+        else if (num_2d_prgms >= cu_count / 2)
+            8
+        else
+            16;
+        const min_oneapi_segments: usize = if (num_2d_prgms >= cu_count) 4 else 8;
+        const target_segments = std.math.clamp(occupancy_splits, min_oneapi_segments, max_oneapi_segments);
+        return .{
+            .tile_size = tile,
+            .num_segments = @min(tile_splits, target_segments),
+        };
+    }
 
     return .{
         .tile_size = tile,

@@ -29,6 +29,19 @@ fn fp8StorageDtype(dtype: DataType) DataType {
 
 fn numStages(config: LaunchConfig) i32 {
     const platform = zml.Compiler.current().platform;
+    if (platform.target == .oneapi) {
+        // On Intel Xe2 (.oneapi), Triton SPIR-V kernels run on a smaller SLM/GRF
+        // budget than CUDA Hopper/Blackwell; clamp num_stages to <= 2 and within
+        // workgroup shared local memory so MoE tiles never spill registers or SLM.
+        const bytes_per_stage: i64 = @intCast(2 * config.block_size_k * (config.block_size_m + config.block_size_n));
+        var stages: i32 = @min(config.num_stages, 2);
+        for (platform.devices) |device| {
+            const attribute = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin");
+            const limit = if (attribute) |value| value.int64 else 64 * 1024;
+            stages = @intCast(@max(@as(i64, 1), @min(stages, @divTrunc(limit, bytes_per_stage) + 1)));
+        }
+        return stages;
+    }
     if (platform.target != .rocm) return config.num_stages;
 
     // ROCm buffers num_stages - 1 BF16 operand pairs in LDS. A single stage
@@ -366,7 +379,15 @@ pub fn prepareRouting(topk_ids: Tensor, num_experts: i64, block_size_m: i64) Rou
     const ids = topk_ids.withTags(.{ .token, .topk }).convert(.i32);
     const num_assignments = ids.dim(.token) * ids.dim(.topk);
     const sparsity_factor: i64 = 4;
-    const naive_block_assignment = num_assignments * sparsity_factor <= num_experts;
+    const is_oneapi = zml.Compiler.current().platform.target == .oneapi;
+    // On .oneapi (Intel Xe2 GDDR6 bandwidth-bound MoE), naive ungrouped 16-row tiles
+    // re-read duplicate expert weight matrices across b4 (32 routes) and b8 (64 routes),
+    // making b8 slower per step than b16. Restrict naive assignment on .oneapi to
+    // single-token decode (tokens == 1), where top-k expert IDs are guaranteed distinct.
+    const naive_block_assignment = if (is_oneapi)
+        ids.dim(.token) == 1 and num_assignments * sparsity_factor <= num_experts
+    else
+        num_assignments * sparsity_factor <= num_experts;
     const max_num_tokens_padded = if (naive_block_assignment)
         num_assignments * block_size_m
     else if (num_assignments < num_experts)
@@ -1111,7 +1132,7 @@ fn launchConfig(platform: *const zml.Platform, scheme: ?Quantization.Scheme, num
         };
     }
     var config = launchConfigForTokens(num_tokens);
-    switch (scheme orelse return config) {
+    if (scheme) |s| switch (s) {
         // Each K tile spans one scale block.
         .fp8_block128 => config.block_size_k = 128,
         .fp8_block32 => config.block_size_k = 32,
@@ -1119,6 +1140,17 @@ fn launchConfig(platform: *const zml.Platform, scheme: ?Quantization.Scheme, num
             config = nvfp4LaunchConfig(num_tokens);
         },
         .mxfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor => {},
+    };
+    if (platform.target == .oneapi) {
+        // Intel Xe2 (.oneapi) MoE tuning: keep BN <= 128 (critical when
+        // block_size_k = 128 for fp8_block128 to avoid GRF spilling), clamp
+        // pipeline stages <= 2, and use group_size_m = 8 at multi-token
+        // batches for L2 expert-weight reuse.
+        config.block_size_n = @min(config.block_size_n, 128);
+        config.num_stages = @min(config.num_stages, 2);
+        if (num_tokens >= 2 and (config.group_size_m == 1 or config.group_size_m > 8)) {
+            config.group_size_m = 8;
+        }
     }
     return config;
 }
