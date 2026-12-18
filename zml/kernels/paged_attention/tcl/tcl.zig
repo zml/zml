@@ -91,7 +91,6 @@ pub const paged = struct {
     /// `q` is `{.b = tokens, .hkv, .hg, .hd}`, the caches `{.page, .k_chunk, .hkv, .hd}`.
     /// Sinks are one logit per query head.
     pub fn pagedAttention(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: AttentionOptions) Tensor {
-        if (opts.mask == .indices) @panic("Sparse attention masks are not supported by TCL paged attention");
         stdx.debug.assert(opts.rel_bias == null and (opts.sink == null or opts.sink.?.rank() == 1), "TCL paged attention supports only per-head sinks and no relative bias", .{});
         stdx.debug.assert(q.rank() == 4 and k_cache.rank() == 4 and v_cache.rank() == 4 and k_cache.shape().eqlDims(v_cache.shape()), "TCL attention requires matching rank-four split K/V caches", .{});
         stdx.debug.assert(q.dtype().isFloat() and k_cache.dtype().isFloat() and v_cache.dtype().isFloat(), "TCL attention requires floating-point queries and caches", .{});
@@ -109,7 +108,126 @@ pub const paged = struct {
         const last_pe = attributes.get("pe_end");
         stdx.debug.assert(first_pe != null and first_pe.? == .int64 and first_pe.?.int64 == 0 and
             last_pe != null and last_pe.? == .int64 and last_pe.?.int64 == 7, "TCL attention requires a complete 8-PE RNGD chip", .{});
+        if (opts.mask == .indices) return attendSparse(parameters, q, k_cache, v_cache, opts);
         return attend(parameters, q, k_cache, v_cache, opts);
+    }
+
+    fn attendSparse(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: AttentionOptions) Tensor {
+        const raw_indices = opts.mask.indices;
+        stdx.debug.assert(raw_indices.rank() == 2 and raw_indices.dtype() == .i32, "TCL sparse attention indices must be a rank-2 I32 tensor, got {f}", .{raw_indices.shape()});
+        stdx.debug.assert(raw_indices.shape().hasTags(.{ .b, .topk }), "TCL sparse attention indices require .b and .topk tags, got {f}", .{raw_indices.shape()});
+        stdx.debug.assert(raw_indices.dim(.b) == q.dim(.b) and raw_indices.dim(.topk) > 0, "TCL sparse attention indices {f} must match queries {f} with positive topk", .{ raw_indices.shape(), q.shape() });
+        if (q.dim(.b) == 0) return Tensor.zeroes(q.shape());
+        const indices_2d = raw_indices.transpose(.{ .b, .topk });
+
+        const tokens = q.dim(.b);
+        const sequences = parameters.seq_lens.dim(.b);
+        const hkv = q.dim(.hkv);
+        const hg = q.dim(.hg);
+        const hd = q.dim(.hd);
+        const pg = k_cache.dim(.k_chunk);
+        const raw_pages = k_cache.dim(.page);
+        const raw_ap = parameters.block_table.dim(.p);
+        const raw_k = indices_2d.dim(.topk);
+        const scale: f32 = opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(hd))));
+
+        const groups: i64 = @intCast(std.math.ceilPowerOfTwo(u64, @intCast(hg)) catch unreachable);
+        const extra_g = groups - hg;
+        // Gather rows of `[Nb, Hkv, D]/bf16` must be at least 32 bytes and 32-byte aligned.
+        const d_pad = if (hkv * hd < 16 or @rem(hkv * hd, 16) != 0)
+            std.mem.alignForward(i64, @max(hd, 16), 16)
+        else
+            hd;
+        const extra_d = d_pad - hd;
+        const extra_pages: i64 = if (raw_pages * pg < 2) 1 else 0;
+        const pages = raw_pages + extra_pages;
+        stdx.debug.assert(pages * pg <= std.math.maxInt(i32), "TCL sparse attention padded cache slots must fit in I32", .{});
+
+        // 8-entry (32-byte) block_table rows with at least 2 blocks (`repro_gather_one_row_table.py`).
+        const min_ap: i64 = if (sequences == 1) 16 else 8;
+        const ap8 = @max(min_ap, std.mem.alignForward(i64, raw_ap, 8));
+        const extra_ap = ap8 - raw_ap;
+
+        const tg = sparseTokenGroup(tokens, hkv, groups, d_pad);
+        const t_pad = std.mem.alignForward(i64, tokens, tg);
+        const extra_t = t_pad - tokens;
+
+        const key_plan = sparseKeyPlan(raw_k);
+        const extra_k = key_plan.a - raw_k;
+
+        var queries = q.convert(.bf16);
+        if (extra_t > 0 or extra_g > 0 or extra_d > 0) {
+            queries = queries.pad(0, .{
+                .b = Tensor.Pad{ .high = extra_t },
+                .hg = Tensor.Pad{ .high = extra_g },
+                .hd = Tensor.Pad{ .high = extra_d },
+            });
+        }
+        var table = parameters.block_table;
+        if (extra_ap > 0) {
+            table = table.pad(-1, .{ .p = Tensor.Pad{ .high = extra_ap } });
+        }
+        var indices = indices_2d;
+        if (extra_t > 0 or extra_k > 0) {
+            indices = indices.pad(-1, .{
+                .b = Tensor.Pad{ .high = extra_t },
+                .topk = Tensor.Pad{ .high = extra_k },
+            });
+        }
+        var kc = k_cache.convert(.bf16);
+        var vc = v_cache.convert(.bf16);
+        if (extra_pages > 0 or extra_d > 0) {
+            kc = kc.pad(0, .{
+                .page = Tensor.Pad{ .high = extra_pages },
+                .hd = Tensor.Pad{ .high = extra_d },
+            });
+            vc = vc.pad(0, .{
+                .page = Tensor.Pad{ .high = extra_pages },
+                .hd = Tensor.Pad{ .high = extra_d },
+            });
+        }
+        var sink = if (opts.sink) |s|
+            s.convert(.f32).reshape(.{ .hkv = hkv, .hg = hg })
+        else
+            Tensor.zeroes(.init(.{ .hkv = hkv, .hg = hg }, .f32));
+        if (extra_g > 0) {
+            sink = sink.pad(0, .{ .hg = Tensor.Pad{ .high = extra_g } });
+        }
+
+        const cfg: SparseCfg = .{
+            .t = t_pad,
+            .tg = tg,
+            .s = sequences,
+            .ap = ap8,
+            .raw_ap = raw_ap,
+            .a = key_plan.a,
+            .nc = key_plan.nc,
+            .ck = key_plan.ck,
+            .kt = key_plan.kt,
+            .hkv = hkv,
+            .g = groups,
+            .d = d_pad,
+            .pages = pages,
+            .valid_pages = raw_pages,
+            .pg = pg,
+            .scale = scale,
+            .use_sink = opts.sink != null,
+        };
+        var out = Sparse.call(.{
+            .q = queries,
+            .pages = table,
+            .seq_lens = parameters.seq_lens,
+            .query_offsets = parameters.query_start_len,
+            .indices = indices,
+            .k_cache = kc,
+            .v_cache = vc,
+            .sink = sink,
+        }, .{ .out = queries.shape() }, .{ .cfg = cfg }).out;
+
+        if (extra_t > 0) out = out.slice(.b, .{ .end = tokens });
+        if (extra_g > 0) out = out.slice(.hg, .{ .end = hg });
+        if (extra_d > 0) out = out.slice(.hd, .{ .end = hd });
+        return out.convert(q.dtype());
     }
 
     fn attend(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: AttentionOptions) Tensor {
@@ -1263,6 +1381,437 @@ const Flash = tcl.Kernel(Cfg, .{
     }.run,
 });
 
+const sparse_chunk_keys = 2048;
+
+const SparseKeyPlan = struct {
+    a: i64,
+    nc: i64,
+    ck: i64,
+    kt: i64,
+};
+
+fn sparseTokenGroup(tokens: i64, hkv: i64, groups: i64, d_pad: i64) i64 {
+    const t_ceil: i64 = @intCast(std.math.ceilPowerOfTwo(u64, @intCast(tokens)) catch unreachable);
+    var tg: i64 = 4;
+    while (tg > 1 and (tg > t_ceil or tg * hkv * groups > 16 or tg * hkv * d_pad > 2048)) {
+        tg = @divExact(tg, 2);
+    }
+    return tg;
+}
+
+/// Decompose `raw_k` into power-of-two blocks in `[64, 2048]` so every DPE and VE reduction axis is a power of two.
+fn sparseKeyPlan(raw_k: i64) SparseKeyPlan {
+    if (raw_k <= sparse_chunk_keys) {
+        const ck: i64 = @max(64, @as(i64, @intCast(std.math.ceilPowerOfTwo(u64, @intCast(raw_k)) catch unreachable)));
+        return .{ .a = ck, .nc = 1, .ck = ck, .kt = 0 };
+    }
+    const full = @divTrunc(raw_k, sparse_chunk_keys);
+    const rem = @rem(raw_k, sparse_chunk_keys);
+    if (rem == 0) {
+        return .{ .a = full * sparse_chunk_keys, .nc = full, .ck = sparse_chunk_keys, .kt = 0 };
+    }
+    if (rem > 1024) {
+        const nc = full + 1;
+        return .{ .a = nc * sparse_chunk_keys, .nc = nc, .ck = sparse_chunk_keys, .kt = 0 };
+    }
+    const kt: i64 = @max(64, @as(i64, @intCast(std.math.ceilPowerOfTwo(u64, @intCast(rem)) catch unreachable)));
+    return .{ .a = full * sparse_chunk_keys + kt, .nc = full, .ck = sparse_chunk_keys, .kt = kt };
+}
+
+const SparseCfg = struct {
+    t: i64,
+    tg: i64,
+    s: i64,
+    ap: i64,
+    raw_ap: i64,
+    a: i64,
+    nc: i64,
+    ck: i64,
+    kt: i64,
+    hkv: i64,
+    g: i64,
+    d: i64,
+    pages: i64,
+    valid_pages: i64,
+    pg: i64,
+    scale: f32,
+    use_sink: bool = false,
+};
+
+/// Narrow synthetic query tiles (< 256 elements) lack DPE value-contraction tactics under
+/// `ForLlmModelIOBound`, so fall back to `DefaultWithMaxNumUniqueShapes` there.
+fn configureSparse(b: *tcl.Builder, cfg: SparseCfg) void {
+    if (cfg.tg * cfg.hkv * cfg.g * cfg.d < 256) b.compilerConfig(.{
+        .enable_einsum_fusion = true,
+        .padding_policy = .{ .Small = 1.1 },
+        .instruction_mem_budget = 0xB0000,
+        .reshape_einsum_mode = .{ .Reshape = .{ .permute = false } },
+        .tensor_unit_bridge_threshold_in_page = 12,
+        .allow_external_operators = false,
+        .enable_tactic_pruning = false,
+        .scheduler_beam_search = true,
+        .allow_reduce_by_ve_cluster_chip_reduce = false,
+        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
+        .propagate_sparse_axis_from_op = "None",
+        .tactic_hint = .{ .DefaultWithMaxNumUniqueShapes = 8 },
+        .num_transaction_simulation_per_pe = 1024,
+        .dma_preference = 0.8,
+    }) else b.compilerConfig(.{
+        .enable_einsum_fusion = true,
+        .padding_policy = .{ .Small = 1.1 },
+        .instruction_mem_budget = 0xB0000,
+        .reshape_einsum_mode = .{ .Reshape = .{ .permute = false } },
+        .tensor_unit_bridge_threshold_in_page = 12,
+        .allow_external_operators = false,
+        .enable_tactic_pruning = false,
+        .scheduler_beam_search = true,
+        .allow_reduce_by_ve_cluster_chip_reduce = false,
+        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
+        .propagate_sparse_axis_from_op = "None",
+        .tactic_hint = .{ .ForLlmModelIOBound = 200 },
+        .num_transaction_simulation_per_pe = 1024,
+        .dma_preference = 0.8,
+    });
+}
+
+const SparseAxes = struct {
+    T: tcl.Axis,
+    TG: tcl.Axis,
+    S: tcl.Axis,
+    O: tcl.Axis,
+    AP: tcl.Axis,
+    TB: tcl.Axis,
+    L8: tcl.Axis,
+    A: tcl.Axis,
+    Ck: tcl.Axis,
+    Hkv: tcl.Axis,
+    G: tcl.Axis,
+    D: tcl.Axis,
+    P: tcl.Axis,
+    PG: tcl.Axis,
+    Nb: tcl.Axis,
+
+    fn init(b: *tcl.Builder, cfg: SparseCfg) SparseAxes {
+        const ng = @divExact(cfg.t, cfg.tg);
+        const T = b.axis("T", cfg.t);
+        const A = b.axis("A", cfg.a);
+        return .{
+            .T = T,
+            .TG = if (ng == 1) T else b.axis("TG", cfg.tg),
+            .S = b.axis("S", cfg.s),
+            .O = b.axis("O", cfg.s + 1),
+            .AP = b.axis("AP", cfg.ap),
+            .TB = b.axis("TB", cfg.s * @divExact(cfg.ap, 8)),
+            .L8 = b.axis("L8", 8),
+            .A = A,
+            .Ck = if (cfg.nc == 1 and cfg.kt == 0) A else b.axis("Ck", cfg.ck),
+            .Hkv = b.axis("Hkv", cfg.hkv),
+            .G = b.axis("G", cfg.g),
+            .D = b.axis("D", cfg.d),
+            .P = b.axis("P", cfg.pages),
+            .PG = b.axis("PG", cfg.pg),
+            .Nb = b.axis("Nb", cfg.pages * cfg.pg),
+        };
+    }
+};
+
+const Sparse = tcl.Kernel(SparseCfg, .{
+    .name = "sparse_paged_attention",
+    .inputs = &.{ "q", "pages", "seq_lens", "query_offsets", "indices", "k_cache", "v_cache", "sink" },
+    .outputs = &.{"out"},
+    .run = struct {
+        fn run(b: *tcl.Builder, cfg: SparseCfg) tcl.FinishError!void {
+            configureSparse(b, cfg);
+            const a: SparseAxes = .init(b, cfg);
+            const t = try b.declareArgs(.{
+                .q = .{ .dtype = .bf16, .axes = &.{ a.T, a.Hkv, a.G, a.D } },
+                .pages = .{ .dtype = .i32, .axes = &.{ a.S, a.AP } },
+                .seq_lens = .{ .dtype = .i32, .axes = &.{a.S} },
+                .query_offsets = .{ .dtype = .i32, .axes = &.{a.O} },
+                .indices = .{ .dtype = .i32, .axes = &.{ a.T, a.A } },
+                .k_cache = .{ .dtype = .bf16, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
+                .v_cache = .{ .dtype = .bf16, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
+                .sink = .{ .dtype = .f32, .axes = &.{ a.Hkv, a.G } },
+            });
+            const table_blocks = try b.reshape(t.pages, &.{ a.TB, a.L8 }, .{});
+            const kc = try b.reshape(t.k_cache, &.{ a.Nb, a.Hkv, a.D }, .{});
+            const vc = try b.reshape(t.v_cache, &.{ a.Nb, a.Hkv, a.D }, .{});
+            const end_indices = try b.arange(cfg.s + 1, .i32, &.{a.S}, .{ .start = 1 });
+            const ends = try selectMetadata(b, t.query_offsets, try selector(b, end_indices, a.O, cfg.s + 1), a.O);
+            const all_tokens = try b.arange(cfg.t, .i32, &.{a.T}, .{});
+            const sink = if (cfg.use_sink) t.sink else null;
+
+            const ng = @divExact(cfg.t, cfg.tg);
+            if (ng == 1) {
+                const out = try sparseTokens(b, cfg, a, all_tokens, t.q, t.indices, ends, t.seq_lens, table_blocks, kc, vc, sink);
+                return b.ret(&.{out});
+            }
+
+            const NG = b.axis("NG", ng);
+            const token_grid = try b.reshape(all_tokens, &.{ NG, a.TG }, .{});
+            const q_grid = try b.reshape(t.q, &.{ NG, a.TG, a.Hkv, a.G, a.D }, .{});
+            const idx_grid = try b.reshape(t.indices, &.{ NG, a.TG, a.A }, .{});
+            const active_tokens = try b.reduceMaxI32(ends);
+            const trips = try b.symExpr(.div, try b.symExpr(.add, active_tokens, cfg.tg - 1), cfg.tg);
+            var loop = b.openFor(trips, .{try b.full(0, .bf16, &.{ NG, a.TG, a.Hkv, a.G, a.D })});
+            {
+                const tokens = try b.indexRead(token_grid, loop.iv);
+                const q_tile = try b.indexRead(q_grid, loop.iv);
+                const idx_tile = try b.indexRead(idx_grid, loop.iv);
+                const out_tile = try sparseTokens(b, cfg, a, tokens, q_tile, idx_tile, ends, t.seq_lens, table_blocks, kc, vc, sink);
+                try loop.yield(.{try b.indexWrite(loop.carried[0], loop.iv, out_tile)});
+            }
+            b.ret(&.{try b.reshape(loop.results[0], &.{ a.T, a.Hkv, a.G, a.D }, .{})});
+        }
+    }.run,
+});
+
+fn sparseTokens(
+    b: *tcl.Builder,
+    cfg: SparseCfg,
+    a: SparseAxes,
+    tokens: builder.Tensor,
+    q_raw: builder.Tensor,
+    idx_tile: builder.Tensor,
+    ends: builder.Tensor,
+    seq_lens: builder.Tensor,
+    table_blocks: builder.Tensor,
+    kc: builder.Tensor,
+    vc: builder.Tensor,
+    sink: ?builder.Tensor,
+) tcl.FinishError!builder.Tensor {
+    const seq_raw = try countBefore(b, ends, tokens, a.S);
+    var op = b.tensorOperation(.{});
+    const beyond = try op.commit(op.fetch(seq_raw, .{}).subi(@as(i32, @intCast(cfg.s))), .{});
+    op = b.tensorOperation(.{});
+    const token_active = try op.commit(op.where(beyond, .lt, 0, 1, 0), .{});
+    op = b.tensorOperation(.{});
+    const seq = try op.commit(op.fetch(seq_raw, .{}).binary(.mini, @as(i32, @intCast(cfg.s - 1))), .{});
+    const own = try selector(b, seq, a.S, cfg.s);
+    const seq_len = try selectMetadata(b, seq_lens, own, a.S);
+    const max_visible: i32 = @intCast(@min(cfg.raw_ap * cfg.pg, std.math.maxInt(i32)));
+    op = b.tensorOperation(.{ .tactic = .elementwise });
+    const limit = try op.commit(op.fetch(seq_len, .{}).binary(.maxi, 0).binary(.mini, max_visible).muli(op.fetch(token_active, .{})), .{});
+    const blocks_per_seq: i32 = @intCast(@divExact(cfg.ap, 8));
+    op = b.tensorOperation(.{});
+    const seq_base = try op.commit(op.fetch(seq, .{}).muli(blocks_per_seq), .{});
+    // Stage `[TG] -> [TG, Hkv, G]` before scrubbing `[TG, Hkv, G, D]` so a single I32 broadcast
+    // never spans >= 16 KiB on wide heads (e.g. Qwen4 `[1, 2, 8, 256]`).
+    op = b.tensorOperation(.{});
+    const active_heads = try op.commit(op.fetch(token_active, .{ .broadcast_to = &.{ a.TG, a.Hkv, a.G } }), .{});
+    const q_tile = try maskCacheValues(b, q_raw, active_heads);
+
+    if (cfg.nc == 1 and cfg.kt == 0) {
+        const blk = try sparseBlockScores(b, cfg, a, q_tile, idx_tile, token_active, limit, seq_base, table_blocks, kc, vc, a.Ck);
+        op = b.tensorOperation(.{});
+        var maximum = try op.commit(op.fetch(blk.masked, .{}).reduce(&.{a.Ck}, .maxf), .{});
+        if (sink) |s_logits| {
+            op = b.tensorOperation(.{});
+            maximum = try op.commit(op.fetch(maximum, .{}).maxf(op.fetch(s_logits, .{})), .{});
+        }
+        const e = try maskedExp(b, blk.masked, maximum, blk.valid_mask);
+        const exp_sink = if (sink) |s_logits| try expDifference(b, s_logits, maximum) else null;
+        op = b.tensorOperation(.{});
+        var sum_val = op.fetch(e, .{}).reduce(&.{a.Ck}, .addf);
+        if (exp_sink) |es| sum_val = sum_val.addf(op.fetch(es, .{}));
+        const sum = try op.commit(sum_val, .{});
+        const denominator = try safeDenominator(b, sum);
+        op = b.tensorOperation(.{});
+        const p = try op.commit(op.fetch(e, .{}).divf(op.fetch(denominator, .{})), .{ .dtype = .bf16 });
+        op = b.tensorOperation(.{});
+        return op.commit(op.contract(blk.v, p, &.{ a.TG, a.Hkv, a.G, a.D }), .{ .dtype = .bf16 });
+    }
+
+    const head_indices = if (cfg.kt == 0)
+        idx_tile
+    else blk: {
+        const NH = if (cfg.nc == 1) a.Ck else b.axis("NH", cfg.nc * cfg.ck);
+        break :blk try b.slice(idx_tile, a.A, 0, &.{ a.TG, NH }, .{});
+    };
+
+    var state: SoftmaxState = if (cfg.nc == 1)
+        try sparseChunkState(b, cfg, a, q_tile, head_indices, token_active, limit, seq_base, table_blocks, kc, vc, a.Ck)
+    else blk: {
+        const NC = b.axis("NC", cfg.nc);
+        const by_tok = try b.reshape(head_indices, &.{ a.TG, NC, a.Ck }, .{});
+        var perm_op = b.tensorOperation(.{});
+        const by_chunk = try perm_op.commit(perm_op.fetch(by_tok, .{}), .{ .axes = &.{ NC, a.TG, a.Ck } });
+        const stats: []const tcl.Axis = &.{ a.Hkv, a.G, a.TG };
+        const out_axes: []const tcl.Axis = &.{ a.TG, a.Hkv, a.G, a.D };
+        var kloop = b.openFor(NC, .{ try b.full(score_min, .f32, stats), try b.full(0, .f32, stats), try b.full(0, .f32, out_axes) });
+        {
+            const chunk_idx = try b.indexRead(by_chunk, kloop.iv);
+            const cur = try sparseChunkState(b, cfg, a, q_tile, chunk_idx, token_active, limit, seq_base, table_blocks, kc, vc, a.Ck);
+            const merged = try mergeSoftmax(b, .{ .max = kloop.carried[0], .sum = kloop.carried[1], .out = kloop.carried[2] }, cur);
+            try kloop.yield(.{ merged.max, merged.sum, merged.out });
+        }
+        break :blk .{ .max = kloop.results[0], .sum = kloop.results[1], .out = kloop.results[2] };
+    };
+
+    if (cfg.kt > 0) {
+        const Kt = b.axis("Kt", cfg.kt);
+        const tail_indices = try b.slice(idx_tile, a.A, cfg.nc * cfg.ck, &.{ a.TG, Kt }, .{});
+        const tail_state = try sparseChunkState(b, cfg, a, q_tile, tail_indices, token_active, limit, seq_base, table_blocks, kc, vc, Kt);
+        state = try mergeSoftmax(b, state, tail_state);
+    }
+
+    var sum = state.sum;
+    var numerator = state.out;
+    if (sink) |s_logits| {
+        op = b.tensorOperation(.{});
+        const maximum = try op.commit(op.fetch(state.max, .{}).maxf(op.fetch(s_logits, .{})), .{});
+        const alpha = try expDifference(b, state.max, maximum);
+        const exp_sink = try expDifference(b, s_logits, maximum);
+        op = b.tensorOperation(.{ .tactic = .elementwise });
+        sum = try op.commit(op.fetch(sum, .{}).mulf(op.fetch(alpha, .{})).addf(op.fetch(exp_sink, .{})), .{});
+        op = b.tensorOperation(.{});
+        numerator = try op.commit(op.fetch(numerator, .{}).mulf(op.fetch(alpha, .{})), .{});
+    }
+    const denominator = try safeDenominator(b, sum);
+    op = b.tensorOperation(.{});
+    return op.commit(op.fetch(numerator, .{}).divf(op.fetch(denominator, .{})), .{ .dtype = .bf16 });
+}
+
+fn sparseChunkState(
+    b: *tcl.Builder,
+    cfg: SparseCfg,
+    a: SparseAxes,
+    q_tile: builder.Tensor,
+    idx_block: builder.Tensor,
+    token_active: builder.Tensor,
+    limit: builder.Tensor,
+    seq_base: builder.Tensor,
+    table_blocks: builder.Tensor,
+    kc: builder.Tensor,
+    vc: builder.Tensor,
+    keys_axis: tcl.Axis,
+) tcl.FinishError!SoftmaxState {
+    const blk = try sparseBlockScores(b, cfg, a, q_tile, idx_block, token_active, limit, seq_base, table_blocks, kc, vc, keys_axis);
+    var op = b.tensorOperation(.{});
+    const max = try op.commit(op.fetch(blk.masked, .{}).reduce(&.{keys_axis}, .maxf), .{});
+    const exps = try maskedExp(b, blk.masked, max, blk.valid_mask);
+    op = b.tensorOperation(.{});
+    const sum = try op.commit(op.fetch(exps, .{}).reduce(&.{keys_axis}, .addf), .{});
+    op = b.tensorOperation(.{});
+    const p = try op.commit(op.fetch(exps, .{}).mulf(1.0), .{ .dtype = .bf16 });
+    op = b.tensorOperation(.{});
+    const out = try op.commit(op.contract(blk.v, p, &.{ a.TG, a.Hkv, a.G, a.D }), .{});
+    return .{ .max = max, .sum = sum, .out = out };
+}
+
+fn sparseBlockScores(
+    b: *tcl.Builder,
+    cfg: SparseCfg,
+    a: SparseAxes,
+    q_tile: builder.Tensor,
+    idx_block: builder.Tensor,
+    token_active: builder.Tensor,
+    limit: builder.Tensor,
+    seq_base: builder.Tensor,
+    table_blocks: builder.Tensor,
+    kc: builder.Tensor,
+    vc: builder.Tensor,
+    keys_axis: tcl.Axis,
+) tcl.FinishError!struct { masked: builder.Tensor, valid_mask: builder.Tensor, v: builder.Tensor } {
+    const slots = try sparseBlockSlots(b, cfg, a, idx_block, token_active, limit, seq_base, table_blocks, keys_axis);
+    const k_raw = try b.gather(kc, slots.read_slots, a.Nb, &.{ a.TG, keys_axis, a.Hkv, a.D }, .{});
+    const v_raw = try b.gather(vc, slots.read_slots, a.Nb, &.{ a.TG, keys_axis, a.Hkv, a.D }, .{});
+    const cache_mask = if (cfg.hkv > 1 and cfg.hkv * cfg.d >= 4096) blk: {
+        var mask_op = b.tensorOperation(.{});
+        break :blk try mask_op.commit(mask_op.fetch(slots.valid_mask, .{ .broadcast_to = &.{ a.TG, keys_axis, a.Hkv } }), .{});
+    } else slots.valid_mask;
+    const k_tile = try maskCacheValues(b, k_raw, cache_mask);
+    const v_tile = try maskCacheValues(b, v_raw, cache_mask);
+    var op = b.tensorOperation(.{});
+    const scores = try op.commit(op.contract(q_tile, k_tile, &.{ a.Hkv, a.G, a.TG, keys_axis }).mulf(cfg.scale), .{});
+    op = b.tensorOperation(.{});
+    const sv = op.fetch(scores, .{});
+    const masked = try op.commit(op.where(op.fetch(slots.valid_mask, .{}), .ne, 0, sv, score_min), .{});
+    return .{ .masked = masked, .valid_mask = slots.valid_mask, .v = v_tile };
+}
+
+fn sparseBlockSlots(
+    b: *tcl.Builder,
+    cfg: SparseCfg,
+    a: SparseAxes,
+    idx_block: builder.Tensor,
+    token_active: builder.Tensor,
+    limit: builder.Tensor,
+    seq_base: builder.Tensor,
+    table_blocks: builder.Tensor,
+    keys_axis: tcl.Axis,
+) tcl.FinishError!struct { read_slots: builder.Tensor, valid_mask: builder.Tensor } {
+    var op = b.tensorOperation(.{});
+    const nonneg = try op.commit(op.where(idx_block, .ge, 0, 1, 0), .{});
+    op = b.tensorOperation(.{});
+    const safe_idx = try op.commit(op.fetch(idx_block, .{}).binary(.maxi, 0), .{});
+    op = b.tensorOperation(.{});
+    const rem_seq = try op.commit(op.fetch(safe_idx, .{}).subi(op.fetch(limit, .{})), .{});
+    op = b.tensorOperation(.{});
+    const in_seq = try op.commit(op.where(rem_seq, .lt, 0, 1, 0), .{});
+    const max_table_pos: i32 = @intCast(@min(cfg.ap * cfg.pg, std.math.maxInt(i32)) - 1);
+    op = b.tensorOperation(.{});
+    const clamped_idx = try op.commit(op.fetch(safe_idx, .{}).binary(.mini, max_table_pos), .{});
+
+    var page_col: builder.Tensor = undefined;
+    var page_off: ?builder.Tensor = null;
+    if (cfg.pg == 1) {
+        page_col = clamped_idx;
+    } else if (std.math.isPowerOfTwo(@as(u64, @intCast(cfg.pg)))) {
+        const shift: i32 = @intCast(std.math.log2_int(u64, @intCast(cfg.pg)));
+        const mask_pg: i32 = @intCast(cfg.pg - 1);
+        op = b.tensorOperation(.{});
+        page_col = try op.commit(op.fetch(clamped_idx, .{}).binary(.shr_arith, shift), .{});
+        op = b.tensorOperation(.{});
+        page_off = try op.commit(op.fetch(clamped_idx, .{}).binary(.bit_andi, mask_pg), .{});
+    } else {
+        // Exact Q31 division by compile-time `pg` across `[0, maxInt(i32)]` with a ±1 remainder fixup.
+        const pg_i32: i32 = @intCast(cfg.pg);
+        const factor: i32 = @intCast(@divFloor(@as(i64, 1) << 31, cfg.pg));
+        op = b.tensorOperation(.{});
+        const q0 = try op.commit(op.fetch(clamped_idx, .{}).binary(.mul_q31, factor), .{});
+        op = b.tensorOperation(.{ .tactic = .elementwise });
+        const r0 = try op.commit(op.fetch(q0, .{}).muli(-pg_i32).addi(op.fetch(clamped_idx, .{})), .{});
+        op = b.tensorOperation(.{});
+        const inc = try op.commit(op.where(r0, .ge, pg_i32, 1, 0), .{});
+        op = b.tensorOperation(.{});
+        const dec = try op.commit(op.where(r0, .lt, 0, 1, 0), .{});
+        op = b.tensorOperation(.{ .tactic = .elementwise });
+        page_col = try op.commit(op.fetch(q0, .{}).addi(op.fetch(inc, .{})).subi(op.fetch(dec, .{})), .{});
+        op = b.tensorOperation(.{ .tactic = .elementwise });
+        page_off = try op.commit(op.fetch(page_col, .{}).muli(-pg_i32).addi(op.fetch(clamped_idx, .{})), .{});
+    }
+
+    op = b.tensorOperation(.{ .tactic = .elementwise });
+    const blk_idx = try op.commit(op.fetch(page_col, .{}).binary(.shr_arith, 3).addi(op.fetch(seq_base, .{})), .{});
+    op = b.tensorOperation(.{});
+    const col_idx = try op.commit(op.fetch(page_col, .{}).binary(.bit_andi, 7), .{});
+    const blk_rows = try b.gather(table_blocks, blk_idx, a.TB, &.{ a.TG, keys_axis, a.L8 }, .{});
+    const lanes = try b.arange(8, .i32, &.{a.L8}, .{});
+    op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
+    const dist = try op.commit(op.fetch(col_idx, .{}).subi(op.fetch(lanes, .{})), .{});
+    op = b.tensorOperation(.{ .tactic = .elementwise });
+    const picked = try op.commit(op.where(op.fetch(dist, .{}), .eq, 0, op.fetch(blk_rows, .{}), 0), .{});
+    op = b.tensorOperation(.{});
+    const phys_page = try op.commit(op.fetch(picked, .{}).reduce(&.{a.L8}, .addi), .{});
+
+    const pages = try validIndices(b, phys_page, cfg.valid_pages);
+    const safe_slot = if (page_off) |off| blk: {
+        op = b.tensorOperation(.{ .tactic = .elementwise });
+        break :blk try op.commit(op.fetch(pages.safe, .{}).muli(@as(i32, @intCast(cfg.pg))).addi(op.fetch(off, .{})), .{});
+    } else pages.safe;
+
+    op = b.tensorOperation(.{ .tactic = .elementwise });
+    const valid_key = try op.commit(op.fetch(nonneg, .{}).muli(op.fetch(in_seq, .{})).muli(op.fetch(pages.valid, .{})), .{});
+    op = b.tensorOperation(.{ .tactic = .elementwise });
+    const valid_mask = try op.commit(op.fetch(valid_key, .{}).muli(op.fetch(token_active, .{})), .{});
+    op = b.tensorOperation(.{});
+    const spread = try op.commit(op.fetch(try b.arange(keys_axis.size, .i32, &.{keys_axis}, .{}), .{}).binary(.mini, @as(i32, @intCast(cfg.pages * cfg.pg - 1))), .{});
+    op = b.tensorOperation(.{});
+    const read_slots = try op.commit(op.where(op.fetch(valid_mask, .{}), .ne, 0, op.fetch(safe_slot, .{}), op.fetch(spread, .{ .broadcast_to = &.{ a.TG, keys_axis } })), .{});
+    return .{ .read_slots = read_slots, .valid_mask = valid_mask };
+}
+
 test {
     std.testing.refAllDecls(attention_test);
 }
@@ -1273,6 +1822,8 @@ const attention_test = struct {
         sliding_window: i32 = -1,
         scale: ?f32 = null,
         sink: ?[]const f32 = null,
+        indices: ?[]const i32 = null,
+        topk: usize = 0,
     };
 
     pub fn reference(allocator: std.mem.Allocator, q: zml.Slice, k: zml.Slice, v: zml.Slice, table: []const i32, lengths: []const i32, starts: []const i32, opts: Options) !zml.Slice {
@@ -1291,12 +1842,47 @@ const attention_test = struct {
         errdefer result.free(allocator);
         const out = result.items(f32);
         @memset(out, 0);
-        const scores = try allocator.alloc(f32, max_pages * page);
+        const score_width = if (opts.indices != null) opts.topk else max_pages * page;
+        const scores = try allocator.alloc(f32, @max(1, score_width));
         defer allocator.free(scores);
 
         for (lengths, 0..) |length, seq| {
             const qlen = starts[seq + 1] - starts[seq];
             for (@intCast(starts[seq])..@intCast(starts[seq + 1])) |token| {
+                if (opts.indices) |sparse_indices| {
+                    for (0..hkv) |h| for (0..groups) |g| {
+                        const offset = ((token * hkv + h) * groups + g) * d;
+                        const sink = if (opts.sink) |s| s[h * groups + g] else -std.math.inf(f32);
+                        var maximum = sink;
+                        @memset(scores[0..opts.topk], -std.math.inf(f32));
+                        for (0..opts.topk) |j| {
+                            const pos = sparse_indices[token * opts.topk + j];
+                            if (pos < 0 or pos >= length) continue;
+                            const key: usize = @intCast(pos);
+                            if (key / page >= max_pages) continue;
+                            const physical = table[seq * max_pages + key / page];
+                            if (physical < 0 or physical >= pages) continue;
+                            const kv_offset = ((@as(usize, @intCast(physical)) * page + key % page) * hkv + h) * d;
+                            var dot: f32 = 0;
+                            for (0..d) |i| dot += queries[offset + i].toF32() * keys[kv_offset + i].toF32();
+                            scores[j] = dot * scale;
+                            maximum = @max(maximum, scores[j]);
+                        }
+                        if (maximum == -std.math.inf(f32)) continue;
+                        var denominator = @exp(sink - maximum);
+                        for (scores[0..opts.topk]) |score| denominator += @exp(score - maximum);
+                        if (denominator == 0) continue;
+                        for (0..opts.topk) |j| {
+                            if (scores[j] == -std.math.inf(f32)) continue;
+                            const key: usize = @intCast(sparse_indices[token * opts.topk + j]);
+                            const physical: usize = @intCast(table[seq * max_pages + key / page]);
+                            const kv_offset = ((physical * page + key % page) * hkv + h) * d;
+                            const probability = @exp(scores[j] - maximum) / denominator;
+                            for (0..d) |i| out[offset + i] += probability * values[kv_offset + i].toF32();
+                        }
+                    };
+                    continue;
+                }
                 const qpos = length - qlen + @as(i32, @intCast(token)) - starts[seq];
                 if (qpos < 0) continue;
                 for (0..hkv) |h| for (0..groups) |g| {
@@ -1820,4 +2406,393 @@ fn testBuffer(platform: *const zml.Platform, shape: zml.Shape, values: []const z
         else => unreachable,
     }
     return .fromBytes(std.testing.io, platform, shape, slice.bytes);
+}
+
+test "paged attention host reference sparse duplicates sentinels and qlen exceeding seq_len" {
+    const bf16 = zml.floats.BFloat16;
+    const queries: [3]bf16 = @splat(.fromF32(0));
+    const keys: [2]bf16 = @splat(.fromF32(0));
+    const values = [_]bf16{ .fromF32(2), .fromF32(4) };
+    const q = zml.Slice.initConst(.init(.{ .b = 3, .hkv = 1, .hg = 1, .hd = 1 }, .bf16), std.mem.sliceAsBytes(&queries));
+    const k = zml.Slice.initConst(.init(.{ .page = 1, .k_chunk = 2, .hkv = 1, .hd = 1 }, .bf16), std.mem.sliceAsBytes(&keys));
+    const v = zml.Slice.initConst(k.shape, std.mem.sliceAsBytes(&values));
+    // 3 active queries for a 2-key sequence (`qlen > seq_len`): row 0 has duplicates + OOB,
+    // row 1 has negative sentinels + valid tail, row 2 is all invalid.
+    const indices = [_]i32{
+        0,  0,  1,  2,
+        -4, -3, -1, 1,
+        -1, -2, -9, std.math.maxInt(i32),
+    };
+    const res = try attention_test.reference(std.testing.allocator, q, k, v, &.{0}, &.{2}, &.{ 0, 3 }, .{
+        .indices = &indices,
+        .topk = 4,
+    });
+    defer res.free(std.testing.allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0 / 3.0), res.constItems(f32)[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), res.constItems(f32)[1], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), res.constItems(f32)[2]);
+
+    const with_sink = try attention_test.reference(std.testing.allocator, q, k, v, &.{0}, &.{2}, &.{ 0, 3 }, .{
+        .indices = &indices,
+        .topk = 4,
+        .sink = &.{0},
+    });
+    defer with_sink.free(std.testing.allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), with_sink.constItems(f32)[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), with_sink.constItems(f32)[1], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), with_sink.constItems(f32)[2]);
+}
+
+test "tcl sparse paged attention emits single-block head-tail and multi-chunk kernels" {
+    try std.testing.expectEqual(SparseKeyPlan{ .a = 64, .nc = 1, .ck = 64, .kt = 0 }, sparseKeyPlan(17));
+    try std.testing.expectEqual(SparseKeyPlan{ .a = 2048, .nc = 1, .ck = 2048, .kt = 0 }, sparseKeyPlan(2048));
+    try std.testing.expectEqual(SparseKeyPlan{ .a = 2112, .nc = 1, .ck = 2048, .kt = 64 }, sparseKeyPlan(2051));
+    try std.testing.expectEqual(SparseKeyPlan{ .a = 4096, .nc = 2, .ck = 2048, .kt = 0 }, sparseKeyPlan(3200));
+    try std.testing.expectEqual(SparseKeyPlan{ .a = 4160, .nc = 2, .ck = 2048, .kt = 64 }, sparseKeyPlan(4100));
+
+    const configs = [_]SparseCfg{
+        .{ .t = 2, .tg = 2, .s = 2, .ap = 16, .raw_ap = 12, .a = 64, .nc = 1, .ck = 64, .kt = 0, .hkv = 2, .g = 4, .d = 64, .pages = 16, .valid_pages = 16, .pg = 16, .scale = 0.125, .use_sink = false },
+        .{ .t = 1, .tg = 1, .s = 1, .ap = 256, .raw_ap = 250, .a = 2112, .nc = 1, .ck = 2048, .kt = 64, .hkv = 2, .g = 8, .d = 256, .pages = 512, .valid_pages = 512, .pg = 16, .scale = 0.0625, .use_sink = true },
+        .{ .t = 1, .tg = 1, .s = 1, .ap = 8, .raw_ap = 2, .a = 64, .nc = 1, .ck = 64, .kt = 0, .hkv = 1, .g = 2, .d = 16, .pages = 8, .valid_pages = 5, .pg = 16, .scale = 0.25, .use_sink = true },
+        .{ .t = 4, .tg = 2, .s = 1, .ap = 16, .raw_ap = 5, .a = 4160, .nc = 2, .ck = 2048, .kt = 64, .hkv = 1, .g = 4, .d = 32, .pages = 16, .valid_pages = 16, .pg = 48, .scale = 0.1767767, .use_sink = true },
+    };
+    for (configs) |cfg| {
+        const ir = try Sparse.emit(std.testing.allocator, cfg);
+        defer std.testing.allocator.free(ir);
+        const expected_dpe: usize = if (cfg.nc == 1 and cfg.kt == 0) 2 else if (cfg.kt > 0) 4 else 2;
+        try std.testing.expectEqual(expected_dpe, std.mem.count(u8, ir, "\"tcl.dpe\""));
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tcl.fusible") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "propagate_sparse_axis_from_op = \"None\"") != null);
+        const expect_hint = if (cfg.tg * cfg.hkv * cfg.g * cfg.d < 256) "DefaultWithMaxNumUniqueShapes" else "ForLlmModelIOBound";
+        try std.testing.expect(std.mem.indexOf(u8, ir, expect_hint) != null);
+        const has_loop = (cfg.t > cfg.tg) or (cfg.nc > 1);
+        try std.testing.expectEqual(has_loop, std.mem.indexOf(u8, ir, "\"tcl.graph.for\"") != null);
+        if (cfg.pg == 48) {
+            try std.testing.expect(std.mem.indexOf(u8, ir, "#tcl.ve_opcode<\"mul_q31\">") != null);
+        }
+    }
+}
+
+const SparsePattern = enum {
+    mixed_holes_dups,
+    all_invalid,
+    tail_and_holes,
+    tail_only_spike,
+};
+
+const SparseTestCase = struct {
+    prefill: bool,
+    seqs: []const [2]i32,
+    padding: i64 = 0,
+    topk: usize = 65,
+    transposed_indices: bool = false,
+    pattern: SparsePattern = .mixed_holes_dups,
+    padding_page: i32 = -1,
+    mask_all_pages: bool = false,
+    poison_inactive_q: bool = true,
+    poison_cache: enum { none, k, v, both } = .both,
+    poison_value: f32 = std.math.nan(f32),
+    scale: ?f32 = null,
+    sink: ?[]const f32 = null,
+};
+
+fn fillSparseIndices(indices: []i32, case: SparseTestCase, starts: []const i32, seq_lens: []const i32, batch: usize, r: std.Random) void {
+    const sentinels = [_]i32{ -1, -2, -3, -4, -9, std.math.minInt(i32) };
+    @memset(indices, -1);
+    const active_tokens: usize = @intCast(starts[batch]);
+    // Put deceptive valid-looking indices on inactive padding rows to verify they are masked to 0.
+    for (active_tokens * case.topk..indices.len) |idx| {
+        indices[idx] = @intCast(idx % 5);
+    }
+    for (0..batch) |seq| {
+        const len = seq_lens[seq];
+        for (@intCast(starts[seq])..@intCast(starts[seq + 1])) |tok| {
+            const row = indices[tok * case.topk ..][0..case.topk];
+            for (row, 0..) |*slot, j| slot.* = sentinels[(tok + j) % sentinels.len];
+            switch (case.pattern) {
+                .all_invalid => {
+                    if (case.topk >= 2) row[case.topk / 2] = @max(0, len) + @as(i32, @intCast(tok % 3));
+                    if (case.topk >= 4) row[case.topk - 1] = std.math.maxInt(i32);
+                },
+                .tail_only_spike => {
+                    if (len > 0) {
+                        row[case.topk - 1] = len - 1;
+                    }
+                },
+                .tail_and_holes => {
+                    if (len <= 0) continue;
+                    for (0..case.topk) |j| {
+                        if (j >= case.topk - 3) {
+                            // Qwen4-style tail entries (`2048..2051`) always populated with boundary/recent keys.
+                            const tail_id = j - (case.topk - 3);
+                            row[j] = switch (tail_id) {
+                                0 => 0,
+                                1 => @divTrunc(len, 2),
+                                else => len - 1,
+                            };
+                        } else if ((j + tok) % 5 == 0) {
+                            row[j] = sentinels[(j + tok) % sentinels.len];
+                        } else if ((j + tok) % 17 == 1) {
+                            row[j] = len + @as(i32, @intCast(j % 7));
+                        } else {
+                            row[j] = r.intRangeLessThan(i32, 0, len);
+                        }
+                    }
+                },
+                .mixed_holes_dups => {
+                    if (len <= 0) continue;
+                    for (0..case.topk) |j| {
+                        if (j == case.topk - 1) {
+                            row[j] = len - 1;
+                        } else if (j < 3) {
+                            // Explicit duplicate indices at slots 0, 1, 2.
+                            row[j] = @mod(@as(i32, @intCast(tok * 7)), len);
+                        } else if ((j + tok) % 4 == 0) {
+                            row[j] = sentinels[(j + tok) % sentinels.len];
+                        } else if ((j + tok) % 7 == 0) {
+                            row[j] = len + @as(i32, @intCast(j));
+                        } else {
+                            row[j] = r.intRangeLessThan(i32, 0, len);
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn runSparseCases(comptime max_pages: usize, comptime num_pages: usize, cases: []const SparseTestCase, comptime dims: TestDims) !void {
+    const platform = zml.testing.env();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const bf16 = zml.floats.BFloat16;
+    const hkv = dims.hkv;
+    const g = dims.g;
+    const d = dims.d;
+    const page = dims.page;
+    const batch = dims.batch;
+    var prng: std.Random.DefaultPrng = .init(19);
+    const r = prng.random();
+    const kc = try allocator.alloc(bf16, num_pages * page * hkv * d);
+    defer allocator.free(kc);
+    const vc = try allocator.alloc(bf16, num_pages * page * hkv * d);
+    defer allocator.free(vc);
+    const k_t: Tensor = .init(.{ .page = num_pages, .k_chunk = page, .hkv = hkv, .hd = d }, dims.dtype);
+
+    for (cases) |case| {
+        var tokens: i64 = case.padding;
+        for (case.seqs[0..batch]) |s| tokens += s[0];
+        const params: paged.Parameters = .init(.{ .batch_size = batch, .max_num_pages = max_pages, .max_seqlen_q = 128, .is_prefill = case.prefill });
+        const q_t: Tensor = .init(.{ .b = tokens, .hkv = hkv, .hg = g, .hd = d }, dims.dtype);
+        const idx_shape: zml.Shape = if (case.transposed_indices)
+            .init(.{ .topk = case.topk, .b = tokens }, .i32)
+        else
+            .init(.{ .b = tokens, .topk = case.topk }, .i32);
+        const Mod = struct {
+            pub fn forward(p: paged.Parameters, q_in: Tensor, k_in: Tensor, v_in: Tensor, opts_in: AttentionOptions) Tensor {
+                return paged.pagedAttention(p, q_in, k_in, v_in, opts_in);
+            }
+        };
+        const opts: AttentionOptions = .{
+            .mask = .{ .indices = Tensor.fromShape(idx_shape) },
+            .scale = case.scale,
+            .sink = if (case.sink != null) Tensor.init(.{ .h = hkv * g }, .f32) else null,
+        };
+        const v_t: Tensor = .init(k_t.shape(), dims.dtype);
+        var exe = try zml.module.compile(allocator, io, Mod.forward, .{ params, q_t, k_t, v_t, opts }, platform, .{});
+        defer exe.deinit();
+
+        var table: [batch][max_pages]i32 = @splat(@splat(case.padding_page));
+        var seq_lens: [batch]i32 = undefined;
+        var starts: [batch + 1]i32 = undefined;
+        starts[0] = 0;
+        var next_page: i32 = 0;
+        for (case.seqs[0..batch], 0..) |s, seq| {
+            seq_lens[seq] = s[1];
+            starts[seq + 1] = starts[seq] + s[0];
+            if (!case.mask_all_pages and s[1] > 0) {
+                for (0..@intCast(std.math.divCeil(i32, s[1], page) catch unreachable)) |p| {
+                    table[seq][p] = @mod(next_page * 7 + 3, @as(i32, num_pages));
+                    next_page += 1;
+                }
+            }
+        }
+
+        const q = try allocator.alloc(bf16, @intCast(tokens * hkv * g * d));
+        defer allocator.free(q);
+        const active_q_elems = @as(usize, @intCast(starts[batch])) * hkv * g * d;
+        for (q[0..active_q_elems]) |*v| v.* = .fromF32(if (dims.uniform or dims.uniform_scores) 0 else r.floatNorm(f32));
+        for (q[active_q_elems..]) |*v| v.* = .fromF32(if (case.poison_inactive_q) case.poison_value else r.floatNorm(f32));
+
+        const indices_rm = try allocator.alloc(i32, @intCast(tokens * @as(i64, @intCast(case.topk))));
+        defer allocator.free(indices_rm);
+        fillSparseIndices(indices_rm, case, &starts, &seq_lens, batch, r);
+
+        const indices_buf = try allocator.alloc(i32, indices_rm.len);
+        defer allocator.free(indices_buf);
+        if (case.transposed_indices) {
+            const tok_u: usize = @intCast(tokens);
+            for (0..tok_u) |t_i| for (0..case.topk) |k_i| {
+                indices_buf[k_i * tok_u + t_i] = indices_rm[t_i * case.topk + k_i];
+            };
+        } else {
+            @memcpy(indices_buf, indices_rm);
+        }
+
+        for (kc) |*v| v.* = .fromF32(if (dims.uniform or dims.uniform_scores) 0 else r.floatNorm(f32));
+        for (vc, 0..) |*v, i| v.* = .fromF32(if (dims.uniform) @as(f32, @floatFromInt(i % d)) / d else r.floatNorm(f32));
+        if (dims.spikes.len > 0) {
+            for (case.seqs[0..batch], 0..) |seq, row| {
+                if (seq[1] <= 0) continue;
+                for (0..@intCast(seq[1])) |key| {
+                    const phys = table[row][key / page];
+                    if (phys < 0 or phys >= num_pages) continue;
+                    const slot: usize = @intCast(phys * @as(i32, page) + @as(i32, @intCast(key % page)));
+                    const spike = std.mem.indexOfScalar(usize, dims.spikes, key) != null;
+                    @memset(vc[slot * hkv * d ..][0 .. hkv * d], bf16.fromF32(if (spike) 512 else -4));
+                }
+            }
+        }
+        if (case.poison_cache != .none) {
+            const live = try allocator.alloc(bool, num_pages * page);
+            defer allocator.free(live);
+            @memset(live, false);
+            for (case.seqs[0..batch], 0..) |s, seq| {
+                if (s[0] == 0 or s[1] <= 0) continue;
+                for (0..@intCast(s[1])) |key| {
+                    const physical = table[seq][key / page];
+                    if (physical < 0 or physical >= num_pages) continue;
+                    live[@as(usize, @intCast(physical)) * page + key % page] = true;
+                }
+            }
+            const poison = bf16.fromF32(case.poison_value);
+            for (live, 0..) |valid, slot| {
+                if (valid) continue;
+                const start = slot * hkv * d;
+                if (case.poison_cache == .k or case.poison_cache == .both) @memset(kc[start..][0 .. hkv * d], poison);
+                if (case.poison_cache == .v or case.poison_cache == .both) @memset(vc[start..][0 .. hkv * d], poison);
+            }
+        }
+
+        var bk = try testBuffer(platform, k_t.shape(), kc);
+        defer bk.deinit();
+        var bv = try testBuffer(platform, k_t.shape(), vc);
+        defer bv.deinit();
+        var bq = try testBuffer(platform, q_t.shape(), q);
+        defer bq.deinit();
+        var bp: zml.Bufferized(paged.Parameters) = .{
+            .block_table = try .fromBytes(io, platform, params.block_table.shape(), std.mem.sliceAsBytes(&table)),
+            .seq_lens = try .fromBytes(io, platform, params.seq_lens.shape(), std.mem.sliceAsBytes(&seq_lens)),
+            .query_start_len = try .fromBytes(io, platform, params.query_start_len.shape(), std.mem.sliceAsBytes(&starts)),
+        };
+        defer zml.Buffer.deinitAll(paged.Parameters, &bp);
+        var opts_d: zml.Bufferized(AttentionOptions) = .{
+            .mask = .{ .indices = try .fromBytes(io, platform, idx_shape, std.mem.sliceAsBytes(indices_buf)) },
+            .sink = if (case.sink) |s| try .fromBytes(io, platform, opts.sink.?.shape(), std.mem.sliceAsBytes(s)) else null,
+        };
+        defer zml.Buffer.deinitAll(AttentionOptions, &opts_d);
+
+        var result = try exe.eval(allocator, io, .{ bp, bq, bk, bv, opts_d });
+        defer result.deinit();
+        const host = try result.toSliceAlloc(allocator, io);
+        defer host.free(allocator);
+
+        const expected = try attention_test.reference(
+            allocator,
+            .initConst(q_t.shape().withDtype(.bf16), std.mem.sliceAsBytes(q)),
+            .initConst(k_t.shape().withDtype(.bf16), std.mem.sliceAsBytes(kc)),
+            .initConst(k_t.shape().withDtype(.bf16), std.mem.sliceAsBytes(vc)),
+            @as([*]const i32, @ptrCast(&table))[0 .. batch * max_pages],
+            &seq_lens,
+            &starts,
+            .{
+                .scale = case.scale,
+                .sink = case.sink,
+                .indices = indices_rm,
+                .topk = case.topk,
+            },
+        );
+        defer expected.free(allocator);
+        try std.testing.expectEqual(dims.dtype, host.shape.dtype());
+        attention_test.expectClose(expected, host) catch |err| {
+            std.log.err("TCL sparse attention fixture: {any}", .{case});
+            return err;
+        };
+        for (active_q_elems..@intCast(tokens * hkv * g * d)) |index| {
+            try std.testing.expectEqual(@as(f32, 0), attention_test.floatAt(host, index));
+        }
+    }
+}
+
+test "tcl sparse paged attention decode prefill sentinels transposed and poisoned NaN on furiosa" {
+    if (zml.testing.env().target != .furiosa) return error.SkipZigTest;
+    const sinks = [_]f32{ -std.math.inf(f32), -3.0, 0.0, 2.5, 6.0, -1.0, 1.0, 12.0 };
+    const disabled: [8]f32 = @splat(-std.math.inf(f32));
+
+    // Single-row decode, multi-row ragged decode, transposed `{.topk, .b}`, maxInt(i32) unused pages,
+    // all-invalid rows (no sink, finite sink, -inf sink), and all-inactive batch (`trips == 0`).
+    try runSparseCases(9, 24, &.{
+        .{ .prefill = false, .seqs = &.{ .{ 1, 97 }, .{ 0, 19 }, .{ 1, 1 }, .{ 1, 65 } }, .padding = 2, .topk = 37, .padding_page = std.math.maxInt(i32) },
+        .{ .prefill = false, .seqs = &.{ .{ 1, 97 }, .{ 0, 0 }, .{ 1, 33 }, .{ 1, 17 } }, .padding = 1, .topk = 65, .transposed_indices = true, .padding_page = std.math.maxInt(i32), .sink = &sinks },
+        .{ .prefill = false, .seqs = &@as([4][2]i32, @splat(.{ 1, 45 })), .padding = 1, .topk = 41, .pattern = .all_invalid, .padding_page = std.math.maxInt(i32) },
+        .{ .prefill = false, .seqs = &@as([4][2]i32, @splat(.{ 1, 45 })), .padding = 1, .topk = 41, .pattern = .all_invalid, .padding_page = std.math.maxInt(i32), .sink = &sinks },
+        .{ .prefill = false, .seqs = &@as([4][2]i32, @splat(.{ 1, 45 })), .padding = 1, .topk = 41, .pattern = .all_invalid, .padding_page = std.math.maxInt(i32), .sink = &disabled },
+        .{ .prefill = false, .seqs = &@as([4][2]i32, @splat(.{ 1, 45 })), .padding = 2, .topk = 65, .mask_all_pages = true, .padding_page = std.math.maxInt(i32), .sink = &sinks },
+        .{ .prefill = false, .seqs = &@as([4][2]i32, @splat(.{ 0, 0 })), .padding = 5, .topk = 65 },
+    }, .{});
+
+    // Ragged multi-sequence prefill, including `qlen > seq_len` (`.{ 6, 3 }`), inactive leading/middle sequences,
+    // Inf-poisoned caches/queries, and custom scale.
+    const ragged = [4][2]i32{ .{ 0, 17 }, .{ 19, 110 }, .{ 0, 0 }, .{ 6, 3 } };
+    try runSparseCases(9, 24, &.{
+        .{ .prefill = true, .seqs = &ragged, .padding = 5, .topk = 73, .padding_page = std.math.maxInt(i32), .scale = 0.2 },
+        .{ .prefill = true, .seqs = &ragged, .padding = 5, .topk = 73, .transposed_indices = true, .padding_page = std.math.maxInt(i32), .poison_value = std.math.inf(f32), .sink = &sinks },
+    }, .{});
+
+    // Dtype boundaries (.f16, .f32) and single-sequence minimal table (`S == 1`, `raw_ap == 2`).
+    inline for (.{ .f16, .f32 }) |dtype| {
+        try runSparseCases(2, 5, &.{
+            .{ .prefill = false, .seqs = &.{.{ 1, 19 }}, .topk = 17, .padding_page = std.math.maxInt(i32), .sink = &.{ 0.0, -std.math.inf(f32) } },
+        }, .{ .batch = 1, .hkv = 1, .g = 2, .d = 8, .dtype = dtype });
+    }
+}
+
+test "tcl sparse paged attention qwen4 topk 2051 non-pow2 hg 6 and page_size 48 on furiosa" {
+    if (zml.testing.env().target != .furiosa) return error.SkipZigTest;
+    // Qwen4 `topk = 2051` (`2048 + 3`) across decode and ragged prefill, including a tail-only spike at slot 2050.
+    const qwen_sinks = [_]f32{ -std.math.inf(f32), 0.0, 1.5, -2.0 };
+    try runSparseCases(200, 260, &.{
+        .{ .prefill = false, .seqs = &.{ .{ 1, 3100 }, .{ 1, 17 }, .{ 0, 0 } }, .padding = 1, .topk = 2051, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32), .sink = &qwen_sinks },
+        .{ .prefill = true, .seqs = &.{ .{ 5, 3100 }, .{ 0, 20 }, .{ 3, 2500 } }, .padding = 2, .topk = 2051, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32) },
+    }, .{ .batch = 3, .hkv = 2, .g = 2, .d = 64 });
+    try runSparseCases(200, 260, &.{
+        .{ .prefill = false, .seqs = &.{.{ 1, 3100 }}, .topk = 2051, .pattern = .tail_only_spike, .padding_page = std.math.maxInt(i32) },
+    }, .{ .batch = 1, .hkv = 1, .g = 2, .d = 64, .uniform_scores = true, .spikes = &.{3099} });
+
+    // Exact Qwen4 TP=1 head geometry (`hkv = 2, hg = 8, hd = 256` = 4096 bf16 elements / query row,
+    // exercising the staged 16 KiB `token_active` broadcast) for single-token decode and prefill.
+    const qwen_tp1_sinks: [16]f32 = .{ -std.math.inf(f32), 0.0, 1.5, -2.0, 0.5, -1.0, 2.0, -0.5, 0.25, -3.0, 1.0, 0.0, -std.math.inf(f32), 0.75, -1.5, 2.5 };
+    try runSparseCases(200, 260, &.{
+        .{ .prefill = false, .seqs = &.{.{ 1, 3100 }}, .topk = 2051, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32), .sink = &qwen_tp1_sinks },
+        .{ .prefill = true, .seqs = &.{.{ 3, 3100 }}, .padding = 1, .topk = 2051, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32), .sink = &qwen_tp1_sinks },
+    }, .{ .batch = 1, .hkv = 2, .g = 8, .d = 256 });
+
+    // Multi-chunk `topk = 3100` (`NC = 2` inner loop) and `topk = 4100` (`NC = 2` loop + `KT = 64` tail).
+    try runSparseCases(260, 300, &.{
+        .{ .prefill = false, .seqs = &.{ .{ 1, 4100 }, .{ 1, 19 } }, .padding = 1, .topk = 3100, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32) },
+        .{ .prefill = false, .seqs = &.{ .{ 1, 4100 }, .{ 1, 19 } }, .padding = 1, .topk = 4100, .pattern = .tail_and_holes, .padding_page = std.math.maxInt(i32), .sink = &.{ 0.0, -1.0 } },
+    }, .{ .batch = 2, .hkv = 1, .g = 2, .d = 32 });
+
+    // Non-power-of-two query group `hg = 6` (padded to 8, sliced back to 6).
+    const hg6_sinks: [12]f32 = .{ 0.0, -std.math.inf(f32), 1.0, -2.0, 3.0, 0.5, -1.0, 2.0, 0.0, -0.5, 4.0, -std.math.inf(f32) };
+    try runSparseCases(12, 24, &.{
+        .{ .prefill = false, .seqs = &.{ .{ 1, 130 }, .{ 0, 15 }, .{ 1, 49 } }, .padding = 1, .topk = 97, .padding_page = std.math.maxInt(i32), .sink = &hg6_sinks },
+        .{ .prefill = true, .seqs = &.{ .{ 7, 130 }, .{ 0, 0 }, .{ 3, 2 } }, .padding = 2, .topk = 65, .padding_page = std.math.maxInt(i32), .sink = &hg6_sinks },
+    }, .{ .batch = 3, .hkv = 2, .g = 6, .d = 64 });
+
+    // Non-power-of-two `page_size = 48` (exact `mul_q31` + remainder fixup across page boundaries 47/48/49/95/96).
+    try runSparseCases(10, 20, &.{
+        .{ .prefill = false, .seqs = &.{ .{ 1, 47 }, .{ 1, 48 }, .{ 1, 49 }, .{ 1, 241 } }, .padding = 1, .topk = 129, .padding_page = std.math.maxInt(i32) },
+        .{ .prefill = true, .seqs = &.{ .{ 6, 241 }, .{ 0, 48 }, .{ 2, 96 }, .{ 1, 1 } }, .padding = 2, .topk = 97, .transposed_indices = true, .padding_page = std.math.maxInt(i32), .sink = &.{ 0.0, -std.math.inf(f32) } },
+    }, .{ .batch = 4, .hkv = 1, .g = 2, .d = 32, .page = 48 });
 }
