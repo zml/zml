@@ -44,6 +44,50 @@ pub const Platform = enum {
             inline else => |tag| @field(platforms, @tagName(tag)).load(allocator, io),
         };
     }
+
+    pub fn queryDeviceCapabilities(
+        target: Platform,
+        api: *const pjrt.Api,
+        device: *const pjrt.Device,
+        description: *const pjrt.DeviceDescription,
+    ) error{ Unavailable, UnsupportedArchitecture, InvalidDeviceProperties }!Capabilities {
+        switch (target) {
+            inline else => |backend| {
+                const name = @tagName(backend);
+                if (@FieldType(Capabilities, name) == void) return @unionInit(Capabilities, name, {});
+                if (comptime !backend.isEnabled()) return error.Unavailable;
+                const capabilities = try @field(platforms, name).queryCapabilities(api, device, description);
+                return @unionInit(Capabilities, name, capabilities);
+            },
+        }
+    }
+};
+
+/// Compute capability and hardware limits shared by homogeneous devices.
+pub const Capabilities = union(Platform) {
+    cpu: void,
+    cuda: cuda.Capabilities,
+    rocm: void,
+    tpu: void,
+    neuron: void,
+    oneapi: void,
+    metal: void,
+    furiosa: void,
+
+    pub const Cuda = cuda.Capabilities;
+
+    pub fn eql(self: Capabilities, other: Capabilities) bool {
+        if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
+        switch (self) {
+            inline else => |caps, backend| {
+                const T = @TypeOf(caps);
+                if (T == void) return true;
+                const rhs = @field(other, @tagName(backend));
+                if (@hasDecl(T, "eql")) return caps.eql(rhs);
+                return std.meta.eql(caps, rhs);
+            },
+        }
+    }
 };
 
 pub const load = Platform.load;
