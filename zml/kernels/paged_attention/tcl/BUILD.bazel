@@ -2,6 +2,14 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "tcl",
+    srcs = [
+        "correctness_test.zig",
+        "hybrid_decode.zig",
+        "paged_attn.zig",
+        "paged_decode.zig",
+        "sparse_attn.zig",
+        "sparse_attn_test.zig",
+    ],
     import_name = "zml/kernels/paged_attention/tcl",
     main = "tcl.zig",
     tags = ["manual"],
