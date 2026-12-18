@@ -148,7 +148,7 @@ common:remote   --remote_executor=grpcs://remote.buildbuddy.io
 common:remote   --remote_download_toplevel
 common:remote   --remote_download_outputs=minimal
 common:remote   --nobuild_runfile_links
-common:remote   --remote_timeout=3600
+common:remote   --remote_timeout=30m
 common:remote   --experimental_remote_cache_chunking
 common:remote   --noexperimental_throttle_remote_action_building
 common:remote   --remote_cache_compression
@@ -158,6 +158,9 @@ common:remote   --rewind_lost_inputs
 common:remote   --experimental_remote_downloader_local_fallback
 common:remote   --grpc_keepalive_time=30s
 common:remote   --jobs=2000
+common:remote   --noslim_profile
+common:remote   --experimental_profile_include_target_label
+common:remote   --experimental_profile_include_primary_output
 common:remote   --extra_execution_platforms=@zml//:rbe_platform
 common:remote   --experimental_repo_remote_exec=true
 
