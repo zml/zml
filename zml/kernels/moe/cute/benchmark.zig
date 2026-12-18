@@ -179,7 +179,8 @@ pub fn main(init: std.process.Init) !void {
     const platform = try zml.Platform.auto(a, io, .{});
     defer platform.deinit(a, io);
     if (platform.target != .cuda) return error.CudaRequired;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return error.UnknownComputeCapability;
+    const arch = platform.capabilities.cuda.arch;
+    const cc = .{ .major = arch.major(), .minor = arch.minor() };
     const mesh = platform.replicated_mesh;
 
     std.debug.print("MOE scheme={s} cc={d}.{d}\n{f}\n", .{ @tagName(args.scheme), cc.major, cc.minor, platform.fmtVerbose() });
