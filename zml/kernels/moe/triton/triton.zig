@@ -23,12 +23,8 @@ pub const kernels = @import("moe.zig");
 
 const log = std.log.scoped(.@"zml/moe/triton");
 
-/// Intel Triton cannot lower the conversion to E4M3FN in the MoE quantizers.
 fn fp8StorageDtype(dtype: DataType) DataType {
-    const fp8_support = zml.Compiler.current().platform.target != .oneapi;
-    if (fp8_support) return dtype;
-    stdx.debug.assert(dtype == .f8e4m3fn, "the byte encoder requires E4M3FN, got {}", .{dtype});
-    return .u8;
+    return dtype;
 }
 
 fn numStages(config: LaunchConfig) i32 {
@@ -284,9 +280,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
         .stride_bbe = if (opts.bias) |bias| (if (bias.rank() == 2 and bias.dim(0) > 1) bias.dim(1) else 0) else 0,
         .stride_bbn = if (opts.bias) |bias| (if (bias.rank() > 0 and bias.dim(-1) > 1) 1 else 0) else 0,
     };
-    // Intel Triton otherwise combines aligned MXFP8 weight loads into
-    // 32-element vectors beyond the SPIR-V translator's limit.
-    const weight_divisibility: u32 = if (platform.target == .oneapi and opts.quant_scheme == .mxfp8) 1 else 16;
+    const weight_divisibility: u32 = 16;
     return kernels.FusedMoe.Kernel.call(
         .{
             .a_ptr = input,
@@ -481,8 +475,7 @@ fn alignBlockSize(topk_ids: Tensor, num_experts: i64, block_size_m: i64) struct 
                 },
                 .grid = .{ @intCast(sort_grid_x), 1, 1 },
                 .num_stages = 1,
-                // The packaged Intel Triton compiler fails to compile this sort with four warps.
-                .num_warps = if (zml.Compiler.current().platform.target == .oneapi) 1 else 4,
+                .num_warps = 4,
                 .output_operand_aliases = .{
                     .sorted_token_ids = .sorted_token_ids_ptr,
                     .cumsum = .cumsum_ptr,
@@ -756,7 +749,6 @@ test "FP8 routed GEMM with bias matches dequantized weights" {
     };
 
     for ([_]Quantization.Scheme{ .mxfp8, .fp8_per_tensor, .fp8_per_channel, .fp8_block128 }) |scheme| {
-        if (platform.target == .oneapi and scheme != .mxfp8) continue;
         for ([_]bool{ false, true }) |quantize_input| {
             for ([_]i64{ 1, 17 }) |tokens| {
                 const n: i64 = if (scheme == .fp8_block128) 256 else 48;
