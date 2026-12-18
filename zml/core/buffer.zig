@@ -138,7 +138,7 @@ pub const Buffer = struct {
     ) !Buffer {
         var pjrt_shards: Shards = .empty;
         const placement = placementOrPanic(platform, shape_);
-        const byte_strides = shape_.computeByteStrides();
+        const byte_strides = shape_.computeHostByteStrides();
         const ty = pjrtx.bufferTypeFromDtype(shape_.dtype());
 
         errdefer for (pjrt_shards.slice()) |shard| {
@@ -393,7 +393,7 @@ pub fn rowMajorHostLayout(
     const is_row_major = switch (layout.view()) {
         .tiled => |tiled| std.mem.eql(i64, tiled.minor_to_major, row_major),
         .strides => |strides| blk: {
-            const expected = local_shape.computeByteStrides();
+            const expected = local_shape.computeHostByteStrides();
             break :blk std.mem.eql(i64, strides.byte_strides, expected.constSlice());
         },
     };

@@ -130,6 +130,11 @@ pub fn dtypeFromBufferType(pjrt_type: pjrt.BufferType) DataType {
 /// zero-extended in-memory representation, whereas Zig stores signed sub-byte
 /// integers (`i2`, `i4`) sign-extended in their backing byte (and compares all
 /// 8 bits in `std.mem.eql`).
+///
+/// Example for `i4(-3)`:
+/// - Logical `i4`:          `1101`
+/// - XLA after unpacking:   `00001101` (`0x0D`)
+/// - Zig `i4` in memory:    `11111101` (`0xFD`)
 pub fn signExtendSubByteInts(dtype: DataType, bytes: []u8) void {
     switch (dtype) {
         inline else => |dt| if (comptime dt.isSubByte() and dt.isSignedInt()) {

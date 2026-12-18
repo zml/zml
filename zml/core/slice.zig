@@ -34,7 +34,7 @@ pub const Slice = struct {
             .mutable = !type_info.pointer.attrs.@"const",
             .shape = shape,
             .offset_bytes = 0,
-            .byte_strides = shape.computeByteStrides(),
+            .byte_strides = shape.computeHostByteStrides(),
         };
     }
 
@@ -45,7 +45,7 @@ pub const Slice = struct {
             .mutable = false,
             .shape = shape,
             .offset_bytes = 0,
-            .byte_strides = shape.computeByteStrides(),
+            .byte_strides = shape.computeHostByteStrides(),
         };
     }
 
@@ -67,7 +67,7 @@ pub const Slice = struct {
             .mutable = true,
             .shape = shape_,
             .offset_bytes = 0,
-            .byte_strides = shape_.computeByteStrides(),
+            .byte_strides = shape_.computeHostByteStrides(),
         };
     }
 
@@ -91,7 +91,7 @@ pub const Slice = struct {
     }
 
     pub fn isContiguous(slice: Slice) bool {
-        const expected = slice.shape.computeByteStrides();
+        const expected = slice.shape.computeHostByteStrides();
         return std.mem.eql(i64, expected.constSlice(), slice.byte_strides.constSlice());
     }
 
@@ -140,7 +140,12 @@ pub const Slice = struct {
         return slice.bytes[slice.offset_bytes..][0..slice.shape.hostByteSize()];
     }
 
-    fn readValue(slice: Slice, comptime T: type, offset_bytes: usize) T {
+    fn readValue(slice: Slice, comptime T: type, index: usize) T {
+        std.debug.assert(slice.shape.rank() <= 1);
+        const offset_bytes: usize = if (slice.shape.rank() == 0) blk: {
+            std.debug.assert(index == 0);
+            break :blk slice.offset_bytes;
+        } else @intCast(@as(i64, @intCast(slice.offset_bytes)) + @as(i64, @intCast(index)) * slice.byte_strides.get(0));
         return @as(*const T, @ptrCast(@alignCast(slice.bytes[offset_bytes..].ptr))).*;
     }
 
@@ -252,7 +257,7 @@ pub const Slice = struct {
 
     fn prettyPrintIndented(slice: Slice, writer: *std.Io.Writer, num_rows: u8, indent_level: u8, options: std.fmt.Number) !void {
         if (slice.shape.rank() == 0) {
-            return slice.formatValue(writer, slice.offset_bytes, options);
+            return slice.formatValue(writer, 0, options);
         }
 
         if (slice.shape.rank() == 1) {
@@ -267,8 +272,7 @@ pub const Slice = struct {
                     if (i == num_cols / 2) try writer.writeAll(" ..., ");
                     continue;
                 }
-                const offset: usize = @intCast(@as(i64, @intCast(slice.offset_bytes)) + @as(i64, @intCast(i)) * slice.byte_strides.get(0));
-                try slice.formatValue(writer, offset, value_options);
+                try slice.formatValue(writer, i, value_options);
                 if (i < n - 1) try writer.writeByte(',');
             }
             try writer.writeByte('}');
@@ -310,10 +314,10 @@ pub const Slice = struct {
         _ = try writer.write("}");
     }
 
-    fn formatValue(slice: Slice, writer: *std.Io.Writer, offset_bytes: usize, options: std.fmt.Number) std.Io.Writer.Error!void {
+    fn formatValue(slice: Slice, writer: *std.Io.Writer, index: usize, options: std.fmt.Number) std.Io.Writer.Error!void {
         switch (slice.dtype()) {
             inline else => |dt| {
-                const value = slice.readValue(dt.toZigType(), offset_bytes);
+                const value = slice.readValue(dt.toZigType(), index);
                 return switch (comptime dt.class()) {
                     .float => stdx.fmt.formatFloat(value, options, writer),
                     .integer => stdx.fmt.formatInt(value, options, writer),
@@ -328,35 +332,6 @@ pub const Slice = struct {
         const total_bytes = destination.shape.hostByteSize();
         stdx.debug.assert(source.len >= total_bytes, "Source buffer size ({}) smaller than destination shape ({})", .{ source.len, total_bytes });
         destination.copySlice(.initConst(destination.shape, source[0..total_bytes]));
-    }
-
-    /// Expands packed bytes stored in `slice.data()[0..slice.shape.byteSize()]`
-    /// in place into unpacked host elements (`slice.data()[0..slice.shape.hostByteSize()]`).
-    /// No-op for byte addressable dtypes.
-    pub fn unpackInPlace(slice: Slice) void {
-        const count = slice.shape.count();
-        if (count == 0) return;
-
-        switch (slice.dtype()) {
-            inline else => |dt| if (comptime dt.isSubByte()) {
-                const bit_size = comptime dt.bitSizeOf();
-                const elems_per_byte = comptime @divExact(8, bit_size);
-                const Bits = @Int(.unsigned, bit_size);
-
-                const raw = slice.data();
-                const items_ = slice.items(dt.toZigType());
-
-                // Walk descending: `i / elems_per_byte <= i` for all `i`, so unread
-                // packed source bytes are never overwritten before being decoded.
-                var i = count;
-                while (i > 0) {
-                    i -= 1;
-                    const byte = raw[i / elems_per_byte];
-                    const shift: u3 = @intCast((i % elems_per_byte) * bit_size);
-                    items_[i] = @bitCast(@as(Bits, @truncate(byte >> shift)));
-                }
-            },
-        }
     }
 
     fn copySlice(destination: Slice, source: Slice) void {
@@ -554,37 +529,4 @@ test "slice pretty print f4" {
         \\  },
         \\}
     , "{d}", .{cube});
-}
-
-test "Slice.unpackInPlace expands packed sub-byte storage" {
-    // Odd-count 4-bit signed (3 elements = 2 packed bytes).
-    var i4_buf: [3]u8 = .{ 0xF1, 0x08, 0xAA }; // nibbles: 1, -1 (0xF), -8 (0x8)
-    const i4_slice: Slice = .init(.init(.{3}, .i4), &i4_buf);
-    i4_slice.unpackInPlace();
-    try std.testing.expectEqualSlices(i4, &.{ 1, -1, -8 }, i4_slice.constItems(i4));
-
-    // Odd-count 2-bit signed (5 elements = 2 packed bytes).
-    // Byte 0: 0b10_01_00_11 -> -1 (0b11), 0 (0b00), 1 (0b01), -2 (0b10); Byte 1: 0b00_00_00_01 -> 1.
-    var i2_buf: [5]u8 = .{ 0b10_01_00_11, 0b00_00_00_01, 0xAA, 0xAA, 0xAA };
-    const i2_slice: Slice = .init(.init(.{5}, .i2), &i2_buf);
-    i2_slice.unpackInPlace();
-    try std.testing.expectEqualSlices(i2, &.{ -1, 0, 1, -2, 1 }, i2_slice.constItems(i2));
-
-    // 4-bit float (f4e2m1).
-    const lo: u4 = @bitCast(floats.Float4E2M1.fromF32(1.5));
-    const hi: u4 = @bitCast(floats.Float4E2M1.fromF32(-2.0));
-    var f4_buf: [2]u8 = .{ @as(u8, lo) | (@as(u8, hi) << 4), 0xAA };
-    const f4_slice: Slice = .init(.init(.{2}, .f4e2m1), &f4_buf);
-    f4_slice.unpackInPlace();
-    try std.testing.expectEqual(@as(f32, 1.5), f4_slice.constItems(floats.Float4E2M1)[0].toF32());
-    try std.testing.expectEqual(@as(f32, -2.0), f4_slice.constItems(floats.Float4E2M1)[1].toF32());
-
-    // Empty and byte-addressable slices are no-ops.
-    var empty_buf: [0]u8 = .{};
-    Slice.init(.init(.{0}, .u4), &empty_buf).unpackInPlace();
-
-    var f32_vals = [_]f32{ 1.25, -3.5 };
-    const f32_slice: Slice = .init(.init(.{2}, .f32), std.mem.sliceAsBytes(&f32_vals));
-    f32_slice.unpackInPlace();
-    try std.testing.expectEqualSlices(f32, &.{ 1.25, -3.5 }, &f32_vals);
 }

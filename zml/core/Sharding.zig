@@ -2380,7 +2380,7 @@ pub const Placement = struct {
     byte_steps: [MAX_MESH_RANK]u64,
 
     pub fn init(shape: *const Shape) error{IncompatibleSharding}!Placement {
-        const byte_strides = shape.computeByteStrides();
+        const byte_strides = shape.computeHostByteStrides();
         return initWithByteStrides(shape, byte_strides.constSlice());
     }
 
@@ -2489,7 +2489,7 @@ pub const Placement = struct {
     /// Returns an iterator over the contiguous packed byte spans owned by
     /// `device_index`. Fails with `error.UnalignedByteAddress` if a sharded sub-byte
     /// span starts or ends inside a byte.
-    pub fn packedByteSpans(
+    pub fn packedByteSpansIterator(
         pl: *const Placement,
         device_index: usize,
         shape: Shape,
@@ -3423,7 +3423,7 @@ test "GSPMD executes a reduction across a folded logical axis" {
     try std.testing.expectEqual(expected, try output.getValue([4]i32, io));
 }
 
-test "Placement.packedByteSpans iterates packed spans and rejects unaligned splits" {
+test "Placement.packedByteSpansIterator iterates packed spans and rejects unaligned splits" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -3435,13 +3435,13 @@ test "Placement.packedByteSpans iterates packed spans and rejects unaligned spli
     for (DataType.sub_byte_types) |dt| {
         const unaligned: Shape = .withPartitioning(.init(.{ .cols = @as(i64, @intCast(8 / dt.bitSizeOf())) }, dt), &mesh_, .{ .cols = .model });
         const unaligned_pl: Placement = try .init(&unaligned);
-        try std.testing.expectError(error.UnalignedByteAddress, unaligned_pl.packedByteSpans(0, unaligned));
+        try std.testing.expectError(error.UnalignedByteAddress, unaligned_pl.packedByteSpansIterator(0, unaligned));
     }
 
     const col_sharded: Shape = .withPartitioning(.init(.{ .rows = 4, .cols = 8 }, .u4), &mesh_, .{ .cols = .model });
     const col_pl: Placement = try .init(&col_sharded);
 
-    var dev1_spans = try col_pl.packedByteSpans(1, col_sharded);
+    var dev1_spans = try col_pl.packedByteSpansIterator(1, col_sharded);
     try std.testing.expectEqual(4, dev1_spans.len());
 
     for ([_]Placement.ByteSpan{
@@ -3457,13 +3457,13 @@ test "Placement.packedByteSpans iterates packed spans and rejects unaligned spli
 
     const odd_rep: Shape = .withPartitioning(.init(.{ .rows = 3, .cols = 3 }, .u4), &mesh_, .{});
     const odd_pl: Placement = try .init(&odd_rep);
-    var odd_spans = try odd_pl.packedByteSpans(0, odd_rep);
+    var odd_spans = try odd_pl.packedByteSpansIterator(0, odd_rep);
     try std.testing.expectEqual(Placement.ByteSpan{ .start = 0, .len = 5 }, odd_spans.next().?);
     try std.testing.expect(odd_spans.next() == null);
 
     const empty_shape: Shape = .withPartitioning(.init(.{ .rows = 0, .cols = 8 }, .u4), &mesh_, .{});
     const empty_pl: Placement = try .init(&empty_shape);
-    var empty_spans = try empty_pl.packedByteSpans(0, empty_shape);
+    var empty_spans = try empty_pl.packedByteSpansIterator(0, empty_shape);
     try std.testing.expectEqual(0, empty_spans.len());
     try std.testing.expect(empty_spans.next() == null);
 }

@@ -529,11 +529,11 @@ pub const Tensor = struct {
         );
 
         const prefix = self.shape.setDim(0, start);
-        stdx.debug.assert(prefix.hasWholeBytes(), "Checkpoint slice starts inside a byte: {f}", .{self.shape});
+        stdx.debug.assert(prefix.isByteAligned(), "Checkpoint slice starts inside a byte: {f}", .{self.shape});
 
         var sliced = self;
         sliced.shape = self.shape.setDim(0, count);
-        stdx.debug.assert(sliced.shape.hasWholeBytes(), "Checkpoint slice ends inside a byte: {f}", .{sliced.shape});
+        stdx.debug.assert(sliced.shape.isByteAligned(), "Checkpoint slice ends inside a byte: {f}", .{sliced.shape});
         sliced.offset += prefix.byteSize();
 
         return sliced;

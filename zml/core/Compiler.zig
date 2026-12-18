@@ -663,13 +663,13 @@ fn createBlockArguments(compiler: *Compiler, scope: *Scope, v: anytype) error{ O
         infos: std.MultiArrayList(TensorInfo) = .empty,
 
         fn cb(ctx: *@This(), tensor: *const Tensor) error{ OutOfMemory, OpenShardingAtBoundaries }!void {
-            const og_shape = tensor._shape;
-            if (og_shape.containsPartitionSpec(.open)) {
-                log.err("Executable input {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.current_argument_id, og_shape });
+            const shape = tensor._shape;
+            if (shape.containsPartitionSpec(.open)) {
+                log.err("Executable input {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.current_argument_id, shape });
                 return error.OpenShardingAtBoundaries;
             }
             const mlir_ctx = ctx.compiler.mlir_ctx;
-            const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, og_shape);
+            const mlir_type = mlirx.Type.rankedTensor(mlir_ctx, shape);
             var location: *const mlir.Location = ctx.compiler.unknown_location;
             if (ctx.compiler.options.store) |store| {
                 if (store.id_to_sources.get(tensor.id)) |sources| {
@@ -687,7 +687,7 @@ fn createBlockArguments(compiler: *Compiler, scope: *Scope, v: anytype) error{ O
 
             try ctx.infos.append(ctx.compiler.allocator, .{
                 .id = tensor.id,
-                .shape = og_shape,
+                .shape = shape,
                 .value = value,
             });
         }
@@ -712,9 +712,9 @@ fn collectOutputInfo(compiler: *Compiler, scope: *Scope, v: anytype) error{ OutO
             // Outputs with no declared sharding default to replication. Constrain the
             // returned value so the partitioner produces a replicated output buffer.
             const output = if (tensor.shape()._sharding.mesh != null or tensor.shape().isFullyReplicated()) tensor.* else tensor.replicate();
-            const og_shape = output.shape();
-            if (og_shape.containsPartitionSpec(.open)) {
-                log.err("Executable output {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.infos.len, og_shape });
+            const shape = output.shape();
+            if (shape.containsPartitionSpec(.open)) {
+                log.err("Executable output {d} has open sharding: {f}. Specify a logical mesh axis or .replicated for every dimension.", .{ ctx.infos.len, shape });
                 return error.OpenShardingAtBoundaries;
             }
             const value = ctx.scope.id_to_argument.get(output.id) orelse
@@ -723,7 +723,7 @@ fn collectOutputInfo(compiler: *Compiler, scope: *Scope, v: anytype) error{ OutO
 
             try ctx.infos.append(ctx.compiler.allocator, .{
                 .id = tensor.id,
-                .shape = og_shape,
+                .shape = shape,
                 .value = value,
             });
         }

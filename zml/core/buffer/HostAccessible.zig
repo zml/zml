@@ -840,7 +840,7 @@ const LayoutMetadata = struct {
             .strides => |strides| {
                 std.debug.assert(strides.byte_strides.len == shard_shape.rank());
 
-                const row_major = shard_shape.computeByteStrides();
+                const row_major = shard_shape.computeHostByteStrides();
                 if (std.mem.eql(i64, strides.byte_strides, row_major.constSlice())) break :addr .{ .row_major, shard_shape.count() };
 
                 var byte_strides: Addressing.ByteStrides = @splat(0);
@@ -1470,7 +1470,7 @@ test "HostAccessible.View dense shards stop at gaps in global row-major order" {
         },
     };
     for (cases) |case| {
-        const strides = case.shard_shape.computeByteStrides();
+        const strides = case.shard_shape.computeHostByteStrides();
         var storage: [2][12]i32 = @splat(@splat(-1));
         var ptrs: [2][*]u8 = undefined;
         for (&ptrs, &storage) |*ptr, *data| ptr.* = @ptrCast(data);
