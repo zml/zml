@@ -19,12 +19,17 @@ bazel_dep(name = "aspect_rules_py", version = "1.8.4")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 bazel_dep(name = "ffmpeg", version = "9.0.1.beta.bcr.6")
 
-# The registry module never compiles libavcodec/nvdec.c and only links ffnvcodec for NVENC,
-# so enabling an NVDEC hwaccel fails to link without this.
+# nvdec.patch: the registry module never compiles libavcodec/nvdec.c and only links ffnvcodec
+# for NVENC, so enabling an NVDEC hwaccel fails to link without it.
+# cuda-shared-primary-context.patch: FFmpeg refuses the CUDA primary context once XLA has
+# activated it with other scheduling flags, and frames must live in XLA's context.
 single_version_override(
     module_name = "ffmpeg",
     patch_strip = 1,
-    patches = ["//:third_party/ffmpeg/nvdec.patch"],
+    patches = [
+        "//:third_party/ffmpeg/nvdec.patch",
+        "//:third_party/ffmpeg/cuda-shared-primary-context.patch",
+    ],
 )
 
 # LAME shifts negative values left, which is undefined behaviour: it traps where C is

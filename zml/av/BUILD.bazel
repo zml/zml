@@ -7,17 +7,43 @@ zig_library(
     srcs = [
         "FileAdapter.zig",
         "HardwarePool.zig",
+        "backend.zig",
+        "backend/cpu.zig",
+        "backend/cuda.zig",
+        "backend/metal.zig",
     ],
     tags = [
         "manual",
         "multimodal",
     ],
     visibility = ["//visibility:public"],
-    deps = ["//zml/av/ffmpeg"],
+    deps = [
+        "//pjrt",
+        "//zml",
+        "//zml/av/ffmpeg",
+    ],
 )
 
 zig_test(
     name = "test",
     main = "FileAdapter.zig",
     deps = ["//zml/av/ffmpeg"],
+)
+
+zig_test(
+    name = "backend_test",
+    srcs = [
+        "HardwarePool.zig",
+        "backend.zig",
+        "backend/cpu.zig",
+        "backend/cuda.zig",
+        "backend/metal.zig",
+    ],
+    extra_srcs = ["testdata/sample.h264"],
+    main = "backend_test.zig",
+    deps = [
+        "//pjrt",
+        "//zml",
+        "//zml/av/ffmpeg",
+    ],
 )
