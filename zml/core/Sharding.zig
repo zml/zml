@@ -1294,7 +1294,7 @@ pub const PhysicalMesh = struct {
     /// fabric or host, on TPU one slice. `.network` joins partitions.
     fn partitionIndex(device: GlobalDevice) u64 {
         const partition_index = switch (device.topology) {
-            .cuda, .rocm => |topology| topology.partition_index,
+            inline .cuda, .rocm => |topology| topology.partition_index,
             .tpu => |topology| topology.slice_index,
             .cpu, .neuron, .oneapi, .metal, .furiosa => null,
         };
@@ -1319,7 +1319,7 @@ pub const PhysicalMesh = struct {
         defer allocator.free(placements);
         for (devices, placements) |device, *placement| {
             const coords = switch (device.topology) {
-                .cuda, .rocm => |topology| topology.coords,
+                inline .cuda, .rocm => |topology| topology.coords,
                 else => unreachable,
             };
             placement.* = .{ .id = device.id(), .coords = coords };
