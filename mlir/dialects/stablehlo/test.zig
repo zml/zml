@@ -6,6 +6,7 @@ const stablehlo = @import("mlir/dialects/stablehlo");
 const operation_names: []const []const u8 = &.{
     "stablehlo.abs",
     "stablehlo.add",
+    "stablehlo.after_all",
     "stablehlo.all_reduce",
     "stablehlo.and",
     "stablehlo.atan2",
@@ -54,6 +55,7 @@ const operation_names: []const []const u8 = &.{
     "stablehlo.popcnt",
     "stablehlo.power",
     "stablehlo.real",
+    "stablehlo.recv",
     "stablehlo.reduce",
     "stablehlo.reduce_precision",
     "stablehlo.reduce_window",
@@ -68,6 +70,7 @@ const operation_names: []const []const u8 = &.{
     "stablehlo.rsqrt",
     "stablehlo.scatter",
     "stablehlo.select",
+    "stablehlo.send",
     "stablehlo.shift_left",
     "stablehlo.shift_right_arithmetic",
     "stablehlo.shift_right_logical",
@@ -232,4 +235,50 @@ test "dot_general matches StableHLO attributes" {
             try std.testing.expect(dot.attributeByName("algorithm") == null);
         }
     }
+}
+
+test "after_all, send, and recv build verified host transfer operations" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc: *const mlir.Location = .unknown(ctx);
+    const u32_t = mlir.Type.int(ctx, .u32);
+    const f32_t = mlir.Type.float(ctx, .f32);
+    const in_t = mlir.Type.rankedTensor(&.{ 4, 8 }, u32_t);
+    const out_t = mlir.Type.rankedTensor(&.{ 4, 16 }, f32_t);
+    const token_t = stablehlo.tokenType(ctx);
+
+    const block = mlir.Block.init(&.{in_t}, &.{loc});
+    defer block.deinit();
+
+    const t0 = stablehlo.afterAll(ctx, &.{}, loc).appendTo(block);
+    try std.testing.expect(t0.verify());
+    try std.testing.expect(t0.result(0).type_().eql(token_t));
+
+    const send_op = stablehlo.send(
+        ctx,
+        &.{block.argument(0)},
+        t0.result(0),
+        stablehlo.channelHandleAttr(ctx, 1, .device_to_host),
+        true,
+        loc,
+    ).appendTo(block);
+    try std.testing.expect(send_op.verify());
+    try std.testing.expect(send_op.result(0).type_().eql(token_t));
+
+    const t1 = stablehlo.afterAll(ctx, &.{}, loc).appendTo(block);
+    const recv_op = stablehlo.recv(
+        ctx,
+        t1.result(0),
+        &.{out_t},
+        stablehlo.channelHandleAttr(ctx, 2, .host_to_device),
+        true,
+        loc,
+    ).appendTo(block);
+    try std.testing.expect(recv_op.verify());
+    try std.testing.expect(recv_op.result(0).type_().eql(out_t));
+    try std.testing.expect(recv_op.result(1).type_().eql(token_t));
+
+    const joined = stablehlo.afterAll(ctx, &.{ send_op.result(0), recv_op.result(1) }, loc).appendTo(block);
+    try std.testing.expect(joined.verify());
+    try std.testing.expect(joined.result(0).type_().eql(token_t));
 }

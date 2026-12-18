@@ -1622,7 +1622,72 @@ pub fn returns(ctx: *mlir.Context, values: []const *const mlir.Value, location: 
 pub const ChannelType = enum(i64) {
     collective = 0,
     send_recv = 1,
+    device_to_host = 2,
+    host_to_device = 3,
 };
+
+pub fn tokenType(ctx: *mlir.Context) *const mlir.Type {
+    return @ptrCast(c.stablehloTokenTypeGet(ctx.ptr()).ptr);
+}
+
+pub fn afterAll(
+    ctx: *mlir.Context,
+    inputs: []const *const mlir.Value,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return mlir.Operation.make(ctx, "stablehlo.after_all", .{
+        .operands = .{ .flat = inputs },
+        .results = .{ .flat = &.{tokenType(ctx)} },
+        .verify = true,
+        .location = location,
+    });
+}
+
+pub fn send(
+    ctx: *mlir.Context,
+    inputs: []const *const mlir.Value,
+    token: *const mlir.Value,
+    channel_handle: *const mlir.Attribute,
+    is_host_transfer: bool,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    var operands: stdx.BoundedArray(*const mlir.Value, 16) = .empty;
+    operands.appendSliceAssumeCapacity(inputs);
+    operands.appendAssumeCapacity(token);
+    return mlir.Operation.make(ctx, "stablehlo.send", .{
+        .operands = .{ .flat = operands.constSlice() },
+        .results = .{ .flat = &.{tokenType(ctx)} },
+        .attributes = &.{
+            .named(ctx, "channel_handle", channel_handle),
+            .named(ctx, "is_host_transfer", .boolean(ctx, is_host_transfer)),
+        },
+        .verify = true,
+        .location = location,
+    });
+}
+
+pub fn recv(
+    ctx: *mlir.Context,
+    token: *const mlir.Value,
+    result_types: []const *const mlir.Type,
+    channel_handle: *const mlir.Attribute,
+    is_host_transfer: bool,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    var results: stdx.BoundedArray(*const mlir.Type, 16) = .empty;
+    results.appendSliceAssumeCapacity(result_types);
+    results.appendAssumeCapacity(tokenType(ctx));
+    return mlir.Operation.make(ctx, "stablehlo.recv", .{
+        .operands = .{ .flat = &.{token} },
+        .results = .{ .flat = results.constSlice() },
+        .attributes = &.{
+            .named(ctx, "channel_handle", channel_handle),
+            .named(ctx, "is_host_transfer", .boolean(ctx, is_host_transfer)),
+        },
+        .verify = true,
+        .location = location,
+    });
+}
 
 pub fn channelHandleAttr(
     ctx: *mlir.Context,

@@ -319,6 +319,12 @@ pub const Exe = struct {
     pub const CallOpts = struct {
         /// Waits for execution to complete before returning.
         wait: bool = false,
+        /// Per-device host send callbacks (`[num_devices][num_send_ops]`).
+        send_callbacks: []const []const pjrt.SendCallbackInfo = &.{},
+        /// Per-device host recv callbacks (`[num_devices][num_recv_ops]`).
+        recv_callbacks: []const []const pjrt.RecvCallbackInfo = &.{},
+        /// Keep major-to-minor data layout for send/recv callbacks.
+        use_major_to_minor_data_layout_for_callbacks: bool = true,
     };
 
     fn deinitDonatedInputs(self: *const Exe, arguments: Arguments) void {
@@ -350,11 +356,56 @@ pub const Exe = struct {
             .cpu, .cuda, .rocm, .tpu, .oneapi, .metal, .furiosa => if (opts.wait) partition_events else null,
         };
 
+        var send_ptrs: [Platform.MAX_NUM_DEVICES][*]const pjrt.SendCallbackInfo = undefined;
+        var num_send_ops: usize = 0;
+        const send_callbacks: ?[]const [*]const pjrt.SendCallbackInfo = if (opts.send_callbacks.len > 0) blk: {
+            stdx.debug.assert(
+                opts.send_callbacks.len == self.num_devices,
+                "Expected {} device send_callbacks lists, got {}",
+                .{ self.num_devices, opts.send_callbacks.len },
+            );
+            num_send_ops = opts.send_callbacks[0].len;
+            for (opts.send_callbacks, 0..) |per_device, i| {
+                stdx.debug.assert(
+                    per_device.len == num_send_ops,
+                    "send_callbacks[{}] has {} ops, expected {}",
+                    .{ i, per_device.len, num_send_ops },
+                );
+                send_ptrs[i] = per_device.ptr;
+            }
+            break :blk if (num_send_ops > 0) send_ptrs[0..self.num_devices] else null;
+        } else null;
+
+        var recv_ptrs: [Platform.MAX_NUM_DEVICES][*]const pjrt.RecvCallbackInfo = undefined;
+        var num_recv_ops: usize = 0;
+        const recv_callbacks: ?[]const [*]const pjrt.RecvCallbackInfo = if (opts.recv_callbacks.len > 0) blk: {
+            stdx.debug.assert(
+                opts.recv_callbacks.len == self.num_devices,
+                "Expected {} device recv_callbacks lists, got {}",
+                .{ self.num_devices, opts.recv_callbacks.len },
+            );
+            num_recv_ops = opts.recv_callbacks[0].len;
+            for (opts.recv_callbacks, 0..) |per_device, i| {
+                stdx.debug.assert(
+                    per_device.len == num_recv_ops,
+                    "recv_callbacks[{}] has {} ops, expected {}",
+                    .{ i, per_device.len, num_recv_ops },
+                );
+                recv_ptrs[i] = per_device.ptr;
+            }
+            break :blk if (num_recv_ops > 0) recv_ptrs[0..self.num_devices] else null;
+        } else null;
+
         self.exe.execute(self.platform.pjrt_api, .{
             .arguments = arguments.flat_buffers.buffers,
             .num_args = arguments.expected_shapes.len,
             .results = results_.flat_buffers.buffers,
             .events = events_slice,
+            .send_callbacks = send_callbacks,
+            .num_send_ops = num_send_ops,
+            .recv_callbacks = recv_callbacks,
+            .num_recv_ops = num_recv_ops,
+            .use_major_to_minor_data_layout_for_callbacks = opts.use_major_to_minor_data_layout_for_callbacks,
             // TODO: Set this flag for undonatable buffers.
             .non_donatable_input_indices = &.{},
             .context = self.context,

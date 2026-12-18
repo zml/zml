@@ -7,6 +7,7 @@ const meta = @import("zml/meta");
 const mlir = @import("mlir");
 const pjrt = @import("pjrt");
 const platforms = @import("platforms");
+const shardy = @import("mlir/dialects/shardy");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
 
@@ -323,6 +324,104 @@ pub fn optimizationBarrier(tensors: anytype) @TypeOf(tensors) {
 
     const op = stablehlo.optimizationBarrier(ctx.mlir_ctx, values, types, ctx.location).appendTo(ctx.currentScope().block);
     return fromMlirOperationWithTags(op, tensors);
+}
+
+/// Handle to a `!stablehlo.token` value used to order side-effecting ops such as
+/// `hostSend` and `hostRecv`.
+pub const Token = struct {
+    value: *const mlir.Value,
+};
+
+/// Creates a fresh `!stablehlo.token` via a zero-input `stablehlo.after_all`.
+pub fn createToken() Token {
+    return afterAll(&.{});
+}
+
+/// Joins zero or more tokens via `stablehlo.after_all`.
+pub fn afterAll(tokens: []const Token) Token {
+    const ctx = Compiler.current();
+    const values = ctx.alloc(*const mlir.Value, tokens.len);
+    for (tokens, values) |tok, *dst| dst.* = tok.value;
+    const op = stablehlo.afterAll(ctx.mlir_ctx, values, ctx.location).appendTo(ctx.currentScope().block);
+    return .{ .value = op.result(0) };
+}
+
+fn attachHostTransferSharding(ctx: *Compiler, op: *mlir.Operation, comptime num_results: usize) void {
+    // XLA SPMD partitioner requires side-effecting host transfers to carry a
+    // single-device (maximal) sharding when num_partitions > 1. Placing the
+    // transfer on device 0 ensures one PCIe/CPU transfer per step, with SPMD
+    // broadcasting received data to other partitions via downstream constraints.
+    if (ctx.meshes[0].numDevices() <= 1 or ctx.manual_computation_depth > 0) return;
+
+    switch (ctx.partitioner) {
+        .shardy => {
+            ctx.uses_single_device_0_mesh = true;
+            const single_device: *const shardy.TensorShardingAttr = .get(ctx.mlir_ctx, .{
+                .mesh = Compiler.SINGLE_DEVICE_0_MESH_NAME,
+                .dimensions = &.{},
+            });
+            const shardings: [num_results]*const shardy.TensorShardingAttr = @splat(single_device);
+            const per_value: *const shardy.TensorShardingPerValueAttr = .get(ctx.mlir_ctx, &shardings);
+            op.setAttributeByName("sdy.sharding", per_value.attribute());
+        },
+        .gspmd => {
+            const sharding_str = switch (num_results) {
+                1 => "{maximal device=0}",
+                2 => "{{maximal device=0}, {maximal device=0}}",
+                else => @compileError("unsupported host transfer result count"),
+            };
+            op.setAttributeByName("mhlo.sharding", .string(ctx.mlir_ctx, sharding_str));
+        },
+    }
+}
+
+/// Sends a single tensor from device to host via `stablehlo.send` (`is_host_transfer = true`).
+/// Pass `token = null` to start an independent transfer chain that does not serialize
+/// against other host transfers.
+pub fn hostSend(tensor: Tensor, channel_id: i64, token: ?Token) Token {
+    const ctx = Compiler.current();
+    ctx.reserveChannelId(channel_id);
+    const tok = token orelse createToken();
+    const channel_handle = stablehlo.channelHandleAttr(ctx.mlir_ctx, channel_id, .device_to_host);
+    const op = stablehlo.send(
+        ctx.mlir_ctx,
+        &.{tensor.value()},
+        tok.value,
+        channel_handle,
+        true,
+        ctx.location,
+    ).appendTo(ctx.currentScope().block);
+    attachHostTransferSharding(ctx, op, 1);
+    return .{ .value = op.result(0) };
+}
+
+pub const HostRecvResult = struct {
+    tensor: Tensor,
+    token: Token,
+};
+
+/// Receives a single tensor from host to device via `stablehlo.recv` (`is_host_transfer = true`).
+/// Pass the token returned by `hostSend` when the host callback depends on that send's payload
+/// so XLA guarantees `send -> send-done -> recv -> recv-done` ordering.
+pub fn hostRecv(shape: Shape, channel_id: i64, token: ?Token) HostRecvResult {
+    const ctx = Compiler.current();
+    ctx.reserveChannelId(channel_id);
+    const tok = token orelse createToken();
+    const channel_handle = stablehlo.channelHandleAttr(ctx.mlir_ctx, channel_id, .host_to_device);
+    const result_type = mlirx.Type.rankedTensor(ctx.mlir_ctx, shape);
+    const op = stablehlo.recv(
+        ctx.mlir_ctx,
+        tok.value,
+        &.{result_type},
+        channel_handle,
+        true,
+        ctx.location,
+    ).appendTo(ctx.currentScope().block);
+    attachHostTransferSharding(ctx, op, 2);
+    return .{
+        .tensor = Tensor._resultPropagateSharding(shape, op.result(0)),
+        .token = .{ .value = op.result(1) },
+    };
 }
 
 pub const ReduceArgs = struct {

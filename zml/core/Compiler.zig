@@ -28,6 +28,8 @@ const TensorStore = @import("io.zig").TensorStore;
 const Compiler = @This();
 const log = std.log.scoped(.@"zml/Compiler");
 
+pub const SINGLE_DEVICE_0_MESH_NAME = "__zml_single_device_0";
+
 allocator: std.mem.Allocator,
 io: std.Io,
 arena: std.heap.ArenaAllocator,
@@ -50,6 +52,7 @@ location: *const mlir.Location,
 
 channel_id: i64 = 0,
 composite_id: i64 = 0,
+uses_single_device_0_mesh: bool = false,
 
 threadlocal var _current: ?*Compiler = null;
 
@@ -359,9 +362,99 @@ test "check compiler releases allocations" {
     }
 }
 
+test "hostSend and hostRecv emit verified StableHLO host transfers" {
+    const platform = @import("testing.zig").env();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Model = struct {
+        fn forward(hashes: Tensor) Tensor {
+            const send_tok = ops.hostSend(hashes, 100, null);
+            const recvd = ops.hostRecv(.init(.{ .b = hashes.dim(.b), .d = 16 }, .f32), 101, null);
+            _ = ops.afterAll(&.{ send_tok, recvd.token });
+            return recvd.tensor;
+        }
+    };
+
+    var compiler = Compiler.init(allocator, io, platform, .{});
+    defer compiler.deinit();
+
+    const hashes: Tensor = .init(.{ .b = 4, .c = 24 }, .u32);
+    var result = try compiler.emitMlir(Model.forward, .{hashes});
+    defer {
+        result.output_info.deinit(allocator);
+        result.input_info.deinit(allocator);
+    }
+    _ = result.func.appendTo(compiler.module.body());
+
+    const ir = try std.fmt.allocPrint(allocator, "{f}", .{result.func});
+    defer allocator.free(ir);
+
+    try std.testing.expect(std.mem.indexOf(u8, ir, "stablehlo.send") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "handle = 100, type = 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "stablehlo.recv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "handle = 101, type = 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "is_host_transfer = true") != null);
+    try std.testing.expect(compiler.nextChannelId() > 101);
+}
+
+test "hostSend and hostRecv emit maximal device-0 sharding on multi-device meshes" {
+    if (comptime !@import("platform.zig").Target.cpu.isEnabled()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const platform = try Platform.init(allocator, io, .cpu, .{ .cpu = .{ .device_count = 2 } });
+    defer platform.deinit(allocator, io);
+
+    const logical: Sharding.LogicalMesh = try .init(.{.model}, &.{.high_bandwidth}, &.{2});
+    const strategy: Sharding.Strategy = .suggest(logical, &platform.physical_mesh);
+    const tp_mesh = try platform.registerMeshWithStrategy("tp", logical, strategy);
+
+    const Model = struct {
+        tp_mesh: *const Sharding.Mesh,
+
+        fn forward(self: @This(), hashes: Tensor) Tensor {
+            const send_tok = ops.hostSend(hashes, 100, null);
+            const recv_shape = Shape.init(.{ .b = hashes.dim(.b), .d = 16 }, .f32)
+                .withPartitioning(self.tp_mesh, .{ .b = .replicated, .d = .replicated });
+            const recvd = ops.hostRecv(recv_shape, 101, send_tok);
+            return recvd.tensor;
+        }
+    };
+
+    const meshes = [_]*const Sharding.Mesh{ tp_mesh, platform.replicated_mesh };
+    var compiler = Compiler.init(allocator, io, platform, .{ .meshes = &meshes });
+    defer compiler.deinit();
+
+    const hashes = Tensor.init(.{ .b = 4, .c = 24 }, .u32)
+        .withPartitioning(tp_mesh, .{ .b = .replicated, .c = .replicated });
+    var result = try compiler.emitMlir(Model.forward, .{ Model{ .tp_mesh = tp_mesh }, hashes });
+    defer {
+        result.output_info.deinit(allocator);
+        result.input_info.deinit(allocator);
+    }
+
+    try addPartitionerOperations(&compiler);
+    _ = result.func.appendTo(compiler.module.body());
+    try compiler.mlir_pass_manager.runOnOp(compiler.module.operation());
+
+    const ir = try std.fmt.allocPrint(allocator, "{f}", .{compiler.module.operation()});
+    defer allocator.free(ir);
+
+    try std.testing.expect(std.mem.indexOf(u8, ir, "sdy.mesh @__zml_single_device_0 = <[], device_ids=[0]>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "#sdy.sharding_per_value<[<@__zml_single_device_0, []>]>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "#sdy.sharding_per_value<[<@__zml_single_device_0, []>, <@__zml_single_device_0, []>]>") != null);
+}
+
 pub fn nextChannelId(self: *Compiler) i64 {
     self.channel_id += 1;
     return self.channel_id;
+}
+
+pub fn reserveChannelId(self: *Compiler, channel_id: i64) void {
+    stdx.debug.assert(channel_id > 0, "channel_id must be positive, got {}", .{channel_id});
+    self.channel_id = @max(self.channel_id, channel_id);
 }
 
 pub fn nextCompositeId(self: *Compiler) i64 {
@@ -580,6 +673,10 @@ fn addPartitionerOperations(ctx: *Compiler) !void {
         .shardy => {
             for (ctx.meshes) |shd| {
                 _ = shardy.mesh(mlir_ctx, shd.name, shd.sdyMeshAttr(mlir_ctx), .unknown(mlir_ctx)).appendTo(module.body());
+            }
+            if (ctx.uses_single_device_0_mesh) {
+                const single_device_mesh = shardy.MeshAttr.get(mlir_ctx, .{ .axes = &.{}, .device_ids = &.{0} });
+                _ = shardy.mesh(mlir_ctx, SINGLE_DEVICE_0_MESH_NAME, single_device_mesh, .unknown(mlir_ctx)).appendTo(module.body());
             }
         },
     }

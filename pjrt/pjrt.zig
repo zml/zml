@@ -1045,15 +1045,25 @@ pub const LoadedExecutable = opaque {
         arguments: []const [*]const *const Buffer,
         results: []const [*]*Buffer,
         events: ?[]?*Event,
+        send_callbacks: ?[]const [*]const SendCallbackInfo = null,
+        num_send_ops: usize = 0,
+        recv_callbacks: ?[]const [*]const RecvCallbackInfo = null,
+        num_recv_ops: usize = 0,
+        use_major_to_minor_data_layout_for_callbacks: bool = true,
         non_donatable_input_indices: []const i64 = &.{},
         context: ?*ExecuteContext,
     };
 
     pub fn execute(self: *const LoadedExecutable, api: *const Api, args: ExecuteArgs) ApiError!void {
         var options: meta.Struct(c.PJRT_ExecuteOptions) = .{
+            .send_callbacks = if (args.send_callbacks) |cbs| @ptrCast(@constCast(cbs.ptr)) else null,
+            .recv_callbacks = if (args.recv_callbacks) |cbs| @ptrCast(@constCast(cbs.ptr)) else null,
+            .num_send_ops = args.num_send_ops,
+            .num_recv_ops = args.num_recv_ops,
             .non_donatable_input_indices = @ptrCast(args.non_donatable_input_indices),
             .num_non_donatable_input_indices = args.non_donatable_input_indices.len,
             .context = @ptrCast(args.context),
+            .use_major_to_minor_data_layout_for_callbacks = args.use_major_to_minor_data_layout_for_callbacks,
         };
         _ = try api.call(.PJRT_LoadedExecutable_Execute, .{
             .executable = self.inner(),
@@ -1510,6 +1520,117 @@ pub const Event = opaque {
             }.call),
             .user_arg = user_arg,
         });
+    }
+};
+
+pub const Chunk = extern struct {
+    data: ?*anyopaque,
+    size: usize,
+    deleter: ?*const fn (data: ?*anyopaque, deleter_arg: ?*anyopaque) callconv(.c) void = null,
+    deleter_arg: ?*anyopaque = null,
+
+    comptime {
+        std.debug.assert(@sizeOf(Chunk) == @sizeOf(c.PJRT_Chunk));
+        std.debug.assert(@offsetOf(Chunk, "data") == @offsetOf(c.PJRT_Chunk, "data"));
+        std.debug.assert(@offsetOf(Chunk, "size") == @offsetOf(c.PJRT_Chunk, "size"));
+        std.debug.assert(@offsetOf(Chunk, "deleter") == @offsetOf(c.PJRT_Chunk, "deleter"));
+        std.debug.assert(@offsetOf(Chunk, "deleter_arg") == @offsetOf(c.PJRT_Chunk, "deleter_arg"));
+    }
+
+    pub fn bytes(self: *const Chunk) []u8 {
+        if (self.size == 0) return &.{};
+        return @as([*]u8, @ptrCast(self.data.?))[0..self.size];
+    }
+
+    /// Calls `chunk.deleter` once and clears pointers. Every `SendCallback`
+    /// invocation must release the chunk when finished reading it.
+    pub fn release(self: *Chunk) void {
+        if (self.deleter) |deleter| {
+            deleter(self.data, self.deleter_arg);
+            self.deleter = null;
+            self.data = null;
+            self.size = 0;
+        }
+    }
+};
+
+pub const CallbackError = *const fn (code: ErrorCode, message: [*]const u8, message_size: usize) callconv(.c) ?*Error;
+
+pub const SendCallback = *const fn (
+    chunk: *Chunk,
+    callback_error: *CallbackError,
+    total_size_in_bytes: usize,
+    done: bool,
+    user_arg: ?*anyopaque,
+) callconv(.c) ?*Error;
+
+pub const RecvCallback = *const fn (
+    stream: *CopyToDeviceStream,
+    user_arg: ?*anyopaque,
+) callconv(.c) void;
+
+pub const SendCallbackInfo = extern struct {
+    channel_id: i64,
+    user_arg: ?*anyopaque = null,
+    send_callback: SendCallback,
+
+    comptime {
+        std.debug.assert(@sizeOf(SendCallbackInfo) == @sizeOf(c.PJRT_SendCallbackInfo));
+        std.debug.assert(@offsetOf(SendCallbackInfo, "channel_id") == @offsetOf(c.PJRT_SendCallbackInfo, "channel_id"));
+        std.debug.assert(@offsetOf(SendCallbackInfo, "user_arg") == @offsetOf(c.PJRT_SendCallbackInfo, "user_arg"));
+        std.debug.assert(@offsetOf(SendCallbackInfo, "send_callback") == @offsetOf(c.PJRT_SendCallbackInfo, "send_callback"));
+    }
+};
+
+pub const RecvCallbackInfo = extern struct {
+    channel_id: i64,
+    user_arg: ?*anyopaque = null,
+    recv_callback: RecvCallback,
+
+    comptime {
+        std.debug.assert(@sizeOf(RecvCallbackInfo) == @sizeOf(c.PJRT_RecvCallbackInfo));
+        std.debug.assert(@offsetOf(RecvCallbackInfo, "channel_id") == @offsetOf(c.PJRT_RecvCallbackInfo, "channel_id"));
+        std.debug.assert(@offsetOf(RecvCallbackInfo, "user_arg") == @offsetOf(c.PJRT_RecvCallbackInfo, "user_arg"));
+        std.debug.assert(@offsetOf(RecvCallbackInfo, "recv_callback") == @offsetOf(c.PJRT_RecvCallbackInfo, "recv_callback"));
+    }
+};
+
+pub const CopyToDeviceStream = opaque {
+    const inner = InnerMixin(c.PJRT_CopyToDeviceStream).inner;
+
+    pub fn deinit(self: *CopyToDeviceStream, api: *const Api) void {
+        _ = api.call(.PJRT_CopyToDeviceStream_Destroy, .{
+            .stream = self.inner(),
+        }) catch unreachable;
+    }
+
+    pub fn addChunk(self: *CopyToDeviceStream, api: *const Api, chunk: *Chunk) ApiError!*Event {
+        const ret = try api.call(.PJRT_CopyToDeviceStream_AddChunk, .{
+            .stream = self.inner(),
+            .chunk = @ptrCast(chunk),
+        });
+        return @ptrCast(ret.transfer_complete.?);
+    }
+
+    pub fn totalBytes(self: *const CopyToDeviceStream, api: *const Api) ApiError!i64 {
+        const ret = try api.call(.PJRT_CopyToDeviceStream_TotalBytes, .{
+            .stream = self.inner(),
+        });
+        return ret.total_bytes;
+    }
+
+    pub fn granuleSize(self: *const CopyToDeviceStream, api: *const Api) ApiError!i64 {
+        const ret = try api.call(.PJRT_CopyToDeviceStream_GranuleSize, .{
+            .stream = self.inner(),
+        });
+        return ret.granule_size_in_bytes;
+    }
+
+    pub fn currentBytes(self: *const CopyToDeviceStream, api: *const Api) ApiError!i64 {
+        const ret = try api.call(.PJRT_CopyToDeviceStream_CurrentBytes, .{
+            .stream = self.inner(),
+        });
+        return ret.current_bytes;
     }
 };
 
