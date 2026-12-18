@@ -741,6 +741,22 @@ pub const Device = opaque {
         return ret.is_addressable;
     }
 
+    /// The stream an external producer (a decoder, a copy) enqueues its work on so a view created
+    /// with it as `stream` is ready only after that work. Null when the plugin has no stream extension.
+    pub fn streamForExternalReadyEvents(self: *const Device, api: *const Api) ApiError!?*const Stream {
+        const extension = api.extension(.stream) orelse return null;
+        var args: c.PJRT_Get_Stream_For_External_Ready_Events_Args = .{
+            .struct_size = c.PJRT_Get_Stream_For_External_Ready_Events_Args_STRUCT_SIZE,
+            .device = @constCast(self.inner()),
+            .stream = 0,
+        };
+        if (extension.stream.get_stream.?(&args)) |pjrt_error| {
+            return interpretPjrtError(api, @ptrCast(pjrt_error), "PJRT_Get_Stream_For_External_Ready_Events", .warn);
+        }
+
+        return @ptrFromInt(@as(usize, @bitCast(args.stream)));
+    }
+
     pub fn localHardwareId(self: *const Device, api: *const Api) usize {
         const ret = api.call(.PJRT_Device_LocalHardwareId, .{
             .device = self.inner(),
