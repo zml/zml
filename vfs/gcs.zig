@@ -256,8 +256,9 @@ pub const GCS = struct {
     const Token = struct {
         const max_header_len = "Bearer ".len + OAuthToken.Size;
 
-        buf: []u8,
-        len: usize = 0,
+        mutex: std.Io.Mutex = .init,
+        storage: [max_header_len]u8,
+        header: []const u8 = &.{},
         expires_at: std.Io.Timestamp = .zero,
 
         fn expired(self: *const Token, io_: std.Io) bool {
@@ -265,13 +266,8 @@ pub const GCS = struct {
             return now.toSeconds() >= self.expires_at.toSeconds();
         }
 
-        fn header(self: *const Token) []const u8 {
-            return self.buf[0..self.len];
-        }
-
         fn update(self: *Token, access_token: []const u8, expires_at: std.Io.Timestamp) !void {
-            const formatted = try std.fmt.bufPrint(self.buf, "Bearer {s}", .{access_token});
-            self.len = formatted.len;
+            self.header = try std.fmt.bufPrint(&self.storage, "Bearer {s}", .{access_token});
             self.expires_at = expires_at;
         }
     };
@@ -307,10 +303,9 @@ pub const GCS = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     mutex: std.Io.Mutex = .init,
-    token_mutex: std.Io.Mutex = .init,
     client: *std.http.Client,
     config: Config,
-    token: Token,
+    token: ?*Token,
     read_pool: *ParallelRead.Pool,
     handles: stdx.SegmentedList(Handle, 0) = .{},
     closed_handles: std.ArrayList(u32) = .empty,
@@ -368,9 +363,11 @@ pub const GCS = struct {
             .region = try arena.allocator().dupe(u8, opts.region),
         };
 
-        const token: Token = .{
-            .buf = try arena.allocator().alloc(u8, Token.max_header_len),
-        };
+        const token: ?*Token = if (config.credentials != null) blk: {
+            const t = try arena.allocator().create(Token);
+            t.* = .{ .storage = undefined };
+            break :blk t;
+        } else null;
 
         return .{
             .allocator = allocator,
@@ -514,7 +511,7 @@ pub const GCS = struct {
         // }
     }
 
-    fn refreshTokenLocked(self: *GCS) !void {
+    fn refreshTokenLocked(self: *GCS, token: *Token) !void {
         var buffer: [4 * 1024]u8 = undefined;
         const payload = switch (self.config.credentials.?) {
             .authorized_user => |authorized_user| try refreshAuthorizedUserToken(self.client, authorized_user, &buffer),
@@ -527,26 +524,22 @@ pub const GCS = struct {
         });
         defer oauth_token.deinit();
         const expires_at = std.Io.Clock.now(.real, self.base.inner).addDuration(.fromSeconds(@intCast(oauth_token.value.expires_in)));
-        try self.token.update(oauth_token.value.access_token, expires_at);
+        try token.update(oauth_token.value.access_token, expires_at);
     }
 
-    fn getOrRefreshToken(self: *GCS, out_buf: []u8) !std.http.Client.Request.Headers.Value {
-        if (self.config.credentials == null) {
-            return .omit;
+    fn getOrRefreshToken(self: *GCS, out_buf: *[Token.max_header_len]u8) !std.http.Client.Request.Headers.Value {
+        const token = self.token orelse return .omit;
+
+        token.mutex.lockUncancelable(self.base.inner);
+        defer token.mutex.unlock(self.base.inner);
+
+        if (token.expired(self.base.inner)) {
+            try self.refreshTokenLocked(token);
         }
 
-        self.token_mutex.lockUncancelable(self.base.inner);
-        defer self.token_mutex.unlock(self.base.inner);
+        @memcpy(out_buf[0..token.header.len], token.header);
 
-        if (self.token.expired(self.base.inner)) {
-            try self.refreshTokenLocked();
-        }
-
-        const header = self.token.header();
-        if (header.len > out_buf.len) return error.NoSpaceLeft;
-        @memcpy(out_buf[0..header.len], header);
-
-        return .{ .override = out_buf[0..header.len] };
+        return .{ .override = out_buf[0..token.header.len] };
     }
 
     pub fn deinit(self: *GCS) void {
