@@ -7,23 +7,74 @@ const Tensor = @import("zml/core").Tensor;
 
 const log = std.log.scoped(.@"zml/moe");
 
+/// Tensors with an `.expert` axis hold one row per global expert and are sharded like the projections; other tensors are replicated.
 pub const Options = struct {
     activation: Activation,
-    /// Quantize activations for Triton FP8 GEMMs, and emulate quantized NVFP4 and MXFP8
-    /// activations on Metal; false keeps BF16 activations. Triton and Fly NVFP4 experts
-    /// always quantize their activations.
+    /// Quantize activations for Triton FP8 GEMMs, using a scalar checkpoint input
+    /// scale for per-tensor FP8 when provided. Also emulate quantized NVFP4 and MXFP8
+    /// activations on Metal. Triton and Fly NVFP4 experts always quantize their activations.
     quantize_input: bool,
-    /// Where routing weights are applied; FlashInfer, Mosaic and TCL require after_down.
+    /// Where routing weights are applied; Mosaic and TCL require after_down.
     routing_weight_placement: RoutingWeightPlacement,
+    /// Norms computed inside the MoE; none by default.
+    normalize: Normalize = .{},
     /// How quantized NVFP4 activations pick the E4M3 scale of each block.
     nvfp4_input_scale: Nvfp4QuantizationStrategy = .largest_maps_to_six,
 };
+
+/// Where the MoE normalizes. Sites are independent; null skips a site.
+pub const Normalize = struct {
+    /// Normalizes over `.d` the down projection of each route (one top-k slot of one token),
+    /// before its routing weight. Requires `routing_weight_placement == .after_down`:
+    /// a norm cancels a weight applied before it.
+    per_route_after_down: ?Norm = null,
+};
+
+pub const Norm = union(enum) {
+    rms: Rms,
+
+    /// y = x * rsqrt(mean(x², .d) + eps) * scale
+    /// `x` is rounded to the dtype of the MoE input, the norm is computed in FP32,
+    /// and `y` is rounded to the dtype of the MoE input.
+    pub const Rms = struct {
+        eps: f32,
+        /// Null: no scale. {.d}: one scale for all experts, replicated.
+        /// {.expert, .d}: one scale per expert, sharded like the projections.
+        scale: ?Tensor = null,
+    };
+};
+
+/// Ends a MoE with `normalize.per_route_after_down`: normalizes the down projection
+/// `x` {.t, .topk, .d} of every route with `norm`, weights it, drops routes without a
+/// local expert, whose rows may hold any value, and sums over `.topk`.
+/// `x` is in the dtype of the MoE input, and so is the result {.t, .d}.
+pub fn sumNormalizedRoutes(x: Tensor, routing: LocalRouting, norm: Norm) Tensor {
+    const local_ids = routing.localIds();
+    const xf = x.convert(.f32);
+    const normalized = switch (norm) {
+        .rms => |rms| b: {
+            var y = xf.mul(xf.mul(xf).mean(.d).addConstant(rms.eps).rsqrt().broad(xf.shape()));
+            if (rms.scale) |scale| y = y.mul(if (scale.shape().hasTag(.expert) != null)
+                // Dropped routes read expert zero.
+                scale.convert(.f32).gather(.{ .expert = local_ids.maximum(.scalar(0, .i32)) }, .{})
+            else
+                scale.convert(.f32).broad(y.shape()));
+            break :b y.convert(x.dtype());
+        },
+    };
+    // Select dropped routes out: scaling them by zero would keep NaNs.
+    return normalized.convert(.f32).mul(routing.weights.convert(.f32).broad(xf.shape()))
+        .mask(local_ids.cmp(.GE, .scalar(0, .i32)), 0)
+        .sum(.topk).squeeze(.topk).convert(x.dtype());
+}
 
 pub const ActivationKind = enum {
     /// Gelu activation function
     gelu,
     /// ReLU activation function
     relu,
+    /// Squared ReLU activation function
+    relu2,
     /// SiLU activation function
     silu,
     /// SwiGLU activation function (including clamped/clipped/scaled/biased variants)
@@ -41,6 +92,10 @@ pub const ActivationKind = enum {
 pub const Activation = union(ActivationKind) {
     gelu: void,
     relu: void,
+    relu2: struct {
+        /// Optional tanh soft-cap applied before ReLU: `relu(cap * tanh(x / cap))²`.
+        clamp: ?f32 = null,
+    },
     silu: void,
     swiglu: struct {
         limit: ?f32 = null,
@@ -59,11 +114,24 @@ pub const Activation = union(ActivationKind) {
         up_cap: f32,
     },
 
+    /// Ratio of the projection width to the activated width
+    pub fn widthDivisor(self: Activation) i64 {
+        return switch (self) {
+            .gelu, .relu, .relu2, .silu => 1,
+            .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => 2,
+        };
+    }
+
     pub fn applyActivation(self: Activation, input: Tensor, layout: ProjectionLayout) Tensor {
         const x = input.convert(.f32);
         return switch (self) {
             .gelu => x.gelu(),
             .relu => x.relu(),
+            .relu2 => |parameters| b: {
+                const clamped = if (parameters.clamp) |cap| x.softcap(cap) else x;
+                const relu = clamped.relu();
+                break :b relu.mul(relu);
+            },
             .silu => x.silu(),
             .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => b: {
                 const mid = @divFloor(x.dim(.out), 2);
@@ -148,8 +216,6 @@ pub const ExpertsLayout = struct {
         plain,
         /// Block scales swizzled to the 128x4 tensor-core layout (rows tiled by 4x32, columns by 4).
         swizzled_scales,
-        /// Weights, block scales and global scales in the FlashInfer CUTLASS NVFP4 layout.
-        flashinfer_nvfp4,
         /// MXFP4 gate/up rows interleaved by 8. E8M0 scales use 512-byte
         /// 128x4 atoms in MN-major order `[expert, k/128, rows/128, 512]`,
         /// represented as `[expert, k/128, rows]` i32 words of four scales.

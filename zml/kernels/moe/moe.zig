@@ -12,7 +12,6 @@ pub const Activation = @import("zml/kernels/moe/api").Activation;
 pub const ActivationKind = @import("zml/kernels/moe/api").ActivationKind;
 pub const cute = @import("zml/kernels/moe/cute");
 pub const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
-pub const flashinfer_cutlass = @import("zml/kernels/moe/flashinfer_cutlass");
 pub const fly = @import("zml/kernels/moe/fly");
 pub const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 pub const metal = @import("zml/kernels/moe/metal");
@@ -33,7 +32,6 @@ test {
 pub const Backend = enum {
     stablehlo,
     cute,
-    flashinfer_cutlass,
     triton,
     fly,
     mosaic_tpu,
@@ -45,14 +43,12 @@ pub const Backend = enum {
             .cuda => b: {
                 const s = scheme orelse break :b .triton;
                 break :b switch (s) {
-                    .mxfp4 => if (cute.isAvailable(platform))
+                    .mxfp4 => if (cute.isMxfp4Supported(platform))
                         .cute
                     else
                         .triton,
                     .nvfp4 => if (cute.isNvfp4Supported(platform))
                         .cute
-                    else if (flashinfer_cutlass.isNvfp4Supported(platform))
-                        .flashinfer_cutlass
                     else if (triton.isNvfp4Supported(platform))
                         .triton
                     else
@@ -65,14 +61,13 @@ pub const Backend = enum {
                 break :b switch (s) {
                     .mxfp4, .mxfp8 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
                     .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .triton,
-                    .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else error.UnsupportedQuantization,
+                    .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
                 };
             },
             .oneapi => b: {
                 const s = scheme orelse break :b .triton;
                 break :b switch (s) {
-                    .mxfp4, .nvfp4, .mxfp8 => .triton,
-                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => error.UnsupportedQuantization,
+                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .triton,
                 };
             },
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
@@ -86,8 +81,8 @@ pub const Backend = enum {
             .metal => b: {
                 const s = scheme orelse break :b .metal;
                 break :b switch (s) {
-                    .nvfp4, .mxfp8, .fp8_block128 => .metal,
-                    .mxfp4, .fp8_per_channel, .fp8_per_tensor, .fp8_block32 => error.UnsupportedQuantization,
+                    .nvfp4, .mxfp4, .mxfp8, .fp8_block128, .fp8_per_tensor => .metal,
+                    .fp8_per_channel, .fp8_block32 => error.UnsupportedQuantization,
                 };
             },
             else => error.UnimplementedMoEBackend,
@@ -98,7 +93,6 @@ pub const Backend = enum {
         return switch (backend) {
             .stablehlo => true,
             .cute => cute.isAvailable(platform),
-            .flashinfer_cutlass => flashinfer_cutlass.isAvailable(platform),
             .fly => switch (platform.target) {
                 .rocm => zml.platform.rocm.computeCapability(platform) == .gfx942,
                 else => false,
@@ -122,24 +116,8 @@ pub const Backend = enum {
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
             } else error.UnsupportedQuantization,
-            .flashinfer_cutlass => if (scheme) |s| switch (s) {
-                .nvfp4 => .{ .gate_up = .concatenated, .packing = .flashinfer_nvfp4 },
-                else => error.UnsupportedQuantization,
-            } else error.UnsupportedQuantization,
             .mosaic_tpu, .metal, .tcl => .{ .gate_up = .concatenated, .packing = .plain },
             .triton, .fly => if (scheme == .mxfp4) .{ .gate_up = .row_interleaved_1, .packing = .plain } else .{ .gate_up = .concatenated, .packing = .plain },
-        };
-    }
-
-    pub fn register(backend: Backend, platform: *zml.Platform) !void {
-        return switch (backend) {
-            .stablehlo => {},
-            .cute => {},
-            .flashinfer_cutlass => flashinfer_cutlass.register(platform),
-            .triton, .fly => {},
-            .mosaic_tpu => {},
-            .metal => {},
-            .tcl => {},
         };
     }
 };
@@ -198,6 +176,19 @@ pub fn forwardMoe(
     opts: Options,
 ) zml.Tensor {
     validateRoutingInputs(input, topk_ids, topk_weights);
+    if (opts.normalize.per_route_after_down) |norm| {
+        stdx.debug.assert(opts.routing_weight_placement == .after_down, "MoE normalize.per_route_after_down requires routing_weight_placement = .after_down: a norm cancels a routing weight applied before it", .{});
+        switch (norm) {
+            .rms => |rms| if (rms.scale) |scale| {
+                // The down projection outputs the width of the input.
+                const expected: zml.Shape = if (scale.shape().hasTag(.expert) != null)
+                    .init(.{ .expert = down.weight.dim(.expert), .d = input.dim(.d) }, scale.dtype())
+                else
+                    .init(.{ .d = input.dim(.d) }, scale.dtype());
+                stdx.debug.assert(scale.shape().eqlWithTags(expected), "MoE RMS norm scale must be {f}, got {f}", .{ expected, scale.shape() });
+            },
+        }
+    }
 
     const shapes = .{
         .input = input.shape().withPartitioning(mesh, partitioning.in_specs.input),
@@ -249,7 +240,6 @@ pub fn forwardMoe(
             const output = switch (args.backend) {
                 .stablehlo => stablehlo.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .cute => cute.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
-                .flashinfer_cutlass => flashinfer_cutlass.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .triton => triton.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .fly => fly.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .mosaic_tpu => mosaic_tpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
@@ -291,6 +281,13 @@ pub fn forwardMoe(
             .axis = if (expert_axis) |axis| mesh.logical.axes.get(axis) else null,
         }, linear, specs) catch @panic("OOM");
     }
+    // Option tensors with an `.expert` axis are sharded like the projections; others are replicated.
+    var opts_specs: zml.ops.PartitionSpecs(Options) = undefined;
+    meta.mapAlloc(struct {
+        fn spec(per_expert: Logical, tensor: zml.Tensor) Logical {
+            return if (tensor.shape().hasTag(.expert) != null) per_expert else .replicated;
+        }
+    }.spec, zml.Compiler.current().arena.allocator(), projection_specs[1].weight, opts, &opts_specs) catch @panic("OOM");
     return zml.ops.manualComputation(Call.forward, args, output_shape, mesh, .{
         .in_specs = .{
             .input = partitioning.in_specs.input,
@@ -298,6 +295,7 @@ pub fn forwardMoe(
             .weights = partitioning.in_specs.weights,
             .gate_up = projection_specs[0],
             .down = projection_specs[1],
+            .opts = opts_specs,
         },
         .out_specs = partitioning.out_specs,
     });

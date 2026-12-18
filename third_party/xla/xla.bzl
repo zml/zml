@@ -64,6 +64,7 @@ config_setting(
 )
 """,
         "cuda/build_defs.bzl": _BZL_HELPERS + """\
+cuda_gpu_architectures = lambda: []
 cuda_library = always_false
 if_cuda = always_if_false
 if_cuda_is_configured = always_if_false
@@ -93,6 +94,7 @@ if_rocm = always_if_false
 if_rocm_is_configured = always_if_false
 if_rocm_newer_than = always_newer_than
 is_rocm_configured = always_false
+rocm_toolkit_path_defines = lambda: []
 if_gpu_is_configured = always_if_false
 if_cuda_or_rocm = always_if_false
 get_rbe_amdgpu_pool = always_false

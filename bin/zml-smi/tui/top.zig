@@ -3,10 +3,10 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const data = @import("data.zig");
+const image_cache = @import("image_cache.zig");
+const theme = @import("theme.zig");
 const ui = @import("lib/ui.zig");
 const compose = @import("lib/compose.zig");
-const image_cache = @import("image_cache.zig");
-const Logo = @import("widgets/logo.zig");
 const ProcessTable = @import("widgets/process_table.zig");
 const Overview = @import("pages/overview.zig");
 const Detail = @import("pages/detail.zig");
@@ -51,16 +51,21 @@ const Model = struct {
     fn deinit(self: *Model) void {
         self.process_table.deinit(self.allocator);
         self.overview.deinit(self.allocator);
-        image_cache.global.deinit(self.allocator);
+        image_cache.global.deinit();
     }
 
     pub fn handleEvent(self: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         switch (event) {
             .init => {
-                self.overview = try Overview.init(self.allocator, self.state, &self.process_table, &self.viewing_device);
-                self.overview.use_braille = true;
+                try ctx.queryColor(.bg);
                 image_cache.global.loadAll(self.vx, self.allocator, self.tty.writer());
                 try ctx.tick(1000, ui.widget(self));
+            },
+            .color_scheme => |s| if (theme.setScheme(s)) {
+                ctx.redraw = true;
+            },
+            .color_report => |r| if (r.kind == .bg and theme.applyBackground(r.value)) {
+                ctx.redraw = true;
             },
             .tick => {
                 self.state.recordHistory();
@@ -111,6 +116,7 @@ const Model = struct {
     pub fn draw(self: *Model, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const screen = ctx.max.size();
         const content_w = @max(screen.width, min_width);
+        self.state.history_len = @max(self.state.history_len, 2 * @as(usize, content_w));
 
         if (self.viewing_device != self.prev_viewing_device) {
             self.scroll.reset();
@@ -118,7 +124,7 @@ const Model = struct {
             self.prev_viewing_device = self.viewing_device;
         }
 
-        self.process_table.prepare(self.state, self.viewing_device);
+        self.process_table.prepare(self.state, self.viewing_device, ctx.arena);
 
         var content_surf: vxfw.Surface = undefined;
 
@@ -162,6 +168,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         .vx = &app.vx,
         .tty = &app.tty,
     };
+    model.overview = try Overview.init(allocator, state, &model.process_table, &model.viewing_device);
+    model.overview.use_braille = true;
     defer model.deinit();
 
     try app.run(ui.widget(&model), .{});

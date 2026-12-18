@@ -4,14 +4,17 @@ const func = @import("mlir/dialects/func");
 const metal_builder = @import("dsl/metal/builder");
 pub const Builder = metal_builder.Builder;
 pub const Value = metal_builder.Value;
+pub const Scalar = metal_builder.Scalar;
 pub const Type = metal_builder.Type;
 pub const Struct = metal_builder.Struct;
 pub const ArgSpec = metal_builder.ArgSpec;
 pub const LoopOpts = metal_builder.LoopOpts;
 pub const FinishError = metal_builder.FinishError;
+pub const IfScope = metal_builder.IfScope;
+pub const nax = metal_builder.nax;
+pub const steel = metal_builder.steel;
 const mlir = @import("mlir");
 const stablehlo = @import("mlir/dialects/stablehlo");
-const stdx = @import("stdx");
 
 const Compiler = @import("../../Compiler.zig");
 const DataType = @import("../../dtype.zig").DataType;
@@ -46,24 +49,6 @@ fn makeKernelContext(comptime registerDialects: fn (*mlir.DialectRegistry) void)
     ctx.loadAllAvailableDialects();
 
     return ctx;
-}
-
-fn resolveOutputOperandAliases(
-    aliases_opt: anytype,
-    operand_offset: i64,
-) stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) {
-    var out: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) = .empty;
-
-    if (aliases_opt) |a| {
-        inline for (@typeInfo(@TypeOf(a)).@"struct".field_names, 0..) |field_name, output_index| {
-            if (@field(a, field_name)) |operand| out.appendAssumeCapacity(.{
-                .output_index = @intCast(output_index),
-                .operand_index = @as(i64, @intCast(@backingInt(operand))) + operand_offset,
-            });
-        }
-    }
-
-    return out;
 }
 
 pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
@@ -129,11 +114,21 @@ pub fn Kernel(
 ) type {
     return struct {
         pub const name: [:0]const u8 = spec.name;
+        pub const input_names: []const [:0]const u8 = spec.inputs;
         pub const Config = ConfigT;
         pub const Inputs = StructOf(spec.inputs, Tensor);
         pub const Outputs = StructOf(spec.outputs, Shape);
         pub const Results = StructOf(spec.outputs, Tensor);
         pub const Constants = StructOf(spec.constants, Constant);
+
+        const aliases = blk: {
+            const Alias = stablehlo.CustomCallOpts.OutputOperandAlias;
+            var list: []const Alias = &.{};
+            for (spec.outputs, 0..) |output, o| {
+                if (indexOf(spec.inputs, output)) |i| list = list ++ &[_]Alias{.{ .output_index = o, .operand_index = i }};
+            }
+            break :blk list;
+        };
 
         pub const CallOpts = struct {
             cfg: ConfigT,
@@ -170,9 +165,7 @@ pub fn Kernel(
         }
 
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
-            const cur = Compiler.current();
-            const allocator = cur.allocator;
-
+            const allocator = Compiler.current().allocator;
             var arguments: std.ArrayList(metal_builder.Argument) = .empty;
             defer arguments.deinit(allocator);
             const ir = build(allocator, opts.cfg, &arguments) catch |err|
@@ -189,7 +182,6 @@ pub fn Kernel(
             var bound: [spec.outputs.len]bool = @splat(false);
             var bound_inputs: [spec.inputs.len]bool = @splat(false);
             var bound_constants: [spec.constants.len]bool = @splat(false);
-            var aliases: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, spec.outputs.len) = .empty;
             var bindings: std.ArrayList(i32) = .empty;
             defer bindings.deinit(allocator);
             for (arguments.items) |arg| {
@@ -203,10 +195,9 @@ pub fn Kernel(
                 const output = indexOf(spec.outputs, arg.name);
                 if (input) |i| bound_inputs[i] = true;
                 if (output) |o| bound[o] = true;
-                const binding: i32 = if (input) |i| blk: {
-                    if (output) |o| aliases.appendAssumeCapacity(.{ .output_index = @intCast(o), .operand_index = @intCast(i) });
-                    break :blk @intCast(i);
-                } else if (output) |o|
+                const binding: i32 = if (input) |i|
+                    @intCast(i)
+                else if (output) |o|
                     @intCast(spec.inputs.len + o)
                 else if (indexOf(spec.constants, arg.name)) |k| blk: {
                     if (constants[k].len != arg.size) std.debug.panic("zml.kernel.metal.Kernel({s}): constant {s} has {d} bytes, the argument {d}", .{ name, arg.name, constants[k].len, arg.size });
@@ -227,7 +218,7 @@ pub fn Kernel(
                 .threadgroup_memory = opts.threadgroup_memory,
                 .arguments = bindings.items,
                 .constants = &constants,
-                .output_operand_aliases = aliases.constSlice(),
+                .output_operand_aliases = aliases,
             });
             var results: Results = undefined;
             inline for (spec.outputs, 0..) |field, i| @field(results, field) = tensor_results[i];

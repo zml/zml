@@ -122,6 +122,7 @@ const operation_names: []const []const u8 = &.{
     "rocdl.cvt.scalef32.sr.pk8.fp8.f32",
     "rocdl.cvt.sr.bf8.f32",
     "rocdl.cvt.sr.fp8.f32",
+    "rocdl.dispatch.index",
     "rocdl.dot4.f32.bf8.bf8",
     "rocdl.dot4.f32.bf8.fp8",
     "rocdl.dot4.f32.fp8.bf8",
@@ -549,6 +550,7 @@ test "ROCDL barriers buffer loads and matrix operations verify and reparse" {
             loc,
         ),
         rocdl.ops.mfma_f32_16x16x4f32(ctx, block.argument(2), block.argument(2), block.argument(3), vec4f32, zero, zero, (try rocdl.MFMAPermBAttr.get(ctx, .{ .value = .none })).attribute(), loc),
+        rocdl.ops.dispatch_index(ctx, i32Type, loc),
     };
     inline for (opList) |op| {
         try std.testing.expect(op.verify());

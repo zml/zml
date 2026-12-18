@@ -204,7 +204,9 @@ test "generated types and attributes rebuild from their getters" {
     inline for (.{
         .{ ArithTupleIteratorType, "!cute.arith_tuple_iter<\"(?,?{div=16})\">" },
         .{ ComposedLayoutType, "!cute.composed_layout<\"(4,5):(1,4) o 2 o (2,3):(1,2)\">" },
+        .{ ConstrainedIntType, "!cute.i7" },
         .{ ConstrainedIntType, "!cute.i16<pow2, divby 8>" },
+        .{ ConstrainedIntType, "!cute.i32<divby 4>" },
         .{ CoordTensorType, "!cute.coord_tensor<\"(?,?,?)\", \"((512,1),1):((1/2@0,0),0)\">" },
         .{ CoordType, "!cute.coord<\"1\">" },
         .{ FastDivmodDivisorType, "!cute.fast_divmod_divisor<32>" },

@@ -1,8 +1,12 @@
 const std = @import("std");
 
 const zml = @import("zml/core");
+const metal = zml.kernel.metal;
 const nn = @import("zml/nn");
 const flash_attn = @import("flash_attn.zig");
+const flash_attn_nax = @import("flash_attn_nax.zig");
+const attention_metal = @import("zml/kernels/attention/metal");
+const steel = attention_metal.steel;
 
 pub const Metadata = struct {
     /// Live queries of a single-sequence prefill; 0 means all.
@@ -22,15 +26,19 @@ pub const Metadata = struct {
     }
 };
 
-/// Causal attention: fa_vec for bf16 decode, fa_tiled otherwise, sdpa for
-/// unsupported dtypes and head sizes.
-pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata) zml.Tensor {
+/// Attention, causal from `token_index` or bidirectional: fa_vec for causal
+/// bf16 decode, the NAX or Steel tiled kernel for other bf16 and f16 queries
+/// with head_dim in {32, 64, 96, 128, 256, 512}, and nn.sdpa otherwise.
+pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, causal: bool) zml.Tensor {
     const dtype = q.dtype();
     const head_dim = q.dim(.hd);
-    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and flash_attn.FaTiled.tileConfig(head_dim) != null)) {
+    if (!((dtype == .bf16 or dtype == .f16) and k.dtype() == dtype and v.dtype() == dtype and steel.tileConfig(head_dim) != null)) {
         const seq_len = k.dim(.k);
-        const mask = nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, dtype, null)
-            .gatherSlices(zml.Shape.init(.{ .q = q.dim(.q) }, dtype), token_index.appendAxes(.{.coord}), .{});
+        const mask: ?zml.Tensor = if (causal)
+            nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, dtype, null)
+                .gatherSlices(zml.Shape.init(.{ .q = q.dim(.q) }, dtype), token_index.appendAxes(.{.coord}), .{})
+        else
+            null;
         return nn.sdpa(q, k, v, .{ .attn_mask = mask });
     }
 
@@ -42,10 +50,10 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
 
     const vec_head_dim = head_dim == 32 or head_dim == 64 or head_dim == 128 or head_dim == 256 or head_dim == 512;
-    const out = if (qb.dim(.q) == 1 and dtype == .bf16 and vec_head_dim)
+    const out = if (causal and qb.dim(.q) == 1 and dtype == .bf16 and vec_head_dim)
         decode(qb, kb, vb, positions, scale)
     else
-        prefill(qb, kb, vb, positions, liveQueries(qb, metadata), scale);
+        prefill(qb, kb, vb, positions, liveQueries(qb, metadata), scale, causal);
     return (if (batched) out else out.squeeze(.b)).transpose(q.shape());
 }
 
@@ -68,7 +76,7 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
         const platform = zml.Compiler.current().platform;
         break :blk platform.coreCountPerDevice() orelse std.debug.panic("Metal device has no core_count attribute", .{});
     };
-    const launch = vecLaunch(nrows, @divExact(num_heads, num_kv_heads), keys, @intCast(core_count));
+    const launch = attention_metal.vecLaunch(nrows, @divExact(num_heads, num_kv_heads), keys, @intCast(core_count));
     const args: flash_attn.FaVec.HostArgs = .{ .num_heads = num_heads, .n_kv = num_kv_heads, .k_len = keys, .scale = scale };
 
     const dst = if (launch.splits == 1) q.shape() else zml.Shape.init(.{nrows * (head_dim * launch.splits + 2 * launch.splits)}, .f32);
@@ -88,54 +96,63 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
     }).dst;
 }
 
+/// fa_nax on M5 and later GPUs, fa_tiled on earlier ones.
 /// `q` is `[b, q, h, hd]`, `k` and `v` `[b, k, kv_h, hd]`.
-fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32) zml.Tensor {
+fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, live: zml.Tensor, scale: f32, causal: bool) zml.Tensor {
+    const batch: u32 = @intCast(q.dim(.b));
     const queries: i32 = @intCast(q.dim(.q));
-    const tile = flash_attn.FaTiled.tileConfig(q.dim(.hd)).?;
-    const cfg: flash_attn.FaTiled.Cfg = .{
-        .dtype = zml.kernel.metal.from(q.dtype()),
-        .head_size = @intCast(q.dim(.hd)),
-        .bq = tile[0],
-        .tile_kv = tile[1],
-        .num_threads = tile[2],
+    const num_heads: u32 = @intCast(q.dim(.h));
+    const num_kv_heads: i32 = @intCast(k.dim(.h));
+    const keys: i32 = @intCast(k.dim(.k));
+    const head_dim = q.dim(.hd);
+    const dtype = metal.from(q.dtype());
+    const cfg: flash_attn_nax.FaNax.Cfg = .{ .dtype = dtype, .head_dim = @intCast(head_dim), .causal = causal };
+
+    const args: flash_attn_nax.FaNax.HostArgs = .{
+        .num_heads = @intCast(num_heads),
+        .num_kv_heads = num_kv_heads,
+        .q_len = queries,
+        .k_len = keys,
+        .scale = scale,
     };
-    return flash_attn.FaTiled.Kernel.call(.{ .q = q, .k = k, .v = v, .token_index = positions, .live = live }, .{ .out = q.shape() }, .{
-        .cfg = cfg,
-        .grid = .{ @intCast(q.dim(.h)), @intCast(@divFloor(queries + tile[0] - 1, tile[0])), @intCast(q.dim(.b)) },
-        .threadgroup = .{ @intCast(tile[2]), 1, 1 },
-        .threadgroup_memory = flash_attn.FaTiled.threadgroupMemory(cfg),
-        .constants = .{
-            .num_kv_heads = .of(@as(i32, @intCast(k.dim(.h)))),
-            .scale = .of(scale),
-            .q_len = .of(queries),
-            .k_len = .of(@as(i32, @intCast(k.dim(.k)))),
+    if (zml.platform.metal.hasNax(zml.Compiler.current().platform)) {
+        const nax_spec = flash_attn_nax.FaNax.tileSpec(head_dim).?;
+        const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_spec.bq - 1, nax_spec.bq));
+        return flash_attn_nax.FaNax.Kernel.call(
+            .{ .q = q, .k = k, .v = v, .token_index = positions, .live = live },
+            .{ .out = q.shape() },
+            .{
+                .cfg = cfg,
+                .grid = .{ num_heads, nax_q_blocks, batch },
+                .threadgroup = .{ @intCast(nax_spec.tgpSize()), 1, 1 },
+                .threadgroup_memory = nax_spec.smemBytes(dtype.size()),
+                .constants = .{ .args = .of(args) },
+            },
+        ).out;
+    }
+
+    const steel_tile = steel.tileConfig(head_dim).?;
+    const steel_q_blocks: u32 = @intCast(@divFloor(queries + steel_tile.bq - 1, steel_tile.bq));
+    return flash_attn.FaTiled.Kernel.call(
+        .{ .q = q, .k = k, .v = v, .token_index = positions, .live = live },
+        .{ .out = q.shape() },
+        .{
+            .cfg = cfg,
+            .grid = .{ num_heads, steel_q_blocks, batch },
+            .threadgroup = .{ @intCast(steel_tile.threads), 1, 1 },
+            .threadgroup_memory = steel.threadgroupMemory(dtype, @intCast(head_dim)),
+            .constants = .{ .args = .of(args) },
         },
-    }).out;
+    ).out;
 }
 
-const VecLaunch = struct {
-    heads: i32,
-    splits: i32,
-    splits_per_threadgroup: i32,
-};
-
-/// At most 256 threads, which every Apple GPU pipeline accepts. Splits past a
-/// row's length exit early, so `splits` follows the core and row counts.
-fn vecLaunch(rows: i32, group: i32, span: i32, cores: i32) VecLaunch {
-    var heads: i32 = @min(group, 4);
-    while (@rem(group, heads) != 0) heads -= 1;
-    const want: i32 = if (rows <= 2 * cores) 128 else 64;
-    const chunks = @divFloor(span + 31, 32);
-    var splits: i32 = 1;
-    while (splits * 2 <= @min(want, chunks)) splits *= 2;
-    return .{ .heads = heads, .splits = splits, .splits_per_threadgroup = @min(splits, @divFloor(8, heads)) };
-}
-
-test vecLaunch {
-    try std.testing.expectEqual(VecLaunch{ .heads = 4, .splits = 128, .splits_per_threadgroup = 2 }, vecLaunch(16, 4, 128000, 40));
-    try std.testing.expectEqual(VecLaunch{ .heads = 1, .splits = 1, .splits_per_threadgroup = 1 }, vecLaunch(8, 1, 20, 40));
+test "vecLaunch" {
+    try std.testing.expectEqual(attention_metal.VecLaunch{ .heads = 4, .splits = 128, .splits_per_threadgroup = 2 }, attention_metal.vecLaunch(16, 4, 128000, 40));
+    try std.testing.expectEqual(attention_metal.VecLaunch{ .heads = 1, .splits = 64, .splits_per_threadgroup = 8 }, attention_metal.vecLaunch(256, 1, 128000, 40));
+    try std.testing.expectEqual(attention_metal.VecLaunch{ .heads = 1, .splits = 1, .splits_per_threadgroup = 1 }, attention_metal.vecLaunch(8, 1, 20, 40));
 }
 
 test {
     std.testing.refAllDecls(flash_attn);
+    std.testing.refAllDecls(flash_attn_nax);
 }

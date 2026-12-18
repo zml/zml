@@ -54,7 +54,7 @@ pub const Buffer = struct {
         _pjrt_buffer: *pjrt.Buffer,
 
         pub fn devicePtr(self: *const Shard) *anyopaque {
-            return self._pjrt_buffer.opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch unreachable;
+            return self._pjrt_buffer.opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
         }
     };
 
@@ -295,14 +295,17 @@ pub const Buffer = struct {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
         const placement = placementOrPanic(self._platform, self._shape);
+        const local_shape = placement.localShape(self._shape);
         for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
             const sub_slice = placement.shardSlice(shard_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
-            const size_bytes = placement.localShape(self._shape).byteSize();
+            const shard = self._shards.get(shard_index);
+            const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
+            const size_bytes = local_shape.byteSize();
             const destination = sub_slice.data()[0..size_bytes];
-            const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, destination);
+            const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, destination, host_layout);
 
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
@@ -318,13 +321,16 @@ pub const Buffer = struct {
         errdefer slice.free(allocator);
 
         const placement = placementOrPanic(self._platform, self._shape);
+        const local_shape = placement.localShape(self._shape);
 
-        var shard_slice = try Slice.alloc(allocator, placement.localShape(self._shape));
+        var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
         for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
             const sub_slice = placement.shardSlice(shard_index, slice);
-            const maybe_event = try self._shards.get(shard_index).toHostBuffer(self._platform.pjrt_api, shard_slice.data());
+            const shard = self._shards.get(shard_index);
+            const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
+            const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout);
             if (maybe_event) |event| {
                 defer event.deinit(self._platform.pjrt_api);
                 try event.await(self._platform.pjrt_api, io);
@@ -347,7 +353,7 @@ pub const Buffer = struct {
     }
 
     pub fn opaqueDevicePtr(self: Buffer, device_id: usize) *anyopaque {
-        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch unreachable;
+        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
     }
 
     /// Creates a view of the given buffer
@@ -445,6 +451,31 @@ pub const PjrtBufferMetadata = struct {
         };
     }
 };
+
+/// Returns an untiled row-major host layout when a 2D+ shard is not already row-major,
+/// or null to use PJRT's default copy.
+pub fn rowMajorHostLayout(
+    api: *const pjrt.Api,
+    shard: *const pjrt.Buffer,
+    local_shape: Shape,
+) !?pjrt.MemoryLayout {
+    if (local_shape.rank() < 2) return null;
+
+    const row_major = constants.minorToMajor(local_shape.rank());
+    const layout = try shard.memoryLayout(api);
+
+    const is_row_major = switch (layout.view()) {
+        .tiled => |tiled| std.mem.eql(i64, tiled.minor_to_major, row_major),
+        .strides => |strides| blk: {
+            const expected = local_shape.computeByteStrides();
+            break :blk std.mem.eql(i64, strides.byte_strides, expected.constSlice());
+        },
+    };
+
+    if (is_row_major) return null;
+
+    return .tiled(.{ .minor_to_major = row_major, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
+}
 
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
     var sh = shape;

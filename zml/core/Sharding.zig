@@ -218,63 +218,64 @@ pub fn sdyPerValueShardingAttr(
     shapes: []const Shape,
     mesh: *const Mesh,
 ) error{OutOfMemory}!*const shardy.TensorShardingPerValueAttr {
-    const meshe_attrs = try allocator.alloc(*const shardy.TensorShardingAttr, shapes.len);
-    for (meshe_attrs, shapes) |*attr, shape| {
-        attr.* = try mesh.sdyShardingAttrForShape(allocator, ctx, shape);
+    const attrs = try allocator.alloc(*const shardy.TensorShardingAttr, shapes.len);
+    defer allocator.free(attrs);
+    for (attrs, shapes) |*attr, shape| {
+        attr.* = mesh.sdyShardingAttrForShape(ctx, shape);
     }
-    return .get(ctx, meshe_attrs);
+    return .get(ctx, attrs);
 }
 
 pub fn sdyManualAxesAttr(
-    allocator: std.mem.Allocator,
     ctx: *mlir.Context,
     in_shapes: []const Shape,
     out_shapes: []const Shape,
     mesh: *const Mesh,
-) error{OutOfMemory}!*const shardy.ManualAxesAttr {
-    var axis_names = std.ArrayList([]const u8).empty;
-    defer axis_names.deinit(allocator);
+) *const shardy.ManualAxesAttr {
+    // All shardings refer to the same mesh, including its optional replica axis.
+    const AxisNames = stdx.BoundedArray([]const u8, MAX_MESH_RANK + 1);
+    var axis_names: AxisNames = .empty;
 
     const Collect = struct {
-        fn appendUnique(list: *std.ArrayList([]const u8), allocator_: std.mem.Allocator, axis_name: []const u8) void {
-            for (list.items) |existing| {
+        fn appendUnique(list: *AxisNames, axis_name: []const u8) void {
+            for (list.constSlice()) |existing| {
                 if (std.mem.eql(u8, existing, axis_name)) return;
             }
-            list.append(allocator_, axis_name) catch unreachable;
+            list.appendAssumeCapacity(axis_name);
         }
     };
 
     for (in_shapes) |shape| {
-        const attr = try mesh.sdyShardingAttrForShape(allocator, ctx, shape);
+        const attr = mesh.sdyShardingAttrForShape(ctx, shape);
         for (0..attr.numReplicatedAxes()) |i| {
-            Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
+            Collect.appendUnique(&axis_names, attr.replicatedAxis(i).name());
         }
         for (0..attr.numDimensions()) |i| {
             const dim = attr.dimension(i);
             for (0..dim.numAxes()) |j| {
-                Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
+                Collect.appendUnique(&axis_names, dim.axis(j).name());
             }
         }
     }
     for (out_shapes) |shape| {
-        const attr = try mesh.sdyShardingAttrForShape(allocator, ctx, shape);
+        const attr = mesh.sdyShardingAttrForShape(ctx, shape);
         for (0..attr.numReplicatedAxes()) |i| {
-            Collect.appendUnique(&axis_names, allocator, attr.replicatedAxis(i).name());
+            Collect.appendUnique(&axis_names, attr.replicatedAxis(i).name());
         }
         for (0..attr.numDimensions()) |i| {
             const dim = attr.dimension(i);
             for (0..dim.numAxes()) |j| {
-                Collect.appendUnique(&axis_names, allocator, dim.axis(j).name());
+                Collect.appendUnique(&axis_names, dim.axis(j).name());
             }
         }
     }
 
-    const axes = try allocator.alloc(*const mlir.StringAttribute, axis_names.items.len);
-    for (axis_names.items, 0..) |axis_name, i| {
-        axes[i] = mlir.StringAttribute.init(ctx, axis_name);
+    var axes: [MAX_MESH_RANK + 1]*const mlir.StringAttribute = undefined;
+    for (axes[0..axis_names.len], axis_names.constSlice()) |*axis, axis_name| {
+        axis.* = .init(ctx, axis_name);
     }
 
-    return .get(ctx, axes);
+    return .get(ctx, axes[0..axis_names.len]);
 }
 
 pub const Partitioning = packed struct {
@@ -1049,7 +1050,7 @@ pub const PhysicalMesh = struct {
     /// This is used by Strategy.suggest to match intent to bandwidth.
     pub fn shardableAxes(self: PhysicalMesh) []const PhysicalAxisTag {
         return switch (self.target) {
-            .tpu => &.{ .link_x, .link_y, .link_z },
+            .tpu => &.{ .link, .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
             .cuda, .rocm => &.{.link},
             .cpu, .metal, .furiosa => &.{.bus},
@@ -1123,13 +1124,15 @@ pub const PhysicalMesh = struct {
 
         pub fn collect(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) ![]Device {
             const placements = try allocator.alloc(Device, platform_devices.len);
+            errdefer allocator.free(placements);
+
             for (platform_devices, 0..) |device, i| {
                 placements[i] = try parseDevice(device);
             }
             return placements;
         }
 
-        pub fn layout(placements: []const Device, max_rank: usize) !CoordLayout {
+        pub fn layout(placements: []Device, max_rank: usize) !CoordLayout {
             if (placements.len == 0) return error.InvalidPhysicalMesh;
 
             const rank = placements[0].coords.len;
@@ -1141,12 +1144,17 @@ pub const PhysicalMesh = struct {
             }
 
             var axis_sizes: [MAX_MESH_RANK]usize = @splat(1);
+            // Visible device coordinates may start above zero. For example, shift
+            // (1, 0, 0) and (1, 1, 0) to (0, 0, 0) and (0, 1, 0): a 1x2x1 mesh.
             for (0..rank) |ax_i| {
+                var min_coord: u8 = std.math.maxInt(u8);
                 var max_coord: usize = 0;
                 for (placements) |coord_placement| {
+                    min_coord = @min(min_coord, coord_placement.coords[ax_i]);
                     max_coord = @max(max_coord, coord_placement.coords[ax_i]);
                 }
-                axis_sizes[ax_i] = max_coord + 1;
+                for (placements) |*placement| placement.coords[ax_i] -= min_coord;
+                axis_sizes[ax_i] = max_coord - min_coord + 1;
             }
 
             return .{
@@ -1169,6 +1177,8 @@ pub const PhysicalMesh = struct {
 
         pub fn sorted(allocator: std.mem.Allocator, placements: []const Device, rank: usize, axis_sizes: []const usize) ![]IndexedCoord {
             const indexed = try allocator.alloc(IndexedCoord, placements.len);
+            errdefer allocator.free(indexed);
+
             for (placements, indexed) |coord_placement, *out| {
                 out.* = .{
                     .placement = coord_placement,
@@ -1209,6 +1219,7 @@ pub const PhysicalMesh = struct {
             indexed: []const IndexedCoord,
             axis_sizes: []const usize,
             axis_tags: []const PhysicalAxisTag,
+            axis_geometries: []const AxisGeometry,
             axis_strides: []const usize,
             depth: usize,
             base_offset: usize,
@@ -1231,6 +1242,7 @@ pub const PhysicalMesh = struct {
                     indexed,
                     axis_sizes,
                     axis_tags,
+                    axis_geometries,
                     axis_strides,
                     depth + 1,
                     base_offset + i * axis_strides[depth],
@@ -1241,7 +1253,7 @@ pub const PhysicalMesh = struct {
             return .{
                 .branch = .{
                     .tag = axis_tags[depth],
-                    .geometry = .{ .mesh = .torus },
+                    .geometry = axis_geometries[depth],
                     .children = children,
                 },
             };
@@ -1315,7 +1327,20 @@ pub const PhysicalMesh = struct {
         const placements = try CoordsTopology.collect(allocator, platform_devices);
         defer allocator.free(placements);
 
-        const layout = try CoordsTopology.layout(placements, 4);
+        for (platform_devices, placements) |device, *placement| {
+            const core = device.pjrt_desc.attribute(device.platform.pjrt_api, "core_on_chip") orelse continue;
+            if (core != .int64) return error.InvalidDeviceCoords;
+            placement.coords[3] = std.math.cast(u8, core.int64) orelse return error.InvalidDeviceCoords;
+        }
+
+        // PJRT separates chip coords (x, y, z) from core_on_chip. The fourth
+        // axis connects cores as PJRT devices on the same chip, as in JAX:
+        // https://github.com/jax-ml/jax/blob/main/jax/_src/mesh_utils.py#L635-L711
+        // With one PJRT device per chip the final axis is trimmed below.
+        const axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+        const axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
+
+        const layout = try CoordsTopology.layout(placements, axis_tags.len);
         var rank = layout.rank;
         var axis_sizes = layout.axis_sizes;
 
@@ -1332,10 +1357,9 @@ pub const PhysicalMesh = struct {
             if (entry.linear != i) return error.InvalidDeviceTopology;
         }
 
-        const axis_tags: [3]PhysicalAxisTag = .{ .link_x, .link_y, .link_z };
         const axis_strides = try CoordsTopology.axisStrides(axis_sizes[0..rank]);
 
-        return CoordsTopology.buildMeshNode(allocator, indexed, axis_sizes[0..rank], axis_tags[0..rank], axis_strides[0..rank], 0, 0);
+        return CoordsTopology.buildMeshNode(allocator, indexed, axis_sizes[0..rank], axis_tags[0..rank], axis_geometries[0..rank], axis_strides[0..rank], 0, 0);
     }
 
     pub fn neuron(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !PhysicalMesh {
@@ -1784,14 +1808,11 @@ pub const Mesh = struct {
     /// inferred for `batch`, despite its `{?}` entry.
     pub fn sdyShardingAttrForShape(
         data: *const Mesh,
-        parent_allocator: std.mem.Allocator,
         ctx: *mlir.Context,
         shape: Shape,
-    ) error{OutOfMemory}!*const shardy.TensorShardingAttr {
-        var arena = try stdx.arenaWithCapacity(parent_allocator, 1024);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        const dimensions = try allocator.alloc(*const shardy.DimensionShardingAttr, shape.rank());
+    ) *const shardy.TensorShardingAttr {
+        var dimension_buffer: [Shape.MAX_RANK]*const shardy.DimensionShardingAttr = undefined;
+        const dimensions = dimension_buffer[0..shape.rank()];
         var used: [MAX_MESH_RANK]bool = @splat(false);
         const has_open_dimension = shape.containsPartitionSpec(.open);
         for (0.., dimensions) |i, *d| {
@@ -1822,11 +1843,7 @@ pub const Mesh = struct {
         return .get(ctx, .{ .mesh = data.name, .dimensions = dimensions, .replicated_axes = replicated_axes.slice() });
     }
 
-    pub fn gspmdShardingAttrForShape(self: *const Mesh, parent_allocator: std.mem.Allocator, ctx: *mlir.Context, shape: Shape) !*const mlir.Attribute {
-        var arena = try stdx.arenaWithCapacity(parent_allocator, 1024);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-
+    pub fn gspmdShardingAttrForShape(self: *const Mesh, ctx: *mlir.Context, shape: Shape) error{IncompatibleSharding}!*const mlir.Attribute {
         var tile_shape: stdx.BoundedArray(i64, Shape.MAX_RANK + 1) = .empty;
         var tile_count: usize = 1;
         for (0..shape.rank()) |i| {
@@ -1842,39 +1859,40 @@ pub const Mesh = struct {
         const has_replication = replicas > 1;
         if (has_replication) tile_shape.appendAssumeCapacity(@intCast(replicas));
 
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
+        const ids = try self.gspmdTileAssignment(shape);
+        const prefix = "{devices=[";
+        const replica_suffix = " last_tile_dim_replicate";
+        const entry_width = std.fmt.comptimePrint("{d},", .{Platform.MAX_NUM_DEVICES}).len;
+        // Tile sizes, replica counts, and partition indices all fit in entry_width.
+        const max_text_len = prefix.len + "]}".len + replica_suffix.len + (Shape.MAX_RANK + 1 + Platform.MAX_NUM_DEVICES) * entry_width;
 
-        const ids = try self.gspmdTileAssignment(allocator, shape);
-        defer allocator.free(ids);
+        var text: [max_text_len]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&text);
 
-        try out.writer.writeAll("{devices=[");
+        writer.writeAll(prefix) catch unreachable;
         for (tile_shape.slice(), 0..) |s, i| {
-            if (i > 0) try out.writer.writeAll(",");
-            try out.writer.print("{d}", .{s});
+            if (i > 0) writer.writeAll(",") catch unreachable;
+            writer.print("{d}", .{s}) catch unreachable;
         }
-        try out.writer.writeAll("]");
+        writer.writeByte(']') catch unreachable;
 
-        for (ids, 0..) |id, i| {
+        for (ids.constSlice(), 0..) |id, i| {
             if (i == 0) {
-                try out.writer.print("{d}", .{id});
+                writer.print("{d}", .{id}) catch unreachable;
             } else {
-                try out.writer.print(",{d}", .{id});
+                writer.print(",{d}", .{id}) catch unreachable;
             }
         }
 
-        if (has_replication) {
-            try out.writer.writeAll(" last_tile_dim_replicate");
-        }
+        if (has_replication) writer.writeAll(replica_suffix) catch unreachable;
+        writer.writeByte('}') catch unreachable;
 
-        try out.writer.writeAll("}");
-
-        return .string(ctx, try out.toOwnedSlice());
+        return .string(ctx, writer.buffered());
     }
 
-    fn gspmdTileAssignment(self: *const Mesh, allocator: std.mem.Allocator, shape: Shape) ![]u32 {
+    fn gspmdTileAssignment(self: *const Mesh, shape: Shape) error{IncompatibleSharding}!stdx.BoundedArray(u32, Platform.MAX_NUM_DEVICES) {
         _ = try Sharding.Placement.init(&shape);
-        const devices = self.devicesInCanonicalOrder();
+        const device_count = self.grid.device_count;
         var tile_axes: stdx.BoundedArray(u8, MAX_MESH_RANK) = .empty;
         var used_axes: u8 = 0;
         var tile_count: usize = 1;
@@ -1886,13 +1904,12 @@ pub const Mesh = struct {
             tile_axes.appendAssumeCapacity(@intCast(logical_axis));
             tile_count *= self.grid.axis_sizes[logical_axis];
         }
-        const replicas_per_tile = @divExact(devices.len, tile_count);
-        const replica_indices = try allocator.alloc(usize, tile_count);
-        defer allocator.free(replica_indices);
-        @memset(replica_indices, 0);
-        const ids = try allocator.alloc(u32, devices.len);
+        const replicas_per_tile = @divExact(device_count, tile_count);
+        var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
+        var ids: stdx.BoundedArray(u32, Platform.MAX_NUM_DEVICES) = .{ .buffer = undefined, .len = device_count };
+        const partition_ids = ids.slice();
 
-        for (0..devices.len) |partition_index| {
+        for (0..device_count) |partition_index| {
             const coords: [MAX_MESH_RANK]u8 = self.grid.logical_coords[partition_index];
             var tile_index: usize = 0;
             for (tile_axes.constSlice()) |logical_axis| {
@@ -1901,7 +1918,7 @@ pub const Mesh = struct {
             }
             // HLO shardings refer to logical partitions; executable device assignment
             // separately maps those partitions to physical PJRT device IDs.
-            ids[tile_index * replicas_per_tile + replica_indices[tile_index]] = @intCast(partition_index);
+            partition_ids[tile_index * replicas_per_tile + replica_indices[tile_index]] = @intCast(partition_index);
             replica_indices[tile_index] += 1;
         }
         return ids;
@@ -2554,7 +2571,7 @@ const ShardingTest = struct {
             defer ctx.deinit();
             ctx.loadAllAvailableDialects();
 
-            const actual_attr = try mesh.sdyShardingAttrForShape(self.allocator, ctx, s.shape);
+            const actual_attr = mesh.sdyShardingAttrForShape(ctx, s.shape);
             var writer: std.Io.Writer.Allocating = .init(self.allocator);
             defer writer.deinit();
             try actual_attr.attribute().format(&writer.writer);
@@ -2969,8 +2986,8 @@ test "GSPMD tiles use tensor axis order and logical partition indices" {
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(7 - i);
     const mesh_ = try Mesh.init("tiles", &physical, .mesh(.{ .batch = .balanced, .model = .balanced }), .parseBindings(.{ .batch = .link_z, .model = .link_x }));
     const shape = Shape.init(.{ .batch = 8, .model = 8 }, .f32).withPartitioning(&mesh_, .{ .batch = .batch, .model = .model });
-    const ids = try mesh_.gspmdTileAssignment(arena.allocator(), shape);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6, 1, 3, 5, 7 }, ids);
+    const ids = try mesh_.gspmdTileAssignment(shape);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6, 1, 3, 5, 7 }, ids.constSlice());
 }
 
 test "DeviceGrid stores aligned logical coordinates in canonical order" {
@@ -3232,7 +3249,7 @@ test "GSPMD attributes use logical tile sizes and replica groups" {
         },
     };
     for (cases) |case| {
-        const actual = try mesh_.gspmdShardingAttrForShape(allocator, ctx, case.shape);
+        const actual = try mesh_.gspmdShardingAttrForShape(ctx, case.shape);
         try std.testing.expect(actual.eql(.string(ctx, case.expected)));
     }
 }
@@ -3249,11 +3266,11 @@ test "GSPMD attributes preserve folded logical axis order" {
     strategy.addFold(.link_x, &.{ .link_z, .link_x });
     const mesh_ = try Mesh.init("folded", &physical, .mesh(.{ .model = .balanced, .batch = .balanced }), strategy);
     const sharded = Shape.init(.{ .model = 8, .batch = 8 }, .f32).withPartitioning(&mesh_, .{ .model = .model, .batch = .batch });
-    const actual = try mesh_.gspmdShardingAttrForShape(allocator, ctx, sharded);
+    const actual = try mesh_.gspmdShardingAttrForShape(ctx, sharded);
     try std.testing.expect(actual.eql(.string(ctx, "{devices=[4,2]0,2,4,6,1,3,5,7}")));
 
     const partial = Shape.init(.{ .model = 8 }, .f32).withPartitioning(&mesh_, .{ .model = .model });
-    const partial_attr = try mesh_.gspmdShardingAttrForShape(allocator, ctx, partial);
+    const partial_attr = try mesh_.gspmdShardingAttrForShape(ctx, partial);
     try std.testing.expect(partial_attr.eql(.string(ctx, "{devices=[4,2]0,2,4,6,1,3,5,7 last_tile_dim_replicate}")));
 }
 

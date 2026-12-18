@@ -1583,8 +1583,10 @@ pub const Builder = struct {
             return self.identityAttr(dt, switch (kind) {
                 .sum => @as(f64, 0),
                 .prod => @as(f64, 1),
-                .max => -std.math.inf(f64),
-                .min => std.math.inf(f64),
+                .max, .min => switch (dt) {
+                    .f16, .bf16, .f32, .f64 => if (kind == .max) -std.math.inf(f64) else std.math.inf(f64),
+                    else => std.debug.panic("CUDA Tile min/max do not support {s}", .{@tagName(dt)}),
+                },
             });
         }
         const bits: u32 = intBitwidth(dt);
@@ -1786,6 +1788,27 @@ fn expectRoundTrip(ctx: *mlir.Context, ir: [:0]const u8) !void {
     const parsed = try mlir.Module.parse(ctx, ir);
     defer parsed.deinit();
     try std.testing.expect(parsed.operation().verify());
+}
+
+test "floating-point min and max reductions and scans round-trip" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "min_max");
+    defer b.deinit();
+    _ = try b.declareArgs(.{});
+
+    for ([_]DType{ .f16, .bf16, .f32, .f64 }) |dt| {
+        const src = b.full(&.{8}, 1, dt);
+        try std.testing.expect(b.kindIdentity(src, .max).eql(b.identityAttr(dt, -std.math.inf(f64))));
+        try std.testing.expect(b.kindIdentity(src, .min).eql(b.identityAttr(dt, std.math.inf(f64))));
+        _ = b.max(src, 0);
+        _ = b.min(src, 0);
+        _ = b.cummax(src, 0);
+        _ = b.cummin(src, 0);
+    }
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+    try expectRoundTrip(ctx, ir);
 }
 
 test "empty entry round-trips" {

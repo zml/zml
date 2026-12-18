@@ -1,0 +1,308 @@
+diff --git a/zig/private/common/zig_build.bzl b/zig/private/common/zig_build.bzl
+index 4439615..11b918f 100644
+--- a/zig/private/common/zig_build.bzl
++++ b/zig/private/common/zig_build.bzl
+@@ -54,6 +54,10 @@ load(
+ )
+ 
+ ATTRS = {
++    "_repair_eh_frame": attr.label(
++        default = "//zig/private/repair_eh_frame:tool",
++        cfg = config.exec("zig"),
++    ),
+     "_compiler_rt_src": attr.label(
+         default = Label("//zig/private:compiler_rt_root.zig"),
+         allow_single_file = True,
+@@ -764,6 +768,18 @@ def zig_build_impl(ctx, *, kind):
+     # Perform any separate C/C++ link and prepare library link metadata.
+     if use_cc_common_link:
+         is_shared_library = kind == "zig_shared_library"
++        if settings.incremental and ctx.var.get("zig_repair_eh_frame") == "true":
++            repaired_obj = ctx.actions.declare_file(ctx.label.name + ".eh-frame-repaired.o")
++            ctx.actions.run(
++                executable = ctx.attr._repair_eh_frame[DefaultInfo].files_to_run,
++                arguments = [compile_bin_output.path, repaired_obj.path],
++                inputs = [compile_bin_output],
++                outputs = [repaired_obj],
++                mnemonic = "ZigRepairEhFrame",
++                progress_message = "Repair Zig .eh_frame padding %{label}",
++                exec_group = "zig",
++            )
++            compile_bin_output = repaired_obj
+         objects = [compile_bin_output]
+         if ctx.attr.compiler_runtime != "exclude":
+             # Zig 0.17 omits compiler-rt exports from test-obj. Zig 0.16 can
+diff --git a/zig/private/repair_eh_frame/BUILD.bazel b/zig/private/repair_eh_frame/BUILD.bazel
+new file mode 100644
+index 0000000..719684c
+--- /dev/null
++++ b/zig/private/repair_eh_frame/BUILD.bazel
+@@ -0,0 +1,24 @@
++load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
++
++config_setting(
++    name = "enabled",
++    define_values = {"zig_repair_eh_frame": "true"},
++    flag_values = {"//zig/settings:incremental": "true"},
++)
++
++alias(
++    name = "tool",
++    actual = select({
++        "enabled": "repair_eh_frame",
++        "//conditions:default": "disabled",
++    }),
++    visibility = ["//zig:__subpackages__"],
++)
++
++filegroup(name = "disabled")
++
++cc_binary(
++    name = "repair_eh_frame",
++    srcs = ["repair_eh_frame.cc"],
++    visibility = ["//zig:__subpackages__"],
++)
+diff --git a/zig/private/repair_eh_frame/repair_eh_frame.cc b/zig/private/repair_eh_frame/repair_eh_frame.cc
+new file mode 100644
+index 0000000..da15579
+--- /dev/null
++++ b/zig/private/repair_eh_frame/repair_eh_frame.cc
+@@ -0,0 +1,238 @@
++// Temporary workaround for Zig Dwarf2.genDebugFrameCie's version-0 padding.
++// Only x86_64 ELF64 little-endian relocatable objects are supported.
++// Preserve every offset and real unwind record. Zig returns before clearing the
++// padding payload, so it may contain stale bytes. Repair a version-0 CIE only if
++// no FDE or .eh_frame relocation uses it, and clear its entire reserved payload.
++// Remove this tool once the selected Zig compiler contains the upstream fix:
++// https://codeberg.org/cerisier/zig/src/branch/cerisier/eh-frame-padding
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <chrono>
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <vector>
++
++[[noreturn]] static void fail(const char* message) {
++    std::fprintf(stderr, "repair_eh_frame: %s\n", message);
++    std::exit(1);
++}
++
++struct Bytes {
++    const unsigned char* data;
++    size_t size;
++
++    Bytes slice(size_t offset, size_t length) const {
++        if (offset > size || length > size - offset) {
++            fail("truncated ELF record");
++        }
++        return {data + offset, length};
++    }
++
++    uint64_t integer(size_t offset, size_t width) const {
++        Bytes bytes = slice(offset, width);
++        uint64_t value = 0;
++        for (size_t i = 0; i < width; ++i) {
++            value |= uint64_t(bytes.data[i]) << (8 * i);
++        }
++        return value;
++    }
++
++    bool zero() const {
++        for (size_t i = 0; i < size; ++i) {
++            if (data[i] != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++};
++
++struct Repair {
++    size_t offset;
++    size_t length;
++};
++
++struct Padding {
++    size_t start;
++    size_t end;
++};
++
++static void inspect_object(Bytes object, std::vector<Repair>& repairs) {
++    object.slice(0, 64);
++    if (std::memcmp(object.data, "\177ELF", 4) != 0 ||
++        object.integer(4, 1) != 2 || object.integer(5, 1) != 1 ||
++        object.integer(16, 2) != 1 || object.integer(18, 2) != 62) {
++        fail("expected an x86_64 ELF64 little-endian relocatable object");
++    }
++    size_t section_count = object.integer(60, 2);
++    size_t names_index = object.integer(62, 2);
++    if (object.integer(58, 2) != 64 || section_count == 0 ||
++        names_index >= section_count) {
++        fail("unsupported ELF section table");
++    }
++    Bytes sections = object.slice(object.integer(40, 8), section_count * 64);
++    Bytes names_header = sections.slice(names_index * 64, 64);
++    Bytes names = object.slice(names_header.integer(24, 8), names_header.integer(32, 8));
++    for (size_t i = 0; i < section_count; ++i) {
++        Bytes section = sections.slice(i * 64, 64);
++        size_t name_offset = section.integer(0, 4);
++        names.slice(name_offset, 1);
++        const char* name = reinterpret_cast<const char*>(names.data + name_offset);
++        if (!std::memchr(name, 0, names.size - name_offset)) {
++            fail("unterminated ELF section name");
++        }
++        if (std::strcmp(name, ".eh_frame") != 0) {
++            continue;
++        }
++        size_t section_offset = section.integer(24, 8);
++        Bytes frames = object.slice(section_offset, section.integer(32, 8));
++        std::vector<Padding> padding;
++        std::vector<size_t> cie_offsets;
++        std::vector<size_t> fde_targets;
++        for (size_t at = 0; at < frames.size;) {
++            size_t length = frames.integer(at, 4);
++            if (length == 0) {
++                if (!frames.slice(at, frames.size - at).zero()) {
++                    fail("nonzero data after .eh_frame terminator");
++                }
++                break;
++            }
++            if (length == 0xffffffff || length < 4) {
++                fail("unsupported .eh_frame record length");
++            }
++            Bytes record = frames.slice(at + 4, length);
++            size_t cie_pointer = record.integer(0, 4);
++            if (cie_pointer == 0) {
++                cie_offsets.push_back(at);
++                if (record.integer(4, 1) == 0) {
++                    // The replacement header needs five bytes after the CIE id.
++                    if (length < 9) {
++                        fail("version-0 CIE is too short for a padding header");
++                    }
++                    padding.push_back({at, at + 4 + length});
++                }
++            } else {
++                if (cie_pointer > at + 4) {
++                    fail("FDE references a CIE outside .eh_frame");
++                }
++                fde_targets.push_back(at + 4 - cie_pointer);
++            }
++            at += 4 + length;
++        }
++
++        // Do not turn a broken, referenced unwind description into padding.
++        // All FDEs must name an actual CIE, and none may name a padding CIE.
++        for (size_t target : fde_targets) {
++            if (!std::binary_search(cie_offsets.begin(), cie_offsets.end(), target)) {
++                fail("FDE does not reference a CIE boundary");
++            }
++            for (Padding range : padding) {
++                if (target >= range.start && target < range.end) {
++                    fail("FDE references a version-0 CIE; refusing to repair it");
++                }
++            }
++        }
++        for (size_t j = 0; j < section_count; ++j) {
++            Bytes relocation_header = sections.slice(j * 64, 64);
++            size_t type = relocation_header.integer(4, 4);
++            if ((type != 4 && type != 9) || relocation_header.integer(44, 4) != i) {
++                continue;
++            }
++            size_t stride = type == 4 ? 24 : 16;  // SHT_RELA or SHT_REL.
++            Bytes relocations = object.slice(relocation_header.integer(24, 8),
++                                            relocation_header.integer(32, 8));
++            if (relocation_header.integer(56, 8) != stride || relocations.size % stride) {
++                fail("unsupported .eh_frame relocation table");
++            }
++            for (size_t at = 0; at < relocations.size; at += stride) {
++                size_t offset = relocations.integer(at, 8);
++                for (Padding range : padding) {
++                    // Conservatively reserve eight bytes for ELF64 relocations,
++                    // including a relocation that starts just before the padding.
++                    if (offset < range.end &&
++                        (offset >= range.start || range.start - offset < 8)) {
++                        fail("relocation overlaps a version-0 CIE; refusing to repair it");
++                    }
++                }
++            }
++        }
++        for (Padding range : padding) {
++            repairs.push_back({section_offset + range.start + 8,
++                               range.end - range.start - 8});
++        }
++    }
++}
++
++int main(int argc, char** argv) {
++    if (argc != 3) {
++        fail("usage: repair_eh_frame INPUT.o OUTPUT.o");
++    }
++    const auto start = std::chrono::steady_clock::now();
++    int fd = open(argv[1], O_RDONLY);
++    struct stat info;
++    if (fd < 0 || fstat(fd, &info) != 0 || info.st_size < 8) {
++        fail("cannot read input object");
++    }
++    void* mapping = mmap(nullptr, info.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    if (mapping == MAP_FAILED) {
++        fail("cannot map input object");
++    }
++    Bytes object = {static_cast<const unsigned char*>(mapping), size_t(info.st_size)};
++    std::vector<Repair> repairs;
++    inspect_object(object, repairs);
++    const auto scanned = std::chrono::steady_clock::now();
++    std::error_code error;
++    std::filesystem::copy_file(argv[1], argv[2],
++                              std::filesystem::copy_options::overwrite_existing, error);
++    if (error) {
++        fail(error.message().c_str());
++    }
++    // Bazel makes completed action outputs read-only. copy_file preserves that
++    // mode, so grant write permission on our new output before repairing it.
++    std::filesystem::permissions(argv[2], std::filesystem::perms::owner_write,
++                                 std::filesystem::perm_options::add, error);
++    if (error) {
++        fail(error.message().c_str());
++    }
++    const auto copied = std::chrono::steady_clock::now();
++    std::fstream output(argv[2], std::ios::in | std::ios::out | std::ios::binary);
++    // Version 1, empty augmentation, code alignment 1, data alignment 1,
++    // return register 0. Remaining reserved bytes are DW_CFA_nop. No FDE
++    // references these padding CIEs; real unwind descriptions stay unchanged.
++    const char padding_header[] = {1, 0, 1, 1, 0};
++    const char zeros[4096] = {};
++    for (Repair repair : repairs) {
++        output.seekp(repair.offset);
++        output.write(padding_header, sizeof(padding_header));
++        size_t remaining = repair.length - sizeof(padding_header);
++        while (remaining > 0) {
++            size_t count = std::min(remaining, sizeof(zeros));
++            output.write(zeros, count);
++            remaining -= count;
++        }
++    }
++    output.close();
++    if (!output) {
++        fail("cannot write repaired object");
++    }
++    munmap(mapping, object.size);
++    close(fd);
++    const auto done = std::chrono::steady_clock::now();
++    auto milliseconds = [](auto from, auto to) {
++        return std::chrono::duration<double, std::milli>(to - from).count();
++    };
++    std::fprintf(stderr,
++                 "repair_eh_frame: bytes=%zu padding_cies=%zu "
++                 "scan_ms=%.3f copy_ms=%.3f patch_ms=%.3f total_ms=%.3f\n",
++                 object.size, repairs.size(), milliseconds(start, scanned),
++                 milliseconds(scanned, copied), milliseconds(copied, done),
++                 milliseconds(start, done));
++}

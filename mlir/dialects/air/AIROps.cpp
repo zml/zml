@@ -62,3 +62,26 @@ LogicalResult SimdgroupMatrixMultiplyAccumulateOp::verify() {
            << a << " * " << b << " + " << c << " -> " << d;
   return success();
 }
+
+namespace {
+
+LogicalResult verifyNaxMmaOperands(Operation *op, Value a, Value b, Value c) {
+  Type ta = getElementTypeOrSelf(a.getType());
+  Type tb = getElementTypeOrSelf(b.getType());
+  Type tc = getElementTypeOrSelf(c.getType());
+  bool mixed_f32 = tc.isF32() && ta.isF32() && (tb.isF16() || tb.isBF16());
+  if (ta != tb && !mixed_f32)
+    return op->emitOpError(
+        "expects matching a/b element types or f32 * {f16, bf16} -> f32");
+  return success();
+}
+
+}  // namespace
+
+LogicalResult NaxMatrix16x32x16MultiplyAccumulateOp::verify() {
+  return verifyNaxMmaOperands(*this, getA(), getB(), getC());
+}
+
+LogicalResult NaxMatrix32x16x16MultiplyAccumulateOp::verify() {
+  return verifyNaxMmaOperands(*this, getA(), getB(), getC());
+}

@@ -94,7 +94,7 @@ pub fn parseProcessArgs(init_: std.process.Init.Minimal, comptime CliArgs: type)
 
 fn parse_commands(args: *std.process.Args.Iterator, comptime Commands: type) Commands {
     comptime assert(@typeInfo(Commands) == .@"union");
-    const field_names = std.meta.fieldNames(Commands);
+    const field_names = comptime std.meta.fieldNames(Commands);
     comptime assert(field_names.len >= 2);
 
     const first_arg = args.next() orelse fatal(
@@ -110,7 +110,7 @@ fn parse_commands(args: *std.process.Args.Iterator, comptime Commands: type) Com
         }
     }
 
-    inline for (field_names, std.meta.fieldTypes(Commands)) |field_name, FieldType| {
+    inline for (field_names, comptime std.meta.fieldTypes(Commands)) |field_name, FieldType| {
         comptime assert(std.mem.indexOf(u8, field_name, "_") == null);
         if (std.mem.eql(u8, first_arg, field_name)) {
             return @unionInit(Commands, field_name, parse_flags(args, FieldType));

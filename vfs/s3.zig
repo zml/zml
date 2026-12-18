@@ -33,12 +33,13 @@ pub const AwsSigV4 = struct {
         var header_count: usize = 0;
 
         const host = uri.host orelse return error.MissingHost;
+
+        var host_buf: [256]u8 = undefined;
         const host_header: std.http.Header = blk: {
             const host_ = switch (host) {
                 .raw, .percent_encoded => |h| h,
             };
             if (uri.port) |port| {
-                var host_buf: [128]u8 = undefined;
                 break :blk .{ .name = "host", .value = try std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ host_, port }) };
             } else {
                 break :blk .{ .name = "host", .value = host_ };
@@ -270,15 +271,7 @@ pub const S3 = struct {
                     return status;
                 }
 
-                const content_range = blk: {
-                    var it = res.head.iterateHeaders();
-                    while (it.next()) |header| {
-                        if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
-                            break :blk parallel_read.parseContentRange(header.value);
-                        }
-                    }
-                    break :blk null;
-                };
+                const content_range = try parallel_read.contentRangeFromHead(&res.head);
 
                 const reader = res.reader(&.{});
                 parallel_read.readChunk(reader, content_range, job.file_offset, job.data, job.chunk_offset, job.chunk_len) catch |err| {
@@ -905,7 +898,38 @@ pub const S3 = struct {
         return try results.toOwnedSlice(self.allocator);
     }
 
+    // @TODO: Here, we manually implement a retry to handle the HttpConnectionClosing error specifically.
+    // It is expected by zig at the moment. The issue : https://codeberg.org/ziglang/zig/issues/37195
     fn fetchSize(self: *S3, dir: std.Io.Dir, sub_path: []const u8) !u64 {
+        // Retry loop for fetching the size of an S3 object
+        const max_retries: usize = 5;
+        var retries: usize = 0;
+
+        while (true) {
+            const size = self.fetchSizeOnce(dir, sub_path) catch |err| {
+                if (err != error.HttpConnectionClosing) return err;
+
+                if (retries == max_retries) {
+                    log.err(
+                        "S3 HEAD failed for {s} after {} retries: {}",
+                        .{ sub_path, retries, err },
+                    );
+                    return err;
+                }
+
+                retries += 1;
+                try self.base.inner.sleep(
+                    .fromMilliseconds(100),
+                    .awake,
+                );
+                continue;
+            };
+
+            return size;
+        }
+    }
+
+    fn fetchSizeOnce(self: *S3, dir: std.Io.Dir, sub_path: []const u8) !u64 {
         var path_buffer: [8 * 1024]u8 = undefined;
         var url_buf: [8 * 1024]u8 = undefined;
 
@@ -988,9 +1012,7 @@ pub const S3 = struct {
             };
         }
 
-        try self.read_pool.job_queue.putAll(self.base.inner, jobs);
-        batch.state.waitUncancelable(self.base.inner);
-        if (batch.state.anyError()) |err| return err;
+        try self.read_pool.runBatch(self.base.inner, &batch.state, jobs);
 
         return read_size;
     }

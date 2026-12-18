@@ -1,7 +1,5 @@
 const std = @import("std");
 
-const bazel = @import("bazel");
-
 pub const Buffer = @import("buffer.zig").Buffer;
 pub const Compiler = @import("Compiler.zig");
 pub const dtype = @import("dtype.zig");
@@ -33,12 +31,6 @@ pub const tensor = @import("tensor.zig");
 pub const Tensor = tensor.Tensor;
 pub const testing = @import("testing.zig");
 
-// Platform owns registration and runner lifetime until these are separated from core.
-pub const flashinfer_cutlass = struct {
-    pub const contract = @import("flashinfer_cutlass/contract.zig");
-    pub const runtime = @import("flashinfer_cutlass/runtime.zig");
-};
-
 /// Deprecated, use `zml.Compiler` instead
 pub const module = struct {
     pub const CompilationContext = Compiler;
@@ -66,9 +58,3 @@ pub const KiB = 1024;
 pub const MiB = 1024 * KiB;
 pub const GiB = 1024 * MiB;
 pub const TiB = 1024 * GiB;
-
-comptime {
-    // Forces zig to compile `@zml//bazel` module even when users don't depend on it even indirectly.
-    // Otherwise exported functions declared in `bazel` aren't compiled.
-    std.testing.refAllDecls(bazel);
-}

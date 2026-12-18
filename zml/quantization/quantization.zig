@@ -117,6 +117,34 @@ pub const QuantizedInput = struct {
             .global_scale = if (self.global_scale != null and other.global_scale != null) self.global_scale.?.reuseBuffer(other.global_scale.?) else self.global_scale,
         };
     }
+
+    pub fn withPartitioning(self: QuantizedInput, mesh_: anytype, partitioning: anytype) QuantizedInput {
+        return .{
+            .values = self.values.withPartitioning(mesh_, partitioning),
+            .scales = self.scales.withPartitioning(mesh_, partitioning),
+            .global_scale = if (self.global_scale) |scale|
+                if (scale.shape().count() == 1)
+                    scale
+                else
+                    scale.withPartitioning(mesh_, partitioning)
+            else
+                null,
+        };
+    }
+
+    pub fn replicate(self: QuantizedInput) QuantizedInput {
+        return .{
+            .values = self.values.replicate(),
+            .scales = self.scales.replicate(),
+            .global_scale = if (self.global_scale) |scale|
+                if (scale.shape().count() == 1)
+                    scale
+                else
+                    scale.replicate()
+            else
+                null,
+        };
+    }
 };
 
 pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag, platform: *const Platform) ?QuantizedInput {

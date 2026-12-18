@@ -5,7 +5,7 @@ const zml = @import("zml");
 const stdx = zml.stdx;
 
 pub fn benchmark(a: zml.Tensor, b: zml.Tensor) zml.Tensor {
-    return a.dot(b, .k).withPartitioning(.benchmark_mesh, .{ .m = .m, .n = .replicated });
+    return a.dot(b, .k, .{}).withPartitioning(.benchmark_mesh, .{ .m = .m, .n = .replicated });
 }
 
 pub fn main(init: std.process.Init) !void {

@@ -48,7 +48,7 @@ pub const Case = struct {
 
 // Eight geometry cases plus orthogonal semantics/boundary cases, not a Cartesian product.
 pub const correctness = blk: {
-    var result: [34]Case = undefined;
+    var result: [36]Case = undefined;
     var i: usize = 0;
     for ([_]usize{ 64, 128, 256, 512 }) |dim| {
         for ([_]bool{ false, true }) |mixed| {
@@ -82,6 +82,8 @@ pub const correctness = blk: {
     result[31] = .{ .name = "zero_scale", .head_dim = 256, .prefill = 1, .kv_len = 257, .sink = true, .scale = 0 };
     result[32] = .{ .name = "d512_window_prefill", .head_dim = 512, .batch = 1, .prefill = 1, .chunk = 33, .kv_len = 513, .mask = .window, .window = 129, .sink = true };
     result[33] = .{ .name = "prefill_inactive", .head_dim = 64, .batch = 4, .prefill = 2, .inactive = 2, .kv_len = 257, .group = 5 };
+    result[34] = .{ .name = "padded_prefill", .batch = 3, .prefill = 1, .inactive = 1, .chunk = 3, .token_capacity = 9 };
+    result[35] = .{ .name = "padded_split_decode", .batch = 3, .inactive = 1, .token_capacity = 9, .kv_len = 2049 };
     break :blk result;
 };
 

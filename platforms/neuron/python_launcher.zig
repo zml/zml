@@ -55,16 +55,30 @@ pub fn runScriptMain(init: std.process.Init, relative_script_path: []const []con
 
     const script_path = try std.Io.Dir.path.join(arena.allocator(), relative_script_path);
     const full_script_path = try std.Io.Dir.path.join(arena.allocator(), &.{ self_exe_dir, script_path });
-    const bootstrap = try std.fmt.allocPrint(arena.allocator(),
+
+    const python_script_path = c.PyUnicode_DecodeFSDefaultAndSize(full_script_path.ptr, @intCast(full_script_path.len)) orelse {
+        c.PyErr_Print();
+        return error.CompilerExecutionFailed;
+    };
+    defer c.Py_DecRef(python_script_path);
+
+    const main_module = c.PyImport_AddModule("__main__");
+    if (main_module == null or c.PyObject_SetAttrString(main_module, "_script_path", python_script_path) != 0) {
+        c.PyErr_Print();
+        return error.CompilerExecutionFailed;
+    }
+
+    const bootstrap =
         \\import importlib.util
-        \\spec = importlib.util.spec_from_file_location("_zml_neuron_python_launcher", "{s}")
+        \\spec = importlib.util.spec_from_file_location("_zml_neuron_python_launcher", _script_path)
+        \\if spec is None or spec.loader is None:
+        \\    raise ImportError("Cannot load Neuron compiler script: " + _script_path)
         \\module = importlib.util.module_from_spec(spec)
-        \\assert spec.loader is not None
         \\spec.loader.exec_module(module)
         \\module.main()
-    , .{full_script_path});
+    ;
 
-    if (c.PyRun_SimpleStringFlags(bootstrap.ptr, null) != 0) {
+    if (c.PyRun_SimpleStringFlags(bootstrap, null) != 0) {
         c.PyErr_Print();
         return error.CompilerExecutionFailed;
     }
@@ -95,9 +109,6 @@ fn toPosixPathW(file_path: []const u8) error{ InvalidUtf8, NameTooLong, Codepoin
 }
 
 fn configureInterpreter(init: std.process.Init, config: *c.PyConfig) ![]const u8 {
-    const arena = init.arena;
-    const io = init.io;
-
     {
         var preconfig: c.PyPreConfig = undefined;
         c.PyPreConfig_InitIsolatedConfig(&preconfig);
@@ -110,18 +121,18 @@ fn configureInterpreter(init: std.process.Init, config: *c.PyConfig) ![]const u8
     config.optimization_level = 2;
     config.write_bytecode = 0;
 
-    const args = try init.minimal.args.toSlice(arena.allocator());
-    const c_args = try arena.allocator().alloc([*:0]const u8, args.len);
+    const io = init.io;
+    const arena = init.arena;
+    const allocator = arena.allocator();
+
+    const args = try init.minimal.args.toSlice(allocator);
+    const c_args = try allocator.alloc([*:0]const u8, args.len);
     for (args, 0..) |arg, i| {
-        c_args[i] = (try arena.allocator().dupeSentinel(u8, arg, 0)).ptr;
+        c_args[i] = (try allocator.dupeSentinel(u8, arg, 0)).ptr;
     }
     pyStatusCheck(c.PyConfig_SetBytesArgv(config, @intCast(c_args.len), @ptrCast(c_args.ptr)));
 
-    var self_exe_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const self_exe_dir = blk: {
-        const n = try std.process.executableDirPath(io, &self_exe_dir_buf);
-        break :blk self_exe_dir_buf[0..n];
-    };
+    const self_exe_dir = try std.process.executableDirPathAlloc(io, allocator);
 
     {
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;

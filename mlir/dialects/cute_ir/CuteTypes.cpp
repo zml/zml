@@ -63,24 +63,20 @@ template <typename T> static T parseLenientPayload(mlir::AsmParser &parser) {
   return T{};
 }
 
-// The compiler's integer type is `!cute.i<width>`, a mnemonic per width that
-// the generated dispatch cannot match. The generated CuteDialect::parseType
-// and printType pass the dialect parser and printer, so these overloads of
-// the renamed dispatch functions catch them first (defined below).
-static OptionalParseResult generatedCuteTypeParser(DialectAsmParser &parser,
-                                                   StringRef *mnemonic,
-                                                   Type &value);
-static LogicalResult generatedCuteTypePrinter(Type type,
-                                              DialectAsmPrinter &printer);
-#define generatedTypeParser generatedCuteTypeParser
-#define generatedTypePrinter generatedCuteTypePrinter
+// TableGen only matches fixed mnemonics. Overload its dialect dispatch before
+// the generated parseType and printType definitions to handle `!cute.i<width>`.
+namespace mlir::cutlass_compiler::cute {
+static OptionalParseResult
+generatedCuteDialectTypeParser(DialectAsmParser &parser, StringRef *mnemonic,
+                               Type &value);
+static LogicalResult
+generatedCuteDialectTypePrinter(Type type, DialectAsmPrinter &printer);
+} // namespace mlir::cutlass_compiler::cute
 
 // Emit the tablegen-generated type storage / parsing machinery (also drives
 // CuteDialect::parseType / printType via useDefaultTypePrinterParser).
 #define GET_TYPEDEF_CLASSES
 #include "mlir/dialects/cute_ir/CuteTypes.cpp.inc"
-#undef generatedTypeParser
-#undef generatedTypePrinter
 
 //===----------------------------------------------------------------------===//
 // CuteDialect — type registration
@@ -1018,10 +1014,11 @@ SwizzleType::verifyEntries(mlir::DataLayoutEntryListRef entries,
 
 #include "mlir/dialects/cute_ir/CuteEnums.cpp.inc"
 
-static OptionalParseResult generatedCuteTypeParser(DialectAsmParser &parser,
-                                                   StringRef *mnemonic,
-                                                   Type &value) {
-  OptionalParseResult result = generatedCuteTypeParser(
+namespace mlir::cutlass_compiler::cute {
+static OptionalParseResult
+generatedCuteDialectTypeParser(DialectAsmParser &parser, StringRef *mnemonic,
+                               Type &value) {
+  OptionalParseResult result = generatedCuteDialectTypeParser(
       static_cast<AsmParser &>(parser), mnemonic, value);
   if (result.has_value())
     return result;
@@ -1034,14 +1031,16 @@ static OptionalParseResult generatedCuteTypeParser(DialectAsmParser &parser,
   return success(!!value);
 }
 
-static LogicalResult generatedCuteTypePrinter(Type type,
-                                              DialectAsmPrinter &printer) {
+static LogicalResult
+generatedCuteDialectTypePrinter(Type type, DialectAsmPrinter &printer) {
   if (auto integer = llvm::dyn_cast<ConstrainedIntType>(type)) {
     integer.print(printer);
     return success();
   }
-  return generatedCuteTypePrinter(type, static_cast<AsmPrinter &>(printer));
+  return generatedCuteDialectTypePrinter(type,
+                                         static_cast<AsmPrinter &>(printer));
 }
+} // namespace mlir::cutlass_compiler::cute
 
 // Bits of an integer or float (tf32 is stored in 32), or of a vector of them.
 static unsigned storageBits(Type type) {

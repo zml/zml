@@ -1,0 +1,115 @@
+diff --git a/zig/lib/BUILD.bazel b/zig/lib/BUILD.bazel
+index e8835fd..f2a2d6b 100644
+--- a/zig/lib/BUILD.bazel
++++ b/zig/lib/BUILD.bazel
+@@ -19,6 +19,11 @@ zig_binary(
+ )
+ ```
+ 
++When Zig owns the final link and consumes static native libraries, rules_zig
++adds the configured C/C++ toolchain's static C++ runtime if the toolchain
++provides it through `static_link_cpp_runtimes`. An explicit request for Zig's
++bundled C++ runtime, such as a dependency on `:libc++`, takes precedence.
++
+ The Zig compiler includes a header file `zig.h` that is exposed by the
+ `:zig_header` target in this package and can be used as a regular `cc_*`
+ target dependency.
+diff --git a/zig/private/common/cdeps.bzl b/zig/private/common/cdeps.bzl
+index 4440221..7c8a02b 100644
+--- a/zig/private/common/cdeps.bzl
++++ b/zig/private/common/cdeps.bzl
+@@ -88,10 +88,17 @@ def zig_cdeps_linker_inputs(*, linking_context, solib_parents, os, abi, prefer_p
+         inputs: List; mutable, Append linker inputs to this collection.
+         args: Args; mutable, Append the C linker flags to this object.
+         data: List; mutable, Append data files to this collection.
++
++    Returns:
++        Whether static native dependencies could need the C toolchain's C++ runtime.
+     """
+     all_libraries = []
+     dynamic_libraries = []
++    has_static_dependencies = False
++    uses_zig_libcxx = False
+     for link in linking_context.linker_inputs.to_list():
++        uses_zig_libcxx = uses_zig_libcxx or "-lc++" in link.user_link_flags
++
+         # These helpers' flags were added to the Zig compile arguments.
+         if link.owner not in _LIBC_HELPERS:
+             if os == "linux" and abi and (abi.startswith("gnu") or abi.startswith("musl")):
+@@ -112,6 +119,7 @@ def zig_cdeps_linker_inputs(*, linking_context, solib_parents, os, abi, prefer_p
+             use_pic = lib.pic_static_library != None and (prefer_pic or lib.static_library == None)
+             archive = lib.pic_static_library if use_pic else lib.static_library
+             if archive:
++                has_static_dependencies = True
+                 if lib.alwayslink:
+                     # Expand the matching member list to preserve whole-archive semantics.
+                     objects = lib.pic_objects if use_pic else lib.objects
+@@ -146,6 +154,8 @@ def zig_cdeps_linker_inputs(*, linking_context, solib_parents, os, abi, prefer_p
+         uniquify = True,
+     )
+ 
++    return has_static_dependencies and not uses_zig_libcxx
++
+ def _lib_flags(arg):
+     (file, dynamic) = arg
+     if dynamic:
+diff --git a/zig/private/common/zig_build.bzl b/zig/private/common/zig_build.bzl
+index b79f64d..4439615 100644
+--- a/zig/private/common/zig_build.bzl
++++ b/zig/private/common/zig_build.bzl
+@@ -633,6 +633,14 @@ def zig_build_impl(ctx, *, kind):
+         )
+         transitive_inputs.append(c_module.transitive_inputs)
+ 
++    linkopts = location_expansion(
++        ctx = ctx,
++        targets = location_targets,
++        outputs = outputs,
++        attribute_name = "linkopts",
++        strings = ctx.attr.linkopts,
++    )
++
+     if root_module.cc_info:
+         args.add_all(
+             root_module.cc_info.linking_context.linker_inputs,
+@@ -645,7 +653,7 @@ def zig_build_impl(ctx, *, kind):
+             cdeps_inputs = []
+ 
+             # Add all cdeps linker inputs to the sandbox and zig args.
+-            zig_cdeps_linker_inputs(
++            needs_cc_runtime = zig_cdeps_linker_inputs(
+                 linking_context = root_module.cc_info.linking_context,
+                 solib_parents = solib_parents,
+                 os = zigtargetinfo.triple.os,
+@@ -656,6 +664,16 @@ def zig_build_impl(ctx, *, kind):
+                 data = direct_data,
+             )
+ 
++            if needs_cc_runtime:
++                runtime_toolchain, runtime_features = find_cc_toolchain(ctx, mandatory = False)
++                if runtime_toolchain and cc_common.is_enabled(feature_configuration = runtime_features, feature_name = "static_link_cpp_runtimes"):
++                    zig_options = [settings.args, linkopts, root_module.module_context.zigopts]
++                    zig_options.extend([module.zigopts for module in root_module.transitive_module_contexts.to_list()])
++                    if not any(["-lc++" in options for options in zig_options]):
++                        runtime_archives = runtime_toolchain.static_runtime_lib(feature_configuration = runtime_features)
++                        args.add_all(runtime_archives)
++                        transitive_inputs.append(runtime_archives)
++
+             if settings.incremental and cdeps_inputs:
+                 # Intentional user-facing warning for the accepted compiler limitation.
+                 # buildifier: disable=print
+@@ -703,14 +721,6 @@ def zig_build_impl(ctx, *, kind):
+         },
+     ) | zig_exec_group_action_kwargs()
+ 
+-    linkopts = location_expansion(
+-        ctx = ctx,
+-        targets = location_targets,
+-        outputs = outputs,
+-        attribute_name = "linkopts",
+-        strings = ctx.attr.linkopts,
+-    )
+-
+     # Pass linkopts to the final linker. Static archives have no final link.
+     # The C/C++ path passes the same linkopts to cc_common.link below.
+     if not use_cc_common_link and kind != "zig_static_library":

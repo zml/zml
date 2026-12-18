@@ -1,4 +1,4 @@
-load("@rules_zig//zig:defs.bzl", "zig_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "stablehlo",
@@ -10,4 +10,9 @@ zig_library(
         "//zml/core",
         "//zml/kernels/paged_attention/options",
     ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":stablehlo"],
 )

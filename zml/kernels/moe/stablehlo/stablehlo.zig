@@ -9,6 +9,7 @@ const nn = @import("zml/nn");
 const roundE2m1 = @import("zml/quantization").roundE2m1;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const stdx = @import("stdx");
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -24,7 +25,12 @@ pub fn gelu(x: Tensor) Tensor {
 }
 
 fn expandScales(scales: Tensor, shape: Shape) Tensor {
-    if (scales.count() == 1) return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
+    if (scales.count() == 1)
+        return scales.asScalar().convert(.f32).broad(shape.withDtype(.f32));
+
+    if (scales.rank() < shape.rank())
+        return scales.convert(.f32).broad(shape);
+
     stdx.debug.assert(scales.rank() == shape.rank(), "reference scale rank must match weights", .{});
     var result = scales.convert(.f32);
     for (0..shape.rank()) |axis| {
@@ -46,6 +52,7 @@ pub fn dequantize(linear: nn.Linear) Tensor {
         weight = weight.bitCast(.f4e2m1).merge(.{ .unpacked = .{ linear.tag, .bitcast } }).renameTag(.unpacked, linear.tag);
     }
     const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
+
     var result = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
     if (q.global_scale) |scale| result = result.mul(scale.asMultiplier().broad(result.shape()));
     return result;
@@ -73,6 +80,17 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
     }
     if (opts.input_quantization == .automatic and (!opts.quantize_input or scheme == .mxfp4)) return x.convert(dtype).convert(.f32);
     const output_dtype = if (fixed_mxfp8) .f8e4m3fn else linear.weight.dtype();
+
+    const max_value: f32 = if (output_dtype == .f8e4m3fnuz) 224 else 448;
+    if (scheme == .fp8_per_tensor) {
+        if (q.input_scale) |input_scale| {
+            const scale = input_scale.asMultiplier();
+            stdx.debug.assert(scale.rank() == 0, "reference per-tensor FP8 input scale must be scalar", .{});
+            return x.convert(.f32).div(scale).clamp(.scalar(-max_value, .f32), .scalar(max_value, .f32))
+                .convert(output_dtype).optimizationBarrier().convert(.f32).mul(scale);
+        }
+    }
+
     const group: i64 = switch (scheme) {
         .mxfp8, .fp8_block32 => 32,
         .fp8_block128 => 128,
@@ -82,18 +100,24 @@ fn roundedInput(x: Tensor, linear: nn.Linear, opts: Options, dtype: zml.DataType
     const source = if (opts.input_quantization == .mxfp8_bf16) x.convert(.bf16) else x;
     const grouped = source.convert(.f32).splitAxis(.in, .{ .group = @divExact(x.dim(.in), group), .element = group });
     const epsilon: f32 = if (scheme == .fp8_block32) 1e-4 else 1e-10;
-    const max_value: f32 = if (output_dtype == .f8e4m3fnuz) 224 else 448;
     var scale = grouped.abs().max(.element).maximum(Tensor.scalar(epsilon, .f32)).scale(1 / max_value);
-    if (scheme == .mxfp8 or scheme == .fp8_block32) scale = scale.log().scale(1 / @log(@as(f32, 2))).ceil().scale(@log(@as(f32, 2))).exp();
+    if (scheme == .mxfp8 or scheme == .fp8_block32) scale = ceilPowerOfTwo(scale);
     const broad = scale.broad(grouped.shape());
     return grouped.div(broad).clamp(Tensor.scalar(-max_value, .f32), Tensor.scalar(max_value, .f32))
         .convert(output_dtype).optimizationBarrier().convert(.f32).mul(broad).reshape(x.shape().withDtype(.f32));
 }
 
+/// The smallest power of two not below each positive normal FP32 value.
+/// `exp(ceil(log2(x)) * ln 2)` is not an exact power of two, and moves the
+/// FP8 rounding ties of BF16 activations to one side.
+fn ceilPowerOfTwo(x: Tensor) Tensor {
+    return x.bitCast(.u32).addConstant(0x7fffff).logical(.AND, Tensor.scalar(0x7f800000, .u32)).bitCast(.f32);
+}
+
 fn project(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, dtype: zml.DataType) Tensor {
     const weight = dequantize(linear).withTags(.{ .expert, .out, .in });
     const selected = weight.gather(.{ .expert = ids }, .{});
-    var result = roundedInput(x, linear, opts, dtype).dot(selected, .in);
+    var result = roundedInput(x, linear, opts, dtype).dot(selected, .in, .{});
     if (linear.bias) |bias| {
         const selected_bias = if (bias.rank() == 2)
             bias.withTags(.{ .expert, .out }).gather(.{ .expert = ids }, .{})
@@ -112,6 +136,10 @@ pub const Options = struct {
     /// CuTe additionally rounds the intermediate activation to BF16 before quantizing.
     input_quantization: enum { automatic, none, mxfp8, mxfp8_bf16 } = .automatic,
     routing_weight_placement: RoutingWeightPlacement = .after_down,
+    /// Which value of each route is rounded to the input dtype before the routes are summed in FP32.
+    /// They only differ for weights applied after the down projection: kernels that store the
+    /// projection of each route and weigh it while summing round it unweighted.
+    route_rounding: enum { weighted, unweighted } = .weighted,
 };
 
 /// Negative expert IDs denote nonlocal routes and contribute zero, including bias.
@@ -137,21 +165,39 @@ pub fn reference(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up:
     var activated = opts.activation.applyActivation(projected, .concatenated);
     if (opts.routing_weight_placement == .before_down) activated = activated.mul(weights.broad(activated.shape()));
     var output = project(activated.rename(.{ .out = .in }), down, ids, opts, input.dtype());
+    // Each route is stored in the activation dtype before the top-k reduction.
+    // Without the barrier, XLA may elide that rounding (excess precision).
+    if (opts.route_rounding == .unweighted) output = output.convert(input.dtype()).optimizationBarrier().convert(.f32);
     if (opts.routing_weight_placement == .after_down) output = output.mul(weights.broad(output.shape()));
+    if (opts.route_rounding == .weighted) output = output.convert(input.dtype()).optimizationBarrier().convert(.f32);
     output = local_routes.reshape(.{ .route = tokens * k }).broad(output.shape()).select(output, Tensor.scalar(0, output.dtype()));
-    return output.convert(input.dtype()).convert(.f32)
-        .reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
+    return output.reshape(.{ .t = tokens, .topk = k, .d = output.dim(.out) })
         .sum(.topk).squeeze(.topk).convert(input.dtype());
 }
 
 pub fn fusedExperts(input: Tensor, routing: LocalRouting, gate_up: nn.Linear, down: nn.Linear, opts: GlobalOptions) Tensor {
     stdx.debug.assert(routing.ids.dim(.topk) > 0 and routing.ids.dim(.topk) <= routing.global_num_experts, "MoE top-k must fit the global expert count", .{});
     stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "stablehlo backend scales NVFP4 activation blocks by amax/6", .{});
-    return reference(input, routing.localIds(), routing.weights, gate_up, down, .{
+    const reference_opts: Options = .{
         .activation = opts.activation,
         .quantize_input = opts.quantize_input,
         .routing_weight_placement = opts.routing_weight_placement,
-    });
+    };
+    const norm = opts.normalize.per_route_after_down orelse return reference(input, routing.localIds(), routing.weights, gate_up, down, reference_opts);
+    return sumNormalizedRoutes(referenceRoutes(input, routing.localIds(), gate_up, down, reference_opts), routing, norm);
+}
+
+/// The down projection of every route {.t, .topk, .d} in the dtype of `input`, before its
+/// routing weight: each route is projected as a token of its own. Routes with a negative
+/// expert ID are zero.
+pub fn referenceRoutes(input: Tensor, ids: Tensor, gate_up: nn.Linear, down: nn.Linear, opts: Options) Tensor {
+    const tokens = input.dim(.t);
+    const k = ids.dim(.topk);
+    const route_ids = ids.merge(.{ .route = .{ .t, .topk } }).appendAxes(.{.topk}).rename(.{ .route = .t });
+    const route_inputs = input.insertAxes(.d, .{.topk}).broad(Shape.init(.{ .t = tokens, .topk = k, .d = input.dim(.d) }, input.dtype()))
+        .merge(.{ .route = .{ .t, .topk } }).rename(.{ .route = .t });
+    return reference(route_inputs, route_ids, Tensor.scalar(1, .f32).broad(route_ids.shape().withDtype(.f32)), gate_up, down, opts)
+        .rename(.{ .t = .route }).splitAxis(.route, .{ .t = tokens, .topk = k });
 }
 
 test "MoE compliance: FP4 midpoint rounding" {

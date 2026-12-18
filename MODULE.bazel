@@ -24,6 +24,15 @@ bazel_dep(name = "patchelf", version = "0.18.0.bcr.1")
 bazel_dep(name = "pcre2", version = "10.45")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "35.0", repo_name = "com_google_protobuf")
+
+# The Zig-owned ELF link lacks section bounds for weak message defaults.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//:third_party/protobuf/zig-elf2-compat-35.0.patch"],
+    version = "35.0",
+)
+
 bazel_dep(name = "pybind11_bazel", version = "3.0.1")
 bazel_dep(name = "re2", version = "2025-11-05", repo_name = "com_googlesource_code_re2")
 bazel_dep(name = "rules_cc", version = "0.2.19")
@@ -52,12 +61,17 @@ bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_swift", version = "3.6.1", repo_name = None)
 bazel_dep(name = "rules_zig", version = "0.17.0")
 
-# Zig 0.17 ZLS support is not yet released.
+# Pinned to rules_zig main.
 archive_override(
     module_name = "rules_zig",
-    integrity = "sha256-VbmdSIShN+sogoD3yI7yrvdZNXEf2a0MNLtxLAo1vDo=",
-    strip_prefix = "rules_zig-fdad034e362e5de4190bd704cc8d17907117c57e",
-    urls = ["https://github.com/hermeticbuild/rules_zig/archive/fdad034e362e5de4190bd704cc8d17907117c57e.tar.gz"],
+    integrity = "sha256-YrYWPqxghMgRqOk7XIwbtqa2T3xtVUOVWyCKLpEyP58=",
+    patch_strip = 1,
+    patches = [
+        "//third_party/rules_zig:repair-eh-frame.patch",
+        "//third_party/rules_zig:static-cpp-runtime.patch",
+    ],
+    strip_prefix = "rules_zig-bd810a6746104a815189f22b33c938002ed11317",
+    urls = ["https://github.com/hermeticbuild/rules_zig/archive/bd810a6746104a815189f22b33c938002ed11317.tar.gz"],
 )
 
 bazel_dep(name = "tar.bzl", version = "0.10.4")
@@ -65,7 +79,25 @@ bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libxml2", version = "2.15.3")
 bazel_dep(name = "xz", version = "5.4.5.bcr.9", repo_name = "llvm_xz")
 bazel_dep(name = "zlib-ng", version = "2.3.3", repo_name = "llvm_zlib")
+
+# The zlib-compatible API installs zconf.h as a public header.
+single_version_override(
+    module_name = "zlib-ng",
+    patch_strip = 1,
+    patches = ["//:third_party/zlib-ng/public-zconf-header.patch"],
+    version = "2.3.3.bcr.2",
+)
+
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1", repo_name = "llvm_zstd")
+
+# Keep one zlib-compatible implementation in links that also use LLVM.
+single_version_override(
+    module_name = "zlib",
+    patch_strip = 1,
+    patches = ["//:third_party/zlib/use-zlib-ng.patch"],
+    version = "1.3.1.bcr.5",
+)
+
 bazel_dep(name = "with_cfg.bzl", version = "0.14.4")
 bazel_dep(name = "highway", version = "1.4.0")
 bazel_dep(name = "grpc", version = "1.80.0")
@@ -109,7 +141,7 @@ zig.index(file = "//bazel:zig_index.json")
 zig.toolchain(
     # Ensure Zig actions are run locally only
     extra_exec_compatible_with = ["//platforms:local_execution"],
-    zig_version = "0.17.0",
+    zig_version = "0.17.1",
 )
 zig.mirrors(urls = [
     "https://pkg.machengine.org/zig",
@@ -129,7 +161,11 @@ zig.mirrors(urls = [
 ])
 use_repo(zig, "zig_toolchains")
 
-register_toolchains("@rules_zig//zig/target:all")
+register_toolchains(
+    "//platforms:zig_linux_x86_64_glibc_toolchain",
+    "//platforms:zig_linux_aarch64_glibc_toolchain",
+    "@rules_zig//zig/target:all",
+)
 
 register_toolchains("@zig_toolchains//:all")
 
@@ -145,19 +181,30 @@ register_toolchains("//:translate_c_toolchain")
 register_execution_platforms("//platforms:local_execution_platform")
 
 # Use the ZLS prebuilt with the absolute-path fix for Zig 0.17.
-zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls")
+zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls", dev_dependency = True)
 zls.toolchain(
-    zig_version = "0.17.0",
+    zig_version = "0.17.1",
     zls_version = "0.17.0+hermetic.1",
 )
 use_repo(zls, "zls_toolchains")
 
-register_toolchains("@zls_toolchains//:all")
+register_toolchains(
+    "@zls_toolchains//:all",
+    dev_dependency = True,
+)
 
 ###
 
 ### LLVM Bootstrapped toolchains
 register_toolchains("@llvm//toolchain:all")
+
+osx = use_extension("@llvm//extensions:osx.bzl", "osx")
+osx.frameworks(names = [
+    "CoreFoundation",
+    "Foundation",
+    "IOKit",
+])
+osx.libraries(names = ["libIOReport"])
 ###
 
 uv = use_extension("@rules_python//python/uv:uv.bzl", "uv", dev_dependency = True)
@@ -214,7 +261,7 @@ pip.parse(
 use_repo(pip, "xprof")
 
 cpu = use_extension("//platforms/cpu:cpu.bzl", "cpu_plugin")
-use_repo(cpu, "libzml_cpu_darwin_amd64", "libzml_cpu_darwin_arm64", "libzml_cpu_linux_amd64")
+use_repo(cpu, "libzml_cpu_darwin_amd64", "libzml_cpu_darwin_arm64", "libzml_cpu_linux_amd64", "libzml_cpu_linux_arm64")
 
 cuda = use_extension("//platforms/cuda:cuda.bzl", "cuda_packages")
 use_repo(cuda, "cuda_nvml_dev_linux_sbsa", "cuda_nvml_dev_linux_x86_64", "cuda_nvtx_linux_sbsa", "cuda_nvtx_linux_x86_64", "libzml_cuda_linux_amd64", "libzml_cuda_linux_arm64", "zlib1g_linux_amd64", "zlib1g_linux_arm64")
@@ -330,8 +377,6 @@ use_repo(
     "com_google_sentencepiece",
     "cuda_tile",
     "cute_ir",
-    "flashinfer_cutlass_moe_linux_amd64",
-    "flashinfer_cutlass_moe_linux_arm64",
     "flydsl",
     "iree",
     "libvaxis",
@@ -342,7 +387,6 @@ use_repo(
     "translate-c",
     "uucode",
     "xla",
-    "zigimg",
     "zio",
 )
 
@@ -403,14 +447,6 @@ apt.install(
     manifest = "//platforms/rocm:packages.yaml",
 )
 use_repo(apt, "apt_rocm")
-
-apt.install(
-    name = "apt_oneapi",
-    lock = "//platforms/oneapi:packages.lock.json",
-    manifest = "//platforms/oneapi:packages.yaml",
-    resolve_transitive = False,
-)
-use_repo(apt, "apt_oneapi")
 
 apt.install(
     name = "apt_neuron",

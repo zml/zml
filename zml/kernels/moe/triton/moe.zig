@@ -1169,6 +1169,7 @@ pub const QuantizeNvfp4Rows = struct {
 
     fn run(b: *Builder, c: Cfg) tri.FinishError!void {
         if (c.scale_dtype != .f8e4m3fn and c.scale_dtype != .i8) return error.InvalidMlir;
+        if (!supports(c.activation)) return error.InvalidMlir;
         const a = try b.declareArgs(.{
             .x = .{ .ptr = c.input_dtype },
             .weights = .{ .ptr = c.weight_dtype orelse .f32 },
@@ -1188,15 +1189,11 @@ pub const QuantizeNvfp4Rows = struct {
         var parts: [2]Value = undefined;
         for (&parts, 0..) |*part, parity| {
             const column = pair.mul(2).add(@as(i64, @intCast(parity)));
-            var value = if (c.activation) |activation| switch (activation) {
-                .capped_swiglu => |caps| blk: {
-                    const offsets = row.mul(2 * c.width).add(column);
-                    const gate = ld(b, a.x.addPtr(offsets), in_row, c.input_dtype, 0).to(.f32);
-                    const up = ld(b, a.x.addPtr(offsets.add(c.width)), in_row, c.input_dtype, 0).to(.f32);
-                    const sigmoid = b.constant(.f32, 1.0).div(b.exp(b.constant(.f32, 0.0).sub(gate)).add(1.0));
-                    break :blk softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap));
-                },
-                else => return error.InvalidMlir,
+            var value = if (c.activation) |activation| blk: {
+                const offsets = row.mul(2 * c.width).add(column);
+                const gate = ld(b, a.x.addPtr(offsets), in_row, c.input_dtype, 0).to(.f32);
+                const up = ld(b, a.x.addPtr(offsets.add(c.width)), in_row, c.input_dtype, 0).to(.f32);
+                break :blk activate(b, activation, .{ .gate_up = .{ .gate = gate, .up = up } });
             } else ld(b, a.x.addPtr(row.mul(c.width).add(column)), in_row, c.input_dtype, 0).to(.f32);
             if (weight) |w| value = value.mul(w);
             // Rows are rounded to BF16 like the inputs of BF16 GEMMs.
@@ -1233,12 +1230,6 @@ pub const QuantizeNvfp4Rows = struct {
         const block = ar(b, @divExact(half, 8));
         const scales = toFp8(b, chosen.scales, c.scale_dtype);
         b.storeOpts(a.scales.addPtr(row.mul(blocks).add(block)), scales, .{ .mask = block.lt(blocks) });
-    }
-
-    /// `cap * tanh(x / cap)`, with the tanh written over the exponential Triton lowers.
-    fn softcap(b: *Builder, x: Value, cap: f32) Value {
-        const tanh = b.constant(.f32, 1.0).sub(b.constant(.f32, 2.0).div(b.exp(x.mul(2.0 / cap)).add(1.0)));
-        return tanh.mul(cap);
     }
 
     /// The codes of the blocks whose largest magnitude maps to `value_max`, with their
@@ -1425,7 +1416,7 @@ pub const Schedule = struct {
         const tile = start.add(pos.div(group));
         const row = pos.rem(group);
         b.storeOpts(a.perm.addPtr(p), b.select(live, tile.mul(group).add(row), b.full(&.{128}, -1, .i32)), .{ .mask = p.lt(cfg.tokens * cfg.topk) });
-        b.storeOpts(a.map.addPtr(tile.mul(group).add(row)), p, .{ .mask = live });
+        b.storeOpts(a.map.addPtr(tile.to(.i64).mul(group).add(row)), p, .{ .mask = live });
         b.storeOpts(a.sched.addPtr(tile), e, .{ .mask = live.bitAnd(row.eq(0)) });
         b.storeOpts(a.sched.addPtr(nt).addPtr(tile), counts.gather(safe, 0).sub(pos).minimum(group), .{ .mask = live.bitAnd(row.eq(0)) });
     }
@@ -1444,19 +1435,59 @@ pub const Combine = struct {
         experts: i64,
         routing_weight_placement: RoutingWeightPlacement = .before_down,
         bn: i64,
+        /// Normalizes each route's row before its after_down routing weight.
+        norm: ?Norm = null,
     };
-    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
 
-    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
-        return combineWithBn(b, c);
+    /// y = x * rsqrt(sum(x²) / hidden + eps) * scale in FP32, rounded to BF16.
+    pub const Norm = struct {
+        eps: f32,
+        /// FP32 `scale` input: null for none, {hidden} when shared, {experts, hidden} per local expert.
+        scale: ?enum { shared, per_expert },
+    };
+
+    /// Combine without a norm scale.
+    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
+    /// Combine with a norm scale.
+    pub const ScaledKernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine_scaled", .inputs = &.{ "d", "ids", "perm", "rw", "scale" }, .outputs = &.{"y"}, .run = runScaled });
+
+    /// Columns per program: a norm needs whole rows.
+    pub fn block(c: Cfg) i64 {
+        if (c.norm == null) return combineBlock(c.tokens, c.hidden);
+        // Beyond 16384 columns, the row no longer fits the registers of 8 warps.
+        if (c.hidden > 16384) std.debug.panic("mxfp4_triton_combine: a norm supports at most 16384 hidden columns, got {}", .{c.hidden});
+        return pow2(c.hidden);
     }
 
-    fn combineWithBn(b: *Builder, c: Cfg) tri.FinishError!void {
-        const a = try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
+    pub fn grid(c: Cfg) [3]i32 {
+        return .{ @intCast(c.tokens), @intCast(@divTrunc(c.hidden + block(c) - 1, block(c))), 1 };
+    }
+
+    pub fn numWarps(c: Cfg) i32 {
+        return if (c.norm != null and block(c) >= 4096) 8 else 4;
+    }
+
+    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm) |norm| if (norm.scale != null) @panic("mxfp4_triton_combine: a norm scale requires Combine.ScaledKernel");
+        return combineWithBn(b, c, false);
+    }
+
+    fn runScaled(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm == null or c.norm.?.scale == null) @panic("mxfp4_triton_combine_scaled: requires a norm scale");
+        return combineWithBn(b, c, true);
+    }
+
+    fn combineWithBn(b: *Builder, c: Cfg, comptime scaled: bool) tri.FinishError!void {
+        if (c.norm != null and c.routing_weight_placement != .after_down) @panic("mxfp4_triton_combine: a norm requires routing weights after the down projection");
+        const a = if (scaled)
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .scale = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } })
+        else
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
         const t = b.programId(.x);
-        const block = combineBlock(c.tokens, c.hidden);
-        const h = b.programId(.y).mul(block).add(ar(b, block));
-        var acc = b.zeros(&.{block}, .f32);
+        const columns = block(c);
+        const h = b.programId(.y).mul(columns).add(ar(b, columns));
+        const shared_scale = if (scaled and c.norm.?.scale.? == .shared) ld(b, a.scale.addPtr(h), h.lt(c.hidden), .f32, 0) else null;
+        var acc = b.zeros(&.{columns}, .f32);
         for (0..@intCast(c.topk)) |s| {
             const pair = t.mul(c.topk).add(@as(i64, @intCast(s)));
             const row = if (c.tokens == 1) pair.mul(c.bn) else b.load(a.perm.addPtr(pair));
@@ -1465,6 +1496,16 @@ pub const Combine = struct {
                 break :v e.ge(0).bitAnd(e.lt(c.experts));
             } else row.ge(0);
             var value = ld(b, a.d.addPtr(row.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .bf16, 0).to(.f32);
+            if (c.norm) |norm| {
+                // Masked columns and routes without a local expert load zeros: they add nothing to the sum.
+                value = value.mul(b.rsqrt(value.mul(value).sum().div(@as(f32, @floatFromInt(c.hidden))).add(norm.eps)));
+                if (scaled) value = value.mul(shared_scale orelse per_expert: {
+                    const e = b.load(a.ids.addPtr(pair)).sub(ci(b, c.expert_offset));
+                    break :per_expert ld(b, a.scale.addPtr(e.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .f32, 0);
+                });
+                // Select dropped routes out: their zero rows normalize to NaN when eps is 0.
+                value = b.select(valid.splatTo(&.{columns}), value.to(.bf16).to(.f32), b.zeros(&.{columns}, .f32));
+            }
             if (c.routing_weight_placement == .after_down) {
                 value = value.mul(ld(b, a.rw.addPtr(pair), valid, .f32, 0));
             }
@@ -1498,6 +1539,86 @@ pub const Down = struct {
     }
 };
 
+/// Activations produced by one gate/up program, from `widthDivisor()` times as many weight rows.
+/// The narrow gated tile produces two complete scale groups.
+pub fn upColumns(activation: Activation, tokens: i64) i64 {
+    return if (activation.widthDivisor() == 2 and tokens <= 8) 64 else 128;
+}
+
+/// What an activation reads per output: gated activations take a gate and an up value.
+pub const Projected = union(enum) {
+    up: Value,
+    gate_up: struct { gate: Value, up: Value },
+};
+
+/// `activation` in FP32, as `Activation.applyActivation` computes it.
+pub fn activate(b: *Builder, activation: Activation, x: Projected) Value {
+    switch (x) {
+        .up => |up| return switch (activation) {
+            .gelu => gelu(b, up),
+            .relu => up.maximum(0.0),
+            .relu2 => |params| relu2: {
+                const clamped = if (params.clamp) |cap| softcap(b, up, cap) else up;
+                const r = clamped.maximum(0.0);
+                break :relu2 r.mul(r);
+            },
+            .silu => silu(b, up),
+            .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => std.debug.panic("activation {s} reads a gate and an up value", .{@tagName(activation)}),
+        },
+        .gate_up => |projected| {
+            var gate = projected.gate;
+            var up = projected.up;
+            return switch (activation) {
+                .swiglu => |swiglu| {
+                    if (swiglu.scale != null) @panic("Triton MoE kernels do not support swiglu scale");
+                    if (swiglu.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    if (swiglu.bias) |bias| up = up.add(bias);
+                    return up.mul(silu(b, gate));
+                },
+                .swiglu_step => |step| {
+                    gate = silu(b, gate);
+                    if (step.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    return gate.mul(up);
+                },
+                .capped_swiglu => |caps| {
+                    const sigmoid = b.constant(.f32, 1.0).div(b.exp(b.constant(.f32, 0.0).sub(gate)).add(1.0));
+                    return softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap));
+                },
+                .geglu, .geglu_tanh => gelu(b, gate).mul(up),
+                .gelu, .relu, .relu2, .silu => std.debug.panic("activation {s} reads a single projection", .{@tagName(activation)}),
+            };
+        },
+    }
+}
+
+/// `x * sigmoid(x)` as `x / (1 + exp(-x))`.
+fn silu(b: *Builder, x: Value) Value {
+    const ex = b.externElementwise(&.{x.mul(-1.0)}, x.shape().constSlice(), .f32, "libdevice", "", "__nv_expf");
+    return b.divRn(x, ex.add(1.0));
+}
+
+/// The tanh approximation, as `Tensor.gelu`.
+fn gelu(b: *Builder, x: Value) Value {
+    const inner = x.add(x.mul(x).mul(x).mul(0.044715)).mul(std.math.sqrt(2.0 / std.math.pi));
+    return tanh(b, inner, 2.0).add(1.0).mul(x).mul(0.5);
+}
+
+/// `cap * tanh(x / cap)`.
+fn softcap(b: *Builder, x: Value, cap: f32) Value {
+    return tanh(b, x, 2.0 / cap).mul(cap);
+}
+
+/// `tanh(x * twice / 2)` over the exponential Triton lowers.
+fn tanh(b: *Builder, x: Value, twice: f32) Value {
+    return b.constant(.f32, 1.0).sub(b.constant(.f32, 2.0).div(b.exp(x.mul(twice)).add(1.0)));
+}
+
 const GemmConfig = struct {
     tokens: i64,
     hidden: i64,
@@ -1505,8 +1626,7 @@ const GemmConfig = struct {
     experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    // Swiglu clamping. Set to 0 to disable.
-    swiglu_limit: f32,
+    activation: Activation,
     scale_stride: i64,
     routing_weight_placement: RoutingWeightPlacement = .before_down,
     bn: i64,
@@ -1528,9 +1648,9 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
     {
         const count = if (c.tokens == 1) ci(b, 1) else b.load(a.sched.addPtr(nt).addPtr(tile));
         const pair = if (c.tokens == 1) b.full(&.{c.bn}, 0, .i32).add(tile) else if (is_up) ld(b, a.map.addPtr(tile.mul(c.bn).add(n)), n.lt(count), .i32, 0) else n;
-        const width: i64 = if (is_up and c.tokens > 8) 256 else 128;
+        const width: i64 = if (is_up) c.activation.widthDivisor() * upColumns(c.activation, c.tokens) else 128;
         const ksize = if (is_up) c.hidden else c.intermediate;
-        const rows = if (is_up) 2 * c.intermediate else c.hidden;
+        const rows = if (is_up) c.activation.widthDivisor() * c.intermediate else c.hidden;
         const m = block.mul(width).add(ar(b, width));
         const k = ar(b, c.bk);
         const ks = ar(b, @divExact(c.bk, 32));
@@ -1567,21 +1687,17 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
             break :live_row b.reshape(v, &.{ 1, width }).to(.bf16);
         } else b.permute(loop.results[0], &.{ 1, 0 }).to(.bf16);
         if (is_up) {
-            const columns = @divExact(width, 2);
-            const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
-            var g = halves[0];
-            var u = halves[1];
-            if (c.swiglu_limit > 0) {
-                g = g.minimum(c.swiglu_limit);
-                u = u.minimum(c.swiglu_limit).maximum(-c.swiglu_limit);
-            }
-            const ex = b.externElementwise(&.{g.mul(-1.0)}, &.{ epilogue_n, columns }, .f32, "libdevice", "", "__nv_expf");
-            var mid = u.mul(b.divRn(g, ex.add(1.0)));
+            const columns = upColumns(c.activation, c.tokens);
+            var mid = activate(b, c.activation, if (c.activation.widthDivisor() == 2) gated: {
+                // Gate and up rows are interleaved pairwise.
+                const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
+                break :gated .{ .gate_up = .{ .gate = halves[0], .up = halves[1] } };
+            } else .{ .up = acc.to(.f32) });
             if (c.routing_weight_placement == .before_down) {
                 const rw = if (c.tokens == 1) b.load(a.rw.addPtr(tile)) else ld(b, a.rw.addPtr(pair), n.lt(count), .f32, 0).expandDims(1);
                 mid = mid.mul(rw);
             }
-            // Compute scales and quantize directly from the FP32 SwiGLU result.
+            // Compute scales and quantize directly from the FP32 activation.
             const q = quant32(b, mid);
             const col = block.mul(columns).add(ar(b, columns));
             b.store(a.mid.addPtr(tile.mul(c.bn).add(out_n).expandDims(1).mul(c.intermediate).add(col.expandDims(0))), q.q);

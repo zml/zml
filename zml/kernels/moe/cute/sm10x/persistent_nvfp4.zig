@@ -13,20 +13,50 @@
 const std = @import("std");
 const mlir = @import("mlir");
 const nvvm = @import("mlir/dialects/nvvm");
+const stdx = @import("stdx");
 
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
 const V = cute.Value;
 const common = @import("common.zig");
-const nvfp4 = @import("nvfp4.zig");
+const Activation = @import("zml/kernels/moe/api").Activation;
+const isDirect = @import("../common/moe.zig").isDirect;
+const nvfp4 = @import("../common/nvfp4.zig");
 
 const accumulator_stages = 2;
 /// K elements of one pipeline stage: four K = 64 FP4 MMAs.
 pub const k_tile = 256;
+/// The GEMM M must be a multiple of this many rows: whole M tiles.
+pub const m_alignment = 128;
+/// The GEMM K must be a multiple of this many values: whole MMAs, each with
+/// one 128x4 scale atom. The last K tile may run past K: TMA fills what lies
+/// beyond with zero values and zero scales, whose products add nothing.
+pub const k_alignment = 64;
 /// Largest dynamic shared-memory allocation of an SM100 CTA.
 const smem_capacity = 232448;
 const mma_kind: cute.BlockScaledMmaConfig.Kind = .nvfp4_nvfp4;
+
+/// What a GEMM's M and K stand for, in the messages of `validate`.
+pub const Dims = struct {
+    projection: []const u8,
+    m: []const u8 = "M",
+    k: []const u8 = "K",
+};
+
+/// Checks the M and K of a GEMM.
+pub fn validate(cfg: Config, comptime dims: Dims) void {
+    stdx.debug.assert(@rem(cfg.m, m_alignment) == 0, "cute SM100 NVFP4 " ++ dims.projection ++ " GEMM expects " ++ dims.m ++ " to be a multiple of {}, got {}", .{ m_alignment, cfg.m });
+    stdx.debug.assert(@rem(cfg.k, k_alignment) == 0, "cute SM100 NVFP4 " ++ dims.projection ++ " GEMM expects " ++ dims.k ++ " to be a multiple of {}, got {}", .{ k_alignment, cfg.k });
+}
+
+/// GEMM tile N: the expected routes of one expert, so that each expert's
+/// weight tiles are read once per group instead of once per few rows.
+pub fn tileN(tokens: i64, experts: i64, topk: i64) i64 {
+    if (isDirect(tokens)) return 8;
+    const per_expert = std.math.divCeil(i64, tokens * topk, experts) catch unreachable;
+    return @intCast(std.math.clamp(std.math.ceilPowerOfTwoAssert(u64, @intCast(per_expert)), 16, 128));
+}
 
 /// Shared-memory plan for one tile width, laid out like the Python
 /// `SharedStorage`: barriers, epilogue scratch, then the A, B, SFA and SFB
@@ -157,19 +187,20 @@ const StagedOperands = struct {
     sfb: cute.View,
 };
 
-/// What the epilogue warps do with each finished 128xN accumulator tile.
-pub const Epilogue = enum {
+/// What the epilogue warps do with each finished 128xN accumulator tile;
+/// `buildProgram` picks it from `Config.activation`.
+const Epilogue = enum {
     /// Up projection: per-expert dequantization scale, BF16 rounding,
     /// SwiGLU of the interleaved gate/up rows (optionally clamped), the
     /// routing weight when it precedes the down projection, BF16 rounding,
     /// then NVFP4 quantization (E4M3 scale per 16 activations, scaled by the
     /// per-expert activation global scale) straight into the down GEMM's
     /// packed input and 128x4 scale layouts.
-    swiglu_nvfp4,
+    quantized,
     /// Down projection: per-expert dequantization scale and, when it follows
     /// the down projection, the routing weight, then BF16 rows stored in
     /// route order `[routes, m]`, skipping padding rows.
-    route_rows,
+    rows,
 };
 
 pub const Config = struct {
@@ -177,23 +208,22 @@ pub const Config = struct {
     /// GEMM output rows (2 x intermediate for gate/up, hidden for down).
     m: i64,
     /// Tile N: rows in one routed expert group.
-    n: i64 = 16,
-    /// Reduction dimension, a multiple of `k_tile`.
+    n: i64,
+    /// Reduction dimension, a multiple of `k_alignment`.
     k: i64,
     groups: i64,
     /// Resident CTAs of the static persistent tile scheduler: one per SM.
-    persistent_ctas: i64 = 148,
-    epilogue: Epilogue,
+    persistent_ctas: i64,
     /// Token/top-k routes; sizes the route-indexed epilogue operands.
     routes: i64,
-    /// Clamp of both halves of the fused SwiGLU, if any.
-    swiglu_limit: ?f32 = null,
-    /// Soft caps of the gate and up halves, which replace the SwiGLU's clamp.
-    capped: ?nvfp4.CappedSwiglu = null,
-    /// Multiply rows by their routing weight in this projection's epilogue.
-    routing_weights: bool = false,
+    /// The activation `upQuantized` fuses: a SwiGLU, clamped by its limit (gate
+    /// above, up on both sides), or a capped SwiGLU. `validateOptions` rejects the
+    /// others. Null for `downRows`, which stores the rows as they are.
+    activation: ?Activation,
+    /// Multiply each output row by its entry in the `routing_weights` operand.
+    scale_rows: bool,
     /// Ungrouped routing: group `g` is route `g` and holds one live row.
-    direct: bool = false,
+    direct: bool,
 
     /// Rows stored per group in the routed operands: one whole N tile.
     pub fn groupRows(self: Config) i64 {
@@ -220,7 +250,7 @@ const inputs = [_][:0]const u8{
 /// `route_inverse` maps each physical routed row to its token/top-k route;
 /// `act_scale` is the per-expert global scale of the down GEMM's NVFP4 input.
 const UpQuantized = cute.Program(Config, .{
-    .name = "zml_nvfp4_up_swiglu_zig",
+    .name = "zml_nvfp4_up_act_zig",
     .inputs = &(inputs ++ [_][:0]const u8{ "route_inverse", "routing_weights", "act_scale" }),
     .outputs = &.{ "q", "s" },
     .run = buildProgram,
@@ -252,7 +282,8 @@ pub const Inputs = struct {
 /// `[groups, m / 32 * 128]`, ready for the down GEMM. `routing_weights` is
 /// `[routes]` FP32 and `act_scale` `[experts]` FP32.
 pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_weights: zml.Tensor, act_scale: zml.Tensor) struct { q: zml.Tensor, s: zml.Tensor } {
-    std.debug.assert(cfg.epilogue == .swiglu_nvfp4);
+    stdx.debug.assert(cfg.activation != null, "cute SM100 NVFP4 up GEMM fuses an activation, got none", .{});
+    validate(cfg, .{ .projection = "up" });
     const activations = @divExact(cfg.m, 2);
     const result = UpQuantized.call(.{
         .weight = a.weight,
@@ -273,7 +304,8 @@ pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_we
 
 /// Down projection storing BF16 `[routes, m]` in token/top-k order.
 pub fn downRows(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_weights: zml.Tensor) zml.Tensor {
-    std.debug.assert(cfg.epilogue == .route_rows);
+    stdx.debug.assert(cfg.activation == null, "cute SM100 NVFP4 down GEMM stores rows without an activation, got {?}", .{cfg.activation});
+    validate(cfg, .{ .projection = "down" });
     return DownRows.call(.{
         .weight = a.weight,
         .schedule = a.schedule,
@@ -304,18 +336,21 @@ const tupleOf = common.tupleOf;
 
 fn deviceName(comptime epilogue: Epilogue) [:0]const u8 {
     return switch (epilogue) {
-        .swiglu_nvfp4 => "nvfp4_sm100_persistent_grouped_gemm_up_swiglu",
-        .route_rows => "nvfp4_sm100_persistent_grouped_gemm_down_rows",
+        .quantized => "nvfp4_sm100_persistent_grouped_gemm_up_act",
+        .rows => "nvfp4_sm100_persistent_grouped_gemm_down_rows",
     };
 }
 
 pub const tile_widths = [_]i64{ 8, 16, 32, 64, 128 };
 
+/// The epilogue follows from the activation: a GEMM that fuses one quantizes its
+/// output for the down GEMM (`upQuantized`), the others store BF16 rows.
 fn buildProgram(b: *B, cfg: Config) cute.FinishError!void {
     return switch (cfg.n) {
-        inline 8, 16, 32, 64, 128 => |n| switch (cfg.epilogue) {
-            inline else => |epilogue| buildTiledProgram(b, cfg, comptime Tile.of(n), epilogue),
-        },
+        inline 8, 16, 32, 64, 128 => |n| if (cfg.activation != null)
+            buildTiledProgram(b, cfg, comptime Tile.of(n), .quantized)
+        else
+            buildTiledProgram(b, cfg, comptime Tile.of(n), .rows),
         else => std.debug.panic("unsupported NVFP4 tile N {d}", .{cfg.n}),
     };
 }
@@ -419,8 +454,6 @@ const EpilogueTypes = struct {
 
 fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue) cute.FinishError!void {
     @setEvalBranchQuota(20_000);
-    std.debug.assert(@rem(cfg.m, 128) == 0);
-    std.debug.assert(@rem(cfg.k, k_tile) == 0);
     const L = Layouts(tile);
     const public_name = b.name;
 
@@ -433,7 +466,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
 
     b.beginFunction(deviceName(epilogue), .cuda_kernel);
     const d = try b.declareArgs(switch (epilogue) {
-        .swiglu_nvfp4 => .{
+        .quantized => .{
             .expert_ids = typed(ids_memref),
             .active_count = typed(active_memref),
             .mma = typed(mma_type),
@@ -455,7 +488,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
             .s = typed(et.s),
             .tiles_m = typed(i32_type),
         },
-        .route_rows => .{
+        .rows => .{
             .expert_ids = typed(ids_memref),
             .active_count = typed(active_memref),
             .mma = typed(mma_type),
@@ -517,7 +550,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
         .expert_count = typed(i32_type),
     };
     _ = try b.declareArgs(switch (epilogue) {
-        .swiglu_nvfp4 => .{
+        .quantized => .{
             .weight = operands.weight,
             .schedule = operands.schedule,
             .input_quant = operands.input_quant,
@@ -535,7 +568,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
             .problem_l = shape.problem_l,
             .expert_count = shape.expert_count,
         },
-        .route_rows => .{
+        .rows => .{
             .weight = operands.weight,
             .schedule = operands.schedule,
             .input_quant = operands.input_quant,
@@ -570,13 +603,13 @@ fn HostArgs(comptime epilogue: Epilogue) type {
         const routing_weights = 7;
         const act_scale = 8;
         const output = switch (epilogue) {
-            .swiglu_nvfp4 => 9,
-            .route_rows => 8,
+            .quantized => 9,
+            .rows => 8,
         };
         const scales = 10;
         const problem_m = switch (epilogue) {
-            .swiglu_nvfp4 => 11,
-            .route_rows => 9,
+            .quantized => 11,
+            .rows => 9,
         };
         const problem_n = problem_m + 1;
         const problem_k = problem_m + 2;
@@ -1121,8 +1154,7 @@ const EpilogueOperands = struct {
     rows: ?cute.View = null,
     direct: bool,
     group_rows: i64 = 0,
-    swiglu_limit: ?f32 = null,
-    capped: ?nvfp4.CappedSwiglu = null,
+    activation: ?Activation,
 };
 
 /// Warps 0-3 drain each TMEM accumulator stage into registers, release it to
@@ -1207,8 +1239,8 @@ fn runEpilogue(
         var columns: [@intCast(@min(n, 32))]V = undefined;
         inline for (&columns, 0..) |*column, i| column.* = b.vectorExtract(values, i, .i32).bitCast(.f32).mul(alpha);
         switch (epilogue) {
-            .swiglu_nvfp4 => storeTileSwiglu(b, tile, operands, routed, tile_m, group, act_scale.?, &columns, chunk),
-            .route_rows => storeTileRows(b, tile, operands, routed, tile_m, &columns, chunk),
+            .quantized => storeTileSwiglu(b, tile, operands, routed, tile_m, group, act_scale.?, &columns, chunk),
+            .rows => storeTileRows(b, tile, operands, routed, tile_m, &columns, chunk),
         }
     }
     const next_accumulator_state = advancePipeline(b, accumulator_state.index, accumulator_state.phase, accumulator_stages);
@@ -1311,16 +1343,19 @@ fn swigluRows(b: *B, comptime tile: Tile, operands: EpilogueOperands, routed: Ro
             // The reference rounds the projection to BF16.
             var gate = value.to(.bf16).to(.f32);
             var up_value = b.shuffleXor(value, 1).to(.bf16).to(.f32);
-            if (operands.swiglu_limit) |limit| {
-                gate = gate.minimum(limit);
-                up_value = up_value.maximum(-limit).minimum(limit);
+            switch (operands.activation.?) {
+                .swiglu => |swiglu| if (swiglu.limit) |limit| {
+                    gate = gate.minimum(limit);
+                    up_value = up_value.maximum(-limit).minimum(limit);
+                },
+                else => {},
             }
             // up * SiLU(gate), exp(-g) = 2^(-g * log2 e).
             const exp_neg = b.unaryF32("ex2.approx.ftz.f32", gate.mul(-std.math.log2e));
-            var result = if (operands.capped) |caps|
-                softcap(b, gate, caps.gate_cap).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0))).mul(softcap(b, up_value, caps.up_cap))
-            else
-                up_value.mul(gate).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0)));
+            var result = switch (operands.activation.?) {
+                .capped_swiglu => |caps| softcap(b, gate, caps.gate_cap).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0))).mul(softcap(b, up_value, caps.up_cap)),
+                else => up_value.mul(gate).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0))),
+            };
             if (routed.weight) |weight| result = result.mul(b.shuffleIdx(weight, c));
             // The NVFP4 quantizer reads BF16 activations.
             result = result.to(.bf16).to(.f32);
@@ -1433,7 +1468,8 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     // coordinate tensor -> local_tile -> tiled_mma.partition -> group modes
     // -> tma_partition, with the result types of the CuTe DSL.
     const m_tiles = @divExact(cfg.m, 128);
-    const k_tiles = @divExact(cfg.k, k_tile);
+    // The last K tile may be partial; see `k_alignment`.
+    const k_tiles = std.math.divCeil(i64, cfg.k, k_tile) catch unreachable;
     const m_step = b.basis(128, 1, .{1});
     const k_step = b.basis(k_tile, 1, .{0});
     const a_local_spec = b.layoutSpec(
@@ -1555,20 +1591,19 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         .alpha = view(b, d.alpha),
         .group_sizes = view(b, d.group_sizes),
         .route_inverse = view(b, d.route_inverse),
-        .routing_weights = if (cfg.routing_weights) view(b, d.routing_weights) else null,
+        .routing_weights = if (cfg.scale_rows) view(b, d.routing_weights) else null,
         .direct = cfg.direct,
         .group_rows = cfg.groupRows(),
-        .swiglu_limit = cfg.swiglu_limit,
-        .capped = cfg.capped,
+        .activation = cfg.activation,
     };
     var operands = shared_operands;
     switch (epilogue) {
-        .swiglu_nvfp4 => {
+        .quantized => {
             operands.act_scale = view(b, d.act_scale);
             operands.q = view(b, d.q);
             operands.s = view(b, d.s);
         },
-        .route_rows => operands.rows = view(b, d.rows),
+        .rows => operands.rows = view(b, d.rows),
     }
     runEpilogue(b, tile, epilogue, storage, tmem_holding, active, d.tiles_m, direct, operands);
     epilogue_warps.close();
@@ -1653,13 +1688,13 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     };
     const activations = @divExact(cfg.m, 2);
     const launch = switch (epilogue) {
-        .swiglu_nvfp4 => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
+        .quantized => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
             b.makeTensorView(b.arg(host_arg.act_scale), per_expert),
             b.makeTensorView(b.recastPointer(b.arg(host_arg.output), .i32, .gmem, 16), b.staticLayout(b.layoutSpec(.{ cfg.routedRows(), @divExact(activations, 8) }, .{ @divExact(activations, 8), 1 }))),
             b.makeTensorView(b.arg(host_arg.scales), b.staticLayout(b.layoutSpec(.{ cfg.groups, @divExact(activations, 16) * 128 }, .{ @divExact(activations, 16) * 128, 1 }))),
             tiles_m,
         }),
-        .route_rows => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
+        .rows => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
             b.makeTensorView(b.arg(host_arg.output), b.staticLayout(b.layoutSpec(.{ @max(cfg.routes, 1), cfg.m }, .{ cfg.m, 1 }))),
             tiles_m,
         }),
@@ -1669,17 +1704,24 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
 
 test "NVFP4 GEMM programs emit their host launch for every tile width" {
     inline for (tile_widths) |n| {
-        inline for (.{ .{ UpQuantized, Epilogue.swiglu_nvfp4, 4608, 5120 }, .{ DownRows, Epilogue.route_rows, 5120, 2304 } }) |program| {
+        // The last two have a K that is not a multiple of `k_tile`.
+        inline for (.{
+            .{ UpQuantized, Epilogue.quantized, 4608, 5120 },
+            .{ DownRows, Epilogue.rows, 5120, 2304 },
+            .{ UpQuantized, Epilogue.quantized, 1152, 1152 },
+            .{ DownRows, Epilogue.rows, 1152, 576 },
+        }) |program| {
             const cfg: Config = .{
                 .experts = 192,
                 .m = program[2],
                 .n = n,
                 .k = program[3],
                 .groups = 227,
-                .epilogue = program[1],
+                .persistent_ctas = 148,
                 .routes = 576,
                 .direct = n == 8,
-                .routing_weights = program[1] == .route_rows,
+                .activation = if (program[1] == .quantized) .{ .swiglu = .{} } else null,
+                .scale_rows = program[1] == .rows,
             };
             const ir = try program[0].emit(std.testing.allocator, cfg);
             defer std.testing.allocator.free(ir);

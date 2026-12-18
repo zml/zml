@@ -5,14 +5,14 @@
 //! inputs peeled as sync copy; `trace_scopes`. Unsupported features panic.
 
 const std = @import("std");
+
 const func = @import("mlir/dialects/func");
 const memref = @import("mlir/dialects/memref");
 const mlir = @import("mlir");
-const scf = @import("mlir/dialects/scf");
-const builder = @import("builder.zig");
-
 const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
+const scf = @import("mlir/dialects/scf");
 
+const builder = @import("builder.zig");
 const Builder = builder.Builder;
 const Value = builder.Value;
 const DType = builder.DType;
@@ -46,10 +46,25 @@ pub const IndexMapFn = *const fn (b: *Builder, indices: []const Value, ctx: ?*an
 /// Working window for one pipeline operand. Body must re-emit
 /// `memref_slice`/`squeeze` at each use site. `slot == null` ⇒ trivial-windowing;
 /// `buf == null` ⇒ no operand.
-pub const RefWindow = struct { buf: ?Value = null, slot: ?Value = null };
+pub const RefWindow = struct {
+    buf: ?Value = null,
+    slot: ?Value = null,
+
+    /// The current slot as a `shape` ref: `buf` when trivially windowed, else `Builder.memRefSlot`.
+    pub fn view(self: RefWindow, b: *Builder, shape: []const i64) Value {
+        const buf = self.buf.?;
+        const slot = self.slot orelse return buf;
+        return b.memRefSlot(buf, slot, shape);
+    }
+};
 
 /// The pipeline body — `pallas_call`'s inner kernel.
 pub const BodyFn = *const fn (b: *Builder, grid_indices: []const Value, refs: []const RefWindow, scratches: []const Value, ctx: ?*anyopaque) FinishError!void;
+
+/// Optional prologue hook invoked after trivial input DMAs complete and while initial
+/// non-trivial prefetches are still in flight. `trivial_refs` exposes `.buf` for trivial
+/// operands (non-trivial entries have `.buf == null`).
+pub const PrologueFn = *const fn (b: *Builder, trivial_refs: []const RefWindow, scratches: []const Value, ctx: ?*anyopaque) FinishError!void;
 
 // Optional overrides for a buffered reference's DMA operations.
 // Unspecified operations retain the standard pipeline behavior.
@@ -83,7 +98,7 @@ pub const PipeSpec = struct {
 
     /// Optional custom DMA behavior for this operand.
     transfer_strategy: ?BufferedRefStrategy = null,
-    /// Override the role infered from whether this spec appears
+    /// Override the role inferred from whether this spec appears
     /// in `in_specs` or `out_specs`
     buffer_type: ?BufferType = null,
 };
@@ -91,6 +106,7 @@ pub const PipeSpec = struct {
 pub const PipelineOpts = struct {
     body: BodyFn,
     body_ctx: ?*anyopaque = null,
+    prologue: ?PrologueFn = null,
     /// Dynamic (`i32`) grid bounds. Comptime: pass `b.constant(.i32, N)`.
     grid: []const Value,
     /// One per HBM input ref (slot `null` <-> `None` spec).
@@ -140,11 +156,17 @@ pub fn emitPipeline(
     {
         var when = b.openIf(b.cmpi(.sgt, num_steps, c0_i32));
         {
-            for (brefs.items) |*br| if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) br.syncCopyIn(b);
+            // Enqueue all trivial inputs first so they overlap with each other and with initial
+            // non-trivial tile prefetches.
+            for (brefs.items) |*br| {
+                if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) {
+                    b.enqueueDma(br.src, br.window_ref, br.sem_recvs.?, .{});
+                }
+            }
 
             const num_stages = blk: {
                 var m: usize = 2;
-                for (brefs.items) |br| if (br.buffer_count > m) {
+                for (brefs.items) |br| if (!br.is_trivial and br.buffer_count > m) {
                     m = br.buffer_count;
                 };
                 break :blk m;
@@ -157,6 +179,21 @@ pub fn emitPipeline(
                 }
                 for (brefs.items) |*br| sched0.initializeStep(b, br, step);
                 if (opts.trace_scopes) b.traceStop();
+            }
+
+            for (brefs.items) |*br| {
+                if (br.is_trivial and (br.buffer_type == .input or br.buffer_type == .input_output)) {
+                    b.waitDma2(br.sem_recvs.?, br.src, br.window_ref, .{});
+                }
+            }
+
+            if (opts.prologue) |prologue| {
+                var trivial_refs = a.alloc(RefWindow, refs.len) catch unreachable;
+                for (trivial_refs) |*r| r.* = .{};
+                for (brefs.items) |*br| {
+                    if (br.is_trivial) trivial_refs[br.spec_index] = .{ .buf = br.window_ref };
+                }
+                try prologue(b, trivial_refs, scratches, opts.body_ctx);
             }
 
             // iter_args: each bref's slots in spec order (see appendSlotInits), then grid indices.
@@ -189,6 +226,9 @@ pub fn emitPipeline(
             sched.recomputeDerivedIndices(b);
 
             for (brefs.items) |*br| {
+                if (br.buffer_type == .input_output) sched.waitOut(b, br);
+            }
+            for (brefs.items) |*br| {
                 if (br.buffer_type == .input or br.buffer_type == .input_output)
                     sched.copyIn(b, br);
             }
@@ -220,7 +260,7 @@ pub fn emitPipeline(
                     sched.copyOut(b, br);
             }
             for (brefs.items) |*br| {
-                if (br.buffer_type == .output or br.buffer_type == .input_output)
+                if (br.buffer_type == .output)
                     sched.waitOut(b, br);
             }
 
@@ -345,7 +385,11 @@ pub const BufferedRef = struct {
             const ty = mlir.Type.memRef(elem, shape, null, vmem);
             self.window_ref = memRefAlloca(b, ty);
         }
-        if (!self.is_trivial) {
+        if (self.is_trivial) {
+            if (self.buffer_type == .input or self.buffer_type == .input_output) {
+                self.sem_recvs = semAllocOp(b, dmaSemRefTy(b, null));
+            }
+        } else {
             const sem_arr_ty = dmaSemRefTy(b, self.buffer_count);
             if (self.buffer_type == .input or self.buffer_type == .input_output) self.sem_recvs = semAllocOp(b, sem_arr_ty);
             if (self.buffer_type == .output or self.buffer_type == .input_output) self.sem_sends = semAllocOp(b, sem_arr_ty);
@@ -503,15 +547,17 @@ pub const BufferedRef = struct {
                         .scalar => |v| v,
                         .slice => @panic("emitPipeline: blocked dim must get a scalar index"),
                     };
-                    base[d] = if (n == 1) idx else idx.mul(@as(i32, @intCast(n)));
+                    base[d] = if (n == 1) idx else idx.mul(@as(i32, @intCast(n))); // Where DMA transfer starts for this blocked dimension
                     const dim_size = self.spec.full_shape[d];
-                    if (@mod(dim_size, n) == 0) {
+                    const tail = @mod(dim_size, n); // How many elements are left in the partial block
+                    if (tail == 0) {
                         size[d] = null;
                     } else {
-                        const tiling: i64 = if (d == bs.len - 1) 128 else if (bs.len >= 2 and d == bs.len - 2) 8 else 1;
-                        const clamped = @min(n, dim_size);
-                        const sz_const = @divFloor(clamped + tiling - 1, tiling) * tiling;
-                        size[d] = b.emit(mosaic_tpu.assume_multiple(b.ctx, b.constant(.i32, sz_const).inner, @as(i32, @intCast(tiling)), b.loc()));
+                        const tiling: i64 = if (d == bs.len - 1) b.target.num_lanes else if (bs.len >= 2 and d == bs.len - 2) b.target.num_sublanes else 1;
+                        const is_last = b.cmpi(.eq, idx, b.constant(.i32, @divFloor(dim_size, n)));
+                        const tail_size = b.constant(.i32, std.mem.alignForward(i64, tail, tiling));
+                        const full_size = b.constant(.i32, std.mem.alignForward(i64, n, tiling));
+                        size[d] = b.assumeMultiple(b.select(is_last, tail_size, full_size), @intCast(tiling));
                     }
                 },
                 .bounded_slice => {
@@ -520,37 +566,25 @@ pub const BufferedRef = struct {
                         .slice => |s| s,
                     };
                     const tiling: i32 = self.spec.bounded_slice_tiling;
-                    const dim_size = self.spec.full_shape[d];
                     base[d] = sl.start;
                     if (self.spec.bounded_slice_skip_clamp) {
-                        size[d] = b.emit(mosaic_tpu.assume_multiple(b.ctx, sl.size.inner, tiling, b.loc()));
+                        size[d] = b.assumeMultiple(sl.size, tiling);
                         continue;
                     }
-                    // Prologue shortcut: Python-int 0 start ⇒ `_round_up_to_nearest_multiple` folds.
-                    if (static_zero_start and sl.start.asConstantInt() == @as(?i64, 0)) {
-                        const is_oob = b.cmpi(.sgt, sl.size, b.constant(.i32, dim_size));
-                        const sz = b.select(is_oob, b.constant(.i32, dim_size), sl.size);
-                        size[d] = b.emit(mosaic_tpu.assume_multiple(b.ctx, sz.inner, tiling, b.loc()));
-                        continue;
-                    }
-                    const is_oob = b.cmpi(.sgt, b.addi(sl.start, sl.size), b.constant(.i32, dim_size));
-                    const rounded = blk: {
-                        if (tiling == 1) break :blk b.subi(b.constant(.i32, dim_size + 1), sl.start);
-                        // lax sign-fixup for `jnp.remainder`.
-                        const m = b.lift(tiling);
-                        const c0 = b.constant(.i32, 0);
-                        const rem_arg = b.subi(b.constant(.i32, dim_size), sl.start);
-                        const r = b.remsi(rem_arg, m);
-                        const r_nz = b.cmpi(.ne, r, c0);
-                        const r_neg = b.cmpi(.slt, r, c0);
-                        const fixup = b.andi(r_neg, r_nz);
-                        const r_plus = b.addi(r, m);
-                        const floormod = b.select(fixup, r_plus, r);
-                        const round_down = b.subi(rem_arg, floormod);
-                        break :blk b.addi(round_down, m);
+
+                    const dim_size = b.constant(.i32, self.spec.full_shape[d]);
+                    const remaining = if (static_zero_start and sl.start.asConstantInt() == @as(?i64, 0))
+                        dim_size
+                    else
+                        b.subi(dim_size, sl.start);
+                    const clamped = b.minsi(sl.size, remaining); // number of elements that fit within the remaining dimension
+                    const rounded = if (tiling == 1) clamped else blk: {
+                        // Adding `tiling - 1` before dividing ensures we round up to the next multiple of the tile size (and preserves already aligned lengths)
+                        const tile = b.constant(.i32, tiling);
+                        const tiles = b.divui(clamped.add(tiling - 1), tile);
+                        break :blk b.muli(tiles, tile);
                     };
-                    const sz = b.select(is_oob, rounded, sl.size);
-                    size[d] = b.emit(mosaic_tpu.assume_multiple(b.ctx, sz.inner, tiling, b.loc()));
+                    size[d] = b.assumeMultiple(rounded, tiling);
                 },
             }
         }
@@ -590,65 +624,23 @@ pub const BufferedRef = struct {
         const a = b.arena.allocator();
         const bs = self.spec.block_shape.?;
         const c0 = b.constant(.i32, 0);
-        const nd = 1 + self.block_compact.len;
-        var base = a.alloc(Value, nd) catch unreachable;
-        var result_shape = a.alloc(i64, nd) catch unreachable;
+        var base = a.alloc(Value, 1 + self.block_keep.len) catch unreachable;
+        var shape = a.alloc(i64, self.block_keep.len) catch unreachable;
         var dyn = std.ArrayList(Value).initCapacity(a, self.block_keep.len) catch unreachable;
         base[0] = slot;
-        result_shape[0] = 1;
         for (self.block_keep, 0..) |sd, ci| {
             base[ci + 1] = c0;
             if (dma.size[sd]) |sz| {
-                result_shape[ci + 1] = kDyn;
+                shape[ci] = kDyn;
                 dyn.appendAssumeCapacity(sz);
             } else {
-                result_shape[ci + 1] = switch (bs[sd]) {
+                shape[ci] = switch (bs[sd]) {
                     .blocked => |n| n,
                     else => unreachable,
                 };
             }
         }
-        const sliced = b.memRefSlice(self.window_ref, base, result_shape, dyn.items);
-        const squeezed_shape = a.alloc(i64, self.block_compact.len) catch unreachable;
-        @memcpy(squeezed_shape, result_shape[1..]);
-        return b.memRefSqueeze(sliced, squeezed_shape);
-    }
-
-    fn semAt(b: *Builder, sem_array: Value, i: Value) Value {
-        const sliced = b.memRefSlice(sem_array, &.{i}, &.{1}, &.{});
-        return b.memRefSqueeze(sliced, &.{});
-    }
-
-    fn currentRef(self: *BufferedRef, b: *Builder) Value {
-        if (self.is_trivial or !self.isBuffered()) return self.window_ref;
-        const slot = switch (self.buffer_type) {
-            .output => b.remui(self.copy_out_slot.?, b.constant(.i32, self.buffer_count)),
-            .input => b.remui(self.wait_in_slot.?, b.constant(.i32, self.buffer_count)),
-        };
-        const a = b.arena.allocator();
-        const nd = 1 + self.block_compact.len;
-        var base = a.alloc(Value, nd) catch unreachable;
-        var result_shape = a.alloc(i64, nd) catch unreachable;
-        const c0 = b.constant(.i32, 0);
-        base[0] = slot;
-        result_shape[0] = 1;
-        for (self.block_compact, 0..) |n, ci| {
-            base[ci + 1] = c0;
-            result_shape[ci + 1] = n;
-        }
-        const sliced = b.memRefSlice(self.window_ref, base, result_shape, &.{});
-        return b.memRefSqueeze(sliced, self.block_compact);
-    }
-
-    fn syncCopyIn(self: *BufferedRef, b: *Builder) void {
-        const blk = mlir.Block.init(&.{}, &.{});
-        b.pushBlock(blk);
-        const sem = semAllocOp(b, dmaSemRefTy(b, null));
-        b.enqueueDma(self.src, self.window_ref, sem, .{});
-        b.waitDma2(sem, self.src, self.window_ref, .{});
-        _ = mosaic_tpu.yield(b.ctx, &.{}, b.loc()).appendTo(blk);
-        b.popBlock();
-        _ = mosaic_tpu.region(b.ctx, blk, &.{}, b.loc()).appendTo(b.currentBlock());
+        return b.memRefAt(self.window_ref, base, shape, dyn.items);
     }
 
     fn syncCopyOut(self: *BufferedRef, b: *Builder) void {
@@ -670,7 +662,7 @@ pub const BufferedRef = struct {
         const dma = self.getDmaSlice(b, indices, static_zero_start);
         const src_sl = self.sliceSrc(b, dma);
         const dst_sl = self.sliceWindowAt(b, slot, dma);
-        const sem = semAt(b, self.sem_recvs.?, slot);
+        const sem = b.semAt(self.sem_recvs.?, &.{slot});
         b.enqueueDma(src_sl, dst_sl, sem, .{});
     }
 
@@ -679,7 +671,7 @@ pub const BufferedRef = struct {
         const slot = b.remui(self.wait_in_slot.?, b.constant(.i32, self.buffer_count));
         const src_sl = self.sliceSrc(b, dma);
         const dst_sl = self.sliceWindowAt(b, slot, dma);
-        const sem = semAt(b, self.sem_recvs.?, slot);
+        const sem = b.semAt(self.sem_recvs.?, &.{slot});
         b.waitDma2(sem, src_sl, dst_sl, .{});
     }
 
@@ -690,7 +682,7 @@ pub const BufferedRef = struct {
         // Pallas evaluates `src` (VMEM window) before `dst` (HBM).
         const src_sl = self.sliceWindowAt(b, slot, dma);
         const dst_sl = self.sliceSrc(b, dma);
-        const sem = semAt(b, self.sem_sends.?, slot);
+        const sem = b.semAt(self.sem_sends.?, &.{slot});
         b.enqueueDma(src_sl, dst_sl, sem, .{});
     }
 
@@ -700,7 +692,7 @@ pub const BufferedRef = struct {
         const dma = self.getDmaSlice(b, indices, false);
         const src_sl = self.sliceWindowAt(b, slot, dma);
         const dst_sl = self.sliceSrc(b, dma);
-        const sem = semAt(b, self.sem_sends.?, slot);
+        const sem = b.semAt(self.sem_sends.?, &.{slot});
         b.waitDma2(sem, src_sl, dst_sl, .{});
     }
 
@@ -764,7 +756,7 @@ pub const BufferedRef = struct {
     }
 
     pub fn receiveSemaphoreAt(self: *const BufferedRef, b: *Builder, slot: Value) Value {
-        return semAt(b, self.sem_recvs.?, slot);
+        return b.semAt(self.sem_recvs.?, &.{slot});
     }
 
     pub fn copyOutSlot(self: *const BufferedRef, b: *Builder) Value {
@@ -782,7 +774,7 @@ pub const BufferedRef = struct {
         b: *Builder,
         slot: Value,
     ) Value {
-        return semAt(b, self.sem_sends.?, slot);
+        return b.semAt(self.sem_sends.?, &.{slot});
     }
 };
 
@@ -911,7 +903,8 @@ const Scheduler = struct {
 
         const pred = if (step == 0) self.first_step else blk: {
             const block_changed = indicesDiffer(b, br, self.fetchIndices(step), self.fetchIndices(step - 1));
-            break :blk b.andi(self.first_step, block_changed);
+            const within_work = b.cmpi(.slt, b.constant(.i32, step), self.num_steps);
+            break :blk b.andi(b.andi(self.first_step, block_changed), within_work);
         };
         const fetch_indices = self.fetchIndices(step);
         if (step == 0) {
@@ -1144,4 +1137,100 @@ test "trivial input-output ref is copied in and out" {
     // One enqueue/wait pair for copy_in, one for copy_out.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "tpu.enqueue_dma"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "tpu.wait_dma"));
+}
+
+test "bounded DMA slice clamps to the exact remainder for unit tiling" {
+    const spec: PipeSpec = .{
+        .full_shape = &.{ 100, 128 },
+        .dtype = .bf16,
+        .block_shape = &.{ .{ .bounded_slice = 16 }, .{ .blocked = 128 } },
+    };
+
+    try expectEmittedDmaSize(spec, &.{ 90, 16 }, false, 10);
+}
+
+test "bounded DMA slice rounds only partial tiles" {
+    const spec: PipeSpec = .{
+        .full_shape = &.{ 100, 128 },
+        .dtype = .bf16,
+        .block_shape = &.{ .{ .bounded_slice = 112 }, .{ .blocked = 128 } },
+        .bounded_slice_tiling = 8,
+    };
+
+    try expectEmittedDmaSize(spec, &.{ 88, 16 }, false, 16);
+    try expectEmittedDmaSize(spec, &.{ 88, 8 }, false, 8);
+    try expectEmittedDmaSize(spec, &.{ 88, 5 }, false, 8);
+
+    var aligned_spec = spec;
+    aligned_spec.full_shape = &.{ 104, 128 };
+    try expectEmittedDmaSize(aligned_spec, &.{ 96, 16 }, false, 8);
+    try expectEmittedDmaSize(aligned_spec, &.{ 104, 16 }, false, 0);
+
+    // The prologue copy and the wait must use the same length at zero start.
+    try expectEmittedDmaSize(spec, &.{ 0, 112 }, true, 104);
+    try expectEmittedDmaSize(spec, &.{ 0, 112 }, false, 104);
+}
+
+test "blocked DMA slice uses the remaining length at the trailing block" {
+    const spec: PipeSpec = .{
+        .full_shape = &.{ 300, 128 },
+        .dtype = .bf16,
+        .block_shape = &.{ .{ .blocked = 128 }, .{ .blocked = 128 } },
+    };
+
+    try expectEmittedDmaSize(spec, &.{1}, false, 128);
+    try expectEmittedDmaSize(spec, &.{2}, false, 48);
+}
+
+fn expectEmittedDmaSize(spec: PipeSpec, indices: []const i32, static_zero_start: bool, expected_size: i64) !void {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    builder.registerDialects(registry);
+    func.registerExtensions(registry);
+    mlir.registerPasses("Transforms");
+
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+
+    var b = try Builder.init(std.testing.allocator, ctx, "dma_slice_size", &.{
+        .{ .name = "src", .kind = .{ .ref = .{
+            .shape = spec.full_shape,
+            .dtype = spec.dtype,
+            .memory_space = .hbm,
+        } } },
+    }, &.{DType.i32.toMlir(ctx)});
+    defer b.deinit();
+
+    var test_spec = spec;
+    test_spec.index_map = struct {
+        fn map(kernel: *Builder, values: []const Value, _: ?*anyopaque) []const BlockIndex {
+            const mapped = kernel.arena.allocator().alloc(BlockIndex, 2) catch unreachable;
+            mapped[0] = if (values.len == 1)
+                .{ .scalar = values[0] }
+            else
+                .{ .slice = .{ .start = values[0], .size = values[1] } };
+            mapped[1] = .{ .scalar = kernel.constant(.i32, 0) };
+            return mapped;
+        }
+    }.map;
+    const ref = BufferedRef.create(&b, test_spec, .input, b.arg(0), 0);
+
+    var index_values: [2]Value = undefined;
+    for (indices, index_values[0..indices.len]) |index, *value| value.* = b.constant(.i32, index);
+
+    // Compute where the DMA slice starts and how many elements it spans along each tensor axis.
+    const dma = ref.getDmaSlice(&b, index_values[0..indices.len], static_zero_start);
+    const annotated_size = dma.size[0] orelse return error.MissingDynamicSize;
+    const assumption = annotated_size.inner.owner().?;
+    try std.testing.expectEqualStrings("tpu.assume_multiple", assumption.name());
+
+    // The input to tpu.assume_multiple is the already-rounded DMA length.
+    // Return it so MLIR can fold the calculation to a constant for comparison with expected_size.
+    const computed_size: Value = .{ .inner = assumption.operand(0), .kernel = &b };
+    std.testing.allocator.free(try b.finishOpts(&.{computed_size}, .{ .canonicalize = true }));
+
+    // Read computed_size from the function's return operand after canonicalization folds it to a constant.
+    const returned: Value = .{ .inner = b.currentBlock().terminator().?.operand(0), .kernel = &b };
+    try std.testing.expectEqual(@as(?i64, expected_size), returned.asConstantInt());
 }

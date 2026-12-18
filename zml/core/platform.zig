@@ -9,8 +9,6 @@ const stdx = @import("stdx");
 pub const Target = @import("platforms").Platform;
 
 const Exe = @import("exe.zig").Exe;
-const flashinfer_cutlass_contract = @import("flashinfer_cutlass/contract.zig");
-const flashinfer_cutlass_runtime = @import("flashinfer_cutlass/runtime.zig");
 const pjrtx = @import("pjrtx.zig");
 const Sharding = @import("Sharding.zig");
 const zml = @import("core.zig");
@@ -34,6 +32,14 @@ fn disableXlaLogs() void {
     );
 }
 
+fn bumpXlaHostMemoryLimit() void {
+    _ = c.setenv(
+        "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB",
+        std.c.getenv("XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB") orelse "192",
+        1,
+    );
+}
+
 fn validateDeviceCount(target: Target, num_devices: usize) !void {
     if (num_devices == 0) {
         log.err("The selected platform requires at least 1 device, got {}", .{num_devices});
@@ -53,6 +59,7 @@ fn loadOrGetApi(allocator: std.mem.Allocator, io: std.Io, target: Target) !*cons
     return switch (target) {
         inline else => |tgt| api_map.get(tgt) orelse b: {
             disableXlaLogs();
+            bumpXlaHostMemoryLimit();
             const api = try tgt.load(allocator, io);
             api_map.set(tgt, api);
             break :b api;
@@ -90,11 +97,11 @@ pub const Memory = struct {
     pub fn isOfKind(self: Memory, kind_: Kind) bool {
         switch (self.platform.target) {
             .cuda, .rocm, .oneapi, .tpu, .furiosa => {
-                const zml_kind: Memory.Kind = switch (self.kind().len) {
-                    "device".len => .device,
-                    "pinned_host".len => .host_pinned,
-                    "unpinned_host".len => .host_unpinned,
-                    else => std.debug.panic("unknown memory {s}", .{self.kind()}),
+                const pjrt_kind = self.pjrt_memory.kind(self.platform.pjrt_api) orelse return false;
+                const zml_kind: Memory.Kind = switch (pjrt_kind) {
+                    .device => .device,
+                    .host_pinned => .host_pinned,
+                    .host_unpinned => .host_unpinned,
                 };
                 return zml_kind == kind_;
             },
@@ -250,7 +257,7 @@ fn sortDevicesById(target: Target, devices: []Device) void {
 // State union tagged on target platform to handle related resources
 pub const State = union(Target) {
     cpu: void,
-    cuda: CudaState,
+    cuda: void,
     rocm: void,
     tpu: void,
     neuron: void,
@@ -258,21 +265,10 @@ pub const State = union(Target) {
     metal: void,
     furiosa: void,
 
-    pub const CudaState = struct {
-        flashinfer_cutlass_moe_runners: ?*flashinfer_cutlass_runtime.Runners = null,
-
-        fn deinit(self: *CudaState) void {
-            if (self.flashinfer_cutlass_moe_runners) |runners| {
-                runners.deinit();
-                self.flashinfer_cutlass_moe_runners = null;
-            }
-        }
-    };
-
     pub fn init(target: Target) State {
         return switch (target) {
             .cpu => .{ .cpu = {} },
-            .cuda => .{ .cuda = .{} },
+            .cuda => .{ .cuda = {} },
             .rocm => .{ .rocm = {} },
             .tpu => .{ .tpu = {} },
             .neuron => .{ .neuron = {} },
@@ -283,10 +279,7 @@ pub const State = union(Target) {
     }
 
     pub fn deinit(self: *State) void {
-        switch (self.*) {
-            .cuda => |*cuda_state| cuda_state.deinit(),
-            else => {},
-        }
+        _ = self;
     }
 };
 
@@ -315,6 +308,7 @@ pub const Platform = struct {
 
         var named_values_buf: [16]pjrt.NamedValue = undefined;
         const pjrt_client = try pjrt.Client.init(api, options.toNamedValues(target, &named_values_buf));
+        errdefer pjrt_client.deinit(api);
         const pjrt_devices = pjrt_client.addressableDevices(api);
         try validateDeviceCount(target, pjrt_devices.len);
         if (pjrt_devices.len > MAX_NUM_DEVICES) {
@@ -379,15 +373,6 @@ pub const Platform = struct {
                 .custom => |builder| builder(arena, target, devices),
             };
             platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
-        }
-
-        switch (target) {
-            .cuda => {
-                cuda.initFlashinferCutlass(platform, io) catch |err| {
-                    log.warn("Failed to initialize Flashinfer CUTLASS MoE: {}", .{err});
-                };
-            },
-            else => {},
         }
 
         platform.registerFfi(
@@ -638,6 +623,7 @@ pub const Platform = struct {
             logical,
             .suggest(logical, &platform.physical_mesh),
         ) catch |err| switch (err) {
+            error.ExistingMesh => std.debug.panic("Another mesh already exists with this name: {s}", .{name}),
             error.InvalidPhysicalMesh, error.InvalidStrategy, error.InvalidPhysicalAxis, error.OverlappingLogicalAxes => {
                 std.debug.panic("ZML failed to create a valid mesh for logical mesh: {f}\nand physical_mesh: {f}\nPlease report this bug.", .{ logical, platform.physical_mesh });
             },
@@ -653,9 +639,9 @@ pub const Platform = struct {
     pub fn registerMeshWithStrategy(platform: *Platform, name: []const u8, logical: Sharding.LogicalMesh, strategy: Sharding.Strategy) !*const Sharding.Mesh {
         const arena = platform.arena.allocator();
         const entry = try platform.meshes.getOrPut(arena, name);
-        if (entry.found_existing) {
-            std.debug.panic("Another mesh already exists with this name: {s}", .{name});
-        }
+        if (entry.found_existing) return error.ExistingMesh;
+
+        errdefer _ = platform.meshes.pop();
 
         const owned_name = try arena.dupe(u8, name);
         const owned_mesh = try arena.create(Sharding.Mesh);
@@ -664,6 +650,41 @@ pub const Platform = struct {
         entry.value_ptr.* = owned_mesh;
 
         return owned_mesh;
+    }
+
+    test "registerMeshWithStrategy doesn't override an existing mesh" {
+        var platform: Platform = undefined;
+        platform.arena = .init(std.testing.allocator);
+        defer platform.arena.deinit();
+        platform.meshes = .empty;
+        platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+        }));
+
+        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const strategy: Sharding.Strategy = .parseBindings(.{ .batch = .link_x });
+        const existing = try platform.registerMeshWithStrategy("existing", logical, strategy);
+
+        try std.testing.expectEqual(existing, platform.meshes.get("existing").?);
+        try std.testing.expectError(error.ExistingMesh, platform.registerMeshWithStrategy("existing", logical, strategy));
+    }
+
+    test "registerMeshWithStrategy doesn't leak dangling entries when Mesh.init fails" {
+        var platform: Platform = undefined;
+        platform.arena = .init(std.testing.allocator);
+        defer platform.arena.deinit();
+        platform.meshes = .empty;
+        platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
+            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+        }));
+
+        const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
+        const invalid: Sharding.Strategy = .parseBindings(.{ .batch = .link_y });
+
+        try std.testing.expectError(error.InvalidPhysicalAxis, platform.registerMeshWithStrategy("retry", logical, invalid));
+        try std.testing.expectEqual(@as(usize, 0), platform.meshes.count());
     }
 
     fn memoryFromPjrt(self: *const Platform, pjrt_memory: *const pjrt.Memory) *const Memory {
@@ -692,14 +713,12 @@ pub const Platform = struct {
                 const default = platform.pjrt_client.defaultMemoryLayout(platform.pjrt_api, element_type, dims) catch @panic("Failed to get default memory layout");
                 return default.toMemoryLayout();
             },
-            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal => .{
-                // If this is the default layout on the platform, there is no point calling PJRT
-                .tiled = .{
-                    .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
-                    .tile_dims = &.{},
-                    .tile_dims_sizes = &.{},
-                },
-            },
+            // These platforms use the same default layout as PJRT.
+            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal => .tiled(.{
+                .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
+                .tile_dims = &.{},
+                .tile_dims_sizes = &.{},
+            }),
         };
     }
 
@@ -734,7 +753,7 @@ pub const CreateOptions = struct {
     neuron: struct {} = .{},
     furiosa: Furiosa = .{},
     oneapi: XlaGpu = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = 0.90 } } },
-    metal: XlaGpu = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = 0.90 } } },
+    metal: XlaGpu = .{ .allocator = .{ .bfc = .{ .preallocate = false, .memory_fraction = 0.90 } } },
     io_impl: Platform.IoImpl = .threaded,
 
     pub const Furiosa = struct {
@@ -902,29 +921,6 @@ pub const cuda = struct {
             }
         } else null;
     }
-
-    fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
-        if (comptime !Target.cuda.isEnabled()) return error.UnsupportedPlatform;
-        const cc = computeCapability(platform) orelse return error.UnsupportedArchitecture;
-
-        const allocator = platform.arena.allocator();
-        const runners = try allocator.create(flashinfer_cutlass_runtime.Runners);
-        errdefer allocator.destroy(runners);
-
-        try flashinfer_cutlass_runtime.load(allocator, io, cc.sm());
-
-        runners.* = .{};
-        errdefer runners.deinit();
-
-        try platform.registerFfi(.{
-            .name = flashinfer_cutlass_contract.name,
-            .handler = flashinfer_cutlass_runtime.handler,
-            .traits = .{ .command_buffer_compatible = true },
-            .platform_name = if (flashinfer_cutlass_contract.compute_on_host) "Host" else null,
-        });
-
-        platform.state.cuda.flashinfer_cutlass_moe_runners = runners;
-    }
 };
 
 pub const rocm = struct {
@@ -994,6 +990,326 @@ pub const rocm = struct {
     }
 };
 
+pub const metal = struct {
+    pub fn computeCapability(platform: *const zml.Platform) ?[]const u8 {
+        if (platform.target != .metal or platform.devices.len == 0) return null;
+        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "compute_capability") orelse return null;
+        return attribute.string;
+    }
+
+    /// True when the Metal device supports NAX matrix ops on this host OS and
+    /// `XLA_METAL_DISABLE_NAX` is not set (reported by the Metal PJRT plugin).
+    pub fn hasNax(platform: *const zml.Platform) bool {
+        if (platform.target != .metal or platform.devices.len == 0) return false;
+        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "has_nax") orelse return false;
+        return attribute.int64 != 0;
+    }
+};
+
+pub const tpu = struct {
+    /// Hardware properties for each TPU generation and variant.
+    /// Capacities, compute resources, and peak rates are per TensorCore, including
+    /// in MegaCore mode. tensorCoresPerChip gives the physical count per chip.
+    ///
+    /// Capacities and peak rates are nominal hardware specifications. Query PJRT
+    /// for allocatable HBM after runtime reservations. Optional properties are
+    /// unknown when null; they do not indicate whether an operation is supported.
+    /// Reference:
+    /// https://github.com/jax-ml/jax/blob/09f032dfcbdbe59e36bd4bbc02040545cb9c7d1e/jax/_src/tpu_info.py
+    pub const ComputeCapability = enum {
+        v2,
+        v3,
+        v4i,
+        v4,
+        v5e,
+        v5p,
+        v6e,
+        v7,
+        v7x,
+        v8i,
+        v8t,
+
+        /// Parses a PJRT device kind, accepting both current and legacy names.
+        pub fn parse(kind: []const u8) ?ComputeCapability {
+            return std.StaticStringMap(ComputeCapability).initComptime(.{
+                .{ "TPU v2", .v2 },
+                .{ "TPU v3", .v3 },
+                .{ "TPU v4 lite", .v4i },
+                .{ "TPU v4", .v4 },
+                .{ "TPU v5 lite", .v5e },
+                .{ "TPU v5e", .v5e },
+                .{ "TPU v5", .v5p },
+                .{ "TPU v5p", .v5p },
+                .{ "TPU v6 lite", .v6e },
+                .{ "TPU v6e", .v6e },
+                .{ "TPU7", .v7 },
+                .{ "TPU7x", .v7x },
+                .{ "TPU8i", .v8i },
+                .{ "TPU8t", .v8t },
+            }).get(kind);
+        }
+
+        /// Hardware generation shared by variants such as v5e and v5p.
+        pub fn generation(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2 => 2,
+                .v3 => 3,
+                .v4i, .v4 => 4,
+                .v5e, .v5p => 5,
+                .v6e => 6,
+                .v7, .v7x => 7,
+                .v8i, .v8t => 8,
+            };
+        }
+
+        /// Physical TensorCore count, independent of how PJRT exposes the chip's devices.
+        pub fn tensorCoresPerChip(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2, .v3, .v4, .v5p, .v7, .v7x, .v8i => 2,
+                .v4i, .v5e, .v6e, .v8t => 1,
+            };
+        }
+
+        /// Number of 32-bit elements along each row of a vector register.
+        pub fn numLanes(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => 128,
+            };
+        }
+
+        /// Number of rows in a vector register; numLanes gives the row width.
+        pub fn numSublanes(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i => 8,
+                .v8t => 16,
+            };
+        }
+
+        /// Number of columns in each matrix multiply unit's systolic array.
+        pub fn mxuColumnSize(self: ComputeCapability) u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p => 128,
+                .v6e, .v7, .v7x, .v8i, .v8t => 256,
+            };
+        }
+
+        /// Number of matrix multiply units per TensorCore.
+        pub fn numMxus(self: ComputeCapability) u8 {
+            return switch (self) {
+                .v2 => 1,
+                .v3, .v6e, .v7, .v7x, .v8i, .v8t => 2,
+                .v4i, .v4, .v5e, .v5p => 4,
+            };
+        }
+
+        /// Number of 32-bit accumulator buffers per MXU. Each buffer holds
+        /// numSublanes rows by mxuColumnSize columns.
+        pub fn numAccumulators(self: ComputeCapability) ?u16 {
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e => null,
+                .v7, .v7x => 128,
+                .v8i, .v8t => 256,
+            };
+        }
+
+        /// Vector memory capacity in bytes, local to each TensorCore.
+        /// Kernel buffers and register spills share this capacity; it cannot be
+        /// pooled across cores, including in MegaCore mode.
+        pub fn vmemCapacityBytes(self: ComputeCapability) u64 {
+            const mib: u64 = 1024 * 1024;
+            return switch (self) {
+                .v2, .v3, .v4i, .v4 => 16 * mib,
+                .v5p, .v7, .v7x => 64 * mib,
+                .v5e, .v6e, .v8t => 128 * mib,
+                .v8i => 192 * mib,
+            };
+        }
+
+        /// Scalar memory capacity in bytes, used for control flow and dynamic indices.
+        pub fn smemCapacityBytes(self: ComputeCapability) u64 {
+            return switch (self) {
+                .v2, .v3 => 16 * 1024,
+                .v4i, .v4, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => 1024 * 1024,
+            };
+        }
+
+        /// Nominal HBM bytes per TensorCore, before runtime reservations.
+        pub fn nominalHbmCapacityBytes(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 16_000_000_000,
+                .v3, .v4, .v6e => 34_400_000_000,
+                .v4i => 8_590_000_000,
+                .v5e => 17_200_000_000,
+                .v5p => 103_000_000_000,
+                .v7, .v7x => 206_000_000_000,
+                .v8i => 309_000_000_000,
+                .v8t => 231_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// CMEM capacity in bytes per TensorCore.
+        pub fn cmemCapacityBytes(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v4i, .v4 => 134_000_000,
+                .v2, .v3, .v5e, .v5p, .v6e, .v7, .v7x, .v8i, .v8t => return null,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Theoretical HBM bandwidth in bytes/second per TensorCore.
+        pub fn peakHbmBandwidthBytesPerSecond(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 716_000_000_000,
+                .v3 => 825_000_000_000,
+                .v4i => 614_000_000_000,
+                .v4 => 1_230_000_000_000,
+                .v5e => 820_000_000_000,
+                .v5p => 2_460_000_000_000,
+                .v6e => 1_640_000_000_000,
+                .v7, .v7x => 7_400_000_000_000,
+                .v8i => 8_600_000_000_000,
+                .v8t => 6_400_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak BF16 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakBf16OpsPerSecond(self: ComputeCapability) u64 {
+            const perChip: u64 = switch (self) {
+                .v2 => 46_000_000_000_000,
+                .v3 => 140_000_000_000_000,
+                .v4i => 137_000_000_000_000,
+                .v4 => 275_000_000_000_000,
+                .v5e => 197_000_000_000_000,
+                .v5p => 459_000_000_000_000,
+                .v6e => 920_000_000_000_000,
+                .v7, .v7x => 2_310_000_000_000_000,
+                .v8i => 1_101_000_000_000_000,
+                .v8t => 996_100_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak FP8 operations/second per TensorCore; a multiply-add counts as two operations.
+        /// Use supportsMatmul to check native operand types independently of peak rates.
+        pub fn peakFp8OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p => return null,
+                .v6e => 920_000_000_000_000,
+                .v7, .v7x => 4_600_000_000_000_000,
+                .v8i => 8_808_000_000_000_000,
+                .v8t => 5_976_900_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak INT8 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakInt8OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v7, .v7x, .v8i => return null,
+                .v5e => 394_000_000_000_000,
+                .v5p => 918_000_000_000_000,
+                .v6e => 1_840_000_000_000_000,
+                .v8t => 996_100_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Peak INT4 operations/second per TensorCore; a multiply-add counts as two operations.
+        pub fn peakInt4OpsPerSecond(self: ComputeCapability) ?u64 {
+            const perChip: u64 = switch (self) {
+                .v2, .v3, .v4i, .v4, .v7, .v7x, .v8i => return null,
+                .v5e => 788_000_000_000_000,
+                .v5p => 1_840_000_000_000_000,
+                .v6e => 3_680_000_000_000_000,
+                .v8t => 11_953_800_000_000_000,
+            };
+            return @divExact(perChip, self.tensorCoresPerChip());
+        }
+
+        /// Default number of rows in a vector-memory tile for the element type.
+        /// Narrow elements can pack multiple values into each 32-bit register slot.
+        /// XLA flags can override this layout heuristic; it is not an SMEM constraint.
+        pub fn sublaneTiling(self: ComputeCapability, dtype: zml.DataType) u16 {
+            const bits = dtype.bitSizeOf();
+            stdx.debug.assert(bits <= 32, "TPU sublane tiling requires at most 32-bit elements, got {}", .{dtype});
+            return switch (self) {
+                .v2, .v3, .v4i, .v4, .v5e, .v5p, .v6e => switch (bits) {
+                    16, 32 => self.numSublanes(),
+                    else => self.numSublanes() * @divExact(32, bits),
+                },
+                .v7, .v7x, .v8i, .v8t => self.numSublanes() * @divExact(32, bits),
+            };
+        }
+
+        /// Whether the MXU accepts this pair of operand types without inserting casts.
+        pub fn supportsMatmul(self: ComputeCapability, lhs: zml.DataType, rhs: zml.DataType) bool {
+            return switch (self) {
+                .v2, .v3 => lhs == .f32 and rhs == .f32,
+                .v4i, .v4 => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .i8 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v5e, .v5p, .v6e => switch (lhs) {
+                    .f32, .bf16, .f8e5m2, .f8e4m3b11fnuz => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3b11fnuz => true,
+                        else => false,
+                    },
+                    .i8, .u8 => switch (rhs) {
+                        .i8, .u8 => true,
+                        else => false,
+                    },
+                    .i4, .u4 => switch (rhs) {
+                        .i4, .u4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v7, .v7x => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn => true,
+                        else => false,
+                    },
+                    .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f8e5m2, .f8e4m3fn => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v8i => switch (lhs) {
+                    .f32, .bf16 => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn, .i4, .u4 => true,
+                        else => false,
+                    },
+                    .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f8e5m2, .f8e4m3fn, .i4, .u4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+                .v8t => switch (lhs) {
+                    .f32, .bf16, .f8e5m2, .f8e4m3fn => switch (rhs) {
+                        .f32, .bf16, .f8e5m2, .f8e4m3fn, .i4 => true,
+                        else => false,
+                    },
+                    else => false,
+                },
+            };
+        }
+    };
+
+    pub fn computeCapability(platform: *const zml.Platform) ComputeCapability {
+        stdx.debug.assert(platform.target == .tpu, "computeCapability expects .tpu platform, got {}", .{platform.target});
+        const device = platform.pjrt_client.devices(platform.pjrt_api)[0];
+
+        return ComputeCapability.parse(device.getDescription(platform.pjrt_api).kind(platform.pjrt_api)).?;
+    }
+};
+
 fn dataTypeFromFfiDataType(ffi_dt: pjrt.ffi.DataType) zml.DataType {
     return switch (ffi_dt) {
         .bool => .bool,
@@ -1058,28 +1374,27 @@ fn printCallbackInner(call_frame: *pjrt.ffi.CallFrame) !?*pjrt.ffi.Error {
         if (!std.mem.eql(u8, memory.kind_(pjrt_api), "device")) break memory;
     } else return error.MemoryNotFound;
 
-    var pjrt_buffer = try pjrt_client.createViewOfDeviceBuffer(pjrt_api, .{
+    const pjrt_buffer = try pjrt_client.createViewOfDeviceBuffer(pjrt_api, .{
         .device_buffer_ptr = buffer.data,
         .dims = shape.dims(),
         .element_type = pjrtx.bufferTypeFromDtype(shape.dtype()),
         .device = device,
-        .layout = .{
-            .tiled = .{
-                .minor_to_major = constants.minorToMajor(shape.rank()),
-                .tile_dims = &.{},
-                .tile_dims_sizes = &.{},
-            },
-        },
+        .layout = .tiled(.{
+            .minor_to_major = constants.minorToMajor(shape.rank()),
+            .tile_dims = &.{},
+            .tile_dims_sizes = &.{},
+        }),
     });
     defer pjrt_buffer.deinit(pjrt_api);
 
-    pjrt_buffer = try pjrt_buffer.copyToMemory(pjrt_api, first_non_device_memory);
+    const host_pjrt_buffer = try pjrt_buffer.copyToMemory(pjrt_api, first_non_device_memory);
+    defer host_pjrt_buffer.deinit(pjrt_api);
 
-    const event = pjrt_buffer.readyEvent(pjrt_api);
+    const event = host_pjrt_buffer.readyEvent(pjrt_api);
     defer event.deinit(pjrt_api);
     try event.awaitRaw(pjrt_api);
 
-    const host_visible_data: [*]u8 = @ptrCast(@alignCast(try pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api)));
+    const host_visible_data: [*]u8 = @ptrCast(@alignCast(try host_pjrt_buffer.opaqueDeviceMemoryDataPointer(pjrt_api)));
 
     const slice: zml.Slice = .init(shape, host_visible_data[0..shape.byteSize()]);
     const name = call_frame.attrs.getByName(.string, "name").?.slice();
@@ -1104,13 +1419,13 @@ test "platform defaultMemoryLayout is boring" {
         const mem_layout = default_layout.toMemoryLayout();
 
         if (platform.target == .furiosa) {
-            try std.testing.expectEqualDeep(mem_layout, platform.defaultMemoryLayout(dims, .f32));
+            try std.testing.expectEqualDeep(mem_layout.view(), platform.defaultMemoryLayout(dims, .f32).view());
             continue;
         }
 
         // Note: I'm not just calling platform.defaultMemoryLayout because I'm investigating
         // wether TPU requires its special branch.
-        try std.testing.expectEqualDeep(mem_layout, pjrt.MemoryLayout{
+        try std.testing.expectEqualDeep(mem_layout.view(), pjrt.MemoryLayout.View{
             .tiled = .{
                 .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
                 .tile_dims = &.{},

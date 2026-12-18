@@ -178,8 +178,7 @@ fn createKvAsyncCopyDescriptors(
     const dst1 = k.memRefSqueeze(dst0, &.{ cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
     const dst = k.memRefSqueeze(dst1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
 
-    const sem_slice = k.memRefSlice(a.sems, &.{buf_idx}, &.{1}, &.{});
-    const sem = k.memRefSqueeze(sem_slice, &.{});
+    const sem = k.semAt(a.sems, &.{buf_idx});
 
     k.enqueueDma(src, dst, sem, .{});
 }
@@ -212,8 +211,7 @@ fn waitKvDma(
     const dst1 = k.memRefSqueeze(dst0, &.{ cfg.num_kv_pages_per_block, cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
     const dst = k.memRefSqueeze(dst1, &.{ cfg.page_size, cfg.numCombinedKvHeadsPerBlk(), cfg.head_dim });
 
-    const sem_slice = k.memRefSlice(a.sems, &.{buf_idx}, &.{1}, &.{});
-    const sem = k.memRefSqueeze(sem_slice, &.{});
+    const sem = k.semAt(a.sems, &.{buf_idx});
 
     k.waitDma2(sem, src, dst, .{});
 }

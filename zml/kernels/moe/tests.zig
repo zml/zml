@@ -2,14 +2,14 @@
 //! supported cases are explicit, and errors in those cases must fail the test.
 const std = @import("std");
 
-const zml = @import("zml");
-const Tensor = zml.Tensor;
-const Shape = zml.Shape;
 const Activation = @import("zml/kernels/moe/api").Activation;
-const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
+const fixtures = @import("zml/kernels/moe/fixtures");
 const GlobalOptions = @import("zml/kernels/moe/api").Options;
 const Placement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const reference = @import("zml/kernels/moe/stablehlo");
+const zml = @import("zml");
+const Tensor = zml.Tensor;
+const Shape = zml.Shape;
 
 const Case = struct {
     backend: zml.moe.Backend,
@@ -20,12 +20,17 @@ const Case = struct {
     placement: Placement = .after_down,
     bias: bool = false,
     non_unit_scales: bool = false,
+    /// FP8 block scales in BF16 rather than F32.
+    bf16_scales: bool = false,
     tokens: i64 = 1,
     topk: i64 = 1,
     width: i64 = 128,
     intermediate: i64 = 128,
     experts: i64 = 8,
     unrouted: bool = false,
+    /// Normalize the down projection of every route with an RMS norm of this scale.
+    per_route_norm: ?NormCase = null,
+    large_inputs: bool = false,
     expert_mesh: *const zml.Mesh,
 
     fn inputShape(c: Case) Shape {
@@ -48,7 +53,10 @@ const Case = struct {
         switch (c.activation_dtype) {
             inline .bf16, .f16, .f32 => |dtype| {
                 for (host.items(dtype.toZigType()), 0..) |*value, i| {
-                    const f = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 128) % 23)) - 11)) / 32;
+                    const f = if (c.large_inputs)
+                        @as(f32, @floatFromInt(25 + i % 26)) * @as(f32, if (i % 2 == 0) 1 else -1)
+                    else
+                        @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 128) % 23)) - 11)) / 32;
                     value.* = if (dtype == .bf16) .fromF32(f) else @floatCast(f);
                 }
             },
@@ -67,236 +75,52 @@ const Case = struct {
 
         // BF16 intermediate rounding and different GEMM reduction orders. Every
         // element must pass; near-zero values use the absolute bound.
-        try zml.testing.expectClose(io, output.expected, output.actual, .{
-            // Share the NVFP4 comparison budget across CUDA backends.
-            .absolute_tolerance = if (c.scheme == .nvfp4) 0.078125 else 0.015625,
+        var tolerance: zml.testing.CompareOpts = .{
+            // Share the FP4 comparison budget across backends.
+            .absolute_tolerance = if (c.scheme == .nvfp4 or c.scheme == .mxfp4) 0.078125 else 0.015625,
             .relative_tolerance = 0.02,
             .minimum_close_fraction = 1,
-        });
+        };
+        if (c.large_inputs) {
+            const expected = try output.expected.toSliceAlloc(allocator, io);
+            defer expected.free(allocator);
+            var max_abs: f32 = 0;
+            switch (expected.dtype()) {
+                inline .bf16, .f16, .f32 => |dtype| {
+                    for (expected.constItems(dtype.toZigType())) |value| max_abs = @max(max_abs, @abs(zml.floats.floatCast(f32, value)));
+                },
+                else => unreachable,
+            }
+            try std.testing.expect(max_abs > 10);
+            tolerance.absolute_tolerance = @max(1, 0.02 * max_abs);
+            tolerance.relative_tolerance = 0.03;
+        }
+        try zml.testing.expectClose(io, output.expected, output.actual, tolerance);
     }
 };
-
-/// Generate a reproducible Tensor with a simple pattern.
-///
-/// Generate as many elements as the shape requires, with this formula:
-/// value[i] = (((i * multiplier + 3) % 17) - 8) / divisor
-///
-/// Then reshape to the requested shape and convert to f32.
-fn generateDeterministicTensor(shape: Shape, multiplier: i64, divisor: f64) Tensor {
-    return Tensor.arange(.{ .end = @intCast(shape.count()) }, .i32)
-        .mul(Tensor.scalar(multiplier, .i32)).addConstant(3)
-        .remainder(Tensor.scalar(17, .i32)).addConstant(-8)
-        .convert(.f32).scale(1 / divisor).reshape(shape.withDtype(.f32));
-}
-
-/// Select exactly representable FP4 values with distinct even/odd sequences.
-fn generateFp4Tensor(shape: Shape, multiplier: i64) Tensor {
-    const values = Tensor.constantTensor(.init(.{ .value = 16 }, .f32), std.mem.sliceAsBytes(&[_]f32{
-        0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
-    }));
-    const index = Tensor.arange(.{ .end = @intCast(shape.count()) }, .i32);
-    const pair = index.div(Tensor.scalar(2, .i32));
-    // Prime periods distinguish experts, output rows, and gate/up halves.
-    const even = pair.mul(Tensor.scalar(multiplier, .i32)).addConstant(3)
-        .remainder(Tensor.scalar(17, .i32)).remainder(Tensor.scalar(16, .i32));
-    const odd = pair.mul(Tensor.scalar(3, .i32)).addConstant(7)
-        .remainder(Tensor.scalar(19, .i32)).remainder(Tensor.scalar(16, .i32));
-    const indices = index.remainder(Tensor.scalar(2, .i32)).cmp(.EQ, Tensor.scalar(0, .i32)).select(even, odd);
-    return values.gather(.{ .value = indices }, .{}).convert(.f4e2m1).reshape(shape.withDtype(.f4e2m1));
-}
-
-/// Create a Linear fixture with a reproducible pattern, optionally quantized and biased.
-fn linear(shape: Shape, scheme: ?zml.Quantization.Scheme, bias: bool, multiplier: i64) zml.nn.Linear {
-    const fixture_bias = if (bias) generateDeterministicTensor(shape.remove(2), 3, 32).convert(shape.dtype()) else null;
-
-    const s = scheme orelse return .{
-        .weight = generateDeterministicTensor(shape, multiplier, 16).convert(shape.dtype()),
-        .tag = shape.tag(2),
-        .bias = fixture_bias,
-    };
-
-    const weight = switch (s) {
-        .mxfp4, .nvfp4 => generateFp4Tensor(shape, multiplier),
-        else => generateDeterministicTensor(shape, multiplier, 16).convert(.f8e4m3fn),
-    };
-
-    const scale_shape: Shape = switch (s) {
-        .mxfp4, .mxfp8 => .init(.{ shape.dim(0), shape.dim(1), @divExact(shape.dim(2), 32) }, .f8e8m0),
-        .nvfp4 => .init(.{ shape.dim(0), shape.dim(1), @divExact(shape.dim(2), 16) }, .f8e4m3fn),
-        .fp8_per_tensor => .init(.{ shape.dim(0), 1, 1 }, .f32),
-        .fp8_per_channel => .init(.{ shape.dim(0), shape.dim(1), 1 }, .f32),
-        .fp8_block128 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 128), @divExact(shape.dim(2), 128) }, .f32),
-        .fp8_block32 => .init(.{ shape.dim(0), @divExact(shape.dim(1), 32), @divExact(shape.dim(2), 32) }, .f32),
-    };
-
-    const scales = Tensor.arange(.{ .end = @intCast(scale_shape.count()) }, .i32)
-        .remainder(Tensor.scalar(2, .i32)).convert(.f32).addConstant(1).scale(1.0 / 16.0)
-        .reshape(scale_shape.withDtype(.f32)).convert(scale_shape.dtype());
-
-    const input_scale: ?zml.Quantization.GlobalScale = if (s == .nvfp4) .{ .value = Tensor.scalar(1, .f32), .operation = .multiply } else null;
-    const global_scale: ?zml.Quantization.GlobalScale = if (s == .nvfp4) .{ .value = Tensor.scalar(1, .f32).broad(.init(.{ .expert = shape.dim(0) }, .f32)), .operation = .multiply } else null;
-
-    return .{
-        .weight = weight,
-        .tag = shape.tag(2),
-        .bias = fixture_bias,
-        .quantization = .{
-            .scheme = s,
-            .scales = scales,
-            .input_scale = input_scale,
-            .global_scale = global_scale,
-        },
-    };
-}
-
-const ExpertFixture = struct {
-    gate_up: zml.nn.Linear,
-    down: zml.nn.Linear,
-};
-
-/// Canonical weights use logical dimensions, concatenated gate/up, and plain scales.
-fn makeExpertFixture(c: Case) ExpertFixture {
-    const projection_width: i64 = switch (c.activation) {
-        .silu, .gelu, .relu => c.intermediate,
-        else => 2 * c.intermediate,
-    };
-    var fixture: ExpertFixture = .{
-        .gate_up = linear(.init(.{ .expert = c.experts, .dout = projection_width, .d = c.width }, c.activation_dtype), c.scheme, c.bias, 7),
-        .down = linear(.init(.{ .expert = c.experts, .d = c.width, .dout = c.intermediate }, c.activation_dtype), c.scheme, c.bias, 11),
-    };
-    if (c.non_unit_scales) {
-        for ([_]*zml.nn.Linear{ &fixture.gate_up, &fixture.down }, 0..) |projection, i| {
-            const q = &projection.quantization.?;
-            std.debug.assert(q.scheme == .nvfp4);
-            // Exercise both scale polarity and distinct per-expert multipliers.
-            q.input_scale = .{ .value = Tensor.scalar(@as(f32, if (i == 0) 2 else 0.5), .f32), .operation = .divide };
-            q.global_scale = .{
-                .value = Tensor.arange(.{ .end = @intCast(c.experts) }, .i32)
-                    .remainder(Tensor.scalar(2, .i32)).addConstant(1).convert(.f32).withTags(.{.expert}),
-                .operation = .divide,
-            };
-        }
-    }
-    return fixture;
-}
-
-fn interleave(tensor: Tensor, rows: i64) Tensor {
-    return tensor.reshape(.{ .expert = tensor.dim(0), .projection = 2, .row_block = @divExact(tensor.dim(1), 2 * rows), .row = rows, .column = tensor.dim(2) })
-        .transpose(.{ .expert, .row_block, .projection, .row, .column }).reshape(tensor.shape());
-}
-
-/// Blackwell block scales: [E, N/128, 4, 32, K/4, 4] ->
-/// [E, N/128, K/4, 32, 4, 4], retaining the declared [E, N, K] shape.
-fn swizzleScales(scales: Tensor) Tensor {
-    return scales.reshape(.{ .expert = scales.dim(0), .row_block = @divExact(scales.dim(1), 128), .row_quad = 4, .row_lane = 32, .scale_word = @divExact(scales.dim(2), 4), .scale_byte = 4 })
-        .transpose(.{ .expert, .row_block, .scale_word, .row_lane, .row_quad, .scale_byte }).reshape(scales.shape());
-}
-
-fn packFp4Bytes(weight: Tensor) Tensor {
-    std.debug.assert(weight.dtype() == .f4e2m1);
-    return weight.reshape(weight.shape().setDim(2, @divExact(weight.dim(2), 2)).append(.{ .nibble = 2 })).bitCast(.u8);
-}
-
-fn prepareGateUp(tensor: Tensor, layout: ExpertsLayout) Tensor {
-    return switch (layout.gate_up) {
-        .concatenated => tensor,
-        .row_interleaved_1 => interleave(tensor, 1),
-        .row_interleaved_8 => interleave(tensor, 8),
-    };
-}
-
-/// `x` padded with zeros along its last axis to a multiple of `multiple`.
-fn padLast(x: Tensor, multiple: i64) Tensor {
-    const padded = std.mem.alignForward(i64, x.dim(2), multiple);
-    if (padded == x.dim(2)) return x;
-    return Tensor.concatenate(&.{ x, Tensor.zeroes(x.shape().setDim(2, padded - x.dim(2))) }, 2);
-}
-
-/// Adapt a copy of both projections to the backend's storage and layout contract.
-/// `row_scaled` NVFP4 activations are quantized row by row, without a calibrated input scale.
-fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_scaled: bool) ExpertFixture {
-    var prepared = canonical;
-    const scheme = canonical.gate_up.quantizationScheme();
-    if (backend == .cute and scheme == .nvfp4 and row_scaled) {
-        // The CuTe down GEMM reduces over whole K tiles: pad it with zero weights and scales.
-        const k_tile = zml.moe.cute.kernels.nvfp4_persistent.k_tile;
-        prepared.down.weight = padLast(prepared.down.weight, k_tile);
-        prepared.down.quantization.?.scales = padLast(prepared.down.quantization.?.scales, @divExact(k_tile, 16));
-    }
-    const layout = backend.expertsLayout(scheme) catch |err| zml.stdx.debug.panic("fixture layout: {}", .{err});
-    // Plain activations have one projection, so gate/up ordering does not apply.
-    const gated = canonical.gate_up.weight.dim(1) == 2 * canonical.down.weight.dim(2);
-    if (gated) {
-        prepared.gate_up.weight = prepareGateUp(canonical.gate_up.weight, layout);
-        if (canonical.gate_up.bias) |bias| prepared.gate_up.bias = prepareGateUp(bias.appendAxes(.{.dummy}), layout).squeeze(.dummy);
-        if (prepared.gate_up.quantization) |*q| q.scales = prepareGateUp(q.scales, layout);
-    }
-
-    for ([_]*zml.nn.Linear{ &prepared.gate_up, &prepared.down }) |projection| {
-        switch (layout.packing) {
-            .swizzled_scales, .flashinfer_nvfp4 => {
-                const q = &projection.quantization.?;
-                q.scales = swizzleScales(q.scales);
-                q.swizzled_scales = true;
-            },
-            .mxfp4_interleaved8 => {
-                const q = &projection.quantization.?;
-                const sf = q.scales;
-                q.scales = sf.bitCast(.u8)
-                    .reshape(.{ .expert = sf.dim(0), .row_block = @divExact(sf.dim(1), 128), .row_quad = 4, .row_lane = 32, .scale_word = @divExact(sf.dim(2), 4), .scale_byte = 4 })
-                    .transpose(.{ .expert, .scale_word, .row_block, .row_lane, .row_quad, .scale_byte })
-                    .reshape(.{ .expert = sf.dim(0), .scale_word = @divExact(sf.dim(2), 4), .row = sf.dim(1), .scale_byte = 4 }).bitCast(.i32)
-                    .withTags(sf.shape().transpose(.{ 0, 2, 1 }));
-            },
-            .plain => {},
-        }
-        switch (backend) {
-            .cute => {
-                projection.weight = packFp4Bytes(projection.weight);
-                const q = &projection.quantization.?;
-                if (scheme == .nvfp4) {
-                    q.scales = q.scales.bitCast(.u8);
-                    // CuTe takes the input quantization multiplier and a GEMM
-                    // output multiplier that folds in its inverse.
-                    if (row_scaled) {
-                        q.input_scale = null;
-                    } else {
-                        const input_scale = q.input_scale.?.asMultiplier();
-                        q.global_scale = .{ .value = q.global_scale.?.asMultiplier().mul(input_scale), .operation = .multiply };
-                        q.input_scale = .{ .value = Tensor.scalar(1, .f32).div(input_scale), .operation = .multiply };
-                    }
-                }
-            },
-            .triton => if (scheme == .mxfp4) {
-                projection.weight = packFp4Bytes(projection.weight);
-            },
-            .mosaic_tpu => {
-                projection.weight = projection.weight.transpose(.{ 0, 2, 1 });
-            },
-            // Checkpoints store NVFP4 weights in bytes, and the FP8 kernel reads BF16 scales.
-            .metal => if (projection.quantization) |*q| switch (q.scheme) {
-                .nvfp4 => projection.weight = packFp4Bytes(projection.weight),
-                .fp8_block128 => q.scales = q.scales.convert(.bf16),
-                else => {},
-            },
-            else => {},
-        }
-    }
-
-    if (backend == .metal and scheme == .nvfp4) {
-        const global = &prepared.gate_up.quantization.?.global_scale.?;
-        global.value = global.value.appendAxes(.{.proj}).repeat1d(.proj, 2);
-    }
-    return prepared;
-}
 
 const Outputs = struct { actual: Tensor, expected: Tensor };
+
+const NormCase = struct {
+    scale: enum { unscaled, shared, per_expert },
+    eps: f32,
+};
 
 /// Forward a fixture through the MoE implementation under test, and also through the StableHLO
 /// reference implementation. Return both outputs for comparison.
 fn forward(input: Tensor, c: Case) Outputs {
-    const canonical = makeExpertFixture(c);
-    const prepared = prepareForBackend(canonical, c.backend, c.quantize_input);
+    // The specialized MXFP4 kernels read MXFP8 activations and store each route's
+    // unweighted down projection in BF16.
+    const specialized_mxfp4 = c.backend == .triton and c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda;
+    const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
+        // Metal quantizes activations only when asked, rounding the intermediate activation to BF16 first.
+        .metal => if (c.quantize_input) (if (c.scheme == .mxfp4) .mxfp8_bf16 else .automatic) else .none,
+        .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
+        .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
+        else => .automatic,
+    };
+    const canonical = fixtures.makeExpertFixture(c);
+    const prepared = fixtures.prepareForBackend(canonical, c.backend, c.quantize_input);
 
     const route_shape = Shape.init(.{ .t = c.tokens, .topk = c.topk }, .i32);
     const route = Tensor.arange(.{ .end = @intCast(route_shape.count()) }, .i32).reshape(route_shape);
@@ -306,15 +130,21 @@ fn forward(input: Tensor, c: Case) Outputs {
     const ids = if (c.unrouted) experts.mask(route.remainder(Tensor.scalar(3, .i32)).cmp(.NE, Tensor.scalar(2, .i32)), -1) else experts;
 
     const weights = route.remainder(Tensor.scalar(3, .i32)).convert(.f32).addConstant(1).scale(0.25);
-    const options: GlobalOptions = .{
+    var options: GlobalOptions = .{
         .activation = c.activation,
         .quantize_input = c.quantize_input,
         .routing_weight_placement = c.placement,
     };
 
     const data_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("data") != null) .parse(.{ .t = .data }) else .replicated;
-    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null) .parse(.{ .expert = .experts }) else .replicated;
-    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, .{
+    // The test platform only registers a mesh with a `model` axis: experts shard along it.
+    const expert_spec: zml.Sharding.Partitioning.Logical = if (c.expert_mesh.resolveLogicalAxis("experts") != null)
+        .parse(.{ .expert = .experts })
+    else if (c.expert_mesh.resolveLogicalAxis("model") != null)
+        .parse(.{ .expert = .model })
+    else
+        .replicated;
+    const partitioning: zml.moe.Partitioning = .{
         .in_specs = .{
             .input = data_spec,
             .ids = data_spec,
@@ -323,11 +153,39 @@ fn forward(input: Tensor, c: Case) Outputs {
             .down = expert_spec,
         },
         .out_specs = data_spec,
-    }, options);
+    };
+    if (c.per_route_norm) |norm| {
+        // Scales below one keep the comparison within the error budget of the projections.
+        const scale: ?Tensor = switch (norm.scale) {
+            .unscaled => null,
+            .shared => fixtures.generateDeterministicTensor(.init(.{ .d = c.width }, .f32), 3, 64).addConstant(0.375),
+            .per_expert => fixtures.generateDeterministicTensor(.init(.{ .expert = c.experts, .d = c.width }, .f32), 5, 64).addConstant(0.375),
+        };
+        options.normalize = .{ .per_route_after_down = .{ .rms = .{ .eps = norm.eps, .scale = scale } } };
+        const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options);
+        // The oracle projects every route as a token of its own, then normalizes and mixes them.
+        const rows = reference.referenceRoutes(input.replicate(), ids, canonical.gate_up, canonical.down, .{
+            .activation = c.activation,
+            .quantize_input = c.quantize_input,
+            .input_quantization = input_quantization,
+        }).convert(.f32);
+        const route_scale = switch (norm.scale) {
+            .unscaled => Tensor.scalar(1, .f32).broad(rows.shape()),
+            .shared => scale.?.broad(rows.shape()),
+            .per_expert => scale.?.gather(.{ .expert = ids.maximum(Tensor.scalar(0, .i32)) }, .{}),
+        };
+        const normalized = rows.div(rows.mul(rows).mean(.d).addConstant(norm.eps).sqrt().broad(rows.shape())).mul(route_scale);
+        const expected = normalized.convert(input.dtype()).convert(.f32)
+            .mul(weights.broad(rows.shape()))
+            .mask(ids.cmp(.GE, Tensor.scalar(0, .i32)), 0)
+            .sum(.topk).squeeze(.topk).convert(input.dtype());
+        return .{ .actual = actual, .expected = expected };
+    }
+    const actual = zml.moe.forwardMoe(input, ids, weights, prepared.gate_up, prepared.down, c.backend, c.expert_mesh, partitioning, options);
     // The StableHLO reference quantizes activations with static scales. Activations quantized
     // row by row are checked against the Triton backend, which quantizes them the same way.
     if (c.backend == .cute and c.scheme == .nvfp4 and c.quantize_input) {
-        const triton = prepareForBackend(canonical, .triton, true);
+        const triton = fixtures.prepareForBackend(canonical, .triton, true);
         const expected = zml.moe.forwardMoe(input.replicate(), ids, weights, triton.gate_up, triton.down, .triton, c.expert_mesh, .{
             .in_specs = .{ .input = .replicated, .ids = .replicated, .weights = .replicated, .gate_up = expert_spec, .down = expert_spec },
             .out_specs = .replicated,
@@ -339,13 +197,8 @@ fn forward(input: Tensor, c: Case) Outputs {
         .activation = c.activation,
         .quantize_input = c.quantize_input,
         .routing_weight_placement = c.placement,
-        .input_quantization = switch (c.backend) {
-            // Metal quantizes activations only when asked.
-            .metal => if (c.quantize_input) .automatic else .none,
-            .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
-            .triton => if (c.scheme == .mxfp4 and zml.Compiler.current().platform.target == .cuda) .mxfp8 else .automatic,
-            else => .automatic,
-        },
+        .input_quantization = input_quantization,
+        .route_rounding = if (specialized_mxfp4) .unweighted else .weighted,
     });
 
     return .{ .actual = actual, .expected = expected };
@@ -376,6 +229,8 @@ const FixtureShape = struct {
     experts: i64 = 8,
     /// Every third route selects no expert.
     unrouted: bool = false,
+    /// Inputs of magnitude 25 to 50 with alternating signs, and output tolerances scaled to them.
+    large_inputs: bool = false,
 };
 
 // Every option combination runs with 1, 17, and 34 flattened tokens.
@@ -397,6 +252,7 @@ const specialized_shapes_cute = [_]FixtureShape{
 
 const Format = struct {
     non_unit_scales: bool = false,
+    bf16_scales: bool = false,
     scheme: ?zml.Quantization.Scheme = null,
     activation_dtype: zml.DataType = .bf16,
 };
@@ -407,11 +263,13 @@ const Matrix = struct {
     quantize_inputs: []const bool = &.{false},
     placements: []const Placement = &.{.after_down},
     biases: []const bool = &.{false},
+    /// Null runs without a per-route norm.
+    norms: []const ?NormCase = &.{null},
     shapes: []const FixtureShape = &fixture_shapes,
 
     pub fn count(self: Matrix) usize {
         return self.formats.len * self.activations.len * self.quantize_inputs.len *
-            self.placements.len * self.biases.len * self.shapes.len;
+            self.placements.len * self.biases.len * self.norms.len * self.shapes.len;
     }
 
     /// Shapes vary fastest, matching the nested loops in the backend tests.
@@ -420,6 +278,8 @@ const Matrix = struct {
         var remaining = index;
         const shape = self.shapes[remaining % self.shapes.len];
         remaining /= self.shapes.len;
+        const norm = self.norms[remaining % self.norms.len];
+        remaining /= self.norms.len;
         const bias = self.biases[remaining % self.biases.len];
         remaining /= self.biases.len;
         const placement = self.placements[remaining % self.placements.len];
@@ -435,6 +295,7 @@ const Matrix = struct {
             .scheme = format.scheme,
             .activation_dtype = format.activation_dtype,
             .non_unit_scales = format.non_unit_scales,
+            .bf16_scales = format.bf16_scales,
             .quantize_input = quantize_input,
             .placement = placement,
             .bias = bias,
@@ -444,12 +305,16 @@ const Matrix = struct {
             .intermediate = shape.intermediate,
             .experts = shape.experts,
             .unrouted = shape.unrouted,
+            .per_route_norm = norm,
+            .large_inputs = shape.large_inputs,
             .expert_mesh = expert_mesh,
         };
     }
 };
 
 const Options = struct {
+    /// Null runs on the platform's replicated mesh.
+    expert_mesh: ?*const zml.Mesh = null,
     producers: usize = 16,
     consumers: usize = 1,
     case_queue_capacity: usize = 16,
@@ -479,13 +344,13 @@ const Result = struct {
 const Pipeline = struct {
     platform: *const zml.Platform,
 
-    fn generateCases(self: *const Pipeline, io: std.Io, backend: zml.moe.Backend, matrix: Matrix, case_queue: *std.Io.Queue(CaseJob), results: []?Result) std.Io.Cancelable!void {
+    fn generateCases(self: *const Pipeline, io: std.Io, backend: zml.moe.Backend, matrix: Matrix, expert_mesh: *const zml.Mesh, case_queue: *std.Io.Queue(CaseJob), results: []?Result) std.Io.Cancelable!void {
         defer case_queue.close(io);
         const available = backend.isAvailable(self.platform);
 
         var index: usize = 0;
         for (0..matrix.count()) |local_index| {
-            const c = matrix.caseAt(backend, self.platform.replicated_mesh, local_index);
+            const c = matrix.caseAt(backend, expert_mesh, local_index);
             if (available) {
                 case_queue.putOne(io, .{ .index = index, .case = c }) catch |err| return switch (err) {
                     error.Closed => {},
@@ -566,7 +431,7 @@ const Pipeline = struct {
 
         for (0..options.consumers) |_| try consumers.concurrent(io, runTestCaseWorker, .{ self, io, allocator, &executable_queue, results });
         for (0..options.producers) |_| try producers.concurrent(io, compileExecutablesWorker, .{ self, io, allocator, &case_queue, &executable_queue, results });
-        try enumerator.concurrent(io, generateCases, .{ self, io, backend, matrix, &case_queue, results });
+        try enumerator.concurrent(io, generateCases, .{ self, io, backend, matrix, options.expert_mesh orelse self.platform.replicated_mesh, &case_queue, results });
 
         try enumerator.await(io);
         try producers.await(io);
@@ -616,6 +481,7 @@ test "Triton compatibility matrix" {
         .biases = &.{ false, true },
     }, .{});
 
+    // On CUDA, MXFP4 experts take the specialized path, covered below.
     if (platform.target != .cuda) {
         // Other platforms retain the general MXFP4 path and its full contract.
         try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
@@ -625,33 +491,110 @@ test "Triton compatibility matrix" {
             .placements = &.{ .before_down, .after_down },
             .biases = &.{ false, true },
         }, .{});
-        return;
     }
-
-    // Preserve the 12 supported cases from the former general MXFP4 matrix.
-    // Its other 252 cases require activations or projection bias unsupported
-    // by the simplified path. The former specialized matrix remains below.
-    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
-        .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &.{gated_activations[1]},
-        .quantize_inputs = &.{ false, true },
-        .placements = &.{ .before_down, .after_down },
-    }, .{});
 }
 
-// Keep triton mxfp4 separate because it only supports a subset for now
+test "per-route RMS norm" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+    const shapes = [_]FixtureShape{ .{}, .{ .tokens = 17, .topk = 2, .unrouted = true }, .{ .tokens = 34, .topk = 3 } };
+    const activations = [_]Activation{ .{ .swiglu = .{ .limit = 0.25 } }, .{ .relu2 = .{} } };
+    // eps is comparable to mean(x²) for the SwiGLU fixtures, so that a wrong eps or a routing
+    // weight applied before the norm shows. Don't shrink it.
+    const norms = [_]?NormCase{
+        .{ .scale = .unscaled, .eps = 1e-2 },
+        .{ .scale = .shared, .eps = 1e-2 },
+        .{ .scale = .per_expert, .eps = 1e-2 },
+    };
+    // Without eps, the zero row of a dropped route normalizes to NaN unless it is selected out.
+    const eps_free: ?NormCase = .{ .scale = .per_expert, .eps = 0 };
+    // On several devices, the test mesh shards the experts with their scales.
+    const sharded_mesh: ?*const zml.Mesh = b: {
+        const mesh = zml.testing.tpMesh();
+        const shards = mesh.numPartitionsForLogicalAxis(.model);
+        // On a single device, it would repeat the replicated cases.
+        if (shards == 1) break :b null;
+        const experts = (FixtureShape{}).experts;
+        if (@rem(experts, shards) != 0) {
+            std.log.warn("per-route RMS norm: skipping the sharded cases, {} experts don't split over {} devices", .{ experts, shards });
+            break :b null;
+        }
+        break :b mesh;
+    };
+
+    for ([_]zml.moe.Backend{ .stablehlo, .triton }) |backend| {
+        // Formats that run the general Triton GEMMs.
+        try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .formats = &.{ .{}, .{ .scheme = .mxfp8 } },
+            .activations = &activations,
+            .norms = &norms,
+            .shapes = &shapes,
+        }, .{});
+        try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .activations = &.{.{ .relu2 = .{} }},
+            .norms = &.{eps_free},
+            .shapes = shapes[1..2],
+        }, .{});
+        // Sharding is orthogonal to the activation and the scheme.
+        if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
+            .activations = activations[0..1],
+            .norms = &norms,
+            .shapes = &shapes,
+        }, .{ .expert_mesh = mesh });
+    }
+
+    if (platform.target == .cuda) {
+        // MXFP4 experts run the fused Triton kernels. Their Combine reads a single token's routes
+        // directly, takes whole rows (one not a power of two, on 8 warps) and an Ergo-like top-8.
+        const fused_shapes = [_]FixtureShape{
+            .{ .tokens = 1, .topk = 3, .unrouted = true },
+            specialized_shapes[1],
+            .{ .width = 2048, .intermediate = 1024, .tokens = 17, .topk = 8 },
+        };
+        try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &activations,
+            .norms = &norms,
+            .shapes = &(shapes ++ fused_shapes),
+        }, .{});
+        try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.{ .relu2 = .{} }},
+            .norms = &.{eps_free},
+            .shapes = &.{ shapes[1], fused_shapes[0] },
+        }, .{});
+        // The fused Combine reads per-expert scales by local expert id.
+        if (sharded_mesh) |mesh| try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+            .formats = &.{.{ .scheme = .mxfp4 }},
+            .activations = &.{.{ .relu2 = .{} }},
+            .norms = norms[2..3],
+            .shapes = &(shapes ++ [_]FixtureShape{ fused_shapes[0], fused_shapes[2] }),
+        }, .{ .expert_mesh = mesh });
+    }
+}
+
+// On CUDA, Triton MXFP4 experts take the specialized kernels.
 test "Triton MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
     if (platform.target != .cuda) return error.SkipZigTest;
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // The merged backend uses the former specialized MXFP4 path: clipped
-    // SwiGLU without projection bias, with unconditional MXFP8 activations.
+    // The specialized path fuses every activation, without projection bias. Its activations
+    // are always MXFP8, so quantize_input has no effect.
     try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
         .formats = &.{.{ .scheme = .mxfp4 }},
-        .activations = &clipped_swiglu,
-        .quantize_inputs = &.{ false, true },
+        .activations = &(all_activations ++ [_]Activation{ clipped_swiglu[1], .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } }),
         .placements = &.{ .before_down, .after_down },
+    }, .{});
+
+    // The wide shapes sum enough terms to tell which value of a route is rounded, and their
+    // intermediate width differs from the hidden one, as non-gated activations have a single
+    // up projection. Besides clipped SwiGLU and ReLU², GELU and GeGLU cover the tanh.
+    try pipeline.run(std.testing.io, std.testing.allocator, .triton, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &(clipped_swiglu ++ [_]Activation{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } }, .gelu, .geglu_tanh }),
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &specialized_shapes,
     }, .{});
 }
 
@@ -699,20 +642,9 @@ test "Triton MoE prefill launch buckets fit shared memory" {
     }
 }
 
-test "FlashInfer compatibility matrix" {
-    const platform = zml.testing.env();
-
-    const pipeline: Pipeline = .{ .platform = platform };
-
-    // Only default SwiGLU, no linear bias, and routing after the down projection.
-    try pipeline.run(std.testing.io, std.testing.allocator, .flashinfer_cutlass, .{
-        .formats = &.{.{ .scheme = .nvfp4 }},
-        .activations = &.{.{ .swiglu = .{} }},
-    }, .{});
-}
-
 test "specialized CuTe MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
+    if (!zml.moe.cute.isMxfp4Supported(platform)) return error.SkipZigTest;
 
     const pipeline: Pipeline = .{ .platform = platform };
 
@@ -723,45 +655,109 @@ test "specialized CuTe MXFP4 compatibility matrix" {
         .placements = &.{.before_down},
         .shapes = &specialized_shapes_cute,
     }, .{});
-}
 
-test "CuTe NVFP4 compatibility matrix" {
-    const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
-
-    const pipeline: Pipeline = .{ .platform = platform };
-    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
-        .formats = &.{
-            .{ .scheme = .nvfp4 },
-            .{ .scheme = .nvfp4, .non_unit_scales = true },
-        },
-        .activations = &.{ .{ .swiglu = .{} }, .{ .swiglu = .{ .limit = 0.25 } }, .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } } },
-        .placements = &.{ .before_down, .after_down },
+    // The SM120 GEMMs take every activation and routing-weight placement, and
+    // every tile width from 8 to 128.
+    if (zml.moe.cute.arch(platform) != .sm120) return;
+    const rms: NormCase = .{ .scale = .per_expert, .eps = 1e-12 };
+    var relu2: Matrix = .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } },
+        .norms = &.{ null, rms },
         .shapes = &.{
-            .{ .width = 5120, .intermediate = 2304, .tokens = 1, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 1, .topk = 2 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 4, .unrouted = true },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
+        },
+    };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, relu2, .{});
+    // Per-expert RMS scales must follow the local expert IDs on each shard.
+    const mesh = zml.testing.tpMesh();
+    const shards = mesh.numPartitionsForLogicalAxis(.model);
+    if (shards > 1 and @rem((FixtureShape{}).experts, shards) == 0) {
+        relu2.norms = &.{rms};
+        try pipeline.run(std.testing.io, std.testing.allocator, .cute, relu2, .{ .expert_mesh = mesh });
+    }
+
+    const swiglu: Activation = .{ .swiglu = .{} };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{ swiglu, .{ .swiglu = .{ .limit = 0.25 } }, .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } }, .geglu_tanh },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{swiglu},
+        .shapes = &.{
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 100, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
         },
     }, .{});
 }
 
-test "CuTe NVFP4 row-scaled activation quantization matrix" {
+// One shape sweeps the options, one option set sweeps the shapes: each option is
+// applied by its own epilogue code, independently of the tile width.
+test "CuTe NVFP4 compatibility matrix" {
     const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
-
+    const arch = zml.moe.cute.arch(platform) orelse return error.SkipZigTest;
     const pipeline: Pipeline = .{ .platform = platform };
+    const swiglu: Activation = .{ .swiglu = .{} };
+    const capped: Activation = .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } };
+
+    // Every activation and routing-weight placement.
+    const activations = [_]Activation{ swiglu, .{ .swiglu = .{ .limit = 0.25 } }, capped };
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
-        .formats = &.{
-            .{ .scheme = .nvfp4 },
-            .{ .scheme = .nvfp4, .non_unit_scales = true },
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = switch (arch) {
+            .sm10x => &activations,
+            .sm120 => &(activations ++ [_]Activation{.geglu_tanh}),
         },
-        .activations = &.{.{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } }},
-        .quantize_inputs = &.{true},
         .placements = &.{ .before_down, .after_down },
-        // The last shapes pad the down GEMM's reduction dimension to whole K tiles.
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+
+    // Non-unit global scales, then direct decode routing over a long K and every GEMM
+    // tile width from 8 (16 on SM100) to 128.
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4, .non_unit_scales = true }},
+        .activations = &.{swiglu},
+        .shapes = &.{.{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 }},
+    }, .{});
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{swiglu},
         .shapes = &.{
             .{ .width = 5120, .intermediate = 2304, .tokens = 1, .topk = 2 },
-            .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 3 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 64, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 100, .topk = 4 },
+            .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
+        },
+    }, .{});
+
+    // Reduction dimensions that are whole MMAs but not whole SM100 K tiles:
+    // 1152 ends half way through a tile of 256, 576 a quarter of the way.
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{swiglu},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .width = 1152, .intermediate = 576, .tokens = 1, .topk = 2 },
+            .{ .width = 1152, .intermediate = 576, .tokens = 17, .topk = 2 },
+            .{ .width = 1152, .intermediate = 576, .tokens = 300, .topk = 4 },
+        },
+    }, .{});
+
+    // Activations quantized row by row.
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{capped},
+        .quantize_inputs = &.{true},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
             .{ .width = 2304, .intermediate = 1152, .tokens = 1, .topk = 2 },
             .{ .width = 2304, .intermediate = 1152, .tokens = 34, .topk = 3 },
         },
@@ -797,6 +793,7 @@ test "Fly general projection shapes" {
             .{ .width = 384, .intermediate = 128, .experts = 2, .tokens = 1024 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2 },
             .{ .width = 7168, .intermediate = 2048, .experts = 2, .tokens = 7 },
+            .{ .width = 8192, .intermediate = 128, .experts = 2 },
         },
     }, .{});
 }
@@ -850,7 +847,7 @@ test "Fly routes without an expert" {
     const pipeline: Pipeline = .{ .platform = zml.testing.env() };
 
     // Decode GEMVs write zero rows for them; sorted MFMA tiles skip them.
-    try pipeline.run(std.testing.io, std.testing.allocator, .fly, .{
+    const matrix: Matrix = .{
         .formats = &.{ .{ .scheme = .mxfp4 }, .{ .scheme = .nvfp4 } },
         .activations = &.{.{ .swiglu = .{} }},
         .placements = &.{.before_down},
@@ -858,7 +855,14 @@ test "Fly routes without an expert" {
             .{ .tokens = 17, .topk = 2, .unrouted = true },
             .{ .tokens = 300, .topk = 1, .unrouted = true },
         },
-    }, .{});
+    };
+    try pipeline.run(std.testing.io, std.testing.allocator, .fly, matrix, .{});
+
+    const mesh = zml.testing.tpMesh();
+    const shards = mesh.numPartitionsForLogicalAxis(.model);
+    if (shards > 1 and @rem((FixtureShape{}).experts, shards) == 0) {
+        try pipeline.run(std.testing.io, std.testing.allocator, .fly, matrix, .{ .expert_mesh = mesh });
+    }
 }
 
 test "Metal compatibility matrix" {
@@ -873,16 +877,16 @@ test "Metal compatibility matrix" {
             .{ .activation_dtype = .f16 },
             .{ .activation_dtype = .f32 },
             .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
             .{ .scheme = .mxfp8 },
             .{ .scheme = .fp8_block128 },
         },
         .activations = &all_activations,
     }, .{});
 
-    // Emulated NVFP4 and MXFP8 activations, routing before down, routes without an expert,
-    // and the grouped GEMV, which packed NVFP4 experts run from 128 routes.
+    // Emulated NVFP4 and MXFP8 activations, routing before down, and routes without an expert.
     try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
-        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp8 } },
+        .formats = &.{ .{ .scheme = .nvfp4 }, .{ .scheme = .mxfp4 }, .{ .scheme = .mxfp8 } },
         .activations = &.{
             .{ .swiglu = .{} },
             .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } },
@@ -896,6 +900,92 @@ test "Metal compatibility matrix" {
             .{ .tokens = 16, .topk = 8, .width = 256, .intermediate = 256, .unrouted = true },
         },
     }, .{});
+
+    // Batches past the fused decode GEMV, and tiled matmuls at both tile sizes for every format.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{
+            .{},
+            .{ .activation_dtype = .f16 },
+            .{ .activation_dtype = .f32 },
+            .{ .scheme = .nvfp4 },
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .fp8_block128 },
+        },
+        .activations = &.{.{ .swiglu = .{} }},
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 6, .topk = 2, .unrouted = true },
+            .{ .tokens = 16, .topk = 8 },
+            .{ .tokens = 48, .topk = 8, .unrouted = true },
+        },
+    }, .{});
+
+    // Widths that are not a multiple of any tile, and NVFP4 global scales other than one, on every path.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 }, .{ .scheme = .nvfp4 }, .{ .scheme = .nvfp4, .non_unit_scales = true } },
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 80 },
+            .{ .tokens = 6, .topk = 2, .width = 160, .intermediate = 80 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 80 },
+            .{ .tokens = 16, .topk = 8, .width = 160, .intermediate = 80 },
+        },
+    }, .{});
+
+    // Widths that are multiples of 4 but not 8 (exercises unaligned vectorized GEMV + tail
+    // and partial-tile QMM bounds).
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f16 } },
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 132, .intermediate = 68 },
+            .{ .tokens = 6, .topk = 2, .width = 132, .intermediate = 68 },
+            .{ .tokens = 17, .topk = 2, .width = 132, .intermediate = 68 },
+            .{ .tokens = 16, .topk = 8, .width = 132, .intermediate = 68 },
+        },
+    }, .{});
+
+    // FP8 block scales stored in BF16 on the decode, grouped and tiled paths.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .fp8_block128, .bf16_scales = true }},
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4 },
+            .{ .tokens = 6, .topk = 2 },
+            .{ .tokens = 17, .topk = 2 },
+            .{ .tokens = 16, .topk = 8 },
+            .{ .tokens = 48, .topk = 8 },
+        },
+    }, .{});
+
+    // MXFP4 with plain and clamped ReLU² (Mistral 5 / NemoChonk configuration) across decode, grouped, and tiled paths.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .mxfp4 }},
+        .activations = &.{
+            .{ .relu2 = .{} },
+            .{ .relu2 = .{ .clamp = 16.0 } },
+            .{ .relu2 = .{ .clamp = 0.5 } },
+        },
+        .placements = &.{.after_down},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 128 },
+            .{ .tokens = 6, .topk = 2, .width = 160, .intermediate = 128 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 128, .unrouted = true },
+            .{ .tokens = 16, .topk = 8, .width = 160, .intermediate = 128 },
+            .{ .tokens = 48, .topk = 8, .width = 160, .intermediate = 128 },
+        },
+    }, .{});
+
+    // Gates past the tanh GELU clamp, which keeps fast-math exp finite, in the decode GEMV and in moe_activate.
+    try pipeline.run(std.testing.io, std.testing.allocator, .metal, .{
+        .formats = &.{.{ .scheme = .nvfp4 }},
+        .activations = &.{.geglu_tanh},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .large_inputs = true },
+            .{ .tokens = 35, .topk = 4, .large_inputs = true },
+        },
+    }, .{});
 }
 
 test "Mosaic TPU compatibility matrix" {
@@ -903,11 +993,23 @@ test "Mosaic TPU compatibility matrix" {
 
     const pipeline: Pipeline = .{ .platform = platform };
 
-    // canonicalizeDown currently requires a gated projection; quantized weights
-    // are not supported by gmmDType. Plain activations need a backend fix first.
     try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
-        .formats = &.{ .{}, .{ .activation_dtype = .f16 }, .{ .activation_dtype = .f32 } },
-        .activations = &gated_activations,
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
+        .activations = &(all_activations ++ [_]Activation{.{ .relu2 = .{} }}),
         .biases = &.{ false, true },
+    }, .{});
+}
+
+test "Mosaic TPU square projections use standard Linear weight layout" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+    try pipeline.run(std.testing.io, std.testing.allocator, .mosaic_tpu, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f32 } },
+        .activations = &.{ .{ .swiglu = .{} }, .{ .relu2 = .{} }, .gelu },
+        .biases = &.{ false, true },
+        .shapes = &.{
+            .{ .width = 256, .intermediate = 128, .tokens = 17, .topk = 2 },
+            .{ .width = 256, .intermediate = 256, .tokens = 17, .topk = 2 },
+        },
     }, .{});
 }

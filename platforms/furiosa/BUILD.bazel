@@ -5,6 +5,10 @@ exports_files(["libzml_furiosa.BUILD.bazel"])
 
 zig_library(
     name = "furiosa",
+    data = select({
+        "//platforms:furiosa.enabled": ["@libzml_furiosa//:sandbox"],
+        "//conditions:default": [],
+    }),
     import_name = "platforms/furiosa",
     main = "furiosa.zig",
     tags = ["manual"],
@@ -14,8 +18,5 @@ zig_library(
         "//pjrt",
         "//platforms:options",
         "//stdx",
-    ] + select({
-        "//platforms:furiosa.enabled": ["@libzml_furiosa"],
-        "//conditions:default": [],
-    }),
+    ],
 )

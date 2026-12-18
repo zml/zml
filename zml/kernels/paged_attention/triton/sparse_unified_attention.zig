@@ -143,10 +143,25 @@ fn KernelSparseAttentionPtr(comptime split_k: bool) type {
             const partition = SparseSegments.init(cfg.indices_count, cfg.num_segments, cfg.tile_size);
             const program = k.programId(.x);
             const num_seqs = k.constant(.i32, cfg.num_seqs);
-            if (!cfg.decode_sequence_grid) {
+            if (!split_k or !cfg.decode_sequence_grid) {
                 const active_queries = k.load(a.query_start_len_ptr.addPtr(num_seqs));
-                k.returnIf(program.ge(active_queries));
+                const inactive = program.ge(active_queries);
+                if (!split_k) {
+                    // In decode, the program index also names a sequence. Its
+                    // packed query may be live even when that index is padding.
+                    var clear_tail = k.openIf(inactive);
+                    {
+                        const tile = headTile(k, cfg, kvHead(k, cfg));
+                        const offset = outputOffset(cfg, program, tile.head, tile.dims);
+                        k.storeOpts(a.output_ptr.addPtr(offset), k.zeros(&.{ cfg.block_m, cfg.head_size_padded }, cfg.dtype), .{
+                            .mask = k.mask2d(tile.head_mask, tile.dim_mask, cfg.block_m, cfg.head_size_padded),
+                        });
+                        clear_tail.close();
+                    }
+                }
+                if (!cfg.decode_sequence_grid) k.returnIf(inactive);
             }
+            if (!split_k and cfg.decode_sequence_grid) k.returnIf(program.ge(num_seqs));
 
             const seq = if (cfg.decode_sequence_grid) program else findSeqIdx(k, a.query_start_len_ptr, program, num_seqs, 1, false);
             const seq_len = k.load(a.seq_lens_ptr.addPtr(seq));
@@ -154,17 +169,17 @@ fn KernelSparseAttentionPtr(comptime split_k: bool) type {
             const query_end = k.load(a.query_start_len_ptr.addPtr(seq).addPtr(1));
             if (cfg.decode_sequence_grid) k.returnIf(query_start.eq(query_end));
             const query = if (cfg.decode_sequence_grid) query_start else program;
-            const kv_head = if (cfg.num_query_heads == cfg.num_queries_per_kv) k.constant(.i32, 0) else k.programId(.y);
+            const kv_head = kvHead(k, cfg);
 
             // Launch the partial tail first, without launching unused capacity.
             const slot = if (split_k) k.programId(.z) else k.constant(.i32, 0);
             const segment = if (split_k) k.where(slot.eq(0), k.constant(.i32, partition.launched - 1), slot.sub(1)) else slot;
             const segment_start = segment.mul(@as(i32, @intCast(partition.span)));
-            const heads = k.arange(0, cfg.block_m, .i32);
-            const head = kv_head.mul(@as(i32, @intCast(cfg.num_queries_per_kv))).add(heads);
-            const head_mask = heads.lt(@as(i32, @intCast(cfg.num_queries_per_kv)));
-            const dims = k.arange(0, cfg.head_size_padded, .i32);
-            const dim_mask = dims.lt(@as(i32, @intCast(cfg.head_size)));
+            const tile = headTile(k, cfg, kv_head);
+            const head = tile.head;
+            const head_mask = tile.head_mask;
+            const dims = tile.dims;
+            const dim_mask = tile.dim_mask;
             const indices_row = a.indices_ptr.addPtr(query.to(.i64).mul(cfg.indices_strides[0]));
 
             const sink = if (cfg.use_sinks) k.loadOpts(a.sink_ptr.addPtr(head), .{
@@ -254,6 +269,28 @@ fn KernelSparseAttentionPtr(comptime split_k: bool) type {
             storeResult(k, cfg, a, query, head, head_mask, segment, dims, dim_mask, loop.results[0], loop.results[1], loop.results[2]);
         }
 
+        fn kvHead(k: *Builder, cfg: SparseAttentionConfig) Value {
+            return if (cfg.num_query_heads == cfg.num_queries_per_kv) k.constant(.i32, 0) else k.programId(.y);
+        }
+
+        fn headTile(k: *Builder, cfg: SparseAttentionConfig, kv_head: Value) struct {
+            head: Value,
+            head_mask: Value,
+            dims: Value,
+            dim_mask: Value,
+        } {
+            const heads = k.arange(0, cfg.block_m, .i32);
+            const head = kv_head.mul(@as(i32, @intCast(cfg.num_queries_per_kv))).add(heads);
+            const head_mask = heads.lt(@as(i32, @intCast(cfg.num_queries_per_kv)));
+            const dims = k.arange(0, cfg.head_size_padded, .i32);
+            const dim_mask = dims.lt(@as(i32, @intCast(cfg.head_size)));
+            return .{ .head = head, .head_mask = head_mask, .dims = dims, .dim_mask = dim_mask };
+        }
+
+        fn outputOffset(cfg: SparseAttentionConfig, query: Value, head: Value, dims: Value) Value {
+            return query.to(.i64).mul(cfg.query_strides[0]).add(head.to(.i64).mul(cfg.query_strides[1]).expandDims(1)).add(dims.to(.i64).mul(cfg.query_strides[2]).expandDims(0));
+        }
+
         fn storeResult(k: *Builder, cfg: Config, a: anytype, query: Value, head: Value, head_mask: Value, segment: Value, dims: Value, dim_mask: Value, max_score: Value, sum: Value, acc: Value) void {
             if (split_k) {
                 // Adjacent heads are written together by the producer.
@@ -265,7 +302,7 @@ fn KernelSparseAttentionPtr(comptime split_k: bool) type {
                 k.storeOpts(a.output_ptr.addPtr(offset), acc, .{ .mask = k.mask2d(head_mask.bitAnd(sum.gt(0.0)), dim_mask, cfg.block_m, cfg.head_size_padded) });
             } else {
                 const denominator = k.where(sum.gt(0.0), sum, k.full(&.{cfg.block_m}, 1.0, .f32));
-                const offset = query.to(.i64).mul(cfg.query_strides[0]).add(head.to(.i64).mul(cfg.query_strides[1]).expandDims(1)).add(dims.to(.i64).mul(cfg.query_strides[2]).expandDims(0));
+                const offset = outputOffset(cfg, query, head, dims);
                 k.storeOpts(a.output_ptr.addPtr(offset), acc.div(denominator.expandDims(1)).to(cfg.dtype), .{ .mask = k.mask2d(head_mask, dim_mask, cfg.block_m, cfg.head_size_padded) });
             }
         }
@@ -299,12 +336,18 @@ pub const SparseReducePtr = struct {
             .output_ptr = .{ .ptr = cfg.dtype },
         });
         const query = k.programId(.x);
-        k.returnIf(query.ge(k.load(a.query_start_len_ptr.addPtr(cfg.num_seqs))));
         const head = k.programId(.y);
-        const segments = k.arange(0, cfg.num_segments, .i32);
-        const segment_mask = segments.lt(cfg.launched_segments);
         const dims = k.programId(.z).mul(@as(i32, @intCast(cfg.head_tile))).add(k.arange(0, cfg.head_tile, .i32));
         const dim_mask = dims.lt(cfg.head_size);
+        const output_offset = query.to(.i64).mul(cfg.output_strides[0]).add(head.to(.i64).mul(cfg.output_strides[1])).add(dims.to(.i64).mul(cfg.output_strides[2]));
+        const inactive = query.ge(k.load(a.query_start_len_ptr.addPtr(cfg.num_seqs)));
+        k.storeOpts(a.output_ptr.addPtr(output_offset), k.zeros(&.{cfg.head_tile}, cfg.dtype), .{
+            .mask = dim_mask.bitAnd(inactive),
+        });
+        k.returnIf(inactive);
+
+        const segments = k.arange(0, cfg.num_segments, .i32);
+        const segment_mask = segments.lt(cfg.launched_segments);
         const stats = query.to(.i64).mul(cfg.num_segments).add(segments.to(.i64)).mul(cfg.num_query_heads).add(head.to(.i64));
         const maxima = k.loadOpts(a.segm_max_ptr.addPtr(stats), .{ .mask = segment_mask, .other = k.full(&.{cfg.num_segments}, -std.math.inf(f32), .f32) });
         const sums = k.loadOpts(a.segm_expsum_ptr.addPtr(stats), .{ .mask = segment_mask, .other = k.zeros(&.{cfg.num_segments}, .f32) });
@@ -320,7 +363,6 @@ pub const SparseReducePtr = struct {
         });
         const numerator = k.sumOpts(partial.mul(rescale.expandDims(1)), .{ .axis = 0 });
         const output = numerator.div(k.where(denominator.gt(0.0), denominator, k.constant(.f32, 1.0)));
-        const output_offset = query.to(.i64).mul(cfg.output_strides[0]).add(head.to(.i64).mul(cfg.output_strides[1])).add(dims.to(.i64).mul(cfg.output_strides[2]));
         k.storeOpts(a.output_ptr.addPtr(output_offset), output.to(cfg.dtype), .{ .mask = dim_mask });
     }
 };

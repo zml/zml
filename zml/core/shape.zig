@@ -591,7 +591,7 @@ pub const Shape = struct {
     }
 
     pub fn insertTag(self: Shape, axis_: anytype, d: i64, tag_: anytype) Shape {
-        stdx.debug.assert(self.rank() < constants.MAX_RANK - 1, "Can't insert new axis in {f}, it's already at max rank.", .{self});
+        stdx.debug.assert(self.rank() < constants.MAX_RANK, "Can't insert new axis in {f}, it's already at max rank.", .{self});
 
         const ax = if (@TypeOf(axis_) == @EnumLiteral() and axis_ == .last)
             self.rank()
@@ -1469,6 +1469,7 @@ pub const Shape = struct {
             for (options) |d| {
                 res.appendAssumeCapacity(d);
             }
+            return res;
         }
 
         if (comptime stdx.meta.isStruct(V)) {
@@ -1517,12 +1518,41 @@ pub const Shape = struct {
                 if (self.hasTag(other.tag(ax))) |batching_ax| {
                     stdx.debug.assert(batching_ax == batching_axes and batching_ax == ax, "outer expects batching dims to be the first dims in both tensors, got outer({f}, {f})", .{ self, other });
                     batching_axes += 1;
+                    continue;
                 }
             }
 
             res_shape = res_shape.appendDim(other.dim(ax), other.tag(ax));
         }
         return res_shape;
+    }
+
+    test "outer" {
+        const TestCase = struct {
+            left: Shape,
+            right: Shape,
+            expected: Shape,
+        };
+
+        inline for (&[_]TestCase{
+            .{
+                .left = .init(.{ .b = 2, .s = 4 }, .u8),
+                .right = .init(.{ .b = 2, .hd = 15 }, .u8),
+                .expected = .init(.{ .b = 2, .s = 4, .hd = 15 }, .u8),
+            },
+            .{
+                .left = .init(.{ .b = 2, .d = 5, .s = 4 }, .u8),
+                .right = .init(.{ .b = 2, .d = 5, .hd = 15 }, .u8),
+                .expected = .init(.{ .b = 2, .d = 5, .s = 4, .hd = 15 }, .u8),
+            },
+            .{
+                .left = .init(.{ .d = 5 }, .u8),
+                .right = .init(.{ .hd = 15 }, .u8),
+                .expected = .init(.{ .d = 5, .hd = 15 }, .u8),
+            },
+        }) |t| {
+            try expectEqualShapes(t.expected, t.left.outer(t.right));
+        }
     }
 
     pub fn iterator(self: Shape) MultiDimIterator {

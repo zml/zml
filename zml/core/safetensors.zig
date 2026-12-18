@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const stdx = @import("stdx");
+
 const DataType = @import("dtype.zig").DataType;
 const Shape = @import("shape.zig").Shape;
 
@@ -35,6 +37,8 @@ pub const TensorRegistry = struct {
         defer file.close(io);
 
         var registry: TensorRegistry = .init(allocator);
+        errdefer registry.deinit();
+
         switch (file_type) {
             .safetensors => try registry.parseSafetensors(io, allocator, file),
             .index => try registry.parseIndexJson(io, allocator, repo, file),
@@ -49,8 +53,12 @@ pub const TensorRegistry = struct {
         switch (file_type) {
             .safetensors => {
                 // open directly
-                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
                 var registry: TensorRegistry = .init(allocator);
+                errdefer registry.deinit();
+
+                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+                defer file.close(io);
+
                 try registry.parseSafetensors(io, allocator, file);
                 return registry;
             },
@@ -65,9 +73,14 @@ pub const TensorRegistry = struct {
                         else => ModelPathResolutionError.InvalidPath,
                     };
                 };
+                defer repo.close(io);
+
                 const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+                defer file.close(io);
 
                 var registry: TensorRegistry = .init(allocator);
+                errdefer registry.deinit();
+
                 try switch (file_type) {
                     .index => registry.parseIndexJson(io, allocator, repo, file),
                     .full_index => registry.parseFullIndexJson(io, allocator, repo, file),
@@ -83,6 +96,8 @@ pub const TensorRegistry = struct {
                         else => ModelPathResolutionError.InvalidPath,
                     };
                 };
+                defer repo.close(io);
+
                 return try fromRepo(allocator, io, repo);
             },
         }
@@ -460,7 +475,7 @@ pub const TensorReader = struct {
             const phys_size = std.mem.alignBackward(usize, @min(dest.len, requested_bytes) + file_offset, align_bytes);
 
             if (phys_size > file_offset) {
-                const phys_read = self.file.readPositional(self.io, &.{phys_buf[0..phys_size]}, phys_pos) catch unreachable;
+                const phys_read = self.file.readPositional(self.io, &.{phys_buf[0..phys_size]}, phys_pos) catch return error.ReadFailed;
                 if (phys_read > file_offset) {
                     const bytes_read = phys_read - file_offset;
                     w.advance(bytes_read);
@@ -501,6 +516,22 @@ pub const Tensor = struct {
 
     pub fn byteSize(self: Tensor) u64 {
         return self.shape.byteSize();
+    }
+
+    /// This tensor narrowed to `count` consecutive slices along its first axis, starting at
+    /// `start`. The result reads the same checkpoint bytes: tensors are stored row-major, so
+    /// a range of the first axis is contiguous.
+    pub fn sliceFirstAxis(self: Tensor, start: i64, count: i64) Tensor {
+        stdx.debug.assert(
+            start >= 0 and count > 0 and start + count <= self.shape.dim(0),
+            "slice {}..{} is outside the first axis of {s} {f}",
+            .{ start, start + count, self.name, self.shape },
+        );
+
+        var sliced = self;
+        sliced.offset += @intCast(start * self.shape.computeByteStrides().get(0));
+        sliced.shape = self.shape.setDim(0, count);
+        return sliced;
     }
 
     pub fn reader(self: Tensor, io: std.Io, buffer: []u8, opts: TensorReader.InitOpts) !TensorReader {

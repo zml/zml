@@ -13,6 +13,10 @@ pub const ForOpts = struct {
     /// unsigned comparison instead.
     unsigned_cmp: bool = false,
     num_stages: ?i32 = null,
+    /// SparseCore parallel-loop hints (`plsc.parallel_loop` in JAX):
+    /// emits `sc.parallel_access` and/or `sc.loop_unroll_factor = N : i64`.
+    sc_parallel_access: bool = false,
+    sc_loop_unroll_factor: ?i64 = null,
 };
 
 /// scf.for — operands are (lower, upper, step, init_args...) as a flat list.
@@ -30,19 +34,25 @@ pub fn for_(
     opts: ForOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
-    var operands: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var operands: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     operands.appendSliceAssumeCapacity(&.{ lower, upper, step });
     operands.appendSliceAssumeCapacity(init_args);
 
-    var result_types: stdx.BoundedArray(*const mlir.Type, 64) = .empty;
+    var result_types: stdx.BoundedArray(*const mlir.Type, 128) = .empty;
     for (init_args) |v| result_types.appendAssumeCapacity(v.type_());
 
-    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 2) = .empty;
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 4) = .empty;
     if (opts.unsigned_cmp) {
         attrs.appendAssumeCapacity(.named(ctx, "unsignedCmp", .unit(ctx)));
     }
     if (opts.num_stages) |n| {
         attrs.appendAssumeCapacity(.named(ctx, "tt.num_stages", .int(ctx, .i32, n)));
+    }
+    if (opts.sc_parallel_access) {
+        attrs.appendAssumeCapacity(.named(ctx, "sc.parallel_access", .unit(ctx)));
+    }
+    if (opts.sc_loop_unroll_factor) |unroll| {
+        attrs.appendAssumeCapacity(.named(ctx, "sc.loop_unroll_factor", .int(ctx, .i64, unroll)));
     }
 
     return mlir.Operation.make(ctx, "scf.for", .{
@@ -132,7 +142,7 @@ pub fn condition(
     args: []const *const mlir.Value,
     location: *const mlir.Location,
 ) *mlir.Operation {
-    var buf: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var buf: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     buf.appendAssumeCapacity(cond);
     buf.appendSliceAssumeCapacity(args);
     return mlir.Operation.make(ctx, "scf.condition", .{
@@ -187,7 +197,7 @@ pub fn parallel(
     std.debug.assert(lbs.len == ubs.len);
     std.debug.assert(lbs.len == steps.len);
 
-    var operands: stdx.BoundedArray(*const mlir.Value, 64) = .empty;
+    var operands: stdx.BoundedArray(*const mlir.Value, 128) = .empty;
     operands.appendSliceAssumeCapacity(lbs);
     operands.appendSliceAssumeCapacity(ubs);
     operands.appendSliceAssumeCapacity(steps);

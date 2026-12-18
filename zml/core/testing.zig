@@ -1,9 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const stdx = @import("stdx");
 const meta = @import("zml/meta");
+const stdx = @import("stdx");
 
+const freeDeviceMemoryButKeepHostMetadataMemory = @import("buffer.zig").freeDeviceMemoryButKeepHostMetadataMemory;
 const Platform = @import("platform.zig").Platform;
 const Sharding = @import("Sharding.zig");
 const Slice = @import("slice.zig").Slice;
@@ -23,7 +24,7 @@ pub fn env() *const Platform {
             .{
                 .cuda = .{ .allocator = .{ .vmm = .{ .memory_fraction = memory_fraction } } },
                 .rocm = .{ .allocator = .{ .vmm = .{ .memory_fraction = memory_fraction } } },
-                .metal = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = memory_fraction } } },
+                .metal = .{ .allocator = .{ .bfc = .{ .preallocate = false, .memory_fraction = memory_fraction } } },
                 .oneapi = .{ .allocator = .{ .bfc = .{ .preallocate = true, .memory_fraction = memory_fraction } } },
             },
         ) catch @panic("Pjrt not available");
@@ -298,7 +299,7 @@ pub const CompareOpts = struct {
 
             for (left, right) |l, r| {
                 switch (@typeInfo(T)) {
-                    .int, .float => self.count_close += if (l == r) 1 else 0,
+                    .bool, .int, .float => self.count_close += if (l == r) 1 else 0,
                     .vector => |vec| self.count_close += @popCount(@as(@Int(.unsigned, vec.len), @bitCast(l == r))),
                     else => @panic("cmpIntSlices expect int or vector of int"),
                 }
@@ -372,7 +373,7 @@ fn BufferizedWithArgs(comptime T: type) type {
 
 fn countWithPrefix(store: zml.io.TensorStore.View, prefix: []const u8) usize {
     var count: usize = 0;
-    var it = store.store.registry.iterator();
+    var it = store.store.registry.tensors.iterator();
     while (it.next()) |entry| {
         if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) {
             count += 1;
@@ -454,12 +455,15 @@ pub fn testLayer(
     var exe_results = try exe.results(allocator);
     defer exe_results.deinit(allocator);
 
-    var args_buffers = try zml.io.load(ArgsT, &args, allocator, io, platform, activation_store.store, .auto);
-    defer meta.visit(struct {
-        fn cb(_: void, b: *zml.Buffer) void {
-            b.deinit();
-        }
-    }.cb, {}, &args_buffers);
+    var args_buffers = try zml.mem.bufferize(arena.allocator(), ArgsT, &args);
+    defer freeDeviceMemoryButKeepHostMetadataMemory(&args_buffers);
+
+    {
+        var loader: zml.io.Loader = try .init(allocator, platform, .default);
+        defer loader.deinit();
+        try loader.load(io, ArgsT, &args, &args_buffers, activation_store.store, .{});
+        try loader.await(io);
+    }
 
     exe_args.set(.{ layer_weights, args_buffers });
 

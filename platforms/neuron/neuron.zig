@@ -75,7 +75,7 @@ pub const Instance = struct {
             .inf1 => 4,
             .trn1, .trn1n, .inf2, .inf2e => 2,
             .trn2, .trn2n, .trn2p, .trn2u, .trn2e, .trn2eu, .trn2ac, .trn2uac, .trn3, .trn3pds98 => 8,
-            .unknown => unreachable,
+            .unknown => error.UnsupportedInstance,
         };
     }
 };
@@ -90,8 +90,8 @@ pub fn instance() !Instance {
     }
 
     return .{
-        .family = @fromBackingInt(@intCast(info.family)),
-        .size = @fromBackingInt(@intCast(info.size)),
+        .family = std.enums.fromInt(Family, info.family) orelse .unknown,
+        .size = std.enums.fromInt(Size, info.size) orelse .unknown,
     };
 }
 

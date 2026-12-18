@@ -15,15 +15,17 @@ pub const Client = opaque {
     pub const CompileError = std.mem.Allocator.Error || error{InvalidMlirBytecodeVersion} || pjrt.ApiError;
 
     pub fn compile(client: *const pjrt.Client, api: *const pjrt.Api, allocator: std.mem.Allocator, io: std.Io, module: *const mlir.Module, compile_options_pb: []const u8) CompileError!*pjrt.LoadedExecutable {
+        var version_buf: [64]u8 = undefined;
         const stablehlo_version = blk: {
             if (api.stablehloCurrentVersion()) |requested_version| {
-                break :blk stablehlo.smallerVersion(requested_version, stablehlo.currentVersion());
+                const requested_str = std.fmt.bufPrint(&version_buf, "{f}", .{requested_version}) catch unreachable;
+                break :blk stablehlo.smallerVersion(requested_str, stablehlo.currentVersion());
             }
             break :blk stablehlo.minimumVersion();
         };
 
         const cloned_op = module.operation().clone();
-        var cloned_module = mlir.Module.fromOperation(cloned_op);
+        var cloned_module = mlir.Module.fromOperation(cloned_op) orelse @panic("Cannot compile the model: the cloned MLIR operation is not a module");
         defer cloned_module.deinit();
 
         var serialized_buffer: std.Io.Writer.Allocating = try .initCapacity(allocator, 4096);

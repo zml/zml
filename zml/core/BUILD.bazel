@@ -29,8 +29,6 @@ zig_library(
         "buffer/HostAccessible.zig",
         "dtype.zig",
         "exe.zig",
-        "flashinfer_cutlass/contract.zig",
-        "flashinfer_cutlass/runtime.zig",
         "floats.zig",
         "io.zig",
         "mem.zig",
@@ -58,7 +56,6 @@ zig_library(
         ":posix",
         ":xla_compile_options_upb",
         ":xla_data_upb",
-        "//bazel",
         "//dsl/cuda_tile:builder",
         "//dsl/cute:builder",
         "//dsl/fly:builder",
@@ -85,11 +82,6 @@ zig_library(
         "//platforms:neuron.enabled": [
             "//platforms/neuron:nki_kernel",
             "//platforms/neuron:topology",
-        ],
-        "//conditions:default": [],
-    }) + select({
-        "//platforms:cuda.enabled": [
-            "//platforms/cuda/flashinfer_cutlass_moe",
         ],
         "//conditions:default": [],
     }),

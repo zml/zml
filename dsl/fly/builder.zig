@@ -1154,14 +1154,19 @@ pub const Builder = struct {
 
     pub const AtomicScope = enum { workgroup, agent };
 
-    /// Monotonic i32 addition to a global or shared pointer. Callers provide
+    /// Monotonic i32 addition to a global, shared or generic pointer. Callers provide
     /// barriers or kernel dependencies before reading the completed counters.
     pub fn ptrAtomicAdd(self: *Builder, ptr: Value, value: Value, scope: AtomicScope) Value {
         std.debug.assert(ptr.elemDType() == .i32 and value.type_().eql(DType.i32.toMlir(self.ctx)));
-        const space: i32 = switch (scope) {
-            .workgroup => 3,
-            .agent => 1,
-        };
+        const addr = ptr.type_().isA(fly.types.PointerType).?.addressSpace();
+        const space: i32 = if (addr.eql(self.addressSpaceAttr(.global)))
+            1
+        else if (addr.eql(self.addressSpaceAttr(.shared)))
+            3
+        else if (addr.eql(self.addressSpaceAttr(.generic)))
+            0
+        else
+            @panic("unsupported atomic pointer address space");
         const llvm_ptr = self.emit(fly.ops.to_llvm_ptr(self.ctx, ptr.inner, .int(self.ctx, .i32, space), self.loc()));
         return self.emit(llvm.atomicrmw(self.ctx, llvm_ptr.inner, value.inner, .add, .monotonic, .{ .syncscope = @tagName(scope), .alignment = 4 }, self.loc()));
     }
@@ -1892,9 +1897,10 @@ test "atomic addition builds, verifies and re-parses" {
 
     var b = try Builder.open(std.testing.allocator, ctx, "atomic_add");
     defer b.deinit();
-    _ = try b.declareArgs(.{});
+    const args = try b.declareArgs(.{ .global = .{ .tensor = .{ .dtype = .i32, .dims = &.{1} } } });
     const counter = b.sharedArray(.i32, 1, 4);
     _ = b.ptrAtomicAdd(counter.emitIter(), b.constant(.i32, 1), .workgroup);
+    _ = b.ptrAtomicAdd(args.global.emitIter(), b.constant(.i32, 1), .workgroup);
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
 
@@ -1903,6 +1909,7 @@ test "atomic addition builds, verifies and re-parses" {
         "llvm.atomicrmw add",
         "syncscope(\"workgroup\") monotonic <alignment = 4>",
         ": !llvm.ptr<3>, i32",
+        ": !llvm.ptr<1>, i32",
     }) |needle| {
         if (std.mem.indexOf(u8, ir, needle) == null) {
             std.debug.print("IR missing `{s}`:\n{s}\n", .{ needle, ir });

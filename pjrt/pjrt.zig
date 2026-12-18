@@ -169,11 +169,14 @@ pub const Api = struct {
         };
     }
 
-    inline fn innerCall(self: *const Api, comptime method: Funcs, arg: *PJRTFnArg(method)) ?*Error {
-        if (@offsetOf(c.PJRT_Api, @tagName(method)) > self.inner.struct_size) {
-            std.debug.panic("PJRT Api method {s} not available in this plugin", .{@tagName(method)});
-        }
-        const fn_ptr = @field(&self.inner, @tagName(method)).?;
+    inline fn funcPtr(self: *const Api, comptime func: Funcs) ?@typeInfo(@FieldType(c.PJRT_Api, @tagName(func))).optional.child {
+        const field_end = @offsetOf(c.PJRT_Api, @tagName(func)) + @sizeOf(@FieldType(c.PJRT_Api, @tagName(func)));
+        if (field_end > self.inner.struct_size) return null;
+        return @field(&self.inner, @tagName(func));
+    }
+
+    inline fn innerCall(self: *const Api, comptime method: Funcs, arg: *PJRTFnArg(method)) error{Unimplemented}!?*Error {
+        const fn_ptr = self.funcPtr(method) orelse return error.Unimplemented;
         const result = fn_ptr(arg);
         if (@TypeOf(result) == void) {
             return null;
@@ -187,14 +190,14 @@ pub const Api = struct {
 
     inline fn call(self: *const Api, comptime method: Funcs, arg: PJRTFnArgWithDefault(method)) ApiError!PJRTFnArgWithDefault(method) {
         var ret = arg;
-        const pjrt_error = innerCall(self, method, @ptrCast(&ret));
+        const pjrt_error = try innerCall(self, method, @ptrCast(&ret));
         if (pjrt_error) |err| return interpretPjrtError(self, err, @tagName(method), .warn);
         return ret;
     }
 
     inline fn callSilent(self: *const Api, comptime method: Funcs, arg: PJRTFnArgWithDefault(method)) ApiError!PJRTFnArgWithDefault(method) {
         var ret = arg;
-        const pjrt_error = innerCall(self, method, @ptrCast(&ret));
+        const pjrt_error = try innerCall(self, method, @ptrCast(&ret));
         if (pjrt_error) |err| return interpretPjrtError(self, err, @tagName(method), .debug);
         return ret;
     }
@@ -265,23 +268,16 @@ pub const Api = struct {
         };
     }
 
-    pub fn stablehloCurrentVersion(self: *const Api) ?[]const u8 {
-        const state = struct {
-            var buf: [32]u8 = undefined;
-            var str: ?[]const u8 = null;
+    pub fn stablehloCurrentVersion(self: *const Api) ?std.SemanticVersion {
+        const nv = self.pluginAttribute("stablehlo_current_version") orelse return null;
+        return switch (nv.value()) {
+            .int64list => |v| if (v.len >= 3) .{
+                .major = std.math.cast(usize, v[0]) orelse return null,
+                .minor = std.math.cast(usize, v[1]) orelse return null,
+                .patch = std.math.cast(usize, v[2]) orelse return null,
+            } else null,
+            else => null,
         };
-        if (state.str) |str| {
-            return str;
-        }
-        if (self.pluginAttribute("stablehlo_current_version")) |nv| {
-            switch (nv.value()) {
-                .int64list => |v| {
-                    state.str = std.mem.print(&state.buf, "{d}.{d}.{d}", .{ v[0], v[1], v[2] }) catch unreachable;
-                },
-                else => unreachable,
-            }
-        }
-        return state.str;
     }
 
     pub fn createExecuteContext(api: *const Api) ApiError!*ExecuteContext {
@@ -317,7 +313,7 @@ pub const Api = struct {
     pub fn pluginAttributes(api: *const Api) []const NamedValue {
         const ret = api.call(.PJRT_Plugin_Attributes, .{
             .extension_start = null,
-        }) catch unreachable;
+        }) catch return &.{};
 
         if (ret.attributes == null) return &.{};
 
@@ -512,7 +508,7 @@ pub const Client = opaque {
             .num_dims = args.dims.len,
             .byte_strides = if (args.byte_strides) |bs| @ptrCast(@constCast(bs)) else null,
             .num_byte_strides = if (args.byte_strides) |bs| bs.len else 0,
-            .device_layout = @ptrCast(@constCast(&args.layout.toCStruct())),
+            .device_layout = @constCast(&args.layout.inner),
             .host_buffer_semantics = @backingInt(args.host_buffer_semantics),
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
@@ -550,14 +546,13 @@ pub const Client = opaque {
     };
 
     pub fn createViewOfDeviceBuffer(self: *const Client, api: *const Api, args: CreateViewOfDeviceBufferArgs) ApiError!*Buffer {
-        const layout = args.layout.toCStruct();
         const ret = try api.call(.PJRT_Client_CreateViewOfDeviceBuffer, .{
             .client = self.inner(),
             .device_buffer_ptr = @constCast(args.device_buffer_ptr),
             .dims = args.dims.ptr,
             .num_dims = args.dims.len,
             .element_type = @backingInt(args.element_type),
-            .layout = @ptrCast(@constCast(&layout)),
+            .layout = @constCast(&args.layout.inner),
             .device = @ptrCast(@constCast(args.device)),
             .on_delete_callback = args.on_delete_callback,
             .on_delete_callback_arg = args.on_delete_callback_arg,
@@ -678,13 +673,12 @@ pub const Client = opaque {
     };
 
     pub fn createUninitializedBuffer(self: *const Client, api: *const Api, args: CreateUninitializedBufferArgs) ApiError!*Buffer {
-        var layout = args.layout.toCStruct();
         const ret = try api.call(.PJRT_Client_CreateUninitializedBuffer, .{
             .client = self.inner(),
             .shape_dims = args.dims.ptr,
             .shape_num_dims = args.dims.len,
             .shape_element_type = @backingInt(args.element_type),
-            .shape_layout = @ptrCast(&layout),
+            .shape_layout = @constCast(&args.layout.inner),
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
         });
@@ -1117,7 +1111,9 @@ pub const MemoryLayoutType = enum(c.PJRT_Buffer_MemoryLayout_Type) {
     strides = c.PJRT_Buffer_MemoryLayout_Type_Strides,
 };
 
-pub const MemoryLayout = union(MemoryLayoutType) {
+pub const MemoryLayout = extern struct {
+    inner: c.PJRT_Buffer_MemoryLayout,
+
     pub const Type = MemoryLayoutType;
 
     pub const Tiled = struct {
@@ -1126,76 +1122,87 @@ pub const MemoryLayout = union(MemoryLayoutType) {
         tile_dims_sizes: []const usize,
     };
 
+    pub fn tiled(t: Tiled) MemoryLayout {
+        return .{ .inner = .{
+            .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
+            .extension_start = null,
+            .type = c.PJRT_Buffer_MemoryLayout_Type_Tiled,
+            .unnamed_0 = .{
+                .tiled = c.PJRT_Buffer_MemoryLayout_Tiled{
+                    .struct_size = c.PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE,
+                    .extension_start = null,
+                    .minor_to_major = t.minor_to_major.ptr,
+                    .minor_to_major_size = t.minor_to_major.len,
+                    .tile_dims = t.tile_dims.ptr,
+                    .tile_dim_sizes = t.tile_dims_sizes.ptr,
+                    .num_tiles = t.tile_dims_sizes.len,
+                },
+            },
+        } };
+    }
+
     pub const Strides = struct {
         byte_strides: []const i64,
     };
 
-    tiled: Tiled,
-    strides: Strides,
-
-    fn toCStruct(self: MemoryLayout) c.PJRT_Buffer_MemoryLayout {
-        return switch (self) {
-            .tiled => |v| c.PJRT_Buffer_MemoryLayout{
-                .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
-                .extension_start = null,
-                .type = c.PJRT_Buffer_MemoryLayout_Type_Tiled,
-                .unnamed_0 = .{
-                    .tiled = c.PJRT_Buffer_MemoryLayout_Tiled{
-                        .struct_size = c.PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE,
-                        .extension_start = null,
-                        .minor_to_major = v.minor_to_major.ptr,
-                        .minor_to_major_size = v.minor_to_major.len,
-                        .tile_dims = v.tile_dims.ptr,
-                        .tile_dim_sizes = v.tile_dims_sizes.ptr,
-                        .num_tiles = v.tile_dims_sizes.len,
-                    },
+    pub fn strides(s: Strides) MemoryLayout {
+        return .{ .inner = .{
+            .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
+            .extension_start = null,
+            .type = c.PJRT_Buffer_MemoryLayout_Type_Strides,
+            .unnamed_0 = .{
+                .strides = c.PJRT_Buffer_MemoryLayout_Strides{
+                    .struct_size = c.PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE,
+                    .extension_start = null,
+                    .byte_strides = s.byte_strides.ptr,
+                    .num_byte_strides = s.byte_strides.len,
                 },
             },
-            .strides => |v| c.PJRT_Buffer_MemoryLayout{
-                .struct_size = c.PJRT_Buffer_MemoryLayout_STRUCT_SIZE,
-                .extension_start = null,
-                .type = c.PJRT_Buffer_MemoryLayout_Type_Strides,
-                .unnamed_0 = .{
-                    .strides = c.PJRT_Buffer_MemoryLayout_Strides{
-                        .struct_size = c.PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE,
-                        .extension_start = null,
-                        .byte_strides = v.byte_strides.ptr,
-                        .num_byte_strides = v.byte_strides.len,
-                    },
-                },
-            },
-        };
+        } };
     }
 
-    fn fromCStruct(self: c.PJRT_Buffer_MemoryLayout) MemoryLayout {
-        return switch (self.type) {
-            c.PJRT_Buffer_MemoryLayout_Type_Tiled => b: {
-                const tiled = self.unnamed_0.tiled;
+    pub const View = union(Type) {
+        tiled: Tiled,
+        strides: Strides,
+    };
 
-                const minor_to_major: []const i64 = if (tiled.minor_to_major == null) &.{} else tiled.minor_to_major[0..tiled.minor_to_major_size];
-                const tile_dims_sizes: []const usize = if (tiled.tile_dim_sizes == null) &.{} else tiled.tile_dim_sizes[0..tiled.num_tiles];
-
-                const tile_dims: []const i64 = if (tiled.tile_dims == null) &.{} else td: {
-                    var tile_dim_len: usize = 0;
-                    for (tile_dims_sizes) |size| tile_dim_len += size;
-                    break :td tiled.tile_dims[0..tile_dim_len];
+    pub fn view(self: MemoryLayout) View {
+        return switch (self.inner.type) {
+            c.PJRT_Buffer_MemoryLayout_Type_Tiled => blk: {
+                const layout = self.inner.unnamed_0.tiled;
+                const minor_to_major: []const i64 = if (layout.minor_to_major == null) &.{} else layout.minor_to_major[0..layout.minor_to_major_size];
+                const tile_dims_sizes: []const usize = if (layout.tile_dim_sizes == null) &.{} else layout.tile_dim_sizes[0..layout.num_tiles];
+                const tile_dims: []const i64 = if (layout.tile_dims == null) &.{} else dims: {
+                    var len: usize = 0;
+                    for (tile_dims_sizes) |size| len += size;
+                    break :dims layout.tile_dims[0..len];
                 };
 
-                break :b .{
-                    .tiled = .{
-                        .minor_to_major = minor_to_major,
-                        .tile_dims = tile_dims,
-                        .tile_dims_sizes = tile_dims_sizes,
-                    },
-                };
+                break :blk .{ .tiled = .{
+                    .minor_to_major = minor_to_major,
+                    .tile_dims = tile_dims,
+                    .tile_dims_sizes = tile_dims_sizes,
+                } };
             },
-            c.PJRT_Buffer_MemoryLayout_Type_Strides => .{
-                .strides = .{ .byte_strides = self.unnamed_0.strides.byte_strides[0..self.unnamed_0.strides.num_byte_strides] },
+            c.PJRT_Buffer_MemoryLayout_Type_Strides => blk: {
+                const layout = self.inner.unnamed_0.strides;
+                const byte_strides: []const i64 = if (layout.num_byte_strides == 0) &.{} else layout.byte_strides[0..layout.num_byte_strides];
+                break :blk .{ .strides = .{ .byte_strides = byte_strides } };
             },
             else => unreachable,
         };
     }
 };
+
+comptime {
+    if (@sizeOf(MemoryLayout) != @sizeOf(c.PJRT_Buffer_MemoryLayout)) {
+        @compileLog("Size mismatch between MemoryLayout and PJRT_Buffer_MemoryLayout");
+    }
+
+    if (@alignOf(MemoryLayout) != @alignOf(c.PJRT_Buffer_MemoryLayout)) {
+        @compileLog("Alignment mismatch between MemoryLayout and PJRT_Buffer_MemoryLayout");
+    }
+}
 
 pub const DefaultMemoryLayout = struct {
     pub const MAX_MINOR_TO_MAJOR: usize = 16;
@@ -1212,13 +1219,11 @@ pub const DefaultMemoryLayout = struct {
     tile_dims_sizes_len: usize = 0,
 
     pub fn toMemoryLayout(self: *const DefaultMemoryLayout) MemoryLayout {
-        return .{
-            .tiled = .{
-                .minor_to_major = self.minor_to_major_storage[0..self.minor_to_major_len],
-                .tile_dims = self.tile_dims_storage[0..self.tile_dims_len],
-                .tile_dims_sizes = self.tile_dims_sizes_storage[0..self.tile_dims_sizes_len],
-            },
-        };
+        return .tiled(.{
+            .minor_to_major = self.minor_to_major_storage[0..self.minor_to_major_len],
+            .tile_dims = self.tile_dims_storage[0..self.tile_dims_len],
+            .tile_dims_sizes = self.tile_dims_sizes_storage[0..self.tile_dims_sizes_len],
+        });
     }
 
     pub fn parseSerialized(serialized: []const u8) !DefaultMemoryLayout {
@@ -1333,9 +1338,10 @@ pub const Buffer = opaque {
         return ret.is_on_cpu;
     }
 
-    pub fn toHostBuffer(self: *const Buffer, api: *const Api, dst: []u8) ApiError!?*Event {
+    pub fn toHostBuffer(self: *const Buffer, api: *const Api, dst: []u8, host_layout: ?MemoryLayout) ApiError!?*Event {
         const ret = try api.call(.PJRT_Buffer_ToHostBuffer, .{
             .src = self.inner(),
+            .host_layout = if (host_layout) |*hl| @constCast(&hl.inner) else null,
             .dst = dst.ptr,
             .dst_size = dst.len,
         });
@@ -1437,7 +1443,7 @@ pub const Buffer = opaque {
 
     pub fn memoryLayout(self: *const Buffer, api: *const Api) ApiError!MemoryLayout {
         const ret = try api.call(.PJRT_Buffer_GetMemoryLayout, .{ .buffer = self.inner() });
-        return .fromCStruct(ret.layout);
+        return .{ .inner = ret.layout };
     }
 };
 
@@ -1513,6 +1519,13 @@ pub const Memory = opaque {
         host_pinned,
         host_unpinned,
 
+        pub fn fromPjrtName(name: []const u8) ?Kind {
+            if (std.mem.eql(u8, name, "device")) return .device;
+            if (std.mem.eql(u8, name, "pinned_host")) return .host_pinned;
+            if (std.mem.eql(u8, name, "unpinned_host")) return .host_unpinned;
+            return null;
+        }
+
         pub fn pjrtName(k: Kind) []const u8 {
             return switch (k) {
                 .device => "device",
@@ -1529,18 +1542,13 @@ pub const Memory = opaque {
         return @intCast(ret.id);
     }
 
-    pub fn kind(self: *const Memory, api: *const Api) Kind {
-        const ret = api.call(.PJRT_Memory_Kind, .{ .memory = self.inner() }) catch unreachable;
-        return switch (ret.kind_size) {
-            "device".len => .device,
-            "pinned_host".len => .host_pinned,
-            "unpinned_host".len => .host_unpinned,
-            else => @panic("Memory kind not supported"),
-        };
+    pub fn kind(self: *const Memory, api: *const Api) ?Kind {
+        return Kind.fromPjrtName(self.kind_(api));
     }
 
     pub fn kind_(self: *const Memory, api: *const Api) []const u8 {
         const ret = api.call(.PJRT_Memory_Kind, .{ .memory = self.inner() }) catch unreachable;
+        if (ret.kind == null or ret.kind_size == 0) return &.{};
         return ret.kind[0..ret.kind_size];
     }
 
@@ -1779,6 +1787,8 @@ pub const Ffi = extern struct {
         const result = self.inner.register_handler.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             log.err("registerFfi error: {s}", .{pjrt_error.getMessage(api)});
             return pjrt_error.getCode(api).toApiError();
         }
@@ -1794,6 +1804,8 @@ pub const Ffi = extern struct {
         const result = self.inner.type_register.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             return pjrt_error.getCode(api).toApiError();
         }
 
@@ -1808,6 +1820,8 @@ pub const Ffi = extern struct {
         const result = self.inner.user_data_add.?(@ptrCast(&ret));
         if (result) |pjrt_c_error| {
             const pjrt_error: *Error = @ptrCast(pjrt_c_error);
+            defer pjrt_error.deinit(api);
+
             log.err("addUserData error: {s}", .{pjrt_error.getMessage(api)});
             return pjrt_error.getCode(api).toApiError();
         }
@@ -1815,11 +1829,36 @@ pub const Ffi = extern struct {
 };
 
 pub const Profiler = struct {
-    pjrt_api: *const Api,
     api: *const c.PLUGIN_Profiler_Api,
     inner: *c.PLUGIN_Profiler,
 
-    pub fn init(api_: *const Api, prof_ext: *const c.PJRT_Profiler_Extension, options_pb: []const u8) ApiError!Profiler {
+    fn destroyError(api: *const c.PLUGIN_Profiler_Api, err: *c.PLUGIN_Profiler_Error) void {
+        var args: c.PLUGIN_Profiler_Error_Destroy_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Error_Destroy_Args),
+            .priv = null,
+            .@"error" = err,
+        };
+        api.error_destroy.?(&args);
+    }
+
+    fn toApiError(api: *const c.PLUGIN_Profiler_Api, err: *c.PLUGIN_Profiler_Error) ApiError {
+        var args: c.PLUGIN_Profiler_Error_GetCode_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Error_GetCode_Args),
+            .priv = null,
+            .@"error" = err,
+            .code = 0,
+        };
+
+        if (api.error_get_code.?(&args)) |code_err| {
+            destroyError(api, code_err);
+            return error.Unknown;
+        }
+
+        const code = std.enums.fromInt(ErrorCode, args.code) orelse .unknown;
+        return code.toApiError();
+    }
+
+    pub fn init(_: *const Api, prof_ext: *const c.PJRT_Profiler_Extension, options_pb: []const u8) ApiError!Profiler {
         var args: c.PLUGIN_Profiler_Create_Args = .{
             .struct_size = meta.structSize(c.PLUGIN_Profiler_Create_Args),
             .options = options_pb.ptr,
@@ -1829,15 +1868,25 @@ pub const Profiler = struct {
 
         const profiler_api: *const c.PLUGIN_Profiler_Api = @ptrCast(prof_ext.profiler_api);
         if (profiler_api.create.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(api_).toApiError();
+            defer destroyError(profiler_api, err);
+            return toApiError(profiler_api, err);
         }
 
         return .{
-            .pjrt_api = api_,
             .api = profiler_api,
             .inner = args.profiler.?,
         };
+    }
+
+    pub fn deinit(self: Profiler) void {
+        var args: c.PLUGIN_Profiler_Destroy_Args = .{
+            .struct_size = meta.structSize(c.PLUGIN_Profiler_Destroy_Args),
+            .profiler = self.inner,
+        };
+        if (self.api.destroy.?(&args)) |err| {
+            defer destroyError(self.api, err);
+            log.warn("Profiler destruction failed: {}", .{toApiError(self.api, err)});
+        }
     }
 
     pub fn start(self: *Profiler) ApiError!void {
@@ -1847,8 +1896,8 @@ pub const Profiler = struct {
         };
 
         if (self.api.start.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
     }
 
@@ -1859,8 +1908,8 @@ pub const Profiler = struct {
         };
 
         if (self.api.stop.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
     }
 
@@ -1873,10 +1922,12 @@ pub const Profiler = struct {
         };
 
         if (self.api.collect_data.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
 
+        // Some plugins return a buffer owned by the profiler instead of only its size.
+        // Copy it before the profiler is destroyed, which also releases that buffer.
         if (args.buffer != null) {
             var data = args.buffer[0..args.buffer_size_in_bytes];
             if (data.len > 0 and data[data.len - 1] == 0) {
@@ -1888,12 +1939,12 @@ pub const Profiler = struct {
         if (args.buffer_size_in_bytes == 0) return &[_]u8{};
 
         const buffer = try allocator.alloc(u8, args.buffer_size_in_bytes);
-        errdefer allocator.free(buffer);
+        defer allocator.free(buffer);
 
         args.buffer = buffer.ptr;
         if (self.api.collect_data.?(&args)) |err| {
-            const pjrt_err: *Error = @ptrCast(err);
-            return pjrt_err.getCode(self.pjrt_api).toApiError();
+            defer destroyError(self.api, err);
+            return toApiError(self.api, err);
         }
 
         // Trim trailing null byte logic
@@ -1902,9 +1953,6 @@ pub const Profiler = struct {
             data = data[0 .. data.len - 1];
         }
 
-        const pb = try allocator.dupe(u8, data);
-        allocator.free(buffer);
-
-        return pb;
+        return allocator.dupe(u8, data);
     }
 };

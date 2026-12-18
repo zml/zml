@@ -1,0 +1,10 @@
+--- a/cutlass_compiler/cutegen/include/cutegen/cutegen_mlir.hpp
++++ b/cutlass_compiler/cutegen/include/cutegen/cutegen_mlir.hpp
+@@ -42,6 +42,7 @@
+ #include "mlir/IR/Value.h"                   // mlir::Value
+ #include "mlir/Dialect/Math/IR/Math.h"       // mlir::math::AbsIOp
+ #include "mlir/Dialect/Arith/IR/Arith.h"     // mlir::arith::ConstantOp
++#include "mlir/Dialect/LLVMIR/LLVMAggregateOps.h"
+ #include "mlir/Dialect/LLVMIR/LLVMTypes.h"   // mlir::LLVM::LLVMStructType
+ #include "mlir/Dialect/SCF/IR/SCF.h"         // dynamic conditional support
+ #include "mlir/Dialect/LLVMIR/NVVMDialect.h" // mlir::NVVM::MulOp

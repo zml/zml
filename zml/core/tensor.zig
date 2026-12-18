@@ -199,7 +199,7 @@ pub const Tensor = struct {
             return res;
         };
 
-        const attr = ctx.tensorShardingAttr(ctx.allocator, partitioned_shape) catch @panic("OOM");
+        const attr = ctx.tensorShardingAttr(partitioned_shape);
 
         const op_result = switch (ctx.partitioner) {
             .shardy => blk: {
@@ -596,6 +596,11 @@ pub const Tensor = struct {
         return _result(self._shape.withDtype(.bool), op.result(0));
     }
 
+    /// Returns a Tensor containing booleans indicating if each element of the input Tensor is a NaN.
+    pub fn isNaN(self: Tensor) Tensor {
+        return self.cmp(.NE, self);
+    }
+
     /// Returns a Tensor containing the element-wise number of bits set in the input Tensor.
     pub fn popcnt(self: Tensor) Tensor {
         stdx.debug.assert(self.dtype().isInteger(), "popcnt expects tensor type to be an integer, got {}", .{self.dtype()});
@@ -844,6 +849,14 @@ pub const Tensor = struct {
             self._state.deinit();
         }
 
+        pub fn reuseBuffer(self: Rng, other: Rng) Rng {
+            stdx.debug.assert(self.algorithm == other.algorithm, "expected the same algorithm but got, {} vs {}", .{ self.algorithm, other.algorithm });
+            return .{
+                ._state = self._state.reuseBuffer(other._state),
+                .algorithm = self.algorithm,
+            };
+        }
+
         /// Returns a Tensor of the given shape, filled with uniform random bits, and a new Rng state.
         ///
         /// The given Rng state should not be used anymore (or you'll get the same numbers again).
@@ -881,7 +894,7 @@ pub const Tensor = struct {
 
             const mantissa_bit_count = @import("dtype.zig").mantissaSize(dt);
             const bit_count: usize = dt.bitSizeOf();
-            const rng_bit_count = if (mantissa_bit_count < 8) 8 else bit_count;
+            stdx.debug.assert(bit_count > mantissa_bit_count, "uniform expects storage bits ({}) to exceed mantissa bits ({}) for {t}", .{ bit_count, mantissa_bit_count, dt });
             const uint_dtype: DataType = switch (bit_count) {
                 8 => .u8,
                 16 => .u16,
@@ -893,7 +906,7 @@ pub const Tensor = struct {
             const rng, const bits = self.bitGenerator(shape_.withDtype(uint_dtype));
 
             // Erase bits outside of mantissa.
-            var float_bits = bits.shiftRightLogical(scalar(rng_bit_count - mantissa_bit_count, uint_dtype));
+            var float_bits = bits.shiftRightLogical(scalar(bit_count - mantissa_bit_count, uint_dtype));
 
             // Set exponent bits to represent e^0 (eg 127 for f32).
             float_bits = float_bits.logical(.OR, scalar(1, dt).bitCast(uint_dtype));
@@ -913,6 +926,7 @@ pub const Tensor = struct {
             const Stats = struct {
                 const Stats = @This();
 
+                all_finite: Tensor,
                 mean: Tensor,
                 variance: Tensor,
                 min: Tensor,
@@ -924,53 +938,71 @@ pub const Tensor = struct {
                     opts: struct { min: f64, max: f64 },
                 ) struct { Rng, Stats } {
                     const rng, const data = rand.uniform(shape_, .{ .min = opts.min, .max = opts.max });
-                    const mean_ = data.mean(0);
-                    const variance = data.sub(mean_.broad(data.shape())).pow(Tensor.scalar(2, .f32)).mean(0);
+                    const samples = data.convert(if (data.dtype() == .f64) .f64 else .f32);
+                    const mean_ = samples.mean(0);
+                    const variance = samples.sub(mean_.broad(samples.shape())).powByConst(2).mean(0);
                     return .{ rng, .{
+                        .all_finite = data.isFinite().all(0),
                         .mean = mean_,
                         .variance = variance,
-                        .min = data.min(0),
-                        .max = data.max(0),
+                        .min = samples.min(0),
+                        .max = samples.max(0),
                     } };
                 }
             };
 
             const platform = zml.testing.env();
-            // Compute stats over a uniform distribution on [-2, 10].
-            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Stats.uniformStats, .{ Rng.init(), Shape.init(.{1024}, .f32), .{ .min = -2, .max = 10 } }, platform, .{});
-            defer exe.deinit();
 
-            var rng_buffer = try Rng.init().initBuffer(std.testing.io, platform, 1234);
-            defer rng_buffer._state.deinit();
+            // Compute stats over a uniform distribution on [-2, 10).
+            inline for (.{ .f32, .bf16 }) |sample_dtype| {
+                var exe = try zml.module.compile(
+                    std.testing.allocator,
+                    std.testing.io,
+                    Stats.uniformStats,
+                    .{ Rng.init(), Shape.init(.{16384}, sample_dtype), .{ .min = -2, .max = 10 } },
+                    platform,
+                    .{},
+                );
+                defer exe.deinit();
 
-            var stats: zml.Bufferized(Stats) = undefined;
-            var runner = try exe.runner(std.testing.allocator);
-            defer runner.deinit(std.testing.allocator);
-            runner.run(std.testing.io, .{rng_buffer}, .{ &rng_buffer, &stats }, .{ .wait = true });
-            defer stats.mean.deinit();
-            defer stats.variance.deinit();
-            defer stats.min.deinit();
-            defer stats.max.deinit();
+                var rng_buffer = try Rng.init().initBuffer(std.testing.io, platform, 1234);
+                defer rng_buffer._state.deinit();
 
-            // Check the Rng state has been modified.
-            try std.testing.expect(try rng_buffer._state.getValue(u128, std.testing.io) != 1234);
+                var stats: zml.Bufferized(Stats) = undefined;
+                var runner = try exe.runner(std.testing.allocator);
+                defer runner.deinit(std.testing.allocator);
+                runner.run(std.testing.io, .{rng_buffer}, .{ &rng_buffer, &stats }, .{ .wait = true });
+                defer stats.all_finite.deinit();
+                defer stats.mean.deinit();
+                defer stats.variance.deinit();
+                defer stats.min.deinit();
+                defer stats.max.deinit();
 
-            // Check the mean and variance are close to theoritical values.
-            const mean_ = try stats.mean.getValue(f32, std.testing.io);
-            try std.testing.expectApproxEqAbs(4, mean_, 0.03);
+                const StatType = if (sample_dtype == .f64) f64 else f32;
+                // Check the Rng state has been modified.
+                try std.testing.expect(try rng_buffer._state.getValue(u128, std.testing.io) != 1234);
+                std.testing.expect(try stats.all_finite.getValue(bool, std.testing.io)) catch |err| {
+                    std.debug.print("uniform produced non-finite {t} samples\n", .{sample_dtype});
+                    return err;
+                };
 
-            const variance = try stats.variance.getValue(f32, std.testing.io);
-            try std.testing.expectApproxEqAbs(12.0 * 12.0 / 12.0, variance, 0.01);
+                // Allow for sampling error and rounding in the low-precision dtypes.
+                const mean_ = try stats.mean.getValue(StatType, std.testing.io);
+                try std.testing.expectApproxEqAbs(4, mean_, 0.15);
 
-            // Check that no value is outside of the interval
-            // and we have samples close to the edges.
-            const min_ = try stats.min.getValue(f32, std.testing.io);
-            try std.testing.expect(min_ >= -2);
-            try std.testing.expectApproxEqAbs(-2, min_, 0.05);
+                const variance = try stats.variance.getValue(StatType, std.testing.io);
+                try std.testing.expectApproxEqAbs(12.0 * 12.0 / 12.0, variance, 0.25);
 
-            const max_ = try stats.max.getValue(f32, std.testing.io);
-            try std.testing.expect(max_ < 10);
-            try std.testing.expectApproxEqAbs(10, max_, 0.05);
+                // Check that no value is outside of the interval
+                // and we have samples close to the edges.
+                const min_ = try stats.min.getValue(StatType, std.testing.io);
+                try std.testing.expect(min_ >= -2);
+                try std.testing.expectApproxEqAbs(-2, min_, 0.05);
+
+                const max_ = try stats.max.getValue(StatType, std.testing.io);
+                try std.testing.expect(max_ < 10);
+                try std.testing.expectApproxEqAbs(10, max_, if (sample_dtype == .bf16) 0.125 else 0.05);
+            }
         }
 
         /// Returns a Tensor of the given shape, filled with floating point numbers sampled from a normal distribution.
@@ -1516,13 +1548,41 @@ pub const Tensor = struct {
         return _result(self._shape, op.result(0));
     }
 
+    /// Returns a Tensor containing the element-wise lower bound clamping operation of the input Tensor.
+    pub fn clampMin(self: Tensor, min_: Tensor) Tensor {
+        return self.clamp(min_, .constant(self.dtype().maxValue()));
+    }
+
+    /// Returns a Tensor containing the element-wise upper bound clamping operation of the input Tensor.
+    pub fn clampMax(self: Tensor, max_: Tensor) Tensor {
+        return self.clamp(.constant(self.dtype().minValue()), max_);
+    }
+
+    pub const DotOpts = struct {
+        /// Storage dtype of the returned tensor, independent of `accumulation_dtype`.
+        /// For example, `bf16` inputs can accumulate in `f32` and still return a `bf16`
+        /// tensor without materializing an intermediate `f32` output.
+        /// Defaults to the operand dtype when `lhs.dtype() == rhs.dtype()`; required
+        /// when operand dtypes differ.
+        result: ?DataType = null,
+        /// Internal floating-point precision used to accumulate products along the
+        /// contracting axes before converting to `result_dtype`.
+        /// When null, the backend selects its default accumulation precision (typically
+        /// `f32` for `bf16`/`f16`/`f8` inputs).
+        /// When set, operands are multiplied at their own dtypes (e.g. `.f32` inputs
+        /// with `.f32` accumulation avoid lower-precision TF32 rounding) and accumulated
+        /// in `accumulation_dtype`. Compilation fails if the target hardware does not
+        /// support the requested combination (e.g. `bf16` or `f16` accumulation on GPU).
+        accumulation: ?DataType = null,
+    };
+
     /// Matrix multiplication, where contracting axes are specified using their tags.
-    /// eg dot(.{ .a, .b, .c }, .{ .a, .c, .d }, .c) -> .{ .a, .b, .d }
+    /// eg dot(.{ .a, .b, .c }, .{ .a, .c, .d }, .c, .{}) -> .{ .a, .b, .d }
     /// Axes with the same tag on both sides, and which aren't contracting,
     /// are considered "batching axes".
-    pub fn dot(lhs: Tensor, rhs: Tensor, args: anytype) Tensor {
+    pub fn dot(lhs: Tensor, rhs: Tensor, args: anytype, opts: DotOpts) Tensor {
         const dot_axes = lhs.dotAxes(rhs, args);
-        return lhs.dotGeneral(rhs, dot_axes.contracting.constSlice(), dot_axes.batching.constSlice());
+        return lhs.dotGeneral(rhs, dot_axes.contracting.constSlice(), dot_axes.batching.constSlice(), opts);
     }
 
     pub const DotAxes = struct {
@@ -1601,7 +1661,7 @@ pub const Tensor = struct {
             const z_shape: Shape = .init(testcase[3], .f32);
             const forward = struct {
                 fn forward(x_: Tensor, y_: Tensor, tag: Shape.Tag) Tensor {
-                    return x_.dot(y_, tag);
+                    return x_.dot(y_, tag, .{});
                 }
             }.forward;
 
@@ -1621,19 +1681,26 @@ pub const Tensor = struct {
 
     /// Generalized matrix multiplication of two tensors along the specified axes.
     /// In this version batching dimensions need to be explicitly specified.
-    /// The result shape is made of (batching_axes ++ lhs_result_axes ++ rhs_result_axes.
-    /// Where "result axes" are non-contracting, non-batching axes of each input tensor.
+    /// The result axes are the batching axes followed by the remaining lhs and rhs axes.
     pub fn dotGeneral(
         lhs: Tensor,
         rhs: Tensor,
         contracting_axes: []const [2]i8,
         batching_axes: []const [2]i8,
+        opts: DotOpts,
     ) Tensor {
-        stdx.debug.assert(lhs.dtype() == rhs.dtype(), "dotGeneral expects tensors to be of the same type, got {} and {}", .{ lhs.dtype(), rhs.dtype() });
+        const result_dtype = opts.result orelse blk: {
+            stdx.debug.assert(
+                lhs.dtype() == rhs.dtype(),
+                "dotGeneral requires an explicit result_dtype when operand dtypes differ, got {} and {}",
+                .{ lhs.dtype(), rhs.dtype() },
+            );
+            break :blk lhs.dtype();
+        };
 
         const Axes = stdx.BoundedArray(i64, constants.MAX_RANK);
 
-        var res_shape: Shape = .scalar(lhs.dtype());
+        var res_shape: Shape = .scalar(result_dtype);
         // Validate batching axes
         var lhs_batching_axes: Axes = .empty;
         var rhs_batching_axes: Axes = .empty;
@@ -1679,18 +1746,31 @@ pub const Tensor = struct {
             res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
         }
 
+        const ctx = mlirCtx();
+        const algorithm: ?stablehlo.DotAlgorithmAttr.InitArgs = if (opts.accumulation) |acc_dtype| blk: {
+            break :blk .{
+                .lhs_precision_type = mlirx.Type.fromDType(ctx, lhs.dtype()),
+                .rhs_precision_type = mlirx.Type.fromDType(ctx, rhs.dtype()),
+                .accumulation_type = mlirx.Type.fromDType(ctx, acc_dtype),
+                .lhs_component_count = 1,
+                .rhs_component_count = 1,
+                .num_primitive_operations = 1,
+                .allow_imprecise_accumulation = false,
+            };
+        } else null;
+
         const op = stablehlo.dot_general(
-            mlirCtx(),
+            ctx,
             lhs.value(),
             rhs.value(),
-            mlirx.Type.rankedTensor(mlirCtx(), res_shape),
+            mlirx.Type.rankedTensor(ctx, res_shape),
             .{
                 .lhs_batching_dimensions = lhs_batching_axes.constSlice(),
                 .rhs_batching_dimensions = rhs_batching_axes.constSlice(),
                 .lhs_contracting_dimensions = lhs_contracting_axes.constSlice(),
                 .rhs_contracting_dimensions = rhs_contracting_axes.constSlice(),
-                .dot_precision = .fast,
             },
+            .{ .algorithm = algorithm },
             currentLoc(),
         ).appendTo(currentBlock());
         return _result(res_shape, op.result(0));
@@ -1745,12 +1825,12 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing the SwiGLU activation function applied to the input Tensor.
     pub fn swiglu(self: Tensor, beta: f32, w: Tensor, v: Tensor, b: Tensor, c: Tensor, tag: Shape.Tag) Tensor {
-        var value_path = self.dot(w, tag);
+        var value_path = self.dot(w, tag, .{});
         value_path = value_path.add(b.broad(value_path.shape()));
 
         const sigmoid_tensor = value_path.scale(beta).sigmoid();
 
-        var gate_path = self.dot(v, tag);
+        var gate_path = self.dot(v, tag, .{});
         gate_path = gate_path.add(c.broad(gate_path.shape()));
 
         return value_path.mul(sigmoid_tensor).outer(gate_path);
@@ -2001,25 +2081,11 @@ pub const Tensor = struct {
     /// [0, 1, 0, 1, 0, 0, 1, 1].cumulativeSum(0) -> [0, 1, 1, 2, 2, 2, 3, 4]
     /// The last value contains the sum of all element in the array.
     pub fn cumulativeSum(self: Tensor, axis_: anytype) Tensor {
-        const rk = self.rank();
-        const a = self.axis(axis_);
-
-        var window_dimensions = constants.ones_i64;
-        window_dimensions[a] = self.dim(a);
-        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
-        padding[a] = .{ self.dim(a) - 1, 0 };
-
         const result = ops.reduceWindow(
             1,
             .{self},
             .{.scalar(0, self.dtype())},
-            .{
-                .base_dilations = constants.ones_i64[0..rk],
-                .window_dilations = constants.ones_i64[0..rk],
-                .window_strides = constants.ones_i64[0..rk],
-                .window_dimensions = window_dimensions[0..rk],
-                .padding = padding[0..rk],
-            },
+            .cumulative(self.shape(), axis_),
             struct {
                 fn add(values: ops.ReduceArgs) [1]Tensor {
                     return .{.add(values.left, values.right)};
@@ -2062,6 +2128,89 @@ pub const Tensor = struct {
         defer res.deinit();
 
         try std.testing.expectEqual([2][5]f32{ .{ 0, 1, 2, 2, 3 }, .{ 3, 4, 4, 6, 7 } }, try res.getValue([2][5]f32, std.testing.io));
+    }
+
+    /// Returns a Tensor containing the cumulative maximum of elements over the given axis.
+    /// Output shape is the same as input shape.
+    /// [-2, 1, 0, 4, 0, 3, 5, 1].cumulativeMax(0) -> [-2, 1, 1, 4, 4, 4, 5, 5]
+    /// The last value contains the max of all element in the array.
+    pub fn cumulativeMax(self: Tensor, axis_: anytype) Tensor {
+        const dt = self.dtype();
+        const result = ops.reduceWindow(
+            1,
+            .{self},
+            .{.constant(dt.minValue())},
+            .cumulative(self.shape(), axis_),
+            struct {
+                fn max(values: ops.ReduceArgs) [1]Tensor {
+                    return .{.maximum(values.left, values.right)};
+                }
+            }.max,
+        );
+        return result[0];
+    }
+
+    test cumulativeMax {
+        const zml = @import("core.zig");
+        const platform = zml.testing.env();
+
+        const Local = struct {
+            pub fn _cummax(input: Tensor) Tensor {
+                const x = input.withPartialTags(.{.n});
+                const y = x.cumulativeMax(.n);
+                // Check that tags are propagated
+                std.debug.assert(y.shape().eqlWithTags(x.shape()));
+                return y;
+            }
+        };
+
+        const x: Tensor = .init(.{ 2, 5 }, .f32);
+
+        var exe = try zml.module.compile(
+            std.testing.allocator,
+            std.testing.io,
+            Local._cummax,
+            .{x},
+            platform,
+            .{},
+        );
+        defer exe.deinit();
+
+        var x_buffer: zml.Buffer = try .fromBytes(
+            std.testing.io,
+            platform,
+            x.shape(),
+            @ptrCast(&[2][5]f32{ .{ -3, 1, 5, 0, 1 }, .{ 3, 1, 10, 2, 1 } }),
+        );
+        defer x_buffer.deinit();
+
+        var res = try exe.eval(std.testing.allocator, std.testing.io, .{x_buffer});
+        defer res.deinit();
+
+        try std.testing.expectEqual(
+            [2][5]f32{ .{ -3, 1, 5, 5, 5 }, .{ 3, 3, 10, 10, 10 } },
+            try res.getValue([2][5]f32, std.testing.io),
+        );
+    }
+
+    /// Returns a Tensor containing the cumulative minimum of elements over the given axis.
+    /// Output shape is the same as input shape.
+    /// [2, -1, 0, -4, 0, -3, -5, 1].cumulativeMin(0) -> [2, -1, -1, -4, -4, -4, -5, -5]
+    /// The last value contains the min of all element in the array.
+    pub fn cumulativeMin(self: Tensor, axis_: anytype) Tensor {
+        const dt = self.dtype();
+        const result = ops.reduceWindow(
+            1,
+            .{self},
+            .{.constant(dt.maxValue())},
+            .cumulative(self.shape(), axis_),
+            struct {
+                fn min(values: ops.ReduceArgs) [1]Tensor {
+                    return .{.minimum(values.left, values.right)};
+                }
+            }.min,
+        );
+        return result[0];
     }
 
     /// Returns a transposed Tensor computed using the given axes.
@@ -2199,21 +2348,49 @@ pub const Tensor = struct {
         }
 
         pub fn absolute(s: Slice, d: i64) Slice {
+            stdx.debug.assert((s.end == to_the_end) or (s.len == to_the_end), "Setting both .len and .end in Slice {f} is ambiguous", .{s});
             const start = if (s.start < 0) d + s.start else s.start;
             const end = if (s.singleton)
                 start + 1
+            else if (s.len != to_the_end)
+                start + s.len
             else if (s.end == to_the_end)
                 d
             else if (s.end < 0)
                 d + s.end
-            else if (s.len != to_the_end)
-                start + s.len
             else
                 s.end;
             const res: Slice = .{ .start = start, .end = end, .step = s.step, .singleton = s.singleton };
             stdx.debug.assert(start < end, "Slice {f} is invalid for axis of dimension {d} (resolved to {f})", .{ s, d, res });
             stdx.debug.assert(end <= d, "Slice {f} is invalid for axis of dimension {d} (resolved to {f})", .{ s, d, res });
             return res;
+        }
+
+        test absolute {
+            { //  Start without anything else goes to the end
+                const s: Slice = .{ .start = 1 };
+                const a1 = s.absolute(10);
+                try std.testing.expectEqual(a1.start, 1);
+                try std.testing.expectEqual(a1.end, 10);
+            }
+            { // Start and end define a slice
+                const s: Slice = .{ .start = 1, .end = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 5);
+            }
+            { // Start and len define a slice
+                const s: Slice = .{ .start = 1, .len = 5 };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 1);
+                try std.testing.expectEqual(a.end, 6);
+            }
+            { // Singleton
+                const s: Slice = .{ .start = 4, .singleton = true };
+                const a = s.absolute(10);
+                try std.testing.expectEqual(a.start, 4);
+                try std.testing.expectEqual(a.end, 5);
+            }
         }
 
         const to_the_end = std.math.maxInt(i64);
@@ -2537,7 +2714,7 @@ pub const Tensor = struct {
     ///
     /// * stutter1d([0, 1, 2, 3], -1, 2) = [0, 0, 1, 1, 2, 2, 3, 3]
     /// This is equivalent to repeat(ax+1) unless ax is the last axis.
-    pub fn stutter1d(self: Tensor, axis_: i8, n_rep: u32) Tensor {
+    pub fn stutter1d(self: Tensor, axis_: anytype, n_rep: u32) Tensor {
         stdx.debug.assert(n_rep > 0, "stutter1d expects a positive repeat count, got {}", .{n_rep});
         const a = self.axis(axis_);
         const broadshape = self._shape.insert(a + 1, .{n_rep});
@@ -2555,7 +2732,7 @@ pub const Tensor = struct {
         var res = self;
         for (n_reps, 0..) |n_rep, a| {
             if (n_rep == 1) continue;
-            res = res.stutter1d(@intCast(a), n_rep);
+            res = res.stutter1d(a, n_rep);
         }
         return res;
     }
@@ -2624,6 +2801,13 @@ pub const Tensor = struct {
     /// Returns a Tensor containing the element-wise logarithm operation of the input Tensor.
     pub fn log(self: Tensor) Tensor {
         const op = stablehlo.log(mlirCtx(), self.value(), currentLoc()).appendTo(currentBlock());
+        return _result(self._shape, op.result(0));
+    }
+
+    /// Returns a Tensor containing the element-wise log(1 + x) of the input Tensor,
+    /// accurate for x close to zero.
+    pub fn log1p(self: Tensor) Tensor {
+        const op = stablehlo.log_plus_one(mlirCtx(), self.value(), currentLoc()).appendTo(currentBlock());
         return _result(self._shape, op.result(0));
     }
 
@@ -3109,7 +3293,7 @@ pub const Tensor = struct {
                 const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .i64));
                 const y = gather(x, indices, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
 
             inline for (.{
@@ -3119,7 +3303,7 @@ pub const Tensor = struct {
                 const x = Tensor.constant(.{ .f16 = 0 }).broad(Shape.init(x_shape, .i64));
                 const y = ops.gather(x, idx_axes, idx_per_axis, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
         }
     }
@@ -3262,7 +3446,7 @@ pub const Tensor = struct {
                 const idx = Tensor.constant(.{ .i32 = 0 }).broad(Shape.init(idx_shape, .i32));
                 const y = gatherSlices(x, slice_shape, idx, .{});
                 try zml.testing.expectEqualShapes(Shape.init(res_shape, .f16), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
 
                 _ = Local._gatherSlices(x, slice_shape, idx, .{ .indices_are_sorted = true });
             }
@@ -3438,6 +3622,10 @@ pub const Tensor = struct {
                 );
             }
 
+            pub fn _scatterScalar(x: Tensor, scalar_idx: Tensor, upd: Tensor) Tensor {
+                return x.scatterSlices(.{ .a = scalar_idx }, upd, .{ .update_fn = Tensor.ScatterOpts.increment });
+            }
+
             pub fn _scatterCB(self: Tensor, coords: Tensor, updates: Tensor) Tensor {
                 return self.scatterSlices(
                     .{ .c = coords.slice(.coord, .single(0)), .b = coords.slice(.coord, .single(1)) },
@@ -3486,7 +3674,7 @@ pub const Tensor = struct {
                 const y = scatterSlices(x, indices, updates, .{});
                 // Shape doesn't change with scatterSlices
                 try zml.testing.expectEqualShapes(x.shape(), y.shape());
-                try std.testing.expect(y.value().owner().verify());
+                try std.testing.expect(y.value().owner().?.verify());
             }
         }
         // Test with actual values, no batching.
@@ -3576,6 +3764,38 @@ pub const Tensor = struct {
             };
             try std.testing.expect(operand.shape().eql(result.shape()));
             try std.testing.expectEqual(expected, result.getValue(@TypeOf(expected), std.testing.io));
+        }
+        {
+            const io = std.testing.io;
+            const allocator = std.testing.allocator;
+            const input = [5]i32{ 1, 2, 3, 4, 5 };
+            const update = [2]i32{ 10, 20 };
+            const x: Tensor = .init(.{ .a = input.len }, .i32);
+            const scalar_idx: Tensor = .init(.{}, .i32);
+            const upd: Tensor = .init(.{ .a = update.len }, .i32);
+
+            var exe = try zml.module.compile(allocator, io, Local._scatterScalar, .{ x, scalar_idx, upd }, platform, .{});
+            defer exe.deinit();
+
+            var x_buffer: zml.Buffer = try .fromBytes(io, platform, x.shape(), std.mem.sliceAsBytes(&input));
+            defer x_buffer.deinit();
+            var update_buffer: zml.Buffer = try .fromBytes(io, platform, upd.shape(), std.mem.sliceAsBytes(&update));
+            defer update_buffer.deinit();
+
+            inline for (.{
+                .{ .indice = 1, .expected = .{ 1, 12, 23, 4, 5 } },
+            }) |t| {
+                var index_buffer: zml.Buffer = try .fromBytes(io, platform, scalar_idx.shape(), std.mem.asBytes(&@as(i32, t.indice)));
+                defer index_buffer.deinit();
+
+                var result = try exe.eval(allocator, io, .{ x_buffer, index_buffer, update_buffer });
+                defer result.deinit();
+
+                try std.testing.expect(x.shape().eql(result.shape()));
+                const output = try result.getValue(@TypeOf(input), io);
+
+                try std.testing.expectEqual(t.expected, output);
+            }
         }
     }
 
@@ -4155,7 +4375,7 @@ pub const Tensor = struct {
     /// self.dynamicSlice(offsets_) := update
     /// Examples:
     /// ```
-    /// Tensor(.{ .a = 2, .b = 5 }).dynamicUpdateSlice(.{ .a = scalar(1, .i32) }, Tensor(.{ .b = 5 }));
+    /// Tensor(.{ .a = 2, .b = 5 }).dynamicUpdateSlice(.{ .a = .scalar(1, .i32) }, Tensor(.{ .b = 5 }));
     /// ```
     pub fn dynamicUpdateSlice(self: Tensor, offset_: anytype, update_: Tensor) Tensor {
         // TODO: add updateSlice for when the offset isn't dynamic
@@ -4220,7 +4440,7 @@ pub const Tensor = struct {
             // This is only allowed when using tagged sliced.
             offset_values = @splat(zero);
             for (offset.constSlice(), offset_tags.constSlice()) |start, t| {
-                const a = self._shape.hasTag(t) orelse stdx.debug.panic("dynamicUpdateSlice expects input tensor to have tags used in 'offset_' but {s} is missing (input shape is {f})", .{ t, self._shape });
+                const a = self._shape.hasTag(t) orelse stdx.debug.panic("dynamicUpdateSlice expects input tensor to have tags used in 'offset_' but .{s} tag is missing (input shape is {f})", .{ t, self._shape });
                 offset_values[a] = start.value();
             }
         }
@@ -4411,7 +4631,7 @@ pub const Tensor = struct {
     /// For each vector in the input tensor,
     /// creates a diagonal-matrix where diagonal values are set to the vector values.
     pub fn toDiagonal(self: Tensor, axis_: anytype, new_tags: [2]@EnumLiteral()) Tensor {
-        stdx.debug.assert(self.rank() < constants.MAX_RANK - 1, "toDiagonal expects input up to {d} rank, got {f}", .{ constants.MAX_RANK - 1, self });
+        stdx.debug.assert(self.rank() < constants.MAX_RANK, "toDiagonal expects input up to {d} rank, got {f}", .{ constants.MAX_RANK - 1, self });
         const a = self.axis(axis_);
         const d = self.dim(a);
         const p = self.shape()._sharding.partition.get(a);
@@ -4592,14 +4812,14 @@ pub const Tensor = struct {
 
     /// Returns a Tensor containing boolean indicating if there is a non-zero value over the given axis.
     pub fn any(self: Tensor, axis_: anytype) Tensor {
-        const pred = self.cmp(.NE, Tensor.constant(self.dims(), self.dtype().zero()));
+        const pred = self.cmp(.NE, .scalar(0, self.dtype()));
         return ops.reduce(
             .{pred},
             .{Tensor.scalar(false, .bool)},
             &.{self.axis(axis_)},
             struct {
-                pub fn acc(args: ops.ReduceArgs) Tensor {
-                    return args.left.logical(.OR, args.right);
+                pub fn acc(args: ops.ReduceArgs) struct { Tensor } {
+                    return .{args.left.logical(.OR, args.right)};
                 }
             }.acc,
             .{},
@@ -4614,8 +4834,8 @@ pub const Tensor = struct {
             .{Tensor.scalar(true, .bool)},
             &.{self.axis(axis_)},
             struct {
-                pub fn acc(args: ops.ReduceArgs) Tensor {
-                    return args.left.logical(.AND, args.right);
+                pub fn acc(args: ops.ReduceArgs) struct { Tensor } {
+                    return .{args.left.logical(.AND, args.right)};
                 }
             }.acc,
             .{},
@@ -4823,7 +5043,7 @@ pub const Tensor = struct {
         const full_name = std.fmt.allocPrint(ctx.arena.allocator(), "{s}: {f}", .{ name, input.shape() }) catch @panic("OOM");
         defer ctx.arena.allocator().free(full_name);
         switch (ctx.platform.target) {
-            .cpu, .cuda, .rocm, .tpu, .metal => {
+            .cpu, .cuda, .rocm, .metal => {
                 ops.manualComputation((struct {
                     input: Tensor,
                     name: []const u8,
@@ -4833,7 +5053,7 @@ pub const Tensor = struct {
                     }
                 }).body, .{ .input = input, .name = full_name }, {}, ctx.platform.replicated_mesh, .{ .in_specs = .{ .input = .replicated } });
             },
-            .oneapi, .neuron, .furiosa => {},
+            .oneapi, .neuron, .furiosa, .tpu => {},
         }
     }
 

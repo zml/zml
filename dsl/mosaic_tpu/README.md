@@ -162,9 +162,11 @@ const out = MyKernel.Kernel.call(
 
 `Kernel.call` takes a `mosaic_tpu.CallExtras` via `opts.extras` for
 TPU-specific knobs (`vmem_limit_bytes`, `disable_bounds_checks`,
-`disable_semaphore_checks`, `has_communication`, plus
-`additional_attributes` and `output_operand_aliases` for in-place
-updates).
+`disable_semaphore_checks`, `has_communication`, `device_type` and
+`tiling` for SparseCore kernels, per-operand `input_memory_spaces`,
+`output_memory_spaces` and `allow_input_fusion` (empty, or one entry per
+input or output), plus `additional_attributes` and `output_operand_aliases`
+for in-place updates).
 
 ---
 
@@ -580,6 +582,16 @@ const y2 = k.matmulOpts(lhs, rhs, acc, .{
 `matmulOpts` to set transposes, `tpu.contract_precision`, or a custom
 `#tpu.dot_dimension_numbers<…>` attribute.
 
+For explicit multi-MXU pipelining (matching JAX's `pltpu.ACC` / `matmul_push_rhs` / `matmul_acc_lhs` / `matmul_pop`) and elementwise packing:
+
+| Helper | MLIR op |
+|---|---|
+| `b.allocAcc(.{ m, n }, dtype, mxu_id)` | Allocate a tracked `AccRef` (reclaimed on `closeRegion`). |
+| `b.matmulPushRhs(rhs, mxu_index, .{ .staging_register, .transpose })` | `tpu.matmul_push_rhs`. |
+| `b.matmulAccLhs(acc, lhs, .{ .load_staged_rhs })` | `tpu.matmul_acc_lhs`. |
+| `b.matmulPop(acc)` | `tpu.matmul_pop`. |
+| `b.packElementwise(sources, packed_dtype)` / `b.unpackElementwise(src, index, packed_dtype, unpacked_dtype)` | `tpu.pack_elementwise` / `tpu.unpack_elementwise`. |
+
 ### Selects / where
 
 | Helper                          | MLIR op                  |
@@ -605,12 +617,17 @@ existing one:
 |-----------------------------------------------------------------|--------------------------|
 | `b.memRefSlice(mem_ref, offsets, sizes, strides, result_shape)` | `memref.subview`.        |
 | `b.memRefSqueeze(mem_ref, result_shape)`                        | `memref.collapse_shape` style. |
+| `b.memRefAt(mem_ref, indices, shape, dynamic_sizes)`            | `ref.at[indices]`: `tpu.memref_slice` + one `tpu.memref_squeeze` to `shape`. |
+| `b.memRefSlot(mem_ref, slot, shape)`                            | `memRefAt` at `slot` and fresh `0` offsets. |
 | `b.memRefReshape(mem_ref, result_shape)`                        | `tpu.memref_reshape`.    |
 | `b.memRefBitcast(mem_ref, dtype)`                               | `tpu.memref_bitcast` — same shape, new element dtype.    |
 | `b.memRefBitcastShape(mem_ref, result_shape, dtype)`            | `tpu.memref_bitcast` with explicit result shape — for the bf16↔i32 packing trick (`<64x128xbf16>` → `<32x128xi32>`). |
 | `b.reinterpretCast(mem_ref, result_shape, dtype)`               | `memref.reinterpret_cast`. |
 | `b.assumeLayout(src)`                                           | `tpu.assume_layout`.     |
 | `b.eraseMemRefLayout(mem_ref)`                                  | `memref.cast` to no-layout. |
+| `b.annotate(mem_ref, .{ .no_store, .no_bank_conflict, .no_hazard, .no_hazard_no_deps })` | `tpu.annotate` (mirrors `pltpu.annotate`). |
+| `b.loadGather(ref, indices, .{ .mask })` / `b.storeScatter(ref, indices, val, .{ .mask, .add })` / `b.addUpdateScatter(...)` | `tpu.vector_load_idx` / `tpu.vector_store_idx` (SparseCore indirect VMEM gather/scatter). |
+| `b.storeCompressed(ref, val, indices, mask, .{ .compress_dim, .add })` | `tpu.vector_compress_store` (SparseCore masked compress). |
 
 ---
 
@@ -621,6 +638,7 @@ For multi-core / async DMA orchestration:
 | Helper                                                                       | MLIR op                |
 |------------------------------------------------------------------------------|------------------------|
 | `b.semAlloc(.regular)` / `b.semAlloc(.dma)`                                  | `tpu.sem_alloc`.       |
+| `b.semAt(sems, indices)` / `b.semAtStepwise(sems, indices)`                  | `sems.at[indices]`: `tpu.memref_slice` + one `tpu.memref_squeeze` (or one per index). |
 | `b.semBarrier()`                                                             | `tpu.sem_barrier`.     |
 | `b.semRead(sem)`                                                             | `tpu.sem_read`.        |
 | `b.semWait(sem, amount)`                                                     | `tpu.sem_wait`.        |
@@ -628,7 +646,11 @@ For multi-core / async DMA orchestration:
 | `b.barrier(barrier_id)`                                                      | `tpu.barrier`.         |
 | `b.enqueueDma(src, dst, target_sem, .{ .source_semaphore, .device_id, .core_id, .subcore_id, .priority, .strict_ordering })` | `tpu.enqueue_dma`. |
 | `b.waitDma2(sem, src, dst, .{ .device_id, .core_id, .strict_ordering })`     | `tpu.wait_dma2`.       |
+| `b.enqueueIndirectDma(src, dst, offsets, sem, .{ .offset_filter, .add })`    | `tpu.enqueue_indirect_dma` (SC vector subcore). |
+| `b.waitIndirectDma(sem, src, dst)`                                           | `tpu.wait_indirect_dma` (SC vector subcore). |
 | `b.deviceId()`                                                               | `tpu.device_id`.       |
+| `b.dynamicGather(src, indices, dims)` / `b.dynamicRotate(val, amount, opts)` | `tpu.dynamic_gather` / `tpu.dynamic_rotate`. |
+| `b.scanCount(vals, mask)`                                                    | `tpu.scan_count` (SparseCore radix). |
 | `b.delay(cycles)`                                                            | `tpu.delay`.           |
 | `b.traceStart(level, message)` / `b.traceStop()`                             | `tpu.trace_start` / `tpu.trace_stop` — Pallas's einsum boundaries. |
 | `b.dotDimensionNumbers(lhs_c, rhs_c, lhs_nc, rhs_nc, output_order, lhs_b, rhs_b)` | Build a `#tpu.dot_dimension_numbers<...>` attr for `matmulOpts`. |

@@ -26,7 +26,7 @@ const Mnist = struct {
         }
 
         pub fn forward(self: Layer, input: zml.Tensor) zml.Tensor {
-            return self.weight.dot(input, .d).add(self.bias).relu().withTags(.{.d});
+            return self.weight.dot(input, .d, .{}).add(self.bias).relu().withTags(.{.d});
         }
     };
 
@@ -112,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Load buffers
     var mnist_buffers = blk: {
-        log.info("Transfering weights....", .{});
+        log.info("Transferring weights....", .{});
         const start: std.Io.Timestamp = .now(io, .awake);
         defer log.info("✅ Transferred weights [{f}]", .{
             start.untilNow(io, .awake),

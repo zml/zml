@@ -4,6 +4,7 @@ const Activation = @import("zml/kernels/moe/api").Activation;
 const ExpertsLayout = @import("zml/kernels/moe/api").ExpertsLayout;
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
+const Norm = @import("zml/kernels/moe/api").Norm;
 const nvfp4OutputScale = @import("zml/kernels/moe/api").nvfp4OutputScale;
 const Options = @import("zml/kernels/moe/api").Options;
 const ProjectionLayout = @import("zml/kernels/moe/api").ProjectionLayout;
@@ -11,6 +12,7 @@ const quantization = @import("zml/quantization");
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const stdx = @import("stdx");
+const sumNormalizedRoutes = @import("zml/kernels/moe/api").sumNormalizedRoutes;
 const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const Shape = zml.Shape;
@@ -59,8 +61,13 @@ pub fn fusedExperts(
     // HACK(Corentin): only rely on the scheme of gate_up for now.
 
     if (gate_up.quantization) |q| switch (q.scheme) {
+        // The specialized kernels fuse every activation into their gate/up epilogue.
         .mxfp4 => if (zml.Compiler.current().platform.target == .cuda) {
-            return fusedExpertsMxfp4(input, routing, gate_up, down, options);
+            return fusedExpertsMxfp4(input, routing, gate_up, down, .{
+                .activation = options.activation,
+                .routing_weight_placement = options.routing_weight_placement,
+                .norm = options.normalize.per_route_after_down,
+            });
         },
         else => {},
     };
@@ -112,10 +119,7 @@ pub fn fusedExpertsBase(
     const gate_up_k = gate_up.dim(.in) * @as(i64, if (nn.isPackedFp4(gate_up_scheme, gate_up.dtype())) 2 else 1);
     const down_k = down.dim(.mid) * @as(i64, if (nn.isPackedFp4(down_scheme, down.dtype())) 2 else 1);
     stdx.debug.assert(hidden.dim(.in) == gate_up_k, "triton backend expected hidden width to match gate/up input width, got {} and {}", .{ hidden.dim(.in), gate_up_k });
-    const activation_reduction: i64 = switch (opts.activation) {
-        .gelu, .relu, .silu => 1,
-        .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => 2,
-    };
+    const activation_reduction = opts.activation.widthDivisor();
     stdx.debug.assert(@rem(gate_up.dim(.out), activation_reduction) == 0, "triton backend expected gate/up output width to be divisible by {}, got {}", .{ activation_reduction, gate_up.dim(.out) });
     stdx.debug.assert(down_k == @divFloor(gate_up.dim(.out), activation_reduction), "triton backend expected down input width to match activated width, got {} and {}", .{ down_k, @divFloor(gate_up.dim(.out), activation_reduction) });
     stdx.debug.assert(ids.dim(.token) == hidden.dim(.token) and routing_weights.dim(.token) == hidden.dim(.token), "triton backend expected routing ids and weights to match hidden token count, got {}, {} and {}", .{ ids.dim(.token), routing_weights.dim(.token), hidden.dim(.token) });
@@ -159,13 +163,16 @@ pub fn fusedExpertsBase(
         },
     });
 
+    // With a norm, its epilogue applies the routing weights after normalizing.
+    const norm = opts.normalize.per_route_after_down;
+    const weights_in_gemm = opts.routing_weight_placement == .after_down and norm == null;
     const down_out = gemm(.{
         .input = down_operand.input,
         .weight = down,
         .bias = down_.bias,
         .input_scale = down_operand.input_scale,
         .weight_scale = down_.quantizationScales(),
-        .routing_weights = product(down_operand.output_scale, if (opts.routing_weight_placement == .after_down) routing_weights else null),
+        .routing_weights = product(down_operand.output_scale, if (weights_in_gemm) routing_weights else null),
         .routing = routing,
         .expert_ids = expert_ids,
         .launch_config = down_launch_config,
@@ -173,6 +180,7 @@ pub fn fusedExpertsBase(
         .top_k = 1,
         .output_shape = Shape.init(.{ .token = num_tokens, .topk = ids.dim(.topk), .out = down.dim(.out) }, .bf16),
     });
+    if (norm) |n| return sumNormalizedRoutes(down_out.rename(.{ .token = .t, .out = .d }), routing_, n);
 
     // Routes without an expert are never written.
     const output = down_out.convert(.f32).mask(ids.cmp(.GE, .scalar(0, .i32)), 0).sum(.topk).squeeze(.topk).convert(.bf16);
@@ -496,6 +504,18 @@ const Operand = struct {
     output_scale: ?Tensor = null,
 };
 
+fn staticFp8InputScale(linear: nn.Linear, opts: Options) ?Tensor {
+    if (!opts.quantize_input or linear.quantizationScheme() != .fp8_per_tensor)
+        return null;
+
+    const input_scale = linear.quantization.?.input_scale orelse return null;
+    const scale = input_scale.asMultiplier();
+
+    stdx.debug.assert(scale.rank() == 0, "Triton per-tensor FP8 input scale must be scalar", .{});
+
+    return scale;
+}
+
 /// The operand of `linear` for the rows of `x` after `prologue`, whose routes select the
 /// local experts `ids`.
 fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prologue: RowPrologue) Operand {
@@ -508,6 +528,14 @@ fn prepareOperand(x: Tensor, linear: nn.Linear, ids: Tensor, opts: Options, prol
         .mxfp4 => return .{ .input = rows.convert(.bf16) },
         .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => |fp8| {
             if (!opts.quantize_input) return .{ .input = rows.convert(.bf16) };
+
+            if (staticFp8InputScale(linear, opts)) |scale| {
+                const dtype = linear.weight.dtype();
+                const limit: f32 = if (dtype == .f8e4m3fnuz) 224 else 448;
+                const input = rows.convert(.f32).div(scale).clamp(.scalar(-limit, .f32), .scalar(limit, .f32)).convert(dtype);
+                return .{ .input = input, .input_scale = scale };
+            }
+
             const input, const scale = quantizeFp8Input(rows, fp8, linear.weight.dtype());
             return .{ .input = input, .input_scale = scale };
         },
@@ -716,7 +744,7 @@ test "FP8 routed GEMM with bias matches dequantized weights" {
             }).squeeze(.topk);
             const expanded_weight = weight.convert(.f32).mul(expandScales(scales, weight.shape()));
             const selected_weight = expanded_weight.gather(.{ .expert = ids.squeeze(.topk) }, .{});
-            const dot = reference_input.dot(selected_weight, .in);
+            const dot = reference_input.dot(selected_weight, .in, .{});
             const selected_bias = if (bias.rank() == 2)
                 bias.gather(.{ .expert = ids.squeeze(.topk) }, .{})
             else
@@ -898,7 +926,7 @@ test "NVFP4 routed GEMM matches dequantized operands" {
             const input_scale = operand.input_scale.?;
             const input_scales = if (input_scale.dtype() == .u8) input_scale.bitCast(.f8e4m3fn) else input_scale;
             const rows = quantization.dequantizeNvfp4(.{ .values = values, .scales = input_scales, .global_scale = null }, .in);
-            const dot = rows.dot(weight.gather(.{ .expert = ids.squeeze(.topk) }, .{}), .in);
+            const dot = rows.dot(weight.gather(.{ .expert = ids.squeeze(.topk) }, .{}), .in, .{});
             return .{ .actual = actual, .expected = dot.mul(operand.output_scale.?.squeeze(.topk).broad(dot.shape())).convert(.bf16) };
         }
     };
@@ -1139,22 +1167,21 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
 }
 
 /// NVFP4 uses a BF16 dot on oneAPI, native block-scaled MMA on SM120,
-/// and Triton's decomposition of that MMA on SM10x.
+/// and Triton's decomposition of that MMA on SM89, SM10x and ROCm.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     if (requiresBf16Dot(platform, .nvfp4)) return true;
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return switch (cc.major) {
-        10, 12 => true,
+    return switch (platform.target) {
+        .rocm => true,
+        .cuda => {
+            const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
+            return switch (cc.major) {
+                8 => cc.minor >= 9,
+                10, 12 => true,
+                else => false,
+            };
+        },
         else => false,
     };
-}
-
-pub fn validateOptions(opts: Options) void {
-    stdx.debug.assert(opts.activation == .swiglu, "triton backend only accepts swiglu activation, got {}", .{opts.activation});
-    stdx.debug.assert(opts.activation.swiglu.limit != null, "triton backend requires swiglu limit to be set", .{});
-    stdx.debug.assert(opts.activation.swiglu.bias == null, "triton backend requires swiglu bias to be null", .{});
-    stdx.debug.assert(opts.activation.swiglu.scale == null, "triton backend requires swiglu scale to be null", .{});
 }
 
 pub const Config = struct {
@@ -1165,9 +1192,8 @@ pub const Config = struct {
     global_experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    // Swiglu clamping. Set to 0 to disable.
-    swiglu_limit: f32,
-    /// Scale SwiGLU before FP8 quantization, or scale the down result before reduction.
+    activation: Activation,
+    /// Scale the activation before FP8 quantization, or scale the down result before reduction.
     routing_weight_placement: RoutingWeightPlacement = .before_down,
 
     pub fn validate(c: Config) !void {
@@ -1185,9 +1211,23 @@ pub const Config = struct {
             return error.InvalidHiddenShape;
         }
 
-        if (!std.math.isFinite(c.swiglu_limit) or c.swiglu_limit < 0) {
-            return error.InvalidScale;
-        }
+        const limit: ?f32 = switch (c.activation) {
+            .swiglu => |swiglu| swiglu.limit,
+            .swiglu_step => |step| step.limit,
+            .capped_swiglu => |caps| {
+                if (!std.math.isFinite(caps.gate_cap) or caps.gate_cap <= 0 or
+                    !std.math.isFinite(caps.up_cap) or caps.up_cap <= 0) return error.InvalidCap;
+                return;
+            },
+            .relu2 => |params| {
+                if (params.clamp) |cap| {
+                    if (!std.math.isFinite(cap) or cap <= 0) return error.InvalidCap;
+                }
+                return;
+            },
+            .gelu, .relu, .silu, .geglu, .geglu_tanh => null,
+        };
+        if (limit) |l| if (!std.math.isFinite(l) or l < 0) return error.InvalidLimit;
     }
 };
 
@@ -1207,8 +1247,8 @@ fn validateInputs(
         .input = zml.Shape.init(.{ c.tokens, c.hidden }, .bf16),
         .ids = zml.Shape.init(.{ c.tokens, c.topk }, .i32),
         .expert_weights = zml.Shape.init(.{ c.tokens, c.topk }, .f32),
-        .gate_up = zml.Shape.init(.{ c.experts, 2 * c.intermediate, @divExact(c.hidden, 2) }, .i8),
-        .gate_up_scales = zml.Shape.init(.{ c.experts, 2 * c.intermediate, gate_up_scales.dim(2) }, .f8e8m0),
+        .gate_up = zml.Shape.init(.{ c.experts, c.activation.widthDivisor() * c.intermediate, @divExact(c.hidden, 2) }, .i8),
+        .gate_up_scales = zml.Shape.init(.{ c.experts, c.activation.widthDivisor() * c.intermediate, gate_up_scales.dim(2) }, .f8e8m0),
         .down = zml.Shape.init(.{ c.experts, c.hidden, @divExact(c.intermediate, 2) }, .i8),
         .down_scales = zml.Shape.init(.{ c.experts, c.hidden, down_scales.dim(2) }, .f8e8m0),
     };
@@ -1255,11 +1295,15 @@ pub fn fusedExpertsMxfp4(
     routing: LocalRouting,
     gate_up: nn.Linear,
     down: nn.Linear,
-    options: Options,
+    opts: struct {
+        activation: Activation,
+        routing_weight_placement: RoutingWeightPlacement,
+        /// Normalizes each route after the down projection; requires after_down.
+        norm: ?Norm,
+    },
 ) zml.Tensor {
-    validateOptions(options);
     stdx.debug.assert(input.dtype() == .bf16, "triton backend only supports bf16 inputs, got {}", .{input.dtype()});
-    stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend expects gate_up bias and down bias to be null", .{});
+    stdx.debug.assert(gate_up.bias == null and down.bias == null, "triton backend does not support projection bias for MXFP4 experts on CUDA", .{});
 
     const gq = gate_up.quantization orelse @panic("triton backend requires gate_up quantization to be set");
     const dq = down.quantization orelse @panic("triton backend requires down quantization to be set");
@@ -1286,11 +1330,11 @@ pub fn fusedExpertsMxfp4(
         .experts = experts,
         .global_experts = routing.global_num_experts,
         .topk = topk,
-        .swiglu_limit = options.activation.swiglu.limit.?,
-        .routing_weight_placement = options.routing_weight_placement,
+        .activation = opts.activation,
+        .routing_weight_placement = opts.routing_weight_placement,
     };
 
-    cfg.validate() catch @panic("Invalid MXFP4 MoE configuration");
+    cfg.validate() catch |err| std.debug.panic("Invalid MXFP4 MoE configuration {}: {}", .{ cfg, err });
     validateInputs(cfg, x, ids, scales, gate_up.weight, gq.scales, down.weight, dq.scales);
 
     const bn = 16;
@@ -1352,8 +1396,7 @@ pub fn fusedExpertsMxfp4(
         sched = s.sched;
     }
 
-    // Each narrow tile produces 64 activations: two complete scale groups.
-    const up_columns: i64 = if (cfg.tokens <= 8) 64 else 128;
+    const up_columns = kernels.upColumns(cfg.activation, cfg.tokens);
     const m = kernels.GateUp.Kernel.call(
         .{ .q = q.q, .s = q.s, .w = gate_up.weight.bitCast(.u8), .ws = gq.scales.bitCast(.u8), .ids = ids, .rw = scales, .map = map, .sched = sched },
         .{ .mid = .init(.{ tile_count * bn, cfg.intermediate }, .f8e4m3fn), .ms = .init(.{ tile_count * bn, @divTrunc(cfg.intermediate, 32) }, .u8) },
@@ -1365,7 +1408,7 @@ pub fn fusedExpertsMxfp4(
                 .experts = cfg.experts,
                 .topk = cfg.topk,
                 .expert_offset = cfg.expert_offset,
-                .swiglu_limit = cfg.swiglu_limit,
+                .activation = cfg.activation,
                 .scale_stride = gq.scales.dim(2),
                 .routing_weight_placement = cfg.routing_weight_placement,
                 .bn = bn,
@@ -1389,7 +1432,7 @@ pub fn fusedExpertsMxfp4(
                 .experts = cfg.experts,
                 .topk = cfg.topk,
                 .expert_offset = cfg.expert_offset,
-                .swiglu_limit = cfg.swiglu_limit,
+                .activation = cfg.activation,
                 .scale_stride = dq.scales.dim(2),
                 .routing_weight_placement = cfg.routing_weight_placement,
                 .bn = bn,
@@ -1402,22 +1445,119 @@ pub fn fusedExpertsMxfp4(
         },
     );
 
-    return kernels.Combine.Kernel.call(
+    const rms: ?Norm.Rms = if (opts.norm) |norm| switch (norm) {
+        .rms => |rms| rms,
+    } else null;
+    const norm_scale: ?Tensor = if (rms) |r| r.scale else null;
+    const combine_cfg: kernels.Combine.Cfg = .{
+        .tokens = cfg.tokens,
+        .hidden = cfg.hidden,
+        .topk = cfg.topk,
+        .expert_offset = cfg.expert_offset,
+        .experts = cfg.experts,
+        .routing_weight_placement = cfg.routing_weight_placement,
+        .bn = bn,
+        .norm = if (rms) |r| .{
+            .eps = r.eps,
+            // Inside a shard, a per-expert scale holds the local experts, indexed like the weights.
+            .scale = if (norm_scale) |scale| (if (scale.shape().hasTag(.expert) != null) .per_expert else .shared) else null,
+        } else null,
+    };
+    const grid = kernels.Combine.grid(combine_cfg);
+    const num_warps = kernels.Combine.numWarps(combine_cfg);
+    const y = if (norm_scale) |scale| kernels.Combine.ScaledKernel.call(
+        .{ .d = d.d, .ids = ids, .perm = perm, .rw = scales, .scale = scale.convert(.f32) },
+        .{ .y = x.shape() },
+        .{ .cfg = combine_cfg, .grid = grid, .num_warps = num_warps, .num_stages = 1 },
+    ).y else kernels.Combine.Kernel.call(
         .{ .d = d.d, .ids = ids, .perm = perm, .rw = scales },
         .{ .y = x.shape() },
-        .{
-            .cfg = .{
-                .tokens = cfg.tokens,
-                .hidden = cfg.hidden,
-                .topk = cfg.topk,
-                .expert_offset = cfg.expert_offset,
-                .experts = cfg.experts,
-                .routing_weight_placement = cfg.routing_weight_placement,
-                .bn = bn,
-            },
-            .grid = .{ @intCast(cfg.tokens), @intCast(@divTrunc(cfg.hidden + kernels.combineBlock(cfg.tokens, cfg.hidden) - 1, kernels.combineBlock(cfg.tokens, cfg.hidden))), 1 },
-            .num_warps = 4,
-            .num_stages = 1,
-        },
-    ).y.reshape(input.shape().dims()).withTags(input.shape());
+        .{ .cfg = combine_cfg, .grid = grid, .num_warps = num_warps, .num_stages = 1 },
+    ).y;
+    return y.reshape(input.shape().dims()).withTags(input.shape());
+}
+
+test "MXFP4 clamped relu2 matches base activation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    if (platform.target != .cuda) return error.SkipZigTest;
+
+    const Local = struct {
+        const Outputs = struct { actual: Tensor, expected: Tensor };
+
+        fn forward(x: Tensor, w1: Tensor, s1: Tensor, w2: Tensor, s2: Tensor, ids: Tensor, weights: Tensor, clamp: f32) Outputs {
+            const activation: Activation = .{ .relu2 = .{ .clamp = clamp } };
+            const gate_up: nn.Linear = .{
+                .weight = w1,
+                .tag = Shape.toTag(.in),
+                .quantization = .{ .scheme = .mxfp4, .scales = s1 },
+            };
+            const down: nn.Linear = .{
+                .weight = w2,
+                .tag = Shape.toTag(.mid),
+                .quantization = .{ .scheme = .mxfp4, .scales = s2 },
+            };
+            const routing: LocalRouting = .{
+                .ids = ids,
+                .weights = weights,
+                .global_num_experts = @intCast(w1.dim(.expert)),
+                .local_num_experts = @intCast(w1.dim(.expert)),
+            };
+            const actual = fusedExpertsMxfp4(x, routing, gate_up, down, .{
+                .activation = activation,
+                .routing_weight_placement = .after_down,
+                .norm = null,
+            });
+            const expected = fusedExpertsBase(x, routing, gate_up, down, .concatenated, .{
+                .activation = activation,
+                .quantize_input = false,
+                .routing_weight_placement = .after_down,
+            });
+            return .{ .actual = actual, .expected = expected };
+        }
+    };
+
+    const tokens: i64 = 17;
+    const hidden: i64 = 256;
+    const intermediate: i64 = 256;
+    const experts: i64 = 4;
+    const x: Tensor = .init(.{ .t = tokens, .d = hidden }, .bf16);
+    const w1: Tensor = .init(.{ .expert = experts, .out = intermediate, .in = @divExact(hidden, 2) }, .u8);
+    const s1: Tensor = .init(.{ .expert = experts, .out = intermediate, .sc = @divExact(hidden, 32) }, .f8e8m0);
+    const w2: Tensor = .init(.{ .expert = experts, .out = hidden, .mid = @divExact(intermediate, 2) }, .u8);
+    const s2: Tensor = .init(.{ .expert = experts, .out = hidden, .sc = @divExact(intermediate, 32) }, .f8e8m0);
+    const ids: Tensor = .init(.{ .t = tokens, .topk = 1 }, .i32);
+    const weights: Tensor = .init(.{ .t = tokens, .topk = 1 }, .f32);
+
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w1, s1, w2, s2, ids, weights, @as(f32, 0.5) }, .{});
+    defer exe.deinit();
+
+    var bufs: [7]zml.Buffer = undefined;
+    var init_n: usize = 0;
+    defer for (bufs[0..init_n]) |*b| b.deinit();
+    const shapes = [_]Shape{ x.shape(), w1.shape(), s1.shape(), w2.shape(), s2.shape(), ids.shape(), weights.shape() };
+    for (shapes, 0..) |shape, i| {
+        const slice = try zml.Slice.alloc(allocator, shape);
+        defer slice.free(allocator);
+        for (0..shape.count()) |j| {
+            switch (i) {
+                0 => slice.items(zml.floats.BFloat16)[j] = .fromF32(@as(f32, @floatFromInt(@as(i32, @intCast((j * 7 + 3) % 13)) - 6)) / 4.0),
+                1, 3 => slice.items(u8)[j] = @intCast(((j * 5 + 1) % 7) | (((j * 3 + 2) % 7) << 4)),
+                2, 4 => slice.items(u8)[j] = 125, // 2^-2 = 0.25
+                5 => slice.items(i32)[j] = @intCast(j % @as(usize, @intCast(experts))),
+                6 => slice.items(f32)[j] = 0.75,
+                else => unreachable,
+            }
+        }
+        bufs[i] = try zml.Buffer.fromSlice(io, platform, slice);
+        init_n += 1;
+    }
+
+    var output: zml.Bufferized(Local.Outputs) = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6] }, .{&output}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Local.Outputs, &output);
+    try zml.testing.expectClose(io, output.expected, output.actual, .{ .absolute_tolerance = 0.1, .relative_tolerance = 0.05 });
 }

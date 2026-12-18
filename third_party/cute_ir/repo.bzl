@@ -17,6 +17,7 @@ def repo():
             # The DSL spells a dynamic leaf it knows to be a multiple of N as
             # `?{div=N}`; the release's cutegen reads only the width.
             Label("//third_party/cute_ir:cutegen_dynamic_divisibility.patch"),
+            Label("//third_party/cute_ir:cutegen_llvm_aggregate_ops.patch"),
         ],
         patch_args = ["-p2"],
     )

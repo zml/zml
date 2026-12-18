@@ -369,7 +369,7 @@ pub const LmHead = struct {
             if (self.lm_head) |lm_head| {
                 break :blk lm_head.forward(hidden, hidden.dtype()).rename(.{ .dout = .d });
             } else {
-                break :blk self.embed_tokens.weight.withTags(.{ .voc, .d }).dot(hidden, .d);
+                break :blk self.embed_tokens.weight.withTags(.{ .voc, .d }).dot(hidden, .d, .{});
             }
         };
 

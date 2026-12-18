@@ -1,6 +1,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
+const smi = @import("zml-smi");
 const data = @import("../../data.zig");
 const theme = @import("../../theme.zig");
 const utils = @import("../../lib/utils.zig");
@@ -9,10 +10,22 @@ const compose = @import("../../lib/compose.zig");
 const Chart = @import("../../widgets/chart.zig");
 const ColumnLayout = @import("../../widgets/column_layout.zig");
 
-pub fn headerText(arena: std.mem.Allocator, id: u16, name: []const u8) std.mem.Allocator.Error!vxfw.Text {
+pub fn headerText(arena: std.mem.Allocator, id: u16, device: smi.Device) std.mem.Allocator.Error!vxfw.Text {
+    const driver: ?[]const u8, const extra: ?[]const u8 = switch (device.info) {
+        .cuda => |info| .{ info.driver_version, if (info.cuda_version) |v| try std.fmt.allocPrint(arena, "CUDA {s}", .{v}) else null },
+        .furiosa => |info| .{ info.driver_version, if (info.firmware_version) |v| try std.fmt.allocPrint(arena, "Firmware {s}", .{v}) else null },
+        .tpu => .{ null, null },
+        inline else => |info| .{ info.driver_version, null },
+    };
+    const suffix = if (driver != null and extra != null)
+        try std.fmt.allocPrint(arena, " ({s}, {s})", .{ driver.?, extra.? })
+    else if (driver orelse extra) |v|
+        try std.fmt.allocPrint(arena, " ({s})", .{v})
+    else
+        "";
     return .{
-        .text = try std.fmt.allocPrint(arena, "Device {d}: {s}", .{ id, name }),
-        .style = theme.header_style,
+        .text = try std.fmt.allocPrint(arena, "Device {d}: {s}{s}", .{ id, device.name orelse "Unknown", suffix }),
+        .style = theme.current.header_style,
         .softwrap = false,
         .overflow = .clip,
     };
@@ -35,7 +48,7 @@ pub fn historyChart(
 ) std.mem.Allocator.Error!Chart {
     return .{
         .title = opts.title,
-        .data = try utils.normalizeRange(ctx.arena, try history[id].sliceLast(ctx.arena, data.history_len), opts.y_min, opts.y_max),
+        .data = try utils.normalizeRange(ctx.arena, &history[id], opts.y_min, opts.y_max),
         .value_label = opts.value_label,
         .info_line = opts.info_line,
         .y_min = opts.y_min,

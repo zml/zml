@@ -307,6 +307,24 @@ pub fn partitionId() Tensor {
     return Tensor._result(.init(.{}, .u32), op.result(0));
 }
 
+/// Ties the tensors in `tensors` together through one `stablehlo.optimization_barrier`.
+pub fn optimizationBarrier(tensors: anytype) @TypeOf(tensors) {
+    const ctx = Compiler.current();
+    const values = meta.collectAlloc(Tensor.value, {}, ctx.arena.allocator(), &tensors) catch @panic("OOM");
+
+    if (values.len == 0) {
+        return tensors;
+    }
+
+    const types = ctx.alloc(*const mlir.Type, values.len);
+    for (values, types) |v, *ty| {
+        ty.* = v.type_();
+    }
+
+    const op = stablehlo.optimizationBarrier(ctx.mlir_ctx, values, types, ctx.location).appendTo(ctx.currentScope().block);
+    return fromMlirOperationWithTags(op, tensors);
+}
+
 pub const ReduceArgs = struct {
     left: Tensor,
     right: Tensor,
@@ -405,6 +423,30 @@ pub const ReduceWindowOpts = struct {
     base_dilations: []const i64,
     window_dilations: []const i64,
     padding: []const [2]i64,
+
+    /// Create options for a 1D cumulative operation on a tensor of shape `shape`,
+    /// along the axis `axis`.
+    /// This is used for example to generate the options for `Tensor.cumulativeMax` along
+    /// the desired axis.
+    pub inline fn cumulative(shape: Shape, axis: anytype) ReduceWindowOpts {
+        const rk = shape.rank();
+        const a = shape.axis(axis);
+
+        // WARN: inline fn return reference to local buffers, currently works in zig
+        // but not future proof.
+        var window_dimensions = constants.ones_i64;
+        window_dimensions[a] = shape.dim(a);
+        var padding: [constants.MAX_RANK][2]i64 = @splat(.{ 0, 0 });
+        padding[a] = .{ shape.dim(a) - 1, 0 };
+
+        return .{
+            .base_dilations = constants.ones_i64[0..rk],
+            .window_dilations = constants.ones_i64[0..rk],
+            .window_strides = constants.ones_i64[0..rk],
+            .window_dimensions = window_dimensions[0..rk],
+            .padding = padding[0..rk],
+        };
+    }
 };
 
 pub fn ReduceWindowFn(N: comptime_int) type {
@@ -825,11 +867,11 @@ test "if" {
         }
 
         pub fn onTrue(ctx: @This()) Tensor {
-            return ctx.a.dotGeneral(ctx.b, &.{.{ 1, 0 }}, &.{});
+            return ctx.a.dotGeneral(ctx.b, &.{.{ 1, 0 }}, &.{}, .{});
         }
 
         pub fn onFalse(ctx: @This()) Tensor {
-            return ctx.b.dotGeneral(ctx.a, &.{.{ 1, 0 }}, &.{});
+            return ctx.b.dotGeneral(ctx.a, &.{.{ 1, 0 }}, &.{}, .{});
         }
     };
 
@@ -901,8 +943,8 @@ test if2 {
         pub fn _fwd(pred: Tensor, a: Tensor, b: Tensor) Tensor {
             return if2(
                 pred.convert(.bool),
-                a.dotGeneral(b, &.{.{ 1, 0 }}, &.{}),
-                b.dotGeneral(a, &.{.{ 1, 0 }}, &.{}),
+                a.dotGeneral(b, &.{.{ 1, 0 }}, &.{}, .{}),
+                b.dotGeneral(a, &.{.{ 1, 0 }}, &.{}, .{}),
             );
         }
     };
@@ -1482,6 +1524,9 @@ pub const MetalOps = struct {
 pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Tensor {
     const compiler = Compiler.current();
     const mlir_ctx = compiler.mlir_ctx;
+    var arena = std.heap.ArenaAllocator.init(compiler.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var values: [inputs.len]*const mlir.Value = undefined;
     inline for (0..inputs.len) |i| values[i] = inputs[i].value();
@@ -1489,9 +1534,7 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
     var res_types: [outputs.len]*const mlir.Type = undefined;
     inline for (outputs, 0..) |output, i| res_types[i] = mlirx.Type.rankedTensor(mlir_ctx, output);
 
-    const allocator = compiler.allocator;
-    const constant_attrs = allocator.alloc(*const mlir.Attribute, opts.constants.len) catch @panic("OOM");
-    defer allocator.free(constant_attrs);
+    const constant_attrs = alloc.alloc(*const mlir.Attribute, opts.constants.len) catch @panic("OOM");
     for (opts.constants, constant_attrs) |bytes, *attribute| attribute.* = .denseArray(mlir_ctx, .i8, @as([]const i8, @ptrCast(bytes)));
 
     const sizes = [2][3]u32{ opts.grid, opts.threadgroup };
@@ -1499,7 +1542,7 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
     for (&dims, sizes) |*elems, dim| {
         for (elems, dim) |*e, size| e.* = .int(mlir_ctx, .i32, size);
     }
-    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, &.{
+    const attrs = [_]mlir.NamedAttribute{
         .named(mlir_ctx, "name", .string(mlir_ctx, opts.name)),
         .named(mlir_ctx, "ir", .string(mlir_ctx, opts.ir)),
         .named(mlir_ctx, "grid", .array(mlir_ctx, &dims[0])),
@@ -1507,12 +1550,25 @@ pub fn metal(inputs: anytype, outputs: anytype, opts: MetalOps) [outputs.len]Ten
         .named(mlir_ctx, "threadgroup_memory", .int(mlir_ctx, .i64, @as(i64, @intCast(opts.threadgroup_memory)))),
         .named(mlir_ctx, "arguments", .denseArray(mlir_ctx, .i32, opts.arguments)),
         .named(mlir_ctx, "constants", .array(mlir_ctx, constant_attrs)),
-    });
+    };
 
+    // The kernel sees raw pointers and assumes row-major: pin the layouts.
+    var operands_layouts: [inputs.len][]const usize = undefined;
+    inline for (inputs, 0..) |input, i| {
+        operands_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(input.rank())).constSlice()) catch @panic("OOM");
+    }
+    var results_layouts: [outputs.len][]const usize = undefined;
+    inline for (outputs, 0..) |output, i| {
+        results_layouts[i] = alloc.dupe(usize, toUsize(constants.minorToMajor(output.rank())).constSlice()) catch @panic("OOM");
+    }
+
+    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, &attrs);
     const op = stablehlo.custom_call(mlir_ctx, &values, &res_types, .{
         .call_target_name = "__gpu$xla.gpu.air",
         .backend_config = .{ .typed_ffi = backend_config },
         .has_side_effect = false,
+        .operand_layouts = &operands_layouts,
+        .result_layouts = &results_layouts,
         .output_operand_aliases = opts.output_operand_aliases,
     }, compiler.location).appendTo(compiler.currentScope().block);
 
@@ -1890,6 +1946,35 @@ pub fn scatter(
     context: anytype,
     opts: Tensor.ScatterOpts,
 ) stdx.meta.FnReturn(func_) {
+    // Note: I was a bit lazy here, and I only look at tags on the first tensor.
+    // we probably should check all of them.
+    const self = meta.first(Tensor, inputs);
+    const update = meta.first(Tensor, updates);
+    var indices_per_axis, var indices_axes = Shape.parseStruct(Tensor, index_tensors);
+
+    if (indices_per_axis.len == 0) return inputs;
+
+    // validate coord axes: all coord_axes should exist inside self
+    for (indices_axes.constSlice()) |t| {
+        stdx.debug.assert(self._shape.hasTag(t) != null, "zml.ops.scatter expects axes of indices to be axes of inputs, got input={f} and indices={any}", .{ self, indices_axes.constSlice() });
+    }
+
+    // Handle scalar indices by broadcasting them to the indices with the highest rank.
+    const indices_shape = blk: {
+        var higher_rank = indices_per_axis.get(0).shape();
+        for (indices_per_axis.constSlice()[1..]) |indices| {
+            if (indices.rank() > higher_rank.rank()) {
+                higher_rank = indices.shape();
+            }
+        }
+        break :blk higher_rank;
+    };
+    for (indices_per_axis.slice()) |*idx| {
+        stdx.debug.assert(idx.shape().canBroadcastTo(indices_shape), "zml.ops.scatter expects all indices tensor to have the same shape, got {any}", .{indices_per_axis.slice()});
+        stdx.debug.assert(idx.dtype() == indices_shape.dtype(), "zml.ops.scatter expects all indices tensor to have the same dtype, got {any}", .{indices_per_axis.slice()});
+        idx.* = idx.broad(indices_shape);
+    }
+
     const compiler = Compiler.current();
     var arena = std.heap.ArenaAllocator.init(compiler.allocator);
     defer arena.deinit();
@@ -1932,40 +2017,6 @@ pub fn scatter(
         _ = stablehlo.returns(mlir_ctx, &result_values, compiler.location).appendTo(update_block);
         break :b .{ update_block, result };
     };
-
-    // Note: I was a bit lazy here, and I only look at tags on the first tensor.
-    // we probably should check all of them.
-    const self = meta.first(Tensor, inputs);
-    const update = meta.first(Tensor, updates);
-    var indices_per_axis, var indices_axes = Shape.parseStruct(Tensor, index_tensors);
-
-    if (indices_per_axis.len == 0) return inputs;
-
-    // validate coord axes: all coord_axes should exist inside self
-    for (indices_axes.constSlice()) |t| {
-        stdx.debug.assert(self._shape.hasTag(t) != null, "zml.ops.scatter expects axes of indices to be axes of inputs, got input={f} and indices={any}", .{ self, indices_axes.constSlice() });
-    }
-
-    // Handle scalar indices by broadcasting them to the indices with the highest rank.
-    const indices_shape = blk: {
-        var higher_rank = indices_per_axis.get(0).shape();
-        for (indices_per_axis.constSlice()[1..]) |indices| {
-            if (indices.rank() > higher_rank.rank()) {
-                higher_rank = indices.shape();
-            }
-        }
-        break :blk higher_rank;
-    };
-    for (indices_per_axis.slice()) |*idx| {
-        stdx.debug.assert(idx.shape().canBroadcastTo(indices_shape), "zml.ops.scatter expects all indices tensor to have the same shape, got {any}", .{indices_per_axis.slice()});
-        stdx.debug.assert(idx.dtype() == indices_shape.dtype(), "zml.ops.scatter expects all indices tensor to have the same dtype, got {any}", .{indices_per_axis.slice()});
-        idx.* = idx.broad(indices_shape);
-    }
-
-    // rewrite simple scatters to dynamicUpdateSlice.
-    if (@TypeOf(inputs) == struct { Tensor } and indices_shape.rank() == 0) {
-        return .{self.dynamicUpdateSlice(index_tensors, update)};
-    }
 
     var updates_values: [inputs.len]*const mlir.Value = undefined;
     LoweringCompatibility.preserveScatterDropSemantics(indices_per_axis.slice(), updates, opts, &updates_values);
@@ -3052,5 +3103,5 @@ pub fn scaled_dot(lhs: Tensor, rhs: Tensor, lhs_scale: Tensor, rhs_scale: Tensor
     const real_lhs = lhs.convert(.bf16).mul(lhs_scale.convert(.bf16));
     const real_rhs = rhs.convert(.bf16).mul(rhs_scale.convert(.bf16));
 
-    return real_lhs.dot(real_rhs, args).convert(.bf16);
+    return real_lhs.dot(real_rhs, args, .{});
 }

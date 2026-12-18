@@ -95,6 +95,19 @@ pub const Options = struct {
     xla_dump_fusion_visualization: bool = false,
     xla_dump_hlo_pass_re: ?[]const u8 = null,
     xla_dump_emitter_re: ?[]const u8 = null,
+    xla_flags_override: []const FlagOverride = &.{},
+
+    pub const FlagOverride = struct {
+        name: []const u8,
+        value: Value,
+
+        pub const Value = union(enum) {
+            bool: bool,
+            int: i64,
+            double: f64,
+            string: []const u8,
+        };
+    };
 };
 
 /// Errors surfaced while lowering and compiling a ZML program.
@@ -263,8 +276,7 @@ pub fn pushLocationFmt(self: *Compiler, location: std.builtin.SourceLocation, co
 /// Remove last call frame pushed by `zml.Compiler.pushLocation`
 pub fn popLocation(self: *Compiler) void {
     switch (self.location.inspect()) {
-        .named => {
-            // We only pushed a named, when there was no parent location
+        .named, .file_line_col => {
             self.location = self.unknown_location;
             return;
         },
@@ -272,13 +284,14 @@ pub fn popLocation(self: *Compiler) void {
             self.location = callsite.caller();
             return;
         },
-        .unknown, .file_line_col, .fused => @panic("unexpected location metadata"),
+        .unknown, .fused => @panic("unexpected location metadata"),
     }
 }
 
 test pushLocation {
     const mlir_registry = mlirRegistry(std.testing.io);
     var mlir_ctx = mlir.Context.init(.{ .registry = mlir_registry, .threading = false }) catch unreachable;
+    defer mlir_ctx.deinit();
     mlir_ctx.loadAllAvailableDialects();
 
     const unknown_location: *const mlir.Location = .unknown(mlir_ctx);
@@ -310,6 +323,40 @@ test pushLocation {
     compiler.popLocation();
 
     try std.testing.expectEqual(unknown_location, compiler.location);
+}
+
+test "pushLocation with empty names" {
+    var compiler = Compiler.init(std.testing.allocator, std.testing.io, @import("testing.zig").env(), .{});
+    defer compiler.deinit();
+
+    compiler.pushLocation(@src(), "");
+    try std.testing.expectEqual(.file_line_col, std.meta.activeTag(compiler.location.inspect()));
+    compiler.popLocation();
+    try std.testing.expectEqual(compiler.unknown_location, compiler.location);
+}
+
+test "check compiler releases allocations" {
+    const platform = @import("testing.zig").env();
+    const Model = struct {
+        fn forward(x: Tensor) Tensor {
+            return x.add(x);
+        }
+    };
+
+    // Repeating helps catch leaks that accumulate across compilations or cleanup that only works once.
+    for (0..3) |_| {
+        var gpa: std.heap.DebugAllocator(.{}) = .init;
+        defer std.testing.expectEqual(.ok, gpa.deinit()) catch @panic("compiler leaked allocations");
+
+        const input: Tensor = .init(.{4}, .f32);
+        const exe = try compile(gpa.allocator(), std.testing.io, platform, Model.forward, .{input}, .{});
+        defer exe.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), exe.input_shapes.len);
+        try std.testing.expectEqual(@as(usize, 1), exe.output_shapes.len);
+        try std.testing.expectEqualSlices(i64, input.shape().dims(), exe.output_shapes[0].dims());
+        try std.testing.expectEqual(input.dtype(), exe.output_shapes[0].dtype());
+    }
 }
 
 pub fn nextChannelId(self: *Compiler) i64 {
@@ -452,21 +499,24 @@ pub fn compileInternal(
     // This is NOT compatible with std.Io.Evented.
     // It is compatible with zio, hence the blockInPlace above.
 
-    const span_name = try tracer.formatSpanName(allocator, "zml.module.compile", .{
-        .program_name = opts.program_name,
-        .arg_count = args.len,
-    });
-
-    defer allocator.free(span_name);
-    var span = tracer.Span.start(span_name);
+    var span: tracer.Span = span: {
+        const span_name = try tracer.formatSpanName(allocator, "zml.module.compile", .{
+            .program_name = opts.program_name,
+            .arg_count = args.len,
+        });
+        defer allocator.free(span_name);
+        break :span .start(span_name);
+    };
     defer span.end();
 
     var compiler: Compiler = .init(allocator, io, platform, opts);
     defer compiler.deinit();
 
     var result = try compiler.emitMlir(func_, args);
-    defer result.output_info.deinit(compiler.allocator);
-    defer result.input_info.deinit(compiler.allocator);
+    defer {
+        result.output_info.deinit(compiler.allocator);
+        result.input_info.deinit(compiler.allocator);
+    }
 
     try addPartitionerOperations(&compiler);
 
@@ -497,6 +547,7 @@ pub fn compileInternal(
         compiler.handleCompilationError(io, compiler.arena.allocator(), opts, err, "Pjrt failed to compile the following MLIR");
         return err;
     };
+    errdefer loaded_executable.deinit(platform.pjrt_api);
 
     log.debug("\n******** ZML generated MLIR ********\n{f}", .{compiler.module.operation()});
 
@@ -548,11 +599,11 @@ pub const TensorInfo = struct {
     // Only used for input tensors, stores which output tensor ends up with their buffer
     aliasing_output: ?u32 = null,
 
-    pub fn attributes(info: TensorInfo, arena: std.mem.Allocator, compiler: *const Compiler, scope: *const Scope) error{OutOfMemory}!AttributeList {
+    pub fn attributes(info: TensorInfo, compiler: *const Compiler, scope: *const Scope) AttributeList {
         var attrs: AttributeList = .empty;
 
         const mlir_ctx = compiler.mlir_ctx;
-        const mesh_attr = try compiler.tensorShardingAttr(arena, info.shape);
+        const mesh_attr = compiler.tensorShardingAttr(info.shape);
         attrs.appendAssumeCapacity(switch (compiler.partitioner) {
             .gspmd => .named(mlir_ctx, "mhlo.sharding", mesh_attr),
             .shardy => shardy.shardingNamedAttr(mlir_ctx, mesh_attr.isA(shardy.TensorShardingAttr).?),
@@ -580,9 +631,6 @@ pub const TensorInfo = struct {
 const AttributeList = stdx.BoundedArray(mlir.NamedAttribute, 3);
 
 fn emitMlir(compiler: *Compiler, comptime func_: anytype, args: std.meta.ArgsTuple(@TypeOf(func_))) !EmitMlirResult {
-    const module = mlir.Module.init(.unknown(compiler.mlir_ctx));
-    errdefer module.deinit();
-
     const block = mlir.Block.init(&.{}, &.{});
     errdefer block.deinit();
 
@@ -730,14 +778,14 @@ fn finalizeMlirFunc(compiler: *Compiler, fn_scope: *Scope, input_info: std.Multi
     // Input mesh/memory/aliasing attributes
     const input_attributes = try arena.alloc(*const mlir.Attribute, input_info.len);
     for (0.., input_attributes) |i, *input_attrs| {
-        const attrs_list = try input_info.get(i).attributes(arena, compiler, fn_scope);
+        const attrs_list = input_info.get(i).attributes(compiler, fn_scope);
         input_attrs.* = .dict(mlir_ctx, attrs_list.constSlice());
     }
 
     // Output mesh/memory attributes
     const output_attributes = try arena.alloc(*const mlir.Attribute, output_info.len);
     for (0.., output_attributes) |i, *output_attrs| {
-        const attrs_list = try output_info.get(i).attributes(arena, compiler, fn_scope);
+        const attrs_list = output_info.get(i).attributes(compiler, fn_scope);
         output_attrs.* = .dict(mlir_ctx, attrs_list.constSlice());
     }
 
@@ -839,17 +887,12 @@ fn validateMeshes(meshes: []const *const Sharding.Mesh) !void {
 
 pub fn tensorShardingAttr(
     compiler: *const Compiler,
-    allocator: std.mem.Allocator,
     shape: Shape,
-) error{OutOfMemory}!*const mlir.Attribute {
+) *const mlir.Attribute {
     const mesh_ = shape._sharding.mesh orelse compiler.platform.replicated_mesh;
     return switch (compiler.partitioner) {
-        .shardy => (try mesh_.sdyShardingAttrForShape(allocator, compiler.mlir_ctx, shape)).attribute(),
-        .gspmd => mesh_.gspmdShardingAttrForShape(allocator, compiler.mlir_ctx, shape) catch |err| switch (err) {
-            error.WriteFailed => error.OutOfMemory, // We're writing to memory
-            error.OutOfMemory => error.OutOfMemory,
-            error.IncompatibleSharding => @panic("Shape dimensions must be divisible by their mesh partitions"),
-        },
+        .shardy => mesh_.sdyShardingAttrForShape(compiler.mlir_ctx, shape).attribute(),
+        .gspmd => mesh_.gspmdShardingAttrForShape(compiler.mlir_ctx, shape) catch @panic("Shape dimensions must be divisible by their mesh partitions"),
     };
 }
 
@@ -863,6 +906,16 @@ fn setXlaOverrideFlag(map: *c.upb_Map, flag: []const u8, value: anytype, upb_are
                 .bool => c.xla_OptionOverrideProto_set_bool_field(field, value),
                 .comptime_int, .int => c.xla_OptionOverrideProto_set_int_field(field, @intCast(value)),
                 .comptime_float, .float => c.xla_OptionOverrideProto_set_double_field(field, @floatCast(value)),
+                .@"union" => {
+                    if (@TypeOf(value) == Options.FlagOverride.Value) {
+                        switch (value) {
+                            .bool => |v| c.xla_OptionOverrideProto_set_bool_field(field, v),
+                            .int => |v| c.xla_OptionOverrideProto_set_int_field(field, v),
+                            .double => |v| c.xla_OptionOverrideProto_set_double_field(field, v),
+                            .string => |v| c.xla_OptionOverrideProto_set_string_field(field, upb.stringView(v)),
+                        }
+                    } else std.debug.panic("Unsupported value type: {}", .{@TypeOf(value)});
+                },
                 else => c.xla_OptionOverrideProto_set_string_field(field, upb.stringView(value)),
             }
             break :blk @ptrCast(field);
@@ -994,16 +1047,21 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, upb_arena);
             },
             .oneapi => {
-                // More efficient for the allgather/broadcast implementation of the collective permute.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_collective_permute_connected_components", true, upb_arena);
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", 0, upb_arena);
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION", upb_arena);
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
+                // FIXME: Probably a problem in the Intel plugin.
+                // Small SYCL graphs consume device memory outside the XLA buffer pool.
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_graph_min_graph_size", 16, upb_arena);
 
                 // Grouped GEMM still needs a oneDNN lowering.
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
             },
             else => {},
+        }
+
+        for (opts.xla_flags_override) |flag_override| {
+            try setXlaOverrideFlag(overrides_map, flag_override.name, flag_override.value, upb_arena);
         }
 
         if (opts.xla_dump_to) |xla_dump_to| {
@@ -1030,7 +1088,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         break :blk options;
     };
 
-    const loaded_executable = try pjrtx.Client.compile(
+    return try pjrtx.Client.compile(
         platform.pjrt_client,
         platform.pjrt_api,
         compiler.allocator,
@@ -1038,9 +1096,6 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         compiler.module,
         try upb.serialize(options, upb_arena),
     );
-    errdefer loaded_executable.deinit();
-
-    return loaded_executable;
 }
 
 fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Allocator, opts: Options, err: anyerror, msg: []const u8) void {
@@ -1072,19 +1127,25 @@ fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Al
         log.warn("To see the full .mlir, set `zml.Compiler.Options.xla_dump_to`", .{});
         return;
     }
+
     const xla_dir = opts.xla_dump_to.?;
     const dir = std.Io.Dir.openDirAbsolute(io, xla_dir, .{}) catch dir: {
         std.Io.Dir.createDirAbsolute(io, xla_dir, .default_dir) catch |e| {
-            log.err("failed to dump mlir to {s}: {}", .{ xla_dir, e });
+            log.err("Failed to dump mlir to {s}: {}", .{ xla_dir, e });
             return;
         };
         break :dir std.Io.Dir.openDirAbsolute(io, xla_dir, .{}) catch unreachable;
     };
+    defer dir.close(io);
+
     const filename = std.fmt.allocPrint(allocator, "{s}.mlir", .{opts.program_name}) catch return;
+    defer allocator.free(filename);
+
     const mlir_file = dir.createFile(io, filename, .{ .truncate = true }) catch |e| {
-        log.err("failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
+        log.err("Failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
         return;
     };
+    defer mlir_file.close(io);
 
     // Reuse the previously allocated buffer
     var mlir_file_writer = mlir_file.writer(io, buffer);
@@ -1092,5 +1153,10 @@ fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Al
         log.err("Partial mlir dump at: {s}/{s} ({})", .{ xla_dir, filename, e });
         return;
     };
+    mlir_file_writer.flush() catch |e| {
+        log.err("Failed to dump mlir to {s}/{s}: {}", .{ xla_dir, filename, e });
+        return;
+    };
+
     log.warn("Full .mlir at: {s}/{s}", .{ xla_dir, filename });
 }
