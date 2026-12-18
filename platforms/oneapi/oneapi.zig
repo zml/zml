@@ -8,10 +8,28 @@ const pjrt = @import("pjrt");
 const platforms_options = @import("platforms/options");
 const stdx = @import("stdx");
 
+pub const Capabilities = @import("Capabilities.zig");
+const discovery = @import("discovery.zig");
+
+test {
+    _ = Capabilities;
+    _ = discovery;
+    if (comptime isEnabled()) std.testing.refAllDecls(@This());
+}
+
 const log = std.log.scoped(.@"zml/platforms/oneapi");
 
 pub fn isEnabled() bool {
     return platforms_options.oneapi_enabled;
+}
+
+pub fn queryCapabilities(
+    api: *const pjrt.Api,
+    device: *const pjrt.Device,
+    description: *const pjrt.DeviceDescription,
+) error{ Unavailable, UnsupportedArchitecture, InvalidDeviceProperties }!Capabilities {
+    if (comptime !isEnabled()) return error.Unavailable;
+    return discovery.queryCapabilities(api, device, description);
 }
 
 fn hasOneApiDevice(io: std.Io) bool {

@@ -6,8 +6,8 @@ def _oneapi_impl(mctx):
     http_bsdtar_archive(
         name = "libzml_oneapi",
         build_file = "libzml_oneapi.BUILD.bazel",
-        sha256 = "2d22c2e150a6fe3e023a1fd98eaf5f96532bdb7a7cf36135a281634a803f1264",
-        url = "https://mirror.zml.ai/plugins/202612151230.451.1.efabc1a1f957/zml-oneapi-linux-amd64.tar.zst",
+        sha256 = "b4384ae7c1beb1d4bc8ccf2205d8d33253cda5eb0318dceba7beb9814f9999aa",
+        url = "https://mirror.zml.ai/plugins/202612181530.471.1.eba98f81411c/zml-oneapi-linux-amd64.tar.zst",
     )
 
     return mctx.extension_metadata(
