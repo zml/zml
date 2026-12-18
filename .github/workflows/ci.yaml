@@ -96,7 +96,7 @@ jobs:
               - runner=large-runner-amd64
 
     runs-on: ${{ matrix.runner_labels }}
-    timeout-minutes: 40 # safety gate
+    timeout-minutes: 45
     steps:
       - uses: runs-on/action@17b59092eb37ebfdbb034460892887c09100eaa3 # v2.5.0
       - name: Checkout
@@ -121,8 +121,17 @@ jobs:
             common --show_timestamps
             common --config=remote
             common --strategy=TestRunner=local
+            common --noslim_profile
+            common --experimental_profile_include_target_label
+            common --experimental_profile_include_primary_output
             build --remote_grpc_log="${{ runner.temp }}/bazel-build-grpc.log"
             build --execution_log_compact_file="${{ runner.temp }}/bazel-build-execution-log.binpb.zst"
+            test --remote_grpc_log="${{ runner.temp }}/bazel-test-grpc.log"
+            test --execution_log_compact_file="${{ runner.temp }}/bazel-test-execution-log.binpb.zst"
+            cquery --remote_grpc_log="${{ runner.temp }}/bazel-cquery-grpc.log"
+            cquery --execution_log_compact_file=
+            info --remote_grpc_log=
+            info --execution_log_compact_file=
             ${{ format('common:remote --remote_header=x-buildbuddy-api-key={0}', secrets.BUILDBUDDY_CI_API_KEY) || '' }}
 
       - name: Capture self hosted storage usage before
@@ -154,6 +163,21 @@ jobs:
       - if: ${{ matrix.run_tests }}
         run: bazel test ${{ matrix.bazel_common_opts }} ${{ matrix.bazel_build_opts }} //...
 
+      - name: Upload Bazel logs
+        if: ${{ failure() || cancelled() }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bazel-grpc-${{ matrix.target }}-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bazel-cquery-grpc.log
+            ${{ runner.temp }}/bazel-build-grpc.log
+            ${{ runner.temp }}/bazel-build-execution-log.binpb.zst
+            ${{ runner.temp }}/bazel-test-grpc.log
+            ${{ runner.temp }}/bazel-test-execution-log.binpb.zst
+          if-no-files-found: ignore
+          retention-days: 2
+
       - name: Capture self hosted storage usage after
         id: storage_after
         if: ${{ always() && contains(matrix.runner_labels, 'self-hosted') }}
@@ -177,17 +201,6 @@ jobs:
           message=${message//$'\r'/'%0D'}
           message=${message//$'\n'/'%0A'}
           printf '::notice title=Disk usage - %s::%s\n' "$STORAGE_JOB" "$message"
-
-      - name: Upload Bazel logs
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bazel-grpc-${{ matrix.target }}-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/bazel-build-grpc.log
-            ${{ runner.temp }}/bazel-build-execution-log.binpb.zst
-          if-no-files-found: ignore
-          retention-days: 2
 
   lint:
     runs-on:
