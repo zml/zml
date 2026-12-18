@@ -76,9 +76,49 @@ pub const Capabilities = union(Platform) {
 
     pub const Cuda = cuda.Capabilities;
     pub const Rocm = rocm.Capabilities;
-    pub const OneApi = oneapi.Capabilities;
     pub const Tpu = tpu.Capabilities;
+    pub const OneApi = oneapi.Capabilities;
     pub const Metal = metal.Capabilities;
+
+    /// GPU capabilities across CUDA, ROCm, oneAPI and Metal.
+    /// Reuses XLA's GPU terminology for properties common to all four backends.
+    pub const Gpu = union(enum) {
+        cuda: cuda.Capabilities,
+        rocm: rocm.Capabilities,
+        oneapi: oneapi.Capabilities,
+        metal: metal.Capabilities,
+
+        /// Per-device GPU parallelism for sizing launch grids. Counts SMs on CUDA,
+        /// CUs or WGPs on ROCm, Xe-cores on oneAPI and GPU cores on Metal.
+        pub fn coreCount(self: Gpu) u32 {
+            return switch (self) {
+                .cuda => |c| c.limits.smCount,
+                .rocm => |r| r.limits.multiprocessorCount,
+                .oneapi => |o| o.limits.xeCoreCount,
+                .metal => |m| m.limits.gpuCoreCount,
+            };
+        }
+
+        /// Per-block opt-in shared memory limit in bytes. Maps to opt-in shared memory
+        /// on CUDA, opt-in LDS on ROCm, SLM per work-group on oneAPI and threadgroup
+        /// memory on Metal.
+        pub fn sharedMemoryPerBlockOptin(self: Gpu) u32 {
+            return switch (self) {
+                .cuda => |c| c.limits.sharedMemoryPerBlockOptin,
+                .rocm => |r| r.limits.ldsPerWorkgroupOptin,
+                .oneapi => |o| o.limits.slmPerWorkgroup,
+                .metal => |m| m.limits.maxThreadgroupMemoryBytes,
+            };
+        }
+    };
+
+    /// Returns the GPU capabilities union for GPU platforms, or null for non-GPU platforms.
+    pub fn gpu(self: Capabilities) ?Gpu {
+        return switch (self) {
+            inline .cuda, .rocm, .oneapi, .metal => |caps, tag| @unionInit(Gpu, @tagName(tag), caps),
+            .cpu, .tpu, .neuron, .furiosa => null,
+        };
+    }
 
     pub fn eql(self: Capabilities, other: Capabilities) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
