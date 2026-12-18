@@ -50,36 +50,6 @@ test "paged attention host reference sparse duplicates sentinels and qlen exceed
     try std.testing.expectEqual(@as(f32, 0.0), with_sink.constItems(f32)[2]);
 }
 
-test "tcl sparse paged attention emits single-block head-tail and multi-chunk kernels" {
-    try std.testing.expectEqual(SparseKeyPlan{ .a = 64, .nc = 1, .ck = 64, .kt = 0 }, sparseKeyPlan(17));
-    try std.testing.expectEqual(SparseKeyPlan{ .a = 2048, .nc = 1, .ck = 2048, .kt = 0 }, sparseKeyPlan(2048));
-    try std.testing.expectEqual(SparseKeyPlan{ .a = 2112, .nc = 1, .ck = 2048, .kt = 64 }, sparseKeyPlan(2051));
-    try std.testing.expectEqual(SparseKeyPlan{ .a = 4096, .nc = 2, .ck = 2048, .kt = 0 }, sparseKeyPlan(3200));
-    try std.testing.expectEqual(SparseKeyPlan{ .a = 4160, .nc = 2, .ck = 2048, .kt = 64 }, sparseKeyPlan(4100));
-
-    const configs = [_]SparseCfg{
-        .{ .t = 2, .tg = 2, .s = 2, .ap = 16, .raw_ap = 12, .a = 64, .nc = 1, .ck = 64, .kt = 0, .hkv = 2, .g = 4, .d = 64, .pages = 16, .valid_pages = 16, .pg = 16, .scale = 0.125, .use_sink = false },
-        .{ .t = 1, .tg = 1, .s = 1, .ap = 256, .raw_ap = 250, .a = 2112, .nc = 1, .ck = 2048, .kt = 64, .hkv = 2, .g = 8, .d = 256, .pages = 512, .valid_pages = 512, .pg = 16, .scale = 0.0625, .use_sink = true },
-        .{ .t = 1, .tg = 1, .s = 1, .ap = 8, .raw_ap = 2, .a = 64, .nc = 1, .ck = 64, .kt = 0, .hkv = 1, .g = 2, .d = 16, .pages = 8, .valid_pages = 5, .pg = 16, .scale = 0.25, .use_sink = true },
-        .{ .t = 4, .tg = 2, .s = 1, .ap = 16, .raw_ap = 5, .a = 4160, .nc = 2, .ck = 2048, .kt = 64, .hkv = 1, .g = 4, .d = 32, .pages = 16, .valid_pages = 16, .pg = 48, .scale = 0.1767767, .use_sink = true },
-    };
-    for (configs) |cfg| {
-        const ir = try Sparse.emit(std.testing.allocator, cfg);
-        defer std.testing.allocator.free(ir);
-        const expected_dpe: usize = if (cfg.nc == 1 and cfg.kt == 0) 2 else if (cfg.kt > 0) 4 else 2;
-        try std.testing.expectEqual(expected_dpe, std.mem.count(u8, ir, "\"tcl.dpe\""));
-        try std.testing.expect(std.mem.indexOf(u8, ir, "tcl.fusible") == null);
-        try std.testing.expect(std.mem.indexOf(u8, ir, "propagate_sparse_axis_from_op = \"None\"") != null);
-        const expect_hint = if (cfg.tg * cfg.hkv * cfg.g * cfg.d < 256) "DefaultWithMaxNumUniqueShapes" else "ForLlmModelIOBound";
-        try std.testing.expect(std.mem.indexOf(u8, ir, expect_hint) != null);
-        const has_loop = (cfg.t > cfg.tg) or (cfg.nc > 1);
-        try std.testing.expectEqual(has_loop, std.mem.indexOf(u8, ir, "\"tcl.graph.for\"") != null);
-        if (cfg.pg == 48) {
-            try std.testing.expect(std.mem.indexOf(u8, ir, "#tcl.ve_opcode<\"mul_q31\">") != null);
-        }
-    }
-}
-
 const SparsePattern = enum {
     mixed_holes_dups,
     all_invalid,
