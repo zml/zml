@@ -60,7 +60,6 @@ pub fn Pool(comptime Job: type) type {
         job_queue: std.Io.Queue(Job),
         queue_buf: []Job,
         client: *std.http.Client,
-        prng: std.Random.DefaultPrng,
         chunk_size: usize,
         max_retries: usize,
         retry_initial_delay: std.Io.Duration,
@@ -83,15 +82,13 @@ pub fn Pool(comptime Job: type) type {
                 .max_retries = opts.max_retries,
                 .retry_initial_delay = opts.retry_initial_delay,
                 .retry_max_delay = opts.retry_max_delay,
-                .prng = .init(blk: {
-                    var seed: u64 = undefined;
-                    io.random(@ptrCast(&seed));
-                    break :blk seed;
-                }),
                 .job_queue = .init(queue_buf),
                 .queue_buf = queue_buf,
             };
-            errdefer self.group.cancel(io);
+            errdefer {
+                self.job_queue.close(io);
+                self.group.cancel(io);
+            }
 
             for (0..opts.num_workers) |_| {
                 try self.group.concurrent(io, worker, .{ self, io });
@@ -105,13 +102,49 @@ pub fn Pool(comptime Job: type) type {
             allocator.free(self.queue_buf);
         }
 
+        pub fn runBatch(self: *Self, io: std.Io, state: *BatchState, jobs: []const Job) !void {
+            std.debug.assert(state.pending.load(.monotonic) == jobs.len);
+
+            var enqueued: usize = 0;
+            var enqueue_err: ?anyerror = null;
+            while (enqueued < jobs.len) {
+                const n = self.job_queue.put(io, jobs[enqueued..], jobs.len - enqueued) catch |err| {
+                    enqueue_err = err;
+                    break;
+                };
+                enqueued += n;
+            }
+
+            if (enqueue_err) |err| {
+                state.fail(err);
+                const unenqueued: u32 = @intCast(jobs.len - enqueued);
+                if (unenqueued > 0) {
+                    const prev = state.pending.fetchSub(unenqueued, .acq_rel);
+                    std.debug.assert(prev >= unenqueued);
+                }
+            }
+
+            state.waitUncancelable(io);
+
+            if (enqueue_err) |err| return err;
+            if (state.anyError()) |err| return err;
+        }
+
         fn worker(pool: *Self, io: std.Io) std.Io.Cancelable!void {
+            var seed: u64 = undefined;
+            io.random(@ptrCast(&seed));
+            var prng: std.Random.DefaultPrng = .init(seed);
+
             while (true) {
-                const job = pool.job_queue.getOne(io) catch break;
+                const job = pool.job_queue.getOneUncancelable(io) catch break;
 
                 var attempt: usize = 0;
                 while (true) {
                     if (job.batch.state.failed()) break;
+                    io.checkCancel() catch |err| {
+                        job.batch.state.fail(err);
+                        break;
+                    };
                     const status = job.perform(pool.client) catch |err| {
                         job.batch.state.fail(err);
                         break;
@@ -125,28 +158,27 @@ pub fn Pool(comptime Job: type) type {
                                 break;
                             }
 
-                            io.sleep(duration orelse pool.backoffDuration(attempt), .awake) catch {
-                                job.batch.state.fail(error.RetriesExhausted);
+                            io.sleep(duration orelse pool.backoffDuration(prng.random(), attempt), .awake) catch |err| {
+                                job.batch.state.fail(err);
                                 break;
                             };
 
                             attempt += 1;
                         },
                     }
-                    continue;
                 }
 
                 job.batch.state.completeOne(io);
             }
         }
 
-        fn backoffDuration(pool: *Self, attempt: usize) std.Io.Duration {
+        fn backoffDuration(pool: *const Self, rand: std.Random, attempt: usize) std.Io.Duration {
             // FullJitter algorithm
             const max_delay_ns: i96 = @min(
                 pool.retry_max_delay.toNanoseconds(),
                 pool.retry_initial_delay.toNanoseconds() *| (@as(i96, 1) << @as(u7, @intCast(@min(attempt, std.math.maxInt(u7))))),
             );
-            const delay_ns = pool.prng.random().intRangeAtMost(i96, 0, max_delay_ns);
+            const delay_ns = rand.intRangeAtMost(i96, 0, max_delay_ns);
             return .fromNanoseconds(delay_ns);
         }
     };

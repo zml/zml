@@ -14,12 +14,18 @@ const log = std.log.scoped(.@"zml/vfs");
 const CWD_HANDLE: u32 = 3;
 
 const VFS = @This();
-const Handle = struct { handle: u32, backend_idx: ?usize, flags: std.Io.File.Flags = .{ .nonblocking = false } };
+const Handle = struct {
+    handle: u32,
+    backend: std.Io,
+    scheme: ?[]const u8 = null,
+    flags: std.Io.File.Flags = .{ .nonblocking = false },
+};
 
 allocator: std.mem.Allocator,
 mutex: std.Io.Mutex = .init,
 
-backends: std.StringArrayHashMapUnmanaged(std.Io) = .empty,
+backends: std.StringHashMapUnmanaged(std.Io) = .empty,
+schemes: std.ArrayList([]u8) = .empty,
 handles: stdx.SegmentedList(Handle, 128) = .{},
 closed_handles: std.ArrayList(u32) = .empty,
 
@@ -29,10 +35,12 @@ pub fn init(allocator: std.mem.Allocator, base_io: std.Io) !VFS {
     const base = VFSBase.init(base_io);
 
     var handles: @FieldType(@This(), "handles") = .{};
-    try handles.append(allocator, .{ .handle = std.posix.STDIN_FILENO, .backend_idx = null });
-    try handles.append(allocator, .{ .handle = std.posix.STDOUT_FILENO, .backend_idx = null });
-    try handles.append(allocator, .{ .handle = std.posix.STDERR_FILENO, .backend_idx = null });
-    try handles.append(allocator, .{ .handle = CWD_HANDLE, .backend_idx = null });
+    errdefer handles.deinit(allocator);
+
+    try handles.append(allocator, .{ .handle = std.posix.STDIN_FILENO, .backend = base_io });
+    try handles.append(allocator, .{ .handle = std.posix.STDOUT_FILENO, .backend = base_io });
+    try handles.append(allocator, .{ .handle = std.posix.STDERR_FILENO, .backend = base_io });
+    try handles.append(allocator, .{ .handle = CWD_HANDLE, .backend = base_io });
 
     return .{
         .allocator = allocator,
@@ -45,13 +53,27 @@ pub fn deinit(self: *VFS) void {
     self.handles.deinit(self.allocator);
     self.closed_handles.deinit(self.allocator);
     self.backends.deinit(self.allocator);
+
+    for (self.schemes.items) |scheme| self.allocator.free(scheme);
+    self.schemes.deinit(self.allocator);
 }
 
 pub fn register(self: *VFS, scheme: []const u8, backend: std.Io) std.mem.Allocator.Error!void {
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
-    try self.backends.put(self.allocator, scheme, backend);
+    const gop = try self.backends.getOrPut(self.allocator, scheme);
+    if (!gop.found_existing) {
+        errdefer _ = self.backends.remove(scheme);
+
+        const s = try self.allocator.dupe(u8, scheme);
+        errdefer self.allocator.free(s);
+
+        try self.schemes.append(self.allocator, s);
+        gop.key_ptr.* = s;
+    }
+
+    gop.value_ptr.* = backend;
 }
 
 pub fn unregister(self: *VFS, scheme: []const u8) bool {
@@ -109,87 +131,90 @@ fn closeHandle(self: *VFS, idx: u32) !void {
     try self.closed_handles.append(self.allocator, idx);
 }
 
-fn getFileHandle(self: *VFS, file: std.Io.File) struct { *Handle, std.Io } {
-    self.mutex.lockUncancelable(self.base.inner);
-    const handle = self.handles.at(@intCast(file.handle));
-    self.mutex.unlock(self.base.inner);
-
-    return .{ handle, self.getBackend(handle.backend_idx) };
-}
-
-fn getDirHandle(self: *VFS, dir: std.Io.Dir) *Handle {
+fn getFileHandle(self: *VFS, file: std.Io.File) Handle {
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
-    if (std.meta.eql(dir, std.Io.Dir.cwd())) return self.handles.at(CWD_HANDLE);
-    return self.handles.at(@intCast(dir.handle));
+    return self.handles.at(@intCast(file.handle)).*;
 }
 
-fn getScheme(self: *VFS, backend_idx: ?usize) ?[]const u8 {
-    if (backend_idx) |idx| return self.backends.entries.items(.key)[idx] else return null;
+fn getDirHandle(self: *VFS, dir: std.Io.Dir) Handle {
+    self.mutex.lockUncancelable(self.base.inner);
+    defer self.mutex.unlock(self.base.inner);
+
+    if (std.meta.eql(dir, std.Io.Dir.cwd())) return self.handles.at(CWD_HANDLE).*;
+    return self.handles.at(@intCast(dir.handle)).*;
 }
 
-fn getBackend(self: *VFS, backend_idx: ?usize) std.Io {
-    if (backend_idx) |idx| return self.backends.entries.items(.value)[idx] else return self.base.inner;
+const LookupResult = struct {
+    scheme: ?[]const u8,
+    dir: std.Io.Dir,
+    backend: std.Io,
+};
+
+fn parseScheme(path: []const u8) ?struct { scheme: []const u8, rest: []const u8 } {
+    const sep = std.mem.indexOf(u8, path, "://") orelse return null;
+    const scheme = path[0..sep];
+
+    if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return null;
+
+    for (scheme[1..]) |c| {
+        // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    }
+
+    return .{ .scheme = scheme, .rest = path[sep + 3 ..] };
 }
 
-fn lookupDir(self: *VFS, dir: std.Io.Dir, sub_path: ?[]const u8) !struct { ?usize, std.Io.Dir, std.Io } {
+fn lookupDir(self: *VFS, dir: std.Io.Dir, sub_path: ?[]const u8) !LookupResult {
     // A scheme-qualified path (e.g. "hf://owner/model/file") is absolute: it
     // is resolved from the scheme's root regardless of `dir`. Without this,
     // opening such a path relative to an already-open dir of the same
     // backend double-prefixes the dir's path.
     if (sub_path) |sp| {
-        if (std.mem.indexOf(u8, sp, "://") != null) {
-            const uri = std.Uri.parse(sp) catch return error.VFSNotRegistered;
-            const backend_idx: usize = for (self.backends.entries.items(.key), 0..) |s, idx| {
-                if (std.mem.eql(u8, uri.scheme, s)) break idx;
-            } else return error.VFSNotRegistered;
-            return .{ backend_idx, std.Io.Dir.cwd(), self.getBackend(backend_idx) };
+        if (parseScheme(sp)) |parsed| {
+            self.mutex.lockUncancelable(self.base.inner);
+            defer self.mutex.unlock(self.base.inner);
+
+            const entry = self.backends.getEntry(parsed.scheme) orelse return error.VFSNotRegistered;
+
+            return .{
+                .scheme = entry.key_ptr.*,
+                .dir = std.Io.Dir.cwd(),
+                .backend = entry.value_ptr.*,
+            };
         }
     }
 
     if (std.meta.eql(dir, std.Io.Dir.cwd())) {
-        if (sub_path == null) return .{ null, dir, self.base.inner };
-        if (std.fs.path.isAbsolutePosix(sub_path.?)) return .{ null, dir, self.base.inner };
-
-        const uri = std.Uri.parse(sub_path.?) catch null;
-        if (uri) |u| {
-            const backend_idx: ?usize = for (self.backends.entries.items(.key), 0..) |s, idx| {
-                if (std.mem.eql(u8, u.scheme, s)) break idx;
-            } else null;
-            if (backend_idx == null) return error.VFSNotRegistered;
-            return .{ backend_idx, std.Io.Dir.cwd(), self.getBackend(backend_idx) };
-        } else {
-            return .{ null, std.Io.Dir.cwd(), self.base.inner };
-        }
+        return .{ .scheme = null, .dir = dir, .backend = self.base.inner };
     } else {
         const handle = self.getDirHandle(dir);
-        if (handle.backend_idx) |backend_idx| {
-            return .{ backend_idx, .{ .handle = @intCast(handle.handle) }, self.getBackend(backend_idx) };
-        } else {
-            return .{ null, .{ .handle = @intCast(handle.handle) }, self.base.inner };
-        }
+        return .{
+            .scheme = handle.scheme,
+            .dir = .{ .handle = @intCast(handle.handle) },
+            .backend = handle.backend,
+        };
     }
 }
 
 fn stripScheme(path: []const u8) []const u8 {
-    const uri = std.Uri.parse(path) catch return path;
-    return path[uri.scheme.len + 3 ..];
+    return if (parseScheme(path)) |parsed| parsed.rest else path;
 }
 
 fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     switch (operation) {
         .file_read_streaming => |o| {
-            const handle, const backend = self.getFileHandle(o.file);
-            return backend.vtable.operate(backend.userdata, .{ .file_read_streaming = .{
+            const handle = self.getFileHandle(o.file);
+            return handle.backend.vtable.operate(handle.backend.userdata, .{ .file_read_streaming = .{
                 .file = .{ .handle = @intCast(handle.handle), .flags = handle.flags },
                 .data = o.data,
             } });
         },
         .file_write_streaming => |o| {
-            const handle, const backend = self.getFileHandle(o.file);
-            return backend.vtable.operate(backend.userdata, .{ .file_write_streaming = .{
+            const handle = self.getFileHandle(o.file);
+            return handle.backend.vtable.operate(handle.backend.userdata, .{ .file_write_streaming = .{
                 .file = .{ .handle = @intCast(handle.handle), .flags = handle.flags },
                 .header = o.header,
                 .data = o.data,
@@ -204,59 +229,63 @@ fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable
 
 fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const backend_idx, const dir_, const backend = self.lookupDir(dir, sub_path) catch |err| {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for opening dir '{s}' : {any}", .{ sub_path, err });
         return std.Io.Dir.OpenError.Unexpected;
     };
-    const fs_dir = try backend.vtable.dirOpenDir(backend.userdata, dir_, stripScheme(sub_path), options);
+    const fs_dir = try resolved.backend.vtable.dirOpenDir(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), options);
+    errdefer fs_dir.close(resolved.backend);
+
     const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
     handle.* = .{
         .handle = @intCast(fs_dir.handle),
-        .backend_idx = backend_idx,
+        .backend = resolved.backend,
+        .scheme = resolved.scheme,
     };
     return .{ .handle = @intCast(idx) };
 }
 
 fn dirStat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.Dir.Stat {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    _, const dir_, const backend = self.lookupDir(dir, null) catch |err| {
+    const resolved = self.lookupDir(dir, null) catch |err| {
         log.err("Failed to lookup backend for dir stat : {any}", .{err});
         return std.Io.Dir.StatError.Unexpected;
     };
-    return backend.vtable.dirStat(backend.userdata, dir_);
+    return resolved.backend.vtable.dirStat(resolved.backend.userdata, resolved.dir);
 }
 
 pub fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    _, const dir_, const backend = self.lookupDir(dir, sub_path) catch |err| {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for dir stat file '{s}' : {any}", .{ sub_path, err });
         return std.Io.Dir.StatFileError.Unexpected;
     };
-    return backend.vtable.dirStatFile(backend.userdata, dir_, stripScheme(sub_path), options);
+    return resolved.backend.vtable.dirStatFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), options);
 }
 
 pub fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    _, const dir_, const backend = self.lookupDir(dir, sub_path) catch |err| {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for dir access '{s}' : {any}", .{ sub_path, err });
         return std.Io.Dir.AccessError.Unexpected;
     };
-    return backend.vtable.dirAccess(backend.userdata, dir_, stripScheme(sub_path), options);
+    return resolved.backend.vtable.dirAccess(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), options);
 }
 
 pub fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const backend_idx, const dir_, const backend = self.lookupDir(dir, sub_path) catch |err| {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for dir create file '{s}' : {any}", .{ sub_path, err });
         return std.Io.File.OpenError.Unexpected;
     };
 
-    const file = try backend.vtable.dirCreateFile(backend.userdata, dir_, stripScheme(sub_path), flags);
-    errdefer file.close(backend);
+    const file = try resolved.backend.vtable.dirCreateFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), flags);
+    errdefer file.close(resolved.backend);
     const idx, const handle = self.openHandle() catch return std.Io.File.OpenError.Unexpected;
     handle.* = .{
         .handle = @intCast(file.handle),
-        .backend_idx = backend_idx,
+        .backend = resolved.backend,
+        .scheme = resolved.scheme,
         .flags = file.flags,
     };
     return .{ .handle = @intCast(idx), .flags = file.flags };
@@ -264,16 +293,17 @@ pub fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u
 
 fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const backend_idx, const dir_, const backend = self.lookupDir(dir, sub_path) catch |err| {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for opening file '{s}' : {any}", .{ sub_path, err });
         return std.Io.File.OpenError.Unexpected;
     };
-    const file = try backend.vtable.dirOpenFile(backend.userdata, dir_, stripScheme(sub_path), flags);
-    errdefer file.close(backend);
+    const file = try resolved.backend.vtable.dirOpenFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), flags);
+    errdefer file.close(resolved.backend);
     const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
     handle.* = .{
         .handle = @intCast(file.handle),
-        .backend_idx = backend_idx,
+        .backend = resolved.backend,
+        .scheme = resolved.scheme,
         .flags = file.flags,
     };
     return .{ .handle = @intCast(idx), .flags = handle.flags };
@@ -282,86 +312,87 @@ fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, fla
 fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     for (dirs) |dir| {
-        _, const dir_, const backend = self.lookupDir(dir, null) catch |err| {
+        const resolved = self.lookupDir(dir, null) catch |err| {
             log.err("Failed to lookup backend for closing dir : {any}", .{err});
             continue;
         };
-        backend.vtable.dirClose(backend.userdata, &.{dir_});
+        resolved.backend.vtable.dirClose(resolved.backend.userdata, &.{resolved.dir});
         self.closeHandle(@intCast(dir.handle)) catch unreachable;
     }
 }
 
 fn dirRead(userdata: ?*anyopaque, reader: *std.Io.Dir.Reader, entries: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    _, const dir_, const backend = self.lookupDir(reader.dir, null) catch |err| {
+    const resolved = self.lookupDir(reader.dir, null) catch |err| {
         log.err("Failed to lookup backend for dir real path : {any}", .{err});
         return std.Io.Dir.Reader.Error.Unexpected;
     };
 
     const original_dir = reader.dir;
-    reader.dir = dir_;
+    reader.dir = resolved.dir;
     defer reader.dir = original_dir;
 
-    return backend.vtable.dirRead(backend.userdata, reader, entries);
+    return resolved.backend.vtable.dirRead(resolved.backend.userdata, reader, entries);
 }
 
 fn dirRealPath(userdata: ?*anyopaque, dir: std.Io.Dir, out_buffer: []u8) std.Io.Dir.RealPathError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const backend_idx, const dir_, const backend = self.lookupDir(dir, null) catch |err| {
+    const resolved = self.lookupDir(dir, null) catch |err| {
         log.err("Failed to lookup backend for dir real path : {any}", .{err});
         return std.Io.Dir.RealPathError.Unexpected;
     };
 
-    if (self.getScheme(backend_idx)) |s| {
+    if (resolved.scheme) |s| {
         const prefix = try std.fmt.bufPrint(out_buffer, "{s}://", .{s});
-        const path_len = try backend.vtable.dirRealPath(backend.userdata, dir_, out_buffer[prefix.len..]);
+        const path_len = try resolved.backend.vtable.dirRealPath(resolved.backend.userdata, resolved.dir, out_buffer[prefix.len..]);
         return prefix.len + path_len;
     } else {
-        return try backend.vtable.dirRealPath(backend.userdata, dir_, out_buffer);
+        return try resolved.backend.vtable.dirRealPath(resolved.backend.userdata, resolved.dir, out_buffer);
     }
 }
 
 fn dirRealPathFile(userdata: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8, out_buffer: []u8) std.Io.Dir.RealPathFileError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const backend_idx, const dir_, const backend = self.lookupDir(dir, path_name) catch |err| {
+    const resolved = self.lookupDir(dir, path_name) catch |err| {
         log.err("Failed to lookup backend for dir real path file '{s}' : {any}", .{ path_name, err });
         return std.Io.Dir.RealPathFileError.Unexpected;
     };
+    const stripped = stripScheme(path_name);
 
-    if (self.getScheme(backend_idx)) |s| {
-        const prefix = try std.fmt.bufPrint(out_buffer, "{s}://", .{s});
-        const path_len = try backend.vtable.dirRealPathFile(backend.userdata, dir_, path_name, out_buffer[prefix.len..]);
+    if (resolved.scheme) |s| {
+        const prefix = std.fmt.bufPrint(out_buffer, "{s}://", .{s}) catch return std.Io.Dir.RealPathFileError.NameTooLong;
+        const path_len = try resolved.backend.vtable.dirRealPathFile(resolved.backend.userdata, resolved.dir, stripped, out_buffer[prefix.len..]);
         return prefix.len + path_len;
     } else {
-        return try backend.vtable.dirRealPathFile(backend.userdata, dir_, path_name, out_buffer);
+        return try resolved.backend.vtable.dirRealPathFile(resolved.backend.userdata, resolved.dir, stripped, out_buffer);
     }
 }
 
 fn fileStat(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileStat(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileStat(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
 }
 
 fn fileLength(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.LengthError!u64 {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileLength(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileLength(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
 }
 
 fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     for (files) |file| {
-        const handle, const backend = self.getFileHandle(file);
-        backend.vtable.fileClose(backend.userdata, &.{.{ .handle = @intCast(handle.handle), .flags = handle.flags }});
+        const handle = self.getFileHandle(file);
+        handle.backend.vtable.fileClose(handle.backend.userdata, &.{.{ .handle = @intCast(handle.handle), .flags = handle.flags }});
         self.closeHandle(@intCast(file.handle)) catch unreachable;
     }
 }
 
 fn fileWritePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileWritePositional(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, header, data, splat, offset);
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileWritePositional(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, header, data, splat, offset);
 }
 
 fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.File.Writer.WriteFileError!usize {
@@ -369,20 +400,20 @@ fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []co
     const own_io = self.io();
     if (reader.io.userdata != own_io.userdata or reader.io.vtable != own_io.vtable) return error.Unimplemented;
 
-    const dst_handle, const dst_backend = self.getFileHandle(file);
-    const src_handle, const src_backend = self.getFileHandle(reader.file);
-    if (src_backend.userdata != dst_backend.userdata or src_backend.vtable != dst_backend.vtable) return error.Unimplemented;
+    const dst_handle = self.getFileHandle(file);
+    const src_handle = self.getFileHandle(reader.file);
+    if (src_handle.backend.userdata != dst_handle.backend.userdata or src_handle.backend.vtable != dst_handle.backend.vtable) return error.Unimplemented;
 
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
-    reader.io = src_backend;
+    reader.io = src_handle.backend;
     reader.file = .{ .handle = @intCast(src_handle.handle), .flags = src_handle.flags };
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
     }
 
-    return dst_backend.vtable.fileWriteFileStreaming(dst_backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit);
+    return dst_handle.backend.vtable.fileWriteFileStreaming(dst_handle.backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit);
 }
 
 fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit, offset: u64) std.Io.File.WriteFilePositionalError!usize {
@@ -390,50 +421,50 @@ fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []c
     const own_io = self.io();
     if (reader.io.userdata != own_io.userdata or reader.io.vtable != own_io.vtable) return error.Unimplemented;
 
-    const dst_handle, const dst_backend = self.getFileHandle(file);
-    const src_handle, const src_backend = self.getFileHandle(reader.file);
-    if (src_backend.userdata != dst_backend.userdata or src_backend.vtable != dst_backend.vtable) return error.Unimplemented;
+    const dst_handle = self.getFileHandle(file);
+    const src_handle = self.getFileHandle(reader.file);
+    if (src_handle.backend.userdata != dst_handle.backend.userdata or src_handle.backend.vtable != dst_handle.backend.vtable) return error.Unimplemented;
 
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
-    reader.io = src_backend;
+    reader.io = src_handle.backend;
     reader.file = .{ .handle = @intCast(src_handle.handle), .flags = src_handle.flags };
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
     }
 
-    return dst_backend.vtable.fileWriteFilePositional(dst_backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit, offset);
+    return dst_handle.backend.vtable.fileWriteFilePositional(dst_handle.backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit, offset);
 }
 
 fn fileReadPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileReadPositional(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, data, offset);
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileReadPositional(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, data, offset);
 }
 
 fn fileSeekBy(userdata: ?*anyopaque, file: std.Io.File, relative_offset: i64) std.Io.File.SeekError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileSeekBy(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, relative_offset);
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileSeekBy(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, relative_offset);
 }
 
 fn fileSeekTo(userdata: ?*anyopaque, file: std.Io.File, absolute_offset: u64) std.Io.File.SeekError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
-    return backend.vtable.fileSeekTo(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, absolute_offset);
+    const handle = self.getFileHandle(file);
+    return handle.backend.vtable.fileSeekTo(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, absolute_offset);
 }
 
 fn fileRealPath(userdata: ?*anyopaque, file: std.Io.File, out_buffer: []u8) std.Io.File.RealPathError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const handle, const backend = self.getFileHandle(file);
+    const handle = self.getFileHandle(file);
 
-    if (self.getScheme(handle.backend_idx)) |s| {
+    if (handle.scheme) |s| {
         const prefix = try std.fmt.bufPrint(out_buffer, "{s}://", .{s});
-        const path_len = try backend.vtable.fileRealPath(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer[prefix.len..]);
+        const path_len = try handle.backend.vtable.fileRealPath(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer[prefix.len..]);
         return prefix.len + path_len;
     } else {
-        return try backend.vtable.fileRealPath(backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer);
+        return try handle.backend.vtable.fileRealPath(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer);
     }
 }
 
@@ -482,7 +513,40 @@ test "copy a local file through the VFS" {
     try std.testing.expectEqualSlices(u8, &source_data, copied);
 }
 
+test stripScheme {
+    try std.testing.expectEqualStrings("a:b", stripScheme("a:b"));
+    try std.testing.expectEqualStrings("://foo", stripScheme("://foo"));
+    try std.testing.expectEqualStrings("dir/sub://bar", stripScheme("dir/sub://bar"));
+    try std.testing.expectEqualStrings("bucket/a:b", stripScheme("s3://bucket/a:b"));
+}
+
+test "dirRealPathFile strips scheme" {
+    const allocator = std.testing.allocator;
+    const process_io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(process_io, .{ .sub_path = "sample", .data = "" });
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(process_io, &path_buf);
+    const file_uri = try std.fmt.allocPrint(allocator, "file://{s}/sample", .{path_buf[0..dir_len]});
+    defer allocator.free(file_uri);
+
+    var file_backend: File = .init(allocator, process_io, .{ .direct_io = false });
+    defer file_backend.deinit();
+
+    var vfs: VFS = try .init(allocator, process_io);
+    defer vfs.deinit();
+    try vfs.register("file", file_backend.io());
+
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real_len = try std.Io.Dir.cwd().realPathFile(vfs.io(), file_uri, &real_buf);
+    try std.testing.expectEqualStrings(file_uri, real_buf[0..real_len]);
+}
+
 test {
     _ = HF;
+    _ = @import("gcs.zig");
     _ = @import("parallel_read.zig");
 }

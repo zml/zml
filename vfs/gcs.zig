@@ -254,12 +254,21 @@ pub const GCS = struct {
     };
 
     const Token = struct {
-        header: []u8,
-        expires_at: std.Io.Timestamp,
+        const max_header_len = "Bearer ".len + OAuthToken.Size;
+
+        mutex: std.Io.Mutex = .init,
+        storage: [max_header_len]u8,
+        header: []const u8 = &.{},
+        expires_at: std.Io.Timestamp = .zero,
 
         fn expired(self: *const Token, io_: std.Io) bool {
             const now: std.Io.Timestamp = .now(io_, .real);
             return now.toSeconds() >= self.expires_at.toSeconds();
+        }
+
+        fn update(self: *Token, access_token: []const u8, expires_at: std.Io.Timestamp) !void {
+            self.header = try std.fmt.bufPrint(&self.storage, "Bearer {s}", .{access_token});
+            self.expires_at = expires_at;
         }
     };
 
@@ -296,7 +305,7 @@ pub const GCS = struct {
     mutex: std.Io.Mutex = .init,
     client: *std.http.Client,
     config: Config,
-    token: Token,
+    token: ?*Token,
     read_pool: *ParallelRead.Pool,
     handles: stdx.SegmentedList(Handle, 0) = .{},
     closed_handles: std.ArrayList(u32) = .empty,
@@ -354,10 +363,11 @@ pub const GCS = struct {
             .region = try arena.allocator().dupe(u8, opts.region),
         };
 
-        const token: Token = .{
-            .header = try arena.allocator().alloc(u8, "Bearer ".len + OAuthToken.Size),
-            .expires_at = .zero,
-        };
+        const token: ?*Token = if (config.credentials != null) blk: {
+            const t = try arena.allocator().create(Token);
+            t.* = .{ .storage = undefined };
+            break :blk t;
+        } else null;
 
         return .{
             .allocator = allocator,
@@ -501,7 +511,7 @@ pub const GCS = struct {
         // }
     }
 
-    fn refreshToken(self: *GCS) !void {
+    fn refreshTokenLocked(self: *GCS, token: *Token) !void {
         var buffer: [4 * 1024]u8 = undefined;
         const payload = switch (self.config.credentials.?) {
             .authorized_user => |authorized_user| try refreshAuthorizedUserToken(self.client, authorized_user, &buffer),
@@ -513,21 +523,23 @@ pub const GCS = struct {
             .ignore_unknown_fields = true,
         });
         defer oauth_token.deinit();
-        self.token = .{
-            .header = try std.fmt.bufPrint(self.token.header, "Bearer {s}", .{oauth_token.value.access_token}),
-            .expires_at = std.Io.Clock.now(.real, self.base.inner).addDuration(.fromSeconds(@intCast(oauth_token.value.expires_in))),
-        };
+        const expires_at = std.Io.Clock.now(.real, self.base.inner).addDuration(.fromSeconds(@intCast(oauth_token.value.expires_in)));
+        try token.update(oauth_token.value.access_token, expires_at);
     }
 
-    fn getOrRefreshToken(self: *GCS) !std.http.Client.Request.Headers.Value {
-        if (self.config.credentials == null) {
-            return .omit;
+    fn getOrRefreshToken(self: *GCS, out_buf: *[Token.max_header_len]u8) !std.http.Client.Request.Headers.Value {
+        const token = self.token orelse return .omit;
+
+        token.mutex.lockUncancelable(self.base.inner);
+        defer token.mutex.unlock(self.base.inner);
+
+        if (token.expired(self.base.inner)) {
+            try self.refreshTokenLocked(token);
         }
 
-        if (self.token.expired(self.base.inner)) {
-            try self.refreshToken();
-        }
-        return .{ .override = self.token.header };
+        @memcpy(out_buf[0..token.header.len], token.header);
+
+        return .{ .override = out_buf[0..token.header.len] };
     }
 
     pub fn deinit(self: *GCS) void {
@@ -943,11 +955,12 @@ pub const GCS = struct {
         uri.path = .{ .percent_encoded = try std.fmt.bufPrint(&path_buf, "/{s}", .{bucket}) };
         uri.query = .{ .percent_encoded = query_writer.buffered() };
 
+        var auth_buf: [Token.max_header_len]u8 = undefined;
         var req = try self.client.request(.GET, uri, .{
             .redirect_behavior = .not_allowed,
             .headers = .{
                 .accept_encoding = .{ .override = "identity" },
-                .authorization = try self.getOrRefreshToken(),
+                .authorization = try self.getOrRefreshToken(&auth_buf),
             },
             .extra_headers = if (self.quotaProjectId()) |project|
                 &.{.{ .name = "x-goog-user-project", .value = project }}
@@ -1026,11 +1039,12 @@ pub const GCS = struct {
         var path_buffer: [8 * 1024]u8 = undefined;
         const path = try self.resolvePath(dir, sub_path, &path_buffer);
         const uri = self.gcsUri(path);
+        var auth_buf: [Token.max_header_len]u8 = undefined;
         var req = try self.client.request(.HEAD, uri, .{
             .redirect_behavior = .not_allowed,
             .headers = .{
                 .accept_encoding = .{ .override = "identity" },
-                .authorization = try self.getOrRefreshToken(),
+                .authorization = try self.getOrRefreshToken(&auth_buf),
             },
             .extra_headers = &.{},
         });
@@ -1065,12 +1079,13 @@ pub const GCS = struct {
         defer self.allocator.free(jobs);
         const pending: u32 = @intCast(job_count);
 
+        var auth_buf: [Token.max_header_len]u8 = undefined;
         var batch: ParallelRead.Batch = .{
             .state = .{ .pending = .init(pending) },
             .backend = self,
             .uri = uri,
             .path = handle.uri,
-            .authorization = try self.getOrRefreshToken(),
+            .authorization = try self.getOrRefreshToken(&auth_buf),
         };
 
         for (jobs, 0..) |*job, i| {
@@ -1084,9 +1099,7 @@ pub const GCS = struct {
             };
         }
 
-        try self.read_pool.job_queue.putAll(self.base.inner, jobs);
-        batch.state.waitUncancelable(self.base.inner);
-        if (batch.state.anyError()) |err| return err;
+        try self.read_pool.runBatch(self.base.inner, &batch.state, jobs);
 
         return read_size;
     }
