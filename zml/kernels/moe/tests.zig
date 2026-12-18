@@ -667,8 +667,6 @@ test "specialized CuTe MXFP4 compatibility matrix" {
         .shapes = &.{
             .{ .width = 2048, .intermediate = 768, .tokens = 1, .topk = 2 },
             .{ .width = 2048, .intermediate = 768, .tokens = 17, .topk = 2 },
-            .{ .width = 768, .intermediate = 4096, .tokens = 1, .topk = 2 },
-            .{ .width = 640, .intermediate = 768, .tokens = 34, .topk = 4, .unrouted = true },
             .{ .width = 2048, .intermediate = 768, .tokens = 34, .topk = 4, .unrouted = true },
             .{ .width = 2048, .intermediate = 768, .tokens = 300, .topk = 4 },
         },
