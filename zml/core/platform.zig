@@ -147,43 +147,33 @@ pub const GlobalDevice = struct {
     /// Its index in `Platform.local_devices`, null for a remote device.
     local_index: ?u16,
 
-    fn init(pjrt_device_: *const pjrt.Device, platform: *const Platform) !GlobalDevice {
-        var device: GlobalDevice = .{
-            .platform = platform,
-            .pjrt_device = pjrt_device_,
-            .pjrt_desc = pjrt_device_.getDescription(platform.pjrt_api),
-            .topology = undefined,
-            // Set once `Platform.init` orders the devices canonically.
-            .index = undefined,
-            .local_index = undefined,
-        };
-        device.topology = switch (platform.target) {
+    fn readTopology(self: GlobalDevice) !DeviceTopology {
+        return switch (self.platform.target) {
             .cpu => .cpu,
             .oneapi => .oneapi,
             .metal => .metal,
             .furiosa => .furiosa,
             inline .cuda, .rocm => |target| @unionInit(DeviceTopology, @tagName(target), .{
                 // XLA derives it from `fabric_uuid` (one NVLink fabric) or `boot_id` (one host).
-                .partition_index = if (device.attribute("partition_index")) |value| switch (value) {
+                .partition_index = if (self.attribute("partition_index")) |value| switch (value) {
                     .int64 => |index| @intCast(index),
                     else => return error.InvalidDeviceTopology,
                 } else null,
-                .coords = try device.coordsAttribute(Sharding.MAX_MESH_RANK),
+                .coords = try self.coordsAttribute(Sharding.MAX_MESH_RANK),
             }),
             .tpu => .{ .tpu = .{
-                .slice_index = if (device.attribute("slice_index")) |value| switch (value) {
+                .slice_index = if (self.attribute("slice_index")) |value| switch (value) {
                     .int64 => |index| @intCast(index),
                     else => return error.InvalidDeviceTopology,
                 } else null,
-                .coords = try device.coordsAttribute(3),
-                .core_on_chip = if (device.attribute("core_on_chip")) |value| switch (value) {
+                .coords = try self.coordsAttribute(3),
+                .core_on_chip = if (self.attribute("core_on_chip")) |value| switch (value) {
                     .int64 => |index| @intCast(index),
                     else => return error.InvalidDeviceTopology,
                 } else null,
             } },
-            .neuron => .{ .neuron = .{ .nc_id = pjrt_device_.localHardwareId(platform.pjrt_api) } },
+            .neuron => .{ .neuron = .{ .nc_id = self.pjrt_device.localHardwareId(self.platform.pjrt_api) } },
         };
-        return device;
     }
 
     fn coordsAttribute(self: GlobalDevice, comptime rank: usize) ![rank]u8 {
@@ -483,89 +473,25 @@ pub const Platform = struct {
             return error.TooManyDevices;
         }
 
-        const pjrt_memories = pjrt_client.addressableMemories(api);
-
         try platform.meshes.ensureTotalCapacity(arena, 8);
 
-        {
-            // The mesh spans every device in the job, sorted by id; this process holds a subset.
-            const global_devices = try allocator.dupe(*const pjrt.Device, pjrt_global_devices);
-            defer allocator.free(global_devices);
-            std.mem.sort(*const pjrt.Device, global_devices, api, struct {
-                fn lessThan(api_: *const pjrt.Api, lhs: *const pjrt.Device, rhs: *const pjrt.Device) bool {
-                    return lhs.getDescription(api_).id(api_) < rhs.getDescription(api_).id(api_);
-                }
-            }.lessThan);
-            for (global_devices[1..], global_devices[0 .. global_devices.len - 1]) |current, previous| {
-                if (current.getDescription(api).id(api) == previous.getDescription(api).id(api)) return error.InvalidDeviceTopology;
-            }
-
-            if (distributed) |d| {
-                for (pjrt_devices) |pjrt_device| {
-                    if (pjrt_device.getDescription(api).processIndex(api) != d.process_index) {
-                        return error.InvalidDeviceTopology;
-                    }
-                }
-            }
-
-            const memories = try arena.alloc(Memory, pjrt_memories.len);
-            platform.memories = memories;
-
-            // TODO: part of the complication here is that we layout the data in spaghetti mode,
-            // where devices and memories point to each other and also point to the platform.
-            for (pjrt_memories, memories) |pjrt_memory, *platform_memory| {
-                platform_memory.* = try .init(arena, pjrt_memory, platform);
-            }
-
-            const unordered_devices = try allocator.alloc(GlobalDevice, global_devices.len);
-            defer allocator.free(unordered_devices);
-            for (global_devices, unordered_devices) |pjrt_device, *global_device| {
-                global_device.* = try .init(pjrt_device, platform);
-            }
-
-            platform.physical_mesh = try switch (options.physical_mesh) {
-                .auto => Sharding.PhysicalMesh.auto(arena, target, unordered_devices),
-                .custom => |builder| custom: {
-                    sortDevicesById(target, unordered_devices);
-                    break :custom builder(arena, target, unordered_devices);
-                },
-            };
-            // `global_devices` follows the canonical order of the mesh, which must hold exactly these devices.
-            if (platform.physical_mesh.countDevices() != unordered_devices.len) return error.InvalidDeviceTopology;
-            const ordered = try arena.alloc(GlobalDevice, unordered_devices.len);
-            {
-                const placed = try arena.alloc(bool, unordered_devices.len);
-                defer arena.free(placed);
-                @memset(placed, false);
-                for (unordered_devices) |device| {
-                    const position = platform.physical_mesh.canonicalPosition(device.id()) orelse return error.InvalidDeviceTopology;
-                    if (placed[position]) return error.InvalidDeviceTopology;
-                    placed[position] = true;
-                    ordered[position] = device;
-                    ordered[position].index = @intCast(position);
-                }
-                platform.global_devices = ordered;
-            }
-            {
-                const local_devices = try arena.alloc(LocalDevice, pjrt_devices.len);
-                var count: u16 = 0;
-                for (ordered) |*global| {
-                    global.local_index = null;
-                    if (std.mem.indexOfScalar(*const pjrt.Device, pjrt_devices, global.pjrt_device) == null) continue;
-                    local_devices[count] = try .init(arena, global);
-                    global.local_index = count;
-                    count += 1;
-                }
-                if (count != pjrt_devices.len) return error.InvalidDeviceTopology;
-                platform.local_devices = local_devices;
-            }
-            // `Memory.addressable_by_devices` points into `platform.local_devices`.
-            for (memories) |*platform_memory| {
-                platform_memory.populateAddressableByDevices();
-            }
-
-            platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
+        // TODO: part of the complication here is that we layout the data in spaghetti mode,
+        // where devices and memories point to each other and also point to the platform.
+        const pjrt_memories = pjrt_client.addressableMemories(api);
+        const memories = try arena.alloc(Memory, pjrt_memories.len);
+        for (pjrt_memories, memories) |pjrt_memory, *platform_memory| {
+            platform_memory.* = try .init(arena, pjrt_memory, platform);
         }
+        platform.memories = memories;
+
+        try platform.initDevices(allocator, options.physical_mesh);
+
+        // `Memory.addressable_by_devices` points into `platform.local_devices`.
+        for (memories) |*platform_memory| {
+            platform_memory.populateAddressableByDevices();
+        }
+
+        platform.replicated_mesh = try platform.registerMesh("replicated", .mesh(.{ .all = .high_bandwidth }));
 
         platform.registerFfi(
             .{
@@ -578,6 +504,79 @@ pub const Platform = struct {
         };
 
         return platform;
+    }
+
+    /// Sets `physical_mesh`, `global_devices` and `local_devices`. The mesh builders
+    /// order the devices, so their `index` and `local_index` are only set here.
+    fn initDevices(platform: *Platform, allocator: std.mem.Allocator, physical_mesh: CreateOptions.PhysicalMesh) !void {
+        const arena = platform.arena.allocator();
+        const api = platform.pjrt_api;
+        const pjrt_devices = platform.pjrt_client.addressableDevices(api);
+
+        // The mesh spans every device in the job, sorted by id; this process holds a subset.
+        const pjrt_global_devices = try allocator.dupe(*const pjrt.Device, platform.pjrt_client.devices(api));
+        defer allocator.free(pjrt_global_devices);
+        std.mem.sort(*const pjrt.Device, pjrt_global_devices, api, struct {
+            fn lessThan(api_: *const pjrt.Api, lhs: *const pjrt.Device, rhs: *const pjrt.Device) bool {
+                return lhs.getDescription(api_).id(api_) < rhs.getDescription(api_).id(api_);
+            }
+        }.lessThan);
+        for (pjrt_global_devices[1..], pjrt_global_devices[0 .. pjrt_global_devices.len - 1]) |current, previous| {
+            if (current.getDescription(api).id(api) == previous.getDescription(api).id(api)) return error.InvalidDeviceTopology;
+        }
+        for (pjrt_devices) |pjrt_device| {
+            if (pjrt_device.getDescription(api).processIndex(api) != platform.process_index) return error.InvalidDeviceTopology;
+        }
+
+        const unordered_devices = try allocator.alloc(GlobalDevice, pjrt_global_devices.len);
+        defer allocator.free(unordered_devices);
+        for (pjrt_global_devices, unordered_devices) |pjrt_device, *device| {
+            device.* = .{
+                .platform = platform,
+                .pjrt_device = pjrt_device,
+                .pjrt_desc = pjrt_device.getDescription(api),
+                .topology = undefined,
+                .index = undefined,
+                .local_index = undefined,
+            };
+            device.topology = try device.readTopology();
+        }
+
+        platform.physical_mesh = try switch (physical_mesh) {
+            .auto => Sharding.PhysicalMesh.auto(arena, platform.target, unordered_devices),
+            .custom => |builder| custom: {
+                sortDevicesById(platform.target, unordered_devices);
+                break :custom builder(arena, platform.target, unordered_devices);
+            },
+        };
+
+        // `global_devices` follows the canonical order of the mesh, which must hold exactly these devices.
+        if (platform.physical_mesh.countDevices() != unordered_devices.len) return error.InvalidDeviceTopology;
+        const global_devices = try arena.alloc(GlobalDevice, unordered_devices.len);
+        const placed = try allocator.alloc(bool, unordered_devices.len);
+        defer allocator.free(placed);
+        @memset(placed, false);
+        for (unordered_devices) |device| {
+            const position = platform.physical_mesh.canonicalPosition(device.id()) orelse return error.InvalidDeviceTopology;
+            if (placed[position]) return error.InvalidDeviceTopology;
+            placed[position] = true;
+            global_devices[position] = device;
+            global_devices[position].index = @intCast(position);
+        }
+
+        const local_devices = try arena.alloc(LocalDevice, pjrt_devices.len);
+        var count: u16 = 0;
+        for (global_devices) |*global| {
+            global.local_index = null;
+            if (std.mem.indexOfScalar(*const pjrt.Device, pjrt_devices, global.pjrt_device) == null) continue;
+            local_devices[count] = try .init(arena, global);
+            global.local_index = count;
+            count += 1;
+        }
+        if (count != pjrt_devices.len) return error.InvalidDeviceTopology;
+
+        platform.global_devices = global_devices;
+        platform.local_devices = local_devices;
     }
 
     /// The first target, in this order, that creates a platform. Targets absent
