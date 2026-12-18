@@ -560,7 +560,7 @@ pub fn fusedExperts(
         if (!(num_routes >= 128 and avg_r >= 4)) {
             break :blk .{ .tiles = runArgsortTiles(layer, 0), .qmm = null };
         }
-        const use_nax = act_dtype != .f32 and zml.platform.metal.hasNax(zml.Compiler.current().platform);
+        const use_nax = act_dtype != .f32 and zml.Compiler.current().platform.capabilities.metal.limits.hasNax;
         const bm: u32 = if (use_nax)
             (if (avg_r >= 40) 64 else 32)
         else

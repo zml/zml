@@ -37,14 +37,27 @@ test "metal kernels run on metal" {
 
     const platform = zml.testing.env();
     if (platform.target != .metal) return error.SkipZigTest;
-    const cc = zml.platform.metal.computeCapability(platform) orelse return error.TestExpectedEqual;
-    try std.testing.expect(cc.len > 0 and !std.mem.eql(u8, cc, "unknown"));
-    const has_nax_attr = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "has_nax") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(has_nax_attr.int64 != 0, zml.platform.metal.hasNax(platform));
+    const caps = platform.capabilities.metal;
+    try std.testing.expect(caps.arch.slice().len > 0);
+    try std.testing.expect(caps.limits.gpuCoreCount > 0);
+    try std.testing.expect(caps.limits.maxThreadgroupMemoryBytes > 0);
+    for (platform.devices) |device| {
+        const gpu = device.capabilities.metal;
+        try std.testing.expect(caps.eql(gpu));
+        // Match discovery.fromAttributes: missing or non-int64 has_nax defaults to false.
+        const expected_nax = if (device.pjrt_desc.attribute(platform.pjrt_api, "has_nax")) |flag|
+            switch (flag) {
+                .int64 => |v| v == 1,
+                else => false,
+            }
+        else
+            false;
+        try std.testing.expectEqual(expected_nax, gpu.limits.hasNax);
+    }
     if (std.c.getenv("XLA_METAL_DISABLE_NAX")) |raw| {
         const val = std.mem.span(raw);
         if (val.len > 0 and !std.mem.eql(u8, val, "0")) {
-            try std.testing.expect(!zml.platform.metal.hasNax(platform));
+            try std.testing.expect(!caps.limits.hasNax);
         }
     }
 

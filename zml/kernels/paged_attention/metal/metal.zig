@@ -199,8 +199,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
     if (is_single_tok_decode) {
         const kv_capacity = ctx.max_blocks * ctx.block_size;
         const span = if (ctx.has_window) @min(kv_capacity, ctx.sliding_window + 32) else kv_capacity;
-        const core_count: i32 = @intCast(zml.Compiler.current().platform.coreCountPerDevice() orelse
-            std.debug.panic("Metal device has no core_count attribute", .{}));
+        const core_count = zml.Compiler.current().platform.capabilities.metal.limits.gpuCoreCount;
 
         // paged_decode_gqa shares each K/V chunk between the query heads of a
         // KV head in threadgroup memory.
@@ -244,7 +243,7 @@ fn dispatch(ctx: Ctx) zml.Tensor {
     return dispatchTiled(ctx);
 }
 
-fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: i32) zml.Tensor {
+fn dispatchDecodeGqa(ctx: Ctx, span: i32, core_count: u32) zml.Tensor {
     const bk = paged_decode_gqa.PagedDecodeGqa.bk(ctx.head_dim);
     const launch = gqaDecodeLaunch(ctx.num_seqs, ctx.num_heads, ctx.group, span, bk, core_count);
     const cfg: paged_decode_gqa.PagedDecodeGqa.Cfg = .{
@@ -334,7 +333,7 @@ fn dispatchTiled(ctx: Ctx) zml.Tensor {
         .sliding_window = ctx.sliding_window,
         .scale = ctx.scale,
     };
-    if (zml.platform.metal.hasNax(zml.Compiler.current().platform)) {
+    if (zml.Compiler.current().platform.capabilities.metal.limits.hasNax) {
         const nax_bq = paged_attn_nax.PagedAttnNax.selectBq(ctx.head_dim, ctx.max_seqlen_q);
         const nax_cfg: paged_attn_nax.PagedAttnNax.Cfg = .{ .tiled = cfg, .bq = nax_bq };
         const nax_spec = paged_attn_nax.PagedAttnNax.tileSpec(nax_cfg);
@@ -385,13 +384,14 @@ const GqaDecodeLaunch = struct {
 
 /// Picks `heads`, the largest divisor of `group` up to 8, and `splits`, a
 /// power of two up to 64 aiming at four threadgroups per GPU core (eight when splitting).
-fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32, cores: i32) GqaDecodeLaunch {
+fn gqaDecodeLaunch(num_seqs: i32, num_heads: i32, group: i32, span: i32, bk: i32, cores: u32) GqaDecodeLaunch {
     var heads: i32 = @min(group, 8);
     while (@rem(group, heads) != 0) heads -= 1;
     const kv_work = @max(1, num_seqs * @divExact(num_heads, heads));
     // Only split beyond `4 * cores` when we already need a split-reduce pass;
     // keep `kv_work >= 4 * cores` at `splits = 1` to avoid launching reduce.
-    const target_tgs = if (kv_work >= 4 * cores) 4 * cores else 8 * cores;
+    const min_tgs = 4 * @as(i64, cores);
+    const target_tgs = if (kv_work >= min_tgs) min_tgs else 2 * min_tgs;
     const want_raw = @divFloor(target_tgs + kv_work - 1, kv_work);
     const chunks = @max(1, @divFloor(span + bk - 1, bk));
     const cap = @min(@as(i32, 64), chunks);

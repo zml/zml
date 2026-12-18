@@ -69,7 +69,7 @@ pub fn isFastHeadDim(head_dim: i32) bool {
 /// Keeps `tgs_heads * splits_per_tg <= 8` (at most 256 threads per threadgroup)
 /// for M1/M2 compatibility while scaling split-K for decode, speculative
 /// verification, and prefill.
-pub fn sparseLaunch(tokens: i32, hkv: i32, group: i32, head_dim: i32, topk: i32, cores: i32) SparseLaunch {
+pub fn sparseLaunch(tokens: i32, hkv: i32, group: i32, head_dim: i32, topk: i32, cores: u32) SparseLaunch {
     std.debug.assert(tokens > 0 and hkv > 0 and group > 0 and topk > 0);
     const max_hpt: i32 = if (head_dim <= 256) 4 else 2;
     const head_tiles = @divFloor(group + max_hpt - 1, max_hpt);
@@ -78,7 +78,7 @@ pub fn sparseLaunch(tokens: i32, hkv: i32, group: i32, head_dim: i32, topk: i32,
 
     const chunks = @divFloor(topk + simd_width - 1, simd_width);
     const base_work: i64 = @as(i64, tokens) * @as(i64, hkv) * @as(i64, head_tiles);
-    const target_sgs: i64 = @as(i64, @max(cores, 1)) * 8;
+    const target_sgs: i64 = @as(i64, cores) * 8;
     const max_splits: i32 = @min(max_splits_limit, @divFloor(chunks, min_chunks_per_split));
 
     var splits: i32 = 1;
@@ -1092,7 +1092,7 @@ pub fn call(
         }).dst;
     }
 
-    const core_count: i32 = @intCast(zml.Compiler.current().platform.coreCountPerDevice() orelse 32);
+    const core_count = zml.Compiler.current().platform.capabilities.metal.limits.gpuCoreCount;
     var launch = sparseLaunch(total_q_tokens, num_kv_heads, group, head_dim, topk, core_count);
     if (opts.forced_splits) |forced| {
         std.debug.assert(forced >= 1 and forced <= max_splits_limit);
