@@ -50,7 +50,7 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
         // group. Every chip has a function 0. We count only those that end with .0 so they are not
         // duplicated
         if (std.mem.endsWith(u8, entry.name, ".0")) count += 1;
-        if (iommuGroup(dir)) |group| try vfio_groups.put(arena, group, {});
+        if (smi.pci.iommuGroup(dir)) |group| try vfio_groups.put(arena, group, {});
     }
     const chip = found orelse return error.TpuUnavailable;
     if (count == 0) return error.TpuUnavailable;
@@ -109,12 +109,6 @@ fn readChip(dir: smi.sysfs.Dir) ?Chip {
     if ((dir.int(u16, "vendor") catch 0) != google) return null;
     const device = dir.int(u16, "device") catch return null;
     return chipOf(device, dir.int(u16, "subsystem_device") catch null);
-}
-
-fn iommuGroup(dir: smi.sysfs.Dir) ?u32 {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const group = dir.readLink("iommu_group", &buffer) catch return null;
-    return std.fmt.parseInt(u32, std.Io.Dir.path.basename(group), 10) catch null;
 }
 
 const address = "localhost:8431";
