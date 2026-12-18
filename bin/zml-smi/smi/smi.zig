@@ -207,7 +207,7 @@ pub const ProcessInfo = struct {
     pid: u32 = 0,
     /// The global index of the device, once the collector has the row. Null when the platform cannot
     /// tell which device the process uses.
-    device_idx: ?u16 = 0,
+    device_idx: ?u16 = null,
     dev_util_percent: ?u16 = null,
     dev_mem_kib: ?u64 = null,
     uid: u32 = 0,

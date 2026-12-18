@@ -6,12 +6,10 @@ const data = @import("../../data.zig");
 const utils = @import("../../lib/utils.zig");
 const ui = @import("../../lib/ui.zig");
 const ColumnLayout = @import("../../widgets/column_layout.zig");
-const ProcessTable = @import("../../widgets/process_table.zig");
 const common = @import("detail_common.zig");
 
 pub fn draw(
     state: *const data.SystemState,
-    process_table: *ProcessTable,
     ctx: vxfw.DrawContext,
     w: u16,
     id: u16,
@@ -47,7 +45,6 @@ pub fn draw(
         .children = &.{
             header.widget(),
             ui.widget(&charts_flow),
-            ui.widget(process_table),
         },
         .gap = 1,
     }, w, parent_widget);

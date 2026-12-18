@@ -9,11 +9,26 @@ const max_devices: usize = c.TPUINFO_MAX_DEVICES;
 platform: smi.Platform,
 io: std.Io,
 memory_ids_per_chip: u32,
+/// IOMMU groups of this host's TPU PCI functions, naming their `/dev/vfio/<group>` nodes.
+vfio_groups: std.AutoHashMapUnmanaged(u32, void),
 
 const vtable: smi.Platform.VTable = .{ .poll = poll, .processes = processes };
 
 pub fn detect(io: std.Io) bool {
-    return smi.sysfs.exists(io, "/dev/accel0") or smi.sysfs.exists(io, "/dev/vfio/0");
+    const pci = smi.sysfs.Dir.open(io, "/sys/bus/pci/devices") catch return false;
+    defer pci.close();
+
+    var it = pci.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".0")) continue;
+
+        const dir = pci.openDir(entry.name) catch continue;
+        defer dir.close();
+
+        if (readChip(dir) != null) return true;
+    }
+
+    return false;
 }
 
 pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
@@ -22,20 +37,23 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
 
     var found: ?Chip = null;
     var count: usize = 0;
+    var vfio_groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var it = pci.iterate();
 
     while (try it.next(io)) |entry| {
-        // TPU7x exposes each of a chip's two chiplets as a PCI function. Every chip has a function 0.
-        if (!std.mem.endsWith(u8, entry.name, ".0")) continue;
-
         const dir = pci.openDir(entry.name) catch continue;
         defer dir.close();
-        if ((dir.int(u16, "vendor") catch 0) != google) continue;
-        const device = dir.int(u16, "device") catch continue;
-        found = chipOf(device, dir.int(u16, "subsystem_device") catch null) orelse continue;
-        count += 1;
+        const chip = readChip(dir) orelse continue;
+        found = chip;
+
+        // TPU7x exposes each of a chip's two chiplets as a PCI function, each with its own IOMMU
+        // group. Every chip has a function 0. We count only those that end with .0 so they are not
+        // duplicated
+        if (std.mem.endsWith(u8, entry.name, ".0")) count += 1;
+        if (iommuGroup(dir)) |group| try vfio_groups.put(arena, group, {});
     }
     const chip = found orelse return error.TpuUnavailable;
+    if (count == 0) return error.TpuUnavailable;
 
     // One device per chip: libtpu reports metrics per chip and cannot tell TPU7x's chiplets apart.
     const devices = try arena.alloc(smi.Device, count);
@@ -45,6 +63,7 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
         .platform = .{ .devices = devices, .vtable = &vtable },
         .io = io,
         .memory_ids_per_chip = chip.memory_ids_per_chip,
+        .vfio_groups = vfio_groups,
     };
 }
 
@@ -65,17 +84,33 @@ fn poll(platform: *smi.Platform, _: std.mem.Allocator, samples: []smi.Sample) vo
 fn processes(platform: *smi.Platform, _: std.mem.Allocator, _: []const smi.Sample, out: *smi.ProcessList) smi.ProcessList.Error!void {
     const self: *Tpu = @alignCast(@fieldParentPtr("platform", platform));
 
-    var holders: smi.procfs.FdHolders = .init(self.io, &.{ "/dev/accel", "/dev/vfio/" });
+    var holders: smi.procfs.FdHolders = .init(self.io, &.{"/dev/"});
     defer holders.deinit();
 
     while (holders.next()) |holder| {
-        // Skips `/dev/vfio/vfio`, which is not a device.
-        _ = std.fmt.parseInt(u32, holder.rest, 10) catch continue;
+        if (std.mem.cutPrefix(u8, holder.rest, "vfio/")) |node| {
+            const group = std.fmt.parseInt(u32, node, 10) catch continue;
+            if (!self.vfio_groups.contains(group)) continue;
+        } else if (std.mem.cutPrefix(u8, holder.rest, "accel")) |node| {
+            _ = std.fmt.parseInt(u32, node, 10) catch continue;
+        } else continue;
 
         for (out.rows.items) |row| {
             if (row.pid == holder.pid) break;
         } else try out.append(.{ .pid = holder.pid, .device_idx = null });
     }
+}
+
+fn readChip(dir: smi.sysfs.Dir) ?Chip {
+    if ((dir.int(u16, "vendor") catch 0) != google) return null;
+    const device = dir.int(u16, "device") catch return null;
+    return chipOf(device, dir.int(u16, "subsystem_device") catch null);
+}
+
+fn iommuGroup(dir: smi.sysfs.Dir) ?u32 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const group = dir.readLink("iommu_group", &buffer) catch return null;
+    return std.fmt.parseInt(u32, std.Io.Dir.path.basename(group), 10) catch null;
 }
 
 const address = "localhost:8431";

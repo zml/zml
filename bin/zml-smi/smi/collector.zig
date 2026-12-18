@@ -8,7 +8,7 @@ pub const Platform = struct {
 
     pub const VTable = struct {
         poll: *const fn (platform: *Platform, scratch: std.mem.Allocator, samples: []smi.Sample) void,
-        /// Called right after `poll`, with the samples it just filled. A row's device is its position in `devices`.
+        /// Called right after `poll`, with the samples it just filled. A row's device is its position in `devices`, or null when unknown.
         processes: ?*const fn (platform: *Platform, scratch: std.mem.Allocator, samples: []const smi.Sample, out: *ProcessList) ProcessList.Error!void = null,
         deinit: ?*const fn (platform: *Platform) void = null,
     };

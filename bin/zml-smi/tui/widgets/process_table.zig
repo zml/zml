@@ -38,10 +38,7 @@ pub fn prepare(self: *ProcessTable, state: *data.SystemState, device_id: ?u16, f
     defer state.collector.processes.unlock(state.io);
     for (merged.rows.items) |entry| {
         if (device_id) |did| {
-            // A process whose device is unknown is listed on every device.
-            if (entry.device_idx) |index| {
-                if (index != did) continue;
-            }
+            if (entry.device_idx != did) continue;
         }
         var row = entry;
         row.username = frame.dupe(u8, entry.username) catch "";
