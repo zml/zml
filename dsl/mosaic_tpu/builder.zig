@@ -1912,7 +1912,7 @@ pub const Builder = struct {
     /// trailing, so this emits a `<1xN>` `tpu.iota` then `shape_cast` to `<N>`.
     pub fn arange(self: *Builder, n: i64, dtype: DType) Value {
         const elem = dtype.toMlir(self.ctx);
-        const ty_2d = .vector(&.{ 1, n }, elem);
+        const ty_2d = mlir.Type.vector(&.{ 1, n }, elem);
         const iota_2d = self.emit(mosaic_tpu.iota(self.ctx, ty_2d, .{ .dimensions = &.{1} }, self.loc()));
         return self.shapeCast(iota_2d, &.{n});
     }
@@ -2208,7 +2208,7 @@ pub const Builder = struct {
         const mr = mem_ref.type_().isA(mlir.MemRefType) orelse @panic("memRefBitcast: not a memref");
         var s: stdx.BoundedArray(i64, mlir.ShapedType.MAX_RANK) = .empty;
         for (0..mr.rank()) |i| s.appendAssumeCapacity(mr.dimension(i));
-        const result_ty = .memRef(dt.toMlir(self.ctx), s.constSlice(), null, mr.memorySpace());
+        const result_ty = mlir.Type.memRef(dt.toMlir(self.ctx), s.constSlice(), null, mr.memorySpace());
         return self.emit(mosaic_tpu.memref_bitcast(self.ctx, mem_ref.inner, result_ty, self.loc()));
     }
 
@@ -2236,7 +2236,7 @@ pub const Builder = struct {
         var s: stdx.BoundedArray(i64, mlir.ShapedType.MAX_RANK) = .empty;
         for (0..mr.rank()) |i| s.appendAssumeCapacity(mr.dimension(i));
         // Result drops the layout but keeps shape, element type, memory space.
-        const result_ty = .memRef(mr.elementType(), s.constSlice(), null, mr.memorySpace());
+        const result_ty = mlir.Type.memRef(mr.elementType(), s.constSlice(), null, mr.memorySpace());
         return self.emit(mosaic_tpu.erase_memref_layout(self.ctx, mem_ref.inner, result_ty, self.loc()));
     }
 
@@ -2250,7 +2250,7 @@ pub const Builder = struct {
 
     /// `tpu.create_mask` — 2-sided mask `[low, high)` per dim.
     pub fn createMask(self: *Builder, low_bounds: []const Value, high_bounds: []const Value, shape: []const i64) Value {
-        const ty = mlir.Type.vector(shape, .integer(self.ctx, .i1));
+        const ty = self.vectorTy(shape, .i1);
         return self.emit(mosaic_tpu.create_mask(self.ctx, self.innerSlice(low_bounds), self.innerSlice(high_bounds), ty, self.loc()));
     }
 
@@ -2634,6 +2634,8 @@ pub fn WhileScope(comptime N: usize, comptime M: usize) type {
 
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Builder);
+    std.testing.refAllDecls(Value);
 }
 
 test "static rotate uses the current dynamic rotate operation" {
@@ -2685,4 +2687,20 @@ pub fn expectSerializable(ir: []const u8) !void {
     defer bytecode.deinit();
     try module.operation().writeBytecode(.{ .desired_emit_version = 0 }, &bytecode.writer);
     try std.testing.expect(bytecode.written().len > 0);
+}
+
+test "range, sort, mask and memref helpers emit valid IR" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.init(std.testing.allocator, ctx, "helpers", &.{
+        .{ .name = "input", .kind = .{ .ref = .{ .shape = &.{ 8, 128 }, .dtype = .f32, .memory_space = .vmem } } },
+    }, &.{});
+    defer b.deinit();
+
+    const indices = b.arange(128, .i32);
+    _ = b.sort(indices, indices, null, .{});
+    _ = b.rangeMask(&.{ b.constIndex(8), b.constIndex(64) }, &.{ 8, 128 });
+    _ = b.memRefBitcast(b.eraseMemRefLayout(b.arg(0)), .i32);
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
 }
