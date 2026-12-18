@@ -126,17 +126,13 @@ pub const Memory = struct {
 /// physical mesh builders read it instead of PJRT.
 const DeviceTopology = union(Target) {
     cpu: void,
-    cuda: Gpu,
-    rocm: Gpu,
-    tpu: Tpu,
-    neuron: Neuron,
+    cuda: struct { partition_index: ?u64, coords: [Sharding.MAX_MESH_RANK]u8 },
+    rocm: struct { partition_index: ?u64, coords: [Sharding.MAX_MESH_RANK]u8 },
+    tpu: struct { slice_index: ?u64, coords: [3]u8, core_on_chip: ?u8 },
+    neuron: struct { nc_id: usize },
     oneapi: void,
     metal: void,
     furiosa: void,
-
-    const Gpu = struct { partition_index: ?u64, coords: [Sharding.MAX_MESH_RANK]u8 };
-    const Tpu = struct { slice_index: ?u64, coords: [3]u8, core_on_chip: ?u8 };
-    const Neuron = struct { nc_id: usize };
 };
 
 /// A device of the job, local or remote. `Platform.global_devices` holds them in
