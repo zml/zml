@@ -8,7 +8,7 @@ const max_devices: usize = c.TPUINFO_MAX_DEVICES;
 
 platform: smi.Platform,
 io: std.Io,
-memory_ids_per_chip: u32,
+chip: Chip,
 /// IOMMU groups of this host's TPU PCI functions, naming their `/dev/vfio/<group>` nodes.
 vfio_groups: std.AutoHashMapUnmanaged(u32, void),
 
@@ -62,7 +62,7 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
     return .{
         .platform = .{ .devices = devices, .vtable = &vtable },
         .io = io,
-        .memory_ids_per_chip = chip.memory_ids_per_chip,
+        .chip = chip,
         .vfio_groups = vfio_groups,
     };
 }
@@ -70,12 +70,16 @@ pub fn init(arena: std.mem.Allocator, _: std.mem.Allocator, io: std.Io) !Tpu {
 fn poll(platform: *smi.Platform, _: std.mem.Allocator, samples: []smi.Sample) void {
     const self: *Tpu = @alignCast(@fieldParentPtr("platform", platform));
 
-    const used = query(c_longlong, "tpu.runtime.hbm.memory.usage.bytes", self.memory_ids_per_chip);
-    const total = query(c_longlong, "tpu.runtime.hbm.memory.total.bytes", self.memory_ids_per_chip);
+    const used = query(c_longlong, "tpu.runtime.hbm.memory.usage.bytes", self.chip.memory_ids_per_chip);
+    const total = query(c_longlong, "tpu.runtime.hbm.memory.total.bytes", self.chip.memory_ids_per_chip);
     const duty = query(f64, "tpu.runtime.tensorcore.dutycycle.percent", 1);
 
     for (samples[0..@min(samples.len, max_devices)], 0..) |*sample, id| {
-        sample.tpu = .{ .util_percent = duty[id], .mem_used_bytes = used[id], .mem_total_bytes = total[id] };
+        sample.tpu = .{
+            .util_percent = duty[id],
+            .mem_used_bytes = used[id],
+            .mem_total_bytes = total[id] orelse self.chip.hbm_bytes,
+        };
     }
 }
 
@@ -115,11 +119,14 @@ fn iommuGroup(dir: smi.sysfs.Dir) ?u32 {
 
 const address = "localhost:8431";
 const google = 0x1ae0;
+const gib: u64 = 1 << 30;
 
 const Chip = struct {
     device: u16,
     subsystem: ?u16 = null,
     name: []const u8,
+    /// Physical HBM per chip, used when libtpu is not serving metrics.
+    hbm_bytes: u64,
     /// v2 and v3 report memory per core, under ids 2N and 2N+1 for chip N (tpu_info/metrics.py
     /// get_chip_usage). Every other metric id is a chip.
     memory_ids_per_chip: u32 = 1,
@@ -127,13 +134,13 @@ const Chip = struct {
 
 /// From tpu_info/device.py in cloud-accelerator-diagnostics (c94f463).
 const chips = [_]Chip{
-    .{ .device = 0x0027, .subsystem = 0x004e, .name = "TPU v2", .memory_ids_per_chip = 2 },
-    .{ .device = 0x0027, .subsystem = 0x004f, .name = "TPU v3", .memory_ids_per_chip = 2 },
-    .{ .device = 0x005e, .name = "TPU v4" },
-    .{ .device = 0x0063, .name = "TPU v5e" },
-    .{ .device = 0x0062, .name = "TPU v5p" },
-    .{ .device = 0x006f, .name = "TPU v6e" },
-    .{ .device = 0x0076, .name = "TPU7x" },
+    .{ .device = 0x0027, .subsystem = 0x004e, .name = "TPU v2", .hbm_bytes = 16 * gib, .memory_ids_per_chip = 2 },
+    .{ .device = 0x0027, .subsystem = 0x004f, .name = "TPU v3", .hbm_bytes = 32 * gib, .memory_ids_per_chip = 2 },
+    .{ .device = 0x005e, .name = "TPU v4", .hbm_bytes = 32 * gib },
+    .{ .device = 0x0063, .name = "TPU v5e", .hbm_bytes = 16 * gib },
+    .{ .device = 0x0062, .name = "TPU v5p", .hbm_bytes = 96 * gib },
+    .{ .device = 0x006f, .name = "TPU v6e", .hbm_bytes = 32 * gib },
+    .{ .device = 0x0076, .name = "TPU7x", .hbm_bytes = 192 * gib },
 };
 
 fn chipOf(device: u16, subsystem: ?u16) ?Chip {
