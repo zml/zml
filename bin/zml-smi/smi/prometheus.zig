@@ -85,6 +85,30 @@ const metal: Metrics(smi.Sample.Metal) = .{
     .system_power_mw = .{ .name = "zml_metal_system_power_watts", .help = "Metal system power draw in watts", .decimals = 3 },
 };
 
+const synapse: Metrics(smi.Sample.Synapse) = .{
+    .util_percent = .{ .name = "zml_synapse_utilization_percent", .help = "Synapse AIP utilization percentage" },
+    .mem_used_bytes = .{ .name = "zml_synapse_memory_used_bytes", .help = "Synapse HBM memory used in bytes" },
+    .mem_total_bytes = .{ .name = "zml_synapse_memory_total_bytes", .help = "Synapse HBM memory total in bytes" },
+    .power_mw = .{ .name = "zml_synapse_power_watts", .help = "Synapse power draw in watts", .decimals = 3 },
+    .power_limit_mw = .{ .name = "zml_synapse_power_limit_watts", .help = "Synapse power limit in watts", .decimals = 3 },
+    .temperature = .{ .name = "zml_synapse_temperature_celsius", .help = "Synapse AIP temperature in celsius" },
+    .temperature_hbm = .{ .name = "zml_synapse_temperature_hbm_celsius", .help = "Synapse HBM temperature in celsius" },
+    .temperature_board = .{ .name = "zml_synapse_temperature_board_celsius", .help = "Synapse board temperature in celsius" },
+    .clock_soc_mhz = .{ .name = "zml_synapse_clock_soc_mhz", .help = "Synapse SOC clock frequency in MHz" },
+    .clock_soc_max_mhz = null,
+    .clock_mme_mhz = .{ .name = "zml_synapse_clock_mme_mhz", .help = "Synapse MME clock frequency in MHz" },
+    .clock_mme_max_mhz = null,
+    .clock_tpc_mhz = .{ .name = "zml_synapse_clock_tpc_mhz", .help = "Synapse TPC clock frequency in MHz" },
+    .clock_tpc_max_mhz = null,
+    .clock_ic_mhz = .{ .name = "zml_synapse_clock_ic_mhz", .help = "Synapse IC clock frequency in MHz" },
+    .clock_ic_max_mhz = null,
+    .pcie_tx_kbps = .{ .name = "zml_synapse_pcie_tx_bytes_per_second", .help = "Synapse PCIe TX throughput in bytes per second", .factor = 1000 },
+    .pcie_rx_kbps = .{ .name = "zml_synapse_pcie_rx_bytes_per_second", .help = "Synapse PCIe RX throughput in bytes per second", .factor = 1000 },
+    .pcie_bandwidth_mbps = null,
+    .pcie_link_gen = null,
+    .pcie_link_width = null,
+};
+
 const host: Metrics(smi.HostData) = .{
     .hostname = null,
     .kernel = null,
@@ -98,7 +122,7 @@ const host: Metrics(smi.HostData) = .{
     .uptime_seconds = .{ .name = "zml_host_uptime_seconds", .help = "System uptime in seconds" },
 };
 
-const groups = .{ smi.Sample.Gpu, smi.Sample.Neuron, smi.Sample.Tpu, smi.Sample.Furiosa, smi.Sample.Metal };
+const groups = .{ smi.Sample.Gpu, smi.Sample.Neuron, smi.Sample.Tpu, smi.Sample.Furiosa, smi.Sample.Metal, smi.Sample.Synapse };
 
 fn metricsOf(comptime T: type) Metrics(T) {
     return switch (T) {
@@ -107,6 +131,7 @@ fn metricsOf(comptime T: type) Metrics(T) {
         smi.Sample.Tpu => tpu,
         smi.Sample.Furiosa => furiosa,
         smi.Sample.Metal => metal,
+        smi.Sample.Synapse => synapse,
         else => @compileError("no metrics for " ++ @typeName(T)),
     };
 }

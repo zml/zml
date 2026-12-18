@@ -92,6 +92,14 @@ pub fn draw(self: *DeviceCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
             // An Apple GPU idles below a watt.
             .suffix = try std.fmt.allocPrint(ctx.arena, "{d}\u{00b0}C | {d}.{d} W", .{ gpu.temperature orelse 0, (gpu.power_mw orelse 0) / 1000, (gpu.power_mw orelse 0) % 1000 / 100 }),
         },
+        .synapse => |hpu| .{
+            .label = "HPU",
+            .util_label = "AIP",
+            .util_percent = hpu.util_percent,
+            .mem_used = hpu.mem_used_bytes,
+            .mem_total = hpu.mem_total_bytes,
+            .suffix = try gpuSuffix(ctx.arena, .{ .temperature = hpu.temperature, .power_mw = hpu.power_mw, .power_limit_mw = hpu.power_limit_mw }),
+        },
     };
     const util_percent: u8 = @intCast(@min(usage.util_percent orelse 0, 100));
     const mem_used = usage.mem_used orelse 0;

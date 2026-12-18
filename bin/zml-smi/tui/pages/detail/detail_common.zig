@@ -14,6 +14,7 @@ pub fn headerText(arena: std.mem.Allocator, id: u16, device: smi.Device) std.mem
     const driver: ?[]const u8, const extra: ?[]const u8 = switch (device.info) {
         .cuda => |info| .{ info.driver_version, if (info.cuda_version) |v| try std.fmt.allocPrint(arena, "CUDA {s}", .{v}) else null },
         .furiosa => |info| .{ info.driver_version, if (info.firmware_version) |v| try std.fmt.allocPrint(arena, "Firmware {s}", .{v}) else null },
+        .synapse => |info| .{ info.driver_version, if (info.module_id) |v| try std.fmt.allocPrint(arena, "Module {s}", .{v}) else null },
         .tpu => .{ null, null },
         inline else => |info| .{ info.driver_version, null },
     };
@@ -65,4 +66,28 @@ pub fn pageFrame(ctx: vxfw.DrawContext, layout: ColumnLayout, w: u16, parent_wid
     var surf = try padded.draw(ui.fixedWidth(ctx, w));
     surf.widget = parent_widget;
     return surf;
+}
+
+pub fn formatClockPair(arena: std.mem.Allocator, current: ?u64, max: ?u64) std.mem.Allocator.Error![]const u8 {
+    if (current == null and max == null) return " N/A";
+    if (current != null and max != null) return std.fmt.allocPrint(arena, " {d} / {d} MHz", .{ current.?, max.? });
+    if (current) |cur| return std.fmt.allocPrint(arena, " {d} MHz", .{cur});
+    return std.fmt.allocPrint(arena, " max {d} MHz", .{max.?});
+}
+
+pub fn formatPcieLink(arena: std.mem.Allocator, gen: ?u64, width: ?u64) std.mem.Allocator.Error![]const u8 {
+    if (gen == null and width == null) return " N/A";
+    return std.fmt.allocPrint(arena, " Gen{d} x{d}", .{ gen orelse 0, width orelse 0 });
+}
+
+pub fn formatBandwidth(arena: std.mem.Allocator, kbps: u64) std.mem.Allocator.Error![]const u8 {
+    if (kbps >= 1_000_000) {
+        const gbps = @as(f64, @floatFromInt(kbps)) / 1_000_000.0;
+        return std.fmt.allocPrint(arena, " {d:.1} GB/s", .{gbps});
+    } else if (kbps >= 1_000) {
+        const mbps = @as(f64, @floatFromInt(kbps)) / 1_000.0;
+        return std.fmt.allocPrint(arena, " {d:.1} MB/s", .{mbps});
+    } else {
+        return std.fmt.allocPrint(arena, " {d} KB/s", .{kbps});
+    }
 }

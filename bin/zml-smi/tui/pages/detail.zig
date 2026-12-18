@@ -9,6 +9,7 @@ const neuron_detail = @import("detail/neuron_detail.zig");
 const tpu_detail = @import("detail/tpu_detail.zig");
 const furiosa_detail = @import("detail/furiosa_detail.zig");
 const metal_detail = @import("detail/metal_detail.zig");
+const synapse_detail = @import("detail/synapse_detail.zig");
 
 const Detail = @This();
 
@@ -28,5 +29,6 @@ pub fn draw(self: *const Detail, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
         .tpu => |chip| try tpu_detail.draw(self.state, ctx, w, id, device, chip, wgt),
         .furiosa => |chip| try furiosa_detail.draw(self.state, self.process_table, ctx, w, id, device, chip, wgt),
         .metal => |gpu| try metal_detail.draw(self.state, self.process_table, ctx, w, id, device, gpu, wgt),
+        .synapse => |hpu| try synapse_detail.draw(self.state, self.process_table, ctx, w, id, device, hpu, wgt),
     };
 }

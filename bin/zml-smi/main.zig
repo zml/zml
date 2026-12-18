@@ -63,6 +63,7 @@ const platforms = switch (builtin.os.tag) {
             @import("zml-smi/platforms/neuron"),
             @import("zml-smi/platforms/tpu"),
             @import("zml-smi/platforms/furiosa"),
+            @import("zml-smi/platforms/synapse"),
         },
         .aarch64 => .{
             @import("zml-smi/platforms/nvml"),

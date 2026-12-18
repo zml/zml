@@ -26,7 +26,7 @@ pub const json = @import("json.zig");
 pub const prometheus = @import("prometheus.zig");
 pub const http = @import("http.zig");
 
-pub const Target = enum { cuda, rocm, oneapi, neuron, tpu, furiosa, metal };
+pub const Target = enum { cuda, rocm, oneapi, neuron, tpu, furiosa, metal, synapse };
 
 pub const Device = struct {
     remote: bool = false,
@@ -41,6 +41,7 @@ pub const Device = struct {
         tpu: struct {},
         furiosa: struct { driver_version: ?[]const u8 = null, firmware_version: ?[]const u8 = null },
         metal: struct { driver_version: ?[]const u8 = null },
+        synapse: struct { driver_version: ?[]const u8 = null, module_id: ?[]const u8 = null },
     };
 };
 
@@ -52,6 +53,7 @@ pub const Sample = union(Target) {
     tpu: Tpu,
     furiosa: Furiosa,
     metal: Metal,
+    synapse: Synapse,
 
     pub fn init(target: Target) Sample {
         return switch (target) {
@@ -168,6 +170,38 @@ pub const Sample = union(Target) {
         // Clocks
         clock_graphics_mhz: ?u64 = null,
         clock_graphics_max_mhz: ?u64 = null,
+    };
+
+    pub const Synapse = struct {
+        // Utilization & memory
+        util_percent: ?u64 = null,
+        mem_used_bytes: ?u64 = null,
+        mem_total_bytes: ?u64 = null,
+
+        // Power & thermal
+        power_mw: ?u64 = null,
+        power_limit_mw: ?u64 = null,
+        /// Degrees Celsius.
+        temperature: ?u64 = null,
+        temperature_hbm: ?u64 = null,
+        temperature_board: ?u64 = null,
+
+        // Clocks
+        clock_soc_mhz: ?u64 = null,
+        clock_soc_max_mhz: ?u64 = null,
+        clock_mme_mhz: ?u64 = null,
+        clock_mme_max_mhz: ?u64 = null,
+        clock_tpc_mhz: ?u64 = null,
+        clock_tpc_max_mhz: ?u64 = null,
+        clock_ic_mhz: ?u64 = null,
+        clock_ic_max_mhz: ?u64 = null,
+
+        // PCIe
+        pcie_tx_kbps: ?u64 = null,
+        pcie_rx_kbps: ?u64 = null,
+        pcie_bandwidth_mbps: ?u64 = null,
+        pcie_link_gen: ?u64 = null,
+        pcie_link_width: ?u64 = null,
     };
 };
 

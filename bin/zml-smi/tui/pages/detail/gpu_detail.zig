@@ -84,21 +84,21 @@ pub fn draw(
 
     // ── Clocks + PCIe ───────────────────────────────────────
     var clock_lines: std.ArrayList(MetricCard.LineEntry) = .empty;
-    try clock_lines.append(ctx.arena, .{ .label = "Graphics ", .value = try formatClockPair(ctx.arena, gpu.clock_graphics_mhz, gpu.clock_graphics_max_mhz) });
+    try clock_lines.append(ctx.arena, .{ .label = "Graphics ", .value = try common.formatClockPair(ctx.arena, gpu.clock_graphics_mhz, gpu.clock_graphics_max_mhz) });
     if (gpu.clock_sm_mhz) |sm| {
         try clock_lines.append(ctx.arena, .{ .label = "SM       ", .value = try std.fmt.allocPrint(ctx.arena, " {d} MHz", .{sm}) });
     }
     if (gpu.clock_soc_mhz) |soc| {
         try clock_lines.append(ctx.arena, .{ .label = "SOC      ", .value = try std.fmt.allocPrint(ctx.arena, " {d} MHz", .{soc}) });
     }
-    try clock_lines.append(ctx.arena, .{ .label = "Memory   ", .value = try formatClockPair(ctx.arena, gpu.clock_mem_mhz, gpu.clock_mem_max_mhz) });
+    try clock_lines.append(ctx.arena, .{ .label = "Memory   ", .value = try common.formatClockPair(ctx.arena, gpu.clock_mem_mhz, gpu.clock_mem_max_mhz) });
     const clocks_card: MetricCard = .{ .title = "Clocks", .lines = clock_lines.items };
 
     var pcie_lines: std.ArrayList(MetricCard.LineEntry) = .empty;
-    try pcie_lines.append(ctx.arena, .{ .label = "Link     ", .value = try formatPcieLink(ctx.arena, gpu.pcie_link_gen, gpu.pcie_link_width) });
+    try pcie_lines.append(ctx.arena, .{ .label = "Link     ", .value = try common.formatPcieLink(ctx.arena, gpu.pcie_link_gen, gpu.pcie_link_width) });
     if (gpu.pcie_tx_kbps != null or gpu.pcie_rx_kbps != null) {
-        try pcie_lines.append(ctx.arena, .{ .label = "TX       ", .value = try formatBandwidth(ctx.arena, gpu.pcie_tx_kbps orelse 0) });
-        try pcie_lines.append(ctx.arena, .{ .label = "RX       ", .value = try formatBandwidth(ctx.arena, gpu.pcie_rx_kbps orelse 0) });
+        try pcie_lines.append(ctx.arena, .{ .label = "TX       ", .value = try common.formatBandwidth(ctx.arena, gpu.pcie_tx_kbps orelse 0) });
+        try pcie_lines.append(ctx.arena, .{ .label = "RX       ", .value = try common.formatBandwidth(ctx.arena, gpu.pcie_rx_kbps orelse 0) });
     }
     if (gpu.pcie_bandwidth_mbps) |bw| {
         try pcie_lines.append(ctx.arena, .{ .label = "BW       ", .value = try std.fmt.allocPrint(ctx.arena, " {d} Mb/s", .{bw}) });
@@ -120,26 +120,4 @@ pub fn draw(
         },
         .gap = 1,
     }, w, parent_widget);
-}
-
-fn formatClockPair(arena: std.mem.Allocator, current: ?u64, max: ?u64) std.mem.Allocator.Error![]const u8 {
-    if (current == null and max == null) return " N/A";
-    return std.fmt.allocPrint(arena, " {d} / {d} MHz", .{ current orelse 0, max orelse 0 });
-}
-
-fn formatPcieLink(arena: std.mem.Allocator, gen: ?u64, width: ?u64) std.mem.Allocator.Error![]const u8 {
-    if (gen == null and width == null) return " N/A";
-    return std.fmt.allocPrint(arena, " Gen{d} x{d}", .{ gen orelse 0, width orelse 0 });
-}
-
-fn formatBandwidth(arena: std.mem.Allocator, kbps: u64) std.mem.Allocator.Error![]const u8 {
-    if (kbps >= 1_000_000) {
-        const gbps = @as(f64, @floatFromInt(kbps)) / 1_000_000.0;
-        return std.fmt.allocPrint(arena, " {d:.1} GB/s", .{gbps});
-    } else if (kbps >= 1_000) {
-        const mbps = @as(f64, @floatFromInt(kbps)) / 1_000.0;
-        return std.fmt.allocPrint(arena, " {d:.1} MB/s", .{mbps});
-    } else {
-        return std.fmt.allocPrint(arena, " {d} KB/s", .{kbps});
-    }
 }

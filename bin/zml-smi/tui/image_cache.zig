@@ -14,6 +14,7 @@ const logos: std.EnumMap(smi.Target, []const u8) = .init(.{
     .tpu = @embedFile("assets/tpu.png"),
     .furiosa = @embedFile("assets/furiosa.png"),
     .metal = @embedFile("assets/metal.png"),
+    .synapse = @embedFile("assets/intel.png"),
 });
 
 zml: ?vaxis.Image = null,

@@ -128,6 +128,11 @@ pub const SystemState = struct {
                     self.record(&self.history.temp[i], gpu.temperature orelse 0);
                     self.record(&self.history.power[i], gpu.power_mw orelse 0);
                 },
+                .synapse => |hpu| {
+                    self.recordUsage(i, hpu.util_percent, hpu.mem_used_bytes, hpu.mem_total_bytes);
+                    self.record(&self.history.temp[i], hpu.temperature orelse 0);
+                    self.record(&self.history.power[i], hpu.power_mw orelse 0);
+                },
             }
         }
     }

@@ -2,8 +2,6 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 zig_library(
     name = "tui",
-    import_name = "zml-smi/tui",
-    main = "tui.zig",
     srcs = [
         "data.zig",
         "image_cache.zig",
@@ -17,6 +15,7 @@ zig_library(
         "pages/detail/gpu_detail.zig",
         "pages/detail/metal_detail.zig",
         "pages/detail/neuron_detail.zig",
+        "pages/detail/synapse_detail.zig",
         "pages/detail/tpu_detail.zig",
         "pages/overview.zig",
         "print.zig",
@@ -44,6 +43,8 @@ zig_library(
         "assets/nvidia.png",
         "assets/tpu.png",
     ],
+    import_name = "zml-smi/tui",
+    main = "tui.zig",
     tags = ["manual"],
     visibility = ["//bin/zml-smi:__subpackages__"],
     deps = [

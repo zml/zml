@@ -89,6 +89,7 @@ zig_binary(
             "//bin/zml-smi/platforms/neuron",
             "//bin/zml-smi/platforms/nvml",
             "//bin/zml-smi/platforms/oneapi",
+            "//bin/zml-smi/platforms/synapse",
             "//bin/zml-smi/platforms/tpu",
         ],
         "@llvm//platforms/config:linux_aarch64": [
