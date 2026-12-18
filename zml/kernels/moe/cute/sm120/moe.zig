@@ -34,10 +34,9 @@ pub fn validateOptions(opts: ApiOptions) void {
     }
 }
 
-/// The MXFP8 input quantizer covers 512 columns per CTA; the GEMMs take whole
-/// 128-row tiles and 128-value scale atoms along K.
+/// The GEMMs take whole 128-row tiles and 128-value scale atoms along K.
 pub fn validateMxfp4Shapes(hidden: i64, intermediate: i64) void {
-    stdx.debug.assert(hidden > 0 and @rem(hidden, 4 * 128) == 0, "cute SM120 MXFP4 backend requires hidden dimension to be a positive multiple of 512, got {}", .{hidden});
+    stdx.debug.assert(hidden > 0 and @rem(hidden, mxfp4_persistent.k_alignment) == 0, "cute SM120 MXFP4 backend requires hidden dimension to be a positive multiple of {}, got {}", .{ mxfp4_persistent.k_alignment, hidden });
     stdx.debug.assert(intermediate > 0 and @rem(intermediate, mxfp4_persistent.k_alignment) == 0, "cute SM120 MXFP4 backend requires intermediate dimension to be a positive multiple of {}, got {}", .{ mxfp4_persistent.k_alignment, intermediate });
 }
 
