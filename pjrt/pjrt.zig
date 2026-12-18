@@ -795,19 +795,26 @@ pub const Device = opaque {
 
         pub const zeroes = std.mem.zeroes(MemoryStats);
 
+        fn nonNegative(is_set: bool, value: i64) ?u64 {
+            // PJRT plugins use signed i64 fields and may report negative sentinels
+            // (e.g. -1 for unknown/unbounded) even with *_is_set = true; treat those
+            // as absent rather than panicking on @intCast.
+            return if (is_set and value >= 0) @intCast(value) else null;
+        }
+
         fn fromCStruct(v: meta.Struct(c.PJRT_Device_MemoryStats_Args)) MemoryStats {
             return .{
-                .bytes_in_use = @intCast(v.bytes_in_use),
-                .peak_bytes_in_use = if (v.peak_bytes_in_use_is_set) @intCast(v.peak_bytes_in_use) else null,
-                .num_allocs = if (v.num_allocs_is_set) @intCast(v.num_allocs) else null,
-                .largest_alloc_size = if (v.largest_alloc_size_is_set) @intCast(v.largest_alloc_size) else null,
-                .bytes_limit = if (v.bytes_limit_is_set) @intCast(v.bytes_limit) else null,
-                .bytes_reserved = if (v.bytes_reserved_is_set) @intCast(v.bytes_reserved) else null,
-                .peak_bytes_reserved = if (v.peak_bytes_reserved_is_set) @intCast(v.peak_bytes_reserved) else null,
-                .bytes_reservable_limit = if (v.bytes_reservable_limit_is_set) @intCast(v.bytes_reservable_limit) else null,
-                .largest_free_block_bytes = if (v.largest_free_block_bytes_is_set) @intCast(v.largest_free_block_bytes) else null,
-                .pool_bytes = if (v.pool_bytes_is_set) @intCast(v.pool_bytes) else null,
-                .peak_pool_bytes = if (v.peak_pool_bytes_is_set) @intCast(v.peak_pool_bytes) else null,
+                .bytes_in_use = std.math.cast(u64, v.bytes_in_use) orelse 0,
+                .peak_bytes_in_use = nonNegative(v.peak_bytes_in_use_is_set, v.peak_bytes_in_use),
+                .num_allocs = nonNegative(v.num_allocs_is_set, v.num_allocs),
+                .largest_alloc_size = nonNegative(v.largest_alloc_size_is_set, v.largest_alloc_size),
+                .bytes_limit = nonNegative(v.bytes_limit_is_set, v.bytes_limit),
+                .bytes_reserved = nonNegative(v.bytes_reserved_is_set, v.bytes_reserved),
+                .peak_bytes_reserved = nonNegative(v.peak_bytes_reserved_is_set, v.peak_bytes_reserved),
+                .bytes_reservable_limit = nonNegative(v.bytes_reservable_limit_is_set, v.bytes_reservable_limit),
+                .largest_free_block_bytes = nonNegative(v.largest_free_block_bytes_is_set, v.largest_free_block_bytes),
+                .pool_bytes = nonNegative(v.pool_bytes_is_set, v.pool_bytes),
+                .peak_pool_bytes = nonNegative(v.peak_pool_bytes_is_set, v.peak_pool_bytes),
             };
         }
     };

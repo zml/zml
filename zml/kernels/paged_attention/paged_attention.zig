@@ -255,7 +255,7 @@ test "Backend.auto selects mosaic_tpu on TPU" {
         .pjrt_client = undefined,
         .state = zml.platform.State.init(.tpu),
         .devices = &.{},
-        .capabilities = .tpu,
+        .capabilities = .{ .tpu = .init(.v7x) },
         .memories = &.{},
         .physical_mesh = undefined,
         .replicated_mesh = undefined,

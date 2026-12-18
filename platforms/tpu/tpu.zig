@@ -7,10 +7,28 @@ const pjrt = @import("pjrt");
 const platforms_options = @import("platforms/options");
 const stdx = @import("stdx");
 
+pub const Capabilities = @import("Capabilities.zig");
+const discovery = @import("discovery.zig");
+
+test {
+    _ = Capabilities;
+    _ = discovery;
+    if (comptime isEnabled()) std.testing.refAllDecls(@This());
+}
+
 const log = std.log.scoped(.@"zml/platforms/tpu");
 
 pub fn isEnabled() bool {
     return platforms_options.tpu_enabled;
+}
+
+pub fn queryCapabilities(
+    api: *const pjrt.Api,
+    device: *const pjrt.Device,
+    description: *const pjrt.DeviceDescription,
+) error{ Unavailable, UnsupportedArchitecture }!Capabilities {
+    if (comptime !isEnabled()) return error.Unavailable;
+    return discovery.queryCapabilities(api, device, description);
 }
 
 /// Check if running on Google Compute Engine, because TPUs will poll the
