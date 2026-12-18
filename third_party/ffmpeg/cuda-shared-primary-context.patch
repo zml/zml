@@ -1,0 +1,18 @@
+diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
+index 227a0d0..b4eea1a 100644
+--- a/libavutil/hwcontext_cuda.c
++++ b/libavutil/hwcontext_cuda.c
+@@ -360,10 +360,9 @@ static int cuda_context_init(AVHWDeviceContext *device_ctx, int flags) {
+         if (ret < 0)
+             return ret;
+ 
+-        if (dev_active && dev_flags != desired_flags) {
+-            av_log(device_ctx, AV_LOG_ERROR, "Primary context already active with incompatible flags.\n");
+-            return AVERROR(ENOTSUP);
+-        } else if (dev_flags != desired_flags) {
++        // An active primary context (XLA's) is shared as is: its flags only choose how host
++        // threads wait, so they don't stop FFmpeg's frames from living in the same context.
++        if (!dev_active && dev_flags != desired_flags) {
+             ret = CHECK_CU(cu->cuDevicePrimaryCtxSetFlags(hwctx->internal->cuda_device,
+                            desired_flags));
+             if (ret < 0)
