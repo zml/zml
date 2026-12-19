@@ -290,7 +290,7 @@ pub const PrintOpts = struct {
     hex: bool = false,
 };
 
-/// `axis=null` reduces all dims.
+/// `axis=null` reduces all dims. Negative axes count from the last dimension.
 pub const ReduceOpts = struct {
     axis: ?i32 = null,
     keep_dims: bool = false,
@@ -958,7 +958,10 @@ pub const Builder = struct {
 
     fn reduceDispatch(self: *Builder, src: Value, opts: ReduceOpts, comptime kind: enum { sum, max, min }) Value {
         const src_shape = src.shape();
-        const input: Value, const axis: i32 = if (opts.axis) |a| .{ src, a } else blk: {
+        const input: Value, const axis: i32 = if (opts.axis) |a| .{
+            src,
+            if (a < 0) a + @as(i32, @intCast(src_shape.len)) else a,
+        } else blk: {
             var total: i64 = 1;
             for (0..src_shape.len) |i| total *= src_shape.get(i);
             break :blk .{ self.reshapeOpts(src, &.{total}, .{ .can_reorder = true }), 0 };
@@ -2224,6 +2227,25 @@ test "loads can expand pointer tensors while stores preserve their shape" {
     try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, expanded.shape().constSlice());
     b.storeOpts(narrow, scalar, .{ .mask = enabled });
 
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+}
+
+test "negative reduction axes count from the last dimension" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "reduce_axis", &.{});
+    defer b.deinit();
+
+    const input = b.full(&.{ 4, 8 }, 1, .f32);
+    const rows = b.sumOpts(input, .{ .axis = -1 });
+    try std.testing.expectEqualSlices(i64, &.{4}, rows.shape().constSlice());
+    const cols = b.maxOpts(input, .{ .axis = -2, .keep_dims = true });
+    try std.testing.expectEqualSlices(i64, &.{ 1, 8 }, cols.shape().constSlice());
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
 }
