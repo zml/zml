@@ -404,9 +404,25 @@ pub const Shape = struct {
         return @intCast(res);
     }
 
-    /// Total size in bytes needed to represent this shape on host
+    /// Total size in bits of packed storage.
+    pub fn bitSize(self: Shape) usize {
+        return self.count() * self.dtype().bitSizeOf();
+    }
+
+    /// Whether the packed elements of this shape end on a byte boundary.
+    pub fn isByteAligned(self: Shape) bool {
+        return self.bitSize() % 8 == 0;
+    }
+
+    /// Total size in bytes of packed storage.
     pub fn byteSize(self: Shape) usize {
-        return std.math.divCeil(usize, self.count() * self.dtype().bitSizeOf(), 8) catch unreachable;
+        return @divCeil(self.bitSize(), 8);
+    }
+
+    /// Total size in bytes of unpacked host storage (`zml.Slice` and PJRT host buffers:
+    /// 1 byte per element for sub-byte types, identical to `byteSize()` otherwise).
+    pub fn hostByteSize(self: Shape) usize {
+        return self.count() * self.dtype().sizeOf();
     }
 
     /// Compares the two shapes described, ignoring tagging.
@@ -1118,58 +1134,74 @@ pub const Shape = struct {
         }
     }
 
-    /// Computes the strides of the shape in units of bytes.
-    /// For a shape {d0, d1, d2} of type T, the strides would be
-    /// {(d1*d2)*sizeof(T), d2*sizeof(T), 1*sizeof(T)}.
-    pub fn computeByteStrides(self: Shape) stdx.BoundedArray(i64, constants.MAX_RANK) {
+    /// Computes the row-major strides of the shape in units of bits.
+    /// Works for all dtypes, including packed sub-byte types (`i2`, `u2`, `i4`, `u4`, `f4e2m1`).
+    pub fn computeBitStrides(self: Shape) stdx.BoundedArray(i64, constants.MAX_RANK) {
+        return self.computeStrides(self.dtype().bitSizeOf());
+    }
+
+    test computeBitStrides {
+        for (DataType.sub_byte_types) |dt| {
+            const bits: i64 = dt.bitSizeOf();
+            try testing.expectEqualSlices(i64, &.{ 24 * bits, 8 * bits, bits }, Shape.init(.{ 2, 3, 8 }, dt).computeBitStrides().constSlice());
+        }
+        try testing.expectEqualSlices(i64, &.{ 96, 32 }, Shape.init(.{ 2, 3 }, .f32).computeBitStrides().constSlice());
+        try testing.expectEqualSlices(i64, &.{}, Shape.scalar(.u4).computeBitStrides().constSlice());
+        try testing.expectEqualSlices(i64, &.{ 0, 20, 4 }, Shape.init(.{ 2, 0, 5 }, .u4).computeBitStrides().constSlice());
+    }
+
+    /// Computes row-major host byte strides (1 byte/element for sub-byte types,
+    /// matching `zml.Slice`, `hostByteSize()`, and PJRT host buffers).
+    /// Use `computeBitStrides()` for packed storage.
+    pub fn computeHostByteStrides(self: Shape) stdx.BoundedArray(i64, constants.MAX_RANK) {
         return self.computeStrides(self.dtype().sizeOf());
     }
 
-    test computeByteStrides {
+    test computeHostByteStrides {
         {
             const s = Shape.init(.{ 2, 3, 4 }, .f16); // 2 bytes
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 12 * 2, 4 * 2, 1 * 2 }, strides.constSlice());
         }
 
         {
             const s = Shape.init(.{ 4, 1024 }, .bf16); // 2 bytes
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 1024 * 2, 1 * 2 }, strides.constSlice());
         }
 
         {
             const s = Shape.init(.{ 5, 6 }, .c64); // 8 bytes (f32 + f32)
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqual(@sizeOf(std.math.Complex(f32)), 8);
             try std.testing.expectEqualSlices(i64, &.{ 6 * 8, 1 * 8 }, strides.constSlice());
         }
 
         {
             const s = Shape.init(.{ 128, 512 }, .i8); // 1 byte
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 512, 1 }, strides.constSlice());
         }
 
         {
             const s = Shape.init(.{ 1, 4096 }, .u32); // 4 bytes
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 4096 * 4, 1 * 4 }, strides.constSlice());
         }
 
         {
             const s = Shape.scalar(.f64); // 8 bytes
-            const strides = s.computeByteStrides();
+            const strides = s.computeHostByteStrides();
             try std.testing.expectEqualSlices(i64, &.{}, strides.constSlice());
         }
     }
 
     test "byte strides handle zero dimensions and maximum rank" {
-        const empty = Shape.init(.{ 2, 0, 5 }, .f32).computeByteStrides();
+        const empty = Shape.init(.{ 2, 0, 5 }, .f32).computeHostByteStrides();
         try std.testing.expectEqualSlices(i64, &.{ 0, 20, 4 }, empty.constSlice());
-        const full_rank = Shape.init(.{ 2, 3, 5, 7, 11, 13, 17, 19 }, .u8).computeByteStrides();
+        const full_rank = Shape.init(.{ 2, 3, 5, 7, 11, 13, 17, 19 }, .u8).computeHostByteStrides();
         try std.testing.expectEqualSlices(i64, &.{ 4849845, 1616615, 323323, 46189, 4199, 323, 19, 1 }, full_rank.constSlice());
-        const large = Shape.init(.{std.math.maxInt(i64)}, .f64).computeByteStrides();
+        const large = Shape.init(.{std.math.maxInt(i64)}, .f64).computeHostByteStrides();
         try std.testing.expectEqualSlices(i64, &.{8}, large.constSlice());
     }
 
@@ -1561,22 +1593,6 @@ pub const Shape = struct {
             .current_coords = @splat(0),
             .flat_index = 0,
         };
-    }
-
-    /// Generate the packed shape visible to PJRT
-    pub fn packedShape(sh: Shape) Shape {
-        const bit_size = sh.dtype().bitSizeOf();
-        if (bit_size >= 8) return sh;
-
-        const items_per_byte = @divExact(8, bit_size);
-        var res: Shape = sh.setDim(-1, @divExact(sh.dim(-1), items_per_byte));
-        res._dtype = .u8;
-        return res;
-    }
-
-    test packedShape {
-        const x: Shape = .init(.{ 4, 8 }, .u2);
-        try expectEqualShapes(.init(.{ 4, 2 }, .u8), x.packedShape());
     }
 
     test "shape transformations preserve partition specs and clear unused slots" {
