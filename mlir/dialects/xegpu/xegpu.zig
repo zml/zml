@@ -484,7 +484,7 @@ pub const TensorDescType = opaque {
         return @intCast(c.mlirXeGPUTensorDescTypeGetRank(self.ptr()));
     }
 
-    pub fn dimSize(self: *const Self, pos: usize) i64 {
+    pub fn dimension(self: *const Self, pos: usize) i64 {
         return c.mlirXeGPUTensorDescTypeGetDimSize(self.ptr(), @intCast(pos));
     }
 
@@ -562,7 +562,7 @@ pub const MemDescType = opaque {
         return @intCast(c.mlirXeGPUMemDescTypeGetRank(self.ptr()));
     }
 
-    pub fn dimSize(self: *const Self, pos: usize) i64 {
+    pub fn dimension(self: *const Self, pos: usize) i64 {
         return c.mlirXeGPUMemDescTypeGetDimSize(self.ptr(), @intCast(pos));
     }
 

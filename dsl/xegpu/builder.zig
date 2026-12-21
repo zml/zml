@@ -170,8 +170,8 @@ pub const Value = struct {
         const ty = self.type_();
         if (ty.isA(mlir.VectorType)) |v| return v.shaped().dimension(i);
         if (ty.isA(mlir.MemRefType)) |m| return m.dimension(i);
-        if (ty.isA(xegpu.TensorDescType)) |td| return td.dimSize(i);
-        if (ty.isA(xegpu.MemDescType)) |md| return md.dimSize(i);
+        if (ty.isA(xegpu.TensorDescType)) |td| return td.dimension(i);
+        if (ty.isA(xegpu.MemDescType)) |md| return md.dimension(i);
         @panic("xegpu.Value.dim: value has no static dimensions");
     }
 
@@ -1195,11 +1195,11 @@ pub const Builder = struct {
             const elem_ty = td.elementType();
             if (layout != null or td.layout() != null) {
                 var dims: Value.Shape = .empty;
-                for (0..td.rank()) |i| dims.appendAssumeCapacity(td.dimSize(i));
+                for (0..td.rank()) |i| dims.appendAssumeCapacity(td.dimension(i));
                 break :blk mlir.Type.vector(dims.constSlice(), elem_ty);
             }
             var total: i64 = 1;
-            for (0..td.rank()) |i| total *= td.dimSize(i);
+            for (0..td.rank()) |i| total *= td.dimension(i);
             if (td.encoding()) |enc| {
                 if (enc.isA(xegpu.BlockTensorDescAttr)) |ba| {
                     total *= ba.arrayLength();

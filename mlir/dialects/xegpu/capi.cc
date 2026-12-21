@@ -336,12 +336,17 @@ MlirType mlirXeGPUTensorDescTypeGet(MlirContext context, const int64_t *shape,
   if (!ctx || !elem || elem.getContext() != ctx || rank <= 0 || !shape)
     return {nullptr};
   mlir::Attribute encAttr = unwrap(encoding);
-  if (encAttr && encAttr.getContext() != ctx)
-    return {nullptr};
-  if (!encAttr)
+  if (encAttr) {
+    if (!llvm::isa<mlir::xegpu::BlockTensorDescAttr>(encAttr) ||
+        encAttr.getContext() != ctx)
+      return {nullptr};
+  } else {
     encAttr = mlir::xegpu::BlockTensorDescAttr::get(ctx);
+  }
   mlir::Attribute layoutAttr = unwrap(layout);
-  if (layoutAttr && layoutAttr.getContext() != ctx)
+  if (layoutAttr &&
+      (!llvm::isa<mlir::xegpu::DistributeLayoutAttr>(layoutAttr) ||
+       layoutAttr.getContext() != ctx))
     return {nullptr};
   auto emitErr = [&] { return mlir::emitError(mlir::UnknownLoc::get(ctx)); };
   return wrap(mlir::xegpu::TensorDescType::getChecked(
@@ -392,16 +397,20 @@ MlirType mlirXeGPUMemDescTypeGet(MlirContext context, const int64_t *shape,
                                  MlirAttribute memLayout) {
   mlir::MLIRContext *ctx = loadXeGPU(context);
   mlir::Type elem = unwrap(elementType);
-  if (!ctx || !elem || elem.getContext() != ctx || rank <= 0 || !shape)
+  if (!ctx || !elem || elem.getContext() != ctx || !elem.isIntOrFloat() ||
+      rank <= 0 || !shape)
     return {nullptr};
+  llvm::ArrayRef<int64_t> shapeRef(shape, rank);
+  for (int64_t dim : shapeRef)
+    if (dim < 0)
+      return {nullptr};
   mlir::xegpu::MemLayoutAttr layoutAttr;
   if (mlir::Attribute raw = unwrap(memLayout)) {
     layoutAttr = llvm::dyn_cast<mlir::xegpu::MemLayoutAttr>(raw);
     if (!layoutAttr || layoutAttr.getContext() != ctx)
       return {nullptr};
   }
-  return wrap(mlir::xegpu::MemDescType::get(ctx, llvm::ArrayRef(shape, rank),
-                                            elem, layoutAttr));
+  return wrap(mlir::xegpu::MemDescType::get(ctx, shapeRef, elem, layoutAttr));
 }
 
 intptr_t mlirXeGPUMemDescTypeGetRank(MlirType type) {

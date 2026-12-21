@@ -179,8 +179,8 @@ test "xegpu composite attributes and types round-trip" {
         .layout = layout.attribute(),
     });
     try std.testing.expectEqual(@as(usize, 2), tdesc.rank());
-    try std.testing.expectEqual(@as(i64, 64), tdesc.dimSize(0));
-    try std.testing.expectEqual(@as(i64, 128), tdesc.dimSize(1));
+    try std.testing.expectEqual(@as(i64, 64), tdesc.dimension(0));
+    try std.testing.expectEqual(@as(i64, 128), tdesc.dimension(1));
     try std.testing.expect(tdesc.elementType().eql(.float(ctx, .f16)));
     try std.testing.expect(tdesc.encoding().?.eql(block_attr.attribute()));
     try std.testing.expect(tdesc.layout().?.eql(layout.attribute()));
@@ -196,11 +196,79 @@ test "xegpu composite attributes and types round-trip" {
         .mem_layout = mem_layout,
     });
     try std.testing.expectEqual(@as(usize, 2), mdesc.rank());
-    try std.testing.expectEqual(@as(i64, 32), mdesc.dimSize(0));
-    try std.testing.expectEqual(@as(i64, 64), mdesc.dimSize(1));
+    try std.testing.expectEqual(@as(i64, 32), mdesc.dimension(0));
+    try std.testing.expectEqual(@as(i64, 64), mdesc.dimension(1));
     try std.testing.expect(mdesc.elementType().eql(.float(ctx, .f16)));
     try std.testing.expect(mdesc.memLayout().?.attribute().eql(mem_layout.attribute()));
     try roundTripType(ctx, mdesc.type_());
+}
+
+test "xegpu C API rejects invalid inputs" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const other = try testContext();
+    defer other.deinit();
+
+    const f16_ty: *const mlir.Type = .float(ctx, .f16);
+    const other_f16_ty: *const mlir.Type = .float(other, .f16);
+    const bogus_attr: *const mlir.Attribute = .int(ctx, .i64, 1);
+
+    // Null context and invalid enum values.
+    try std.testing.expect(c.mlirXeGPUNbarrierTypeGet(.{ .ptr = null }).ptr == null);
+    try std.testing.expect(c.mlirXeGPUMemorySpaceAttrGet(.{ .ptr = null }, 0).ptr == null);
+    try std.testing.expect(c.mlirXeGPUMemorySpaceAttrGet(ctx.ptr(), 99).ptr == null);
+    try std.testing.expect(c.mlirXeGPUCachePolicyAttrGet(ctx.ptr(), 99).ptr == null);
+    try std.testing.expect(c.mlirXeGPUFenceScopeAttrGet(ctx.ptr(), 99).ptr == null);
+    try std.testing.expect(c.mlirXeGPULaneShuffleModeAttrGet(ctx.ptr(), 99).ptr == null);
+
+    // BlockTensorDescAttr
+    try std.testing.expectError(error.InvalidMlir, xegpu.BlockTensorDescAttr.get(ctx, .{ .array_length = 0 }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.BlockTensorDescAttr.get(ctx, .{ .array_length = -1 }));
+
+    // LayoutAttr
+    try std.testing.expectError(error.InvalidMlir, xegpu.LayoutAttr.get(ctx, .{ .sg_layout = &.{ 4, 8 } }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.LayoutAttr.get(ctx, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{1} }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.LayoutAttr.get(ctx, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{ 1, 1 }, .order = &.{0} }));
+
+    // SliceAttr
+    const valid_layout = try xegpu.LayoutAttr.get(ctx, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{ 1, 1 } });
+    const other_layout = try xegpu.LayoutAttr.get(other, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{ 1, 1 } });
+    try std.testing.expectError(error.InvalidMlir, xegpu.SliceAttr.get(ctx, .{ .parent = bogus_attr, .dims = &.{0} }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.SliceAttr.get(ctx, .{ .parent = other_layout.attribute(), .dims = &.{0} }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.SliceAttr.get(ctx, .{ .parent = valid_layout.attribute(), .dims = &.{-1} }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.SliceAttr.get(ctx, .{ .parent = valid_layout.attribute(), .dims = &.{ 0, 0 } }));
+
+    // RangeAttr
+    try std.testing.expectError(error.InvalidMlir, xegpu.RangeAttr.get(ctx, .{ .start = 4, .end = 4 }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.RangeAttr.get(ctx, .{ .start = 5, .end = 2 }));
+
+    // MemLayoutAttr
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemLayoutAttr.get(ctx, .{ .attrs = bogus_attr }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemLayoutAttr.get(ctx, .{ .attrs = .dict(other, &.{}) }));
+
+    // TensorDescType
+    const slm_enc = try xegpu.BlockTensorDescAttr.get(ctx, .{ .memory_space = .slm });
+    const other_enc = try xegpu.BlockTensorDescAttr.get(other, .{});
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{}, .elementType = f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ xegpu.kDynamic, 16 }, .elementType = f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = .index(ctx) }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = other_f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .encoding = bogus_attr }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .encoding = other_enc.attribute() }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .encoding = slm_enc.attribute() }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .layout = bogus_attr }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .layout = other_layout.attribute() }));
+    const layout_1d = try xegpu.LayoutAttr.get(ctx, .{ .lane_layout = &.{16}, .lane_data = &.{1} });
+    try std.testing.expectError(error.InvalidMlir, xegpu.TensorDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .layout = layout_1d.attribute() }));
+
+    // MemDescType
+    const other_mem_layout = try xegpu.MemLayoutAttr.getStrideBlock(other, .{ .stride = &.{ 1, 32 } });
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{}, .elementType = f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{ -1, 16 }, .elementType = f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{ xegpu.kDynamic, 16 }, .elementType = f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = .index(ctx) }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = other_f16_ty }));
+    try std.testing.expectError(error.InvalidMlir, xegpu.MemDescType.get(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty, .mem_layout = other_mem_layout }));
 }
 
 test "xegpu operations build and verify" {
