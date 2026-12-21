@@ -433,11 +433,7 @@ pub const Quantizer = struct {
         const x_after_global, const out_global = if (self.global_scale) |gs| blk: {
             const global: Tensor = switch (gs.strategy) {
                 .static => |s| if (fmt.global_scale_dtype) |dt| s.convert(dt) else s,
-                .amax => g: {
-                    // TODO: Imprement proper target max computation for global scale
-                    const target_max: f32 = if (fmt.scale_dtype == .f8e4m3fn) 256.0 * fmt.valueMax() else fmt.valueMax();
-                    break :g deriveScale(x_f32, axis, target_max, fmt.global_scale_dtype, gs.rounding);
-                },
+                .amax => deriveScale(x_f32, axis, self.globalTargetMax(fmt), fmt.global_scale_dtype, gs.rounding),
                 .four_over_six => unreachable,
             };
             break :blk .{ x_f32.div(global.convert(.f32).broad(x_f32.shape())), global };
@@ -492,6 +488,17 @@ pub const Quantizer = struct {
             .values = values.reshape(x_after_global.shape().withDtype(fmt.value_dtype)),
             .scales = if (scales.rank() == 0) scales else scales.reshape(scale_shape),
             .global_scale = out_global,
+        };
+    }
+
+    // TODO: Make this more generic (should be based on potential value ranges rather than hardcoded constants)
+    fn globalTargetMax(self: Quantizer, fmt: Quantization.Scheme.Format) f32 {
+        return switch (self.scheme) {
+            // Match `nvfp4RowScale` and the NVFP4 MoE kernels (256 * 6 = 1536):
+            // keeps E4M3 block scales inside [2^-6, 448] under amax/6, four-over-six, and pow2 rounding.
+            .nvfp4 => if (self.scale.isDynamic()) 256.0 * fmt.valueMax() else fmt.valueMax(),
+            // E8M0 and F32 scales already span the full FP32 exponent range; normalize peak to valueMax.
+            .mxfp4, .mxfp8, .fp8_block32, .fp8_block128, .fp8_per_channel, .fp8_per_tensor => fmt.valueMax(),
         };
     }
 
