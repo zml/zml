@@ -1,3 +1,123 @@
+//! Timestral symbolic model from https://github.com/mistralai/timestral.
+//!
+//! This model is a time series (a curve over time) prediction model.
+//! It processes numbers (floats) across a time dimension to predict the next value of the time
+//! series using a transformer in a similar fashion to how an LLM processes previous text tokens
+//! to predict the next one. Several differences however make sharing abstractions a challenge.
+//! The model is agnostic to the unit of time and only predicts the next step. In essence, it
+//! "keeps drawing the curve", regardless of the axis, the user knows if one time step is a second
+//! or a day.
+//!
+//! INPUTS
+//!
+//! Inputs are made not of one but potentially *multiple* sequences in a lockstep for a single
+//! prediction. For instance, to predict the sales of an item, a user may provide that item's sales
+//! history, but also *covariate* time series that help explain the pattern: weather, holidays and
+//! discount calendar, etc. They may also predict the sales of multiple items in a single shot,
+//! not only sharing covariates, but also providing the model with an explanation for item sales
+//! interactions. Finally, some of the time series provided by the user to boost predictions
+//! can also be known in the *future* / *forecast horizon*. This is true for holidays and discounts,
+//! which can be understood as plannings. It can also be the case that a model utilizing more data
+//! and a physics model does a better job, as for instance with the weather.
+//! This sums up the three categories of inputs a user can provide:
+//!   - targets: time series to predict,
+//!   - past-only covariates: observations used to boost prediction,
+//!   - future-known covariates: observations and planning known in the future (not implemented).
+//!
+//! One user input is therefore N time series, split in three categories. They will have different
+//! treatment in the model.
+//!
+//! Contrary to a text token which is an index in a vocabulary, the inputs here are *numerics* and
+//! therefore go through steps of preprocessing such as scaling (there are no tokenizers).
+//! Scaling is done *causally*: only past information is used to scale a given input in time.
+//! Information can also be missing at any time step, independently, and is represented with NaN.
+//! This can accommodate a failing sensor or step in the user data collections.
+//!
+//! Covariates can also be categorical (not implemented), in which case they receive an additional
+//! preprocessing to convert them to a numerical value.
+//!
+//!
+//! OUTPUTS
+//!
+//! The model outputs 21 *quantiles* to represent a numerical probability distribution. The median
+//! (0.5 quantile) *must* be one of them. In fact, the quantiles are predicted as a distance to
+//! the median and receive a post-processing treatment to ensure they are increasing.
+//! Only the median is back-fed as input for auto-regressive decoding.
+//!
+//!
+//! PATCHES AND PREDICTION SHOTS
+//!
+//! The time steps are joined together by groups of 32, becoming a single "patch" key in the
+//! attention processing (similar to a text token). During decoding, the model predicts multiple
+//! patches at once, all kept (not drafted). The maximum number of patches decoded at once is
+//! the training "block size" of 32. It is not detailed how changing this affects the model
+//! performance.
+//!
+//!
+//! ATTENTION
+//!
+//! In its simplest form, the attention is a classic causal SDPA operation. Three things however
+//! make it more complex in practice.
+//!
+//! First, the user missing values are masked away during the attention, so the attention kernel
+//! must be able to handle arbitrary masks.
+//!
+//! Second, attention layers come in two kinds in the model. The first is the causal time attention.
+//! The second is variate attention: at a fixed time step, non-causal attention is applied across
+//! covariates to pull information from other time series. Attention is before anything a mechanism
+//! to handle a dynamic number of inputs, which is what is happening with the number of covariate
+//! time series which changes for each request.
+//! This is one place where variate categories are applied: a special block triangular matrix is
+//! combined with the missing value mask so that only some categories can attend to others.
+//!
+//! Finally, known future covariates (not implemented) completely change the shape of the attention
+//! operation in the time dimension. Without it, the attention uses "decode tokens" over the future
+//! patches to attend over the past data. With data available on the decode patches, the model
+//! processes both a "decode token" and the known future covariates. This is modeled as
+//! "two streams" of attention: one encoder stream with known data and one decoder stream with
+//! "decode tokens". This is computed as a single attention matrix over twice the historical and
+//! future number of patches representing both streams, where a large part of the attention
+//! is masked away.
+//!
+//! BATCHING AND RAGGED
+//!
+//! Let's call B the batch dimension (one per user/request), T the time dimension, and V the
+//! variate dimension. To avoid fixing a maximum number of variates that would be masked away,
+//! the author code merges both batch and variate dimension into a single row dimension (keeping
+//! an origin index side tensor). This impacts the variate attention that must also combine the
+//! mask with a block diagonal mask so that one user time series does not attend to another user's
+//! data. With fully materialized attention as it is done here, this is not necessarily a win.
+//! A fully ragged implementation could put all time series end to end, but this implementation is
+//! to be decided alongside the attention implementations as its materialization would increase
+//! memory usage once more.
+//!
+//!
+//! FLAVORS
+//!
+//! Contrary to text, there is no single usage of a time series foundation model. Some domains may
+//! require, or not, the use of covariates, future-known covariates, categorical covariates, missing
+//! data etc. All are currently significant operations that could be disabled for custom uses, that
+//! is, at least until they can be made zero-cost abstractions (e.g. not materialized attention).
+//!
+//!
+//! SERVING
+//!
+//! Before diving into the specificities of a server-side implementation, let's first be clear that
+//! given the size of these models (up to 2B parameters across competing models), and the end usage
+//! (some may be neither latency nor throughput sensitive as in monitoring jobs), an inference
+//! server may not be the proper way to use these models.
+//!
+//! There are no popular APIs for serving such models that tools have built on, but designing one
+//! is not particularly difficult. It would however share little with a text completion API.
+//! Inputs are not only floats, but also multidimensional. Many tuning parameters
+//! (temperature, etc.) also have no meaning here. Down one level, there are no tokenizers to apply.
+//!
+//! Some similarities do exist. In many cases it is theoretically possible to build a KV cache for
+//! the attention, assuming custom kernels that handle the specificities of the masking and
+//! variate attention. One big blocker however is to be found (for timestral at least) in future
+//! known covariates. Their scaling accounts for data over the forecast horizon and therefore changes
+//! at every decode step (invalidating KV cache).
+
 const std = @import("std");
 
 const zml = @import("zml");

@@ -1,3 +1,12 @@
+//! Layers test for timestral meant to reproduce the original author code at
+//! https://github.com/mistralai/timestral.
+//!
+//! Many layers required adding custom capture in the author's code, either because there were
+//! no `torch.nn.Module` associated with a significant number of PyTorch operations,
+//! or because the code and tensor organization was slightly reworked.
+//! This was important for iterative development but only the full model forward test can be
+//! kept as a compatibility check.
+
 const std = @import("std");
 
 const zml = @import("zml");
