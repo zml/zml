@@ -9,9 +9,13 @@ const operation_names: []const []const u8 = &.{
     "gpu.block_id",
     "gpu.func",
     "gpu.grid_dim",
+    "gpu.lane_id",
     "gpu.module",
+    "gpu.num_subgroups",
     "gpu.return",
     "gpu.shuffle",
+    "gpu.subgroup_id",
+    "gpu.subgroup_size",
     "gpu.thread_id",
 };
 
