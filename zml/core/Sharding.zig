@@ -554,6 +554,9 @@ pub const Device = struct {
     /// Unique device identifier in the mesh
     id: u32,
 
+    /// The process that owns the device.
+    process_index: u32,
+
     /// Coordinates in the physical mesh
     coords: Coords,
 
@@ -634,6 +637,7 @@ pub const PhysicalNode = union(enum) {
         return .{
             .leaf = .{
                 .id = device_.id(),
+                .process_index = device_.processIndex(),
                 .coords = Device.undefined_coords,
             },
         };
@@ -1196,7 +1200,8 @@ pub const PhysicalMesh = struct {
             base_offset: usize,
         ) !PhysicalNode {
             if (depth == axis_sizes.len) {
-                return .{ .leaf = .{ .id = indexed[base_offset].placement.id, .coords = Device.undefined_coords } };
+                const placement = indexed[base_offset].placement;
+                return .{ .leaf = .{ .id = placement.id, .process_index = placement.process_index, .coords = Device.undefined_coords } };
             }
 
             const children = try allocator.alloc(PhysicalNode, axis_sizes[depth]);
@@ -1323,7 +1328,7 @@ pub const PhysicalMesh = struct {
                 inline .cuda, .rocm => |topology| topology.coords,
                 else => unreachable,
             };
-            placement.* = .{ .id = device.id(), .coords = coords };
+            placement.* = .{ .id = device.id(), .process_index = device.processIndex(), .coords = coords };
         }
 
         const layout = try CoordsTopology.layout(placements, MAX_MESH_RANK);
@@ -1331,7 +1336,7 @@ pub const PhysicalMesh = struct {
         defer allocator.free(indexed);
 
         const nodes = try allocator.alloc(PhysicalNode, indexed.len);
-        for (nodes, indexed) |*node, entry| node.* = .{ .leaf = .{ .id = entry.placement.id, .coords = Device.undefined_coords } };
+        for (nodes, indexed) |*node, entry| node.* = .{ .leaf = .{ .id = entry.placement.id, .process_index = entry.placement.process_index, .coords = Device.undefined_coords } };
         return .axis(.link, .point_to_point, nodes);
     }
 
@@ -1344,7 +1349,7 @@ pub const PhysicalMesh = struct {
         defer allocator.free(placements);
         for (devices, placements) |device, *placement| {
             const topology = device.topology.tpu;
-            placement.* = .{ .id = device.id(), .coords = @splat(0) };
+            placement.* = .{ .id = device.id(), .process_index = device.processIndex(), .coords = @splat(0) };
             placement.coords[0..3].* = topology.coords;
             if (topology.core_on_chip) |core_on_chip| {
                 placement.coords[3] = core_on_chip;
@@ -1415,10 +1420,11 @@ pub const PhysicalMesh = struct {
             });
         }
 
-        const device_ids = try allocator.alloc(u32, topology.placements.len);
-        defer allocator.free(device_ids);
-        for (topology.placements, device_ids) |placement, *device_id| {
-            device_id.* = devices[placement.input_index].id();
+        const leaves = try allocator.alloc(Device, topology.placements.len);
+        defer allocator.free(leaves);
+        for (topology.placements, leaves) |placement, *leaf| {
+            const device = devices[placement.input_index];
+            leaf.* = .{ .id = device.id(), .process_index = device.processIndex(), .coords = Device.undefined_coords };
         }
 
         var next_device: usize = 0;
@@ -1426,7 +1432,7 @@ pub const PhysicalMesh = struct {
         const Node = struct {
             fn build(
                 allocator_: std.mem.Allocator,
-                device_ids_: []const u32,
+                leaves_: []const Device,
                 axis_tags_: []const PhysicalAxisTag,
                 axis_sizes_: []const usize,
                 axis_geometries_: []const AxisGeometry,
@@ -1434,9 +1440,9 @@ pub const PhysicalMesh = struct {
                 next_device_: *usize,
             ) !PhysicalNode {
                 if (depth == axis_tags_.len) {
-                    const device_id = device_ids_[next_device_.*];
+                    const leaf = leaves_[next_device_.*];
                     next_device_.* += 1;
-                    return .{ .leaf = .{ .id = device_id, .coords = Device.undefined_coords } };
+                    return .{ .leaf = leaf };
                 }
 
                 const children = try allocator_.alloc(PhysicalNode, axis_sizes_[depth]);
@@ -1449,7 +1455,7 @@ pub const PhysicalMesh = struct {
                 for (children) |*child| {
                     child.* = try @This().build(
                         allocator_,
-                        device_ids_,
+                        leaves_,
                         axis_tags_,
                         axis_sizes_,
                         axis_geometries_,
@@ -1471,7 +1477,7 @@ pub const PhysicalMesh = struct {
 
         return Node.build(
             allocator,
-            device_ids,
+            leaves,
             axis_tags.slice(),
             axis_sizes.slice(),
             axis_geometries.slice(),
@@ -1689,6 +1695,17 @@ pub const Mesh = struct {
 
     fn devicesInCanonicalOrder(mesh: *const Mesh) []const Device {
         return mesh.physical._devices;
+    }
+
+    /// Whether the mesh's devices belong to more than one process, as JAX's
+    /// `Mesh.is_multi_process`: no process can then read or write every shard
+    /// of a buffer over it.
+    pub fn isMultiProcess(mesh: *const Mesh) bool {
+        const devices = mesh.devicesInCanonicalOrder();
+        for (devices[1..]) |device| {
+            if (device.process_index != devices[0].process_index) return true;
+        }
+        return false;
     }
 
     pub fn logicalIndexFromCoords(self: *const Mesh, coords: []const u8) usize {
@@ -2520,7 +2537,7 @@ const ShardingTest = struct {
         if (depth == tags.len) {
             const id = next_id.*;
             next_id.* += 1;
-            return .{ .leaf = .{ .id = id, .coords = Device.undefined_coords } };
+            return .{ .leaf = .{ .id = id, .process_index = 0, .coords = Device.undefined_coords } };
         }
         const count = sizes[depth];
         const children = try self.allocator.alloc(PhysicalNode, count);
