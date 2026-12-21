@@ -1,7 +1,9 @@
 //===- capi.h - C API for the xegpu dialect -----------------------*- C -*-===//
 //
-// C entry points for upstream MLIR's `xegpu` dialect: registration,
-// introspection, attributes, and types.
+// C entry points for upstream MLIR's `xegpu` dialect: its registration
+// (declared by upstream's `mlir-c/Dialect/XeGPU.h`, but the Bazel overlay has
+// no `CAPIXeGPU` target that defines it), introspection, and the attributes and
+// types kernels build.
 
 #ifndef MLIR_DIALECTS_XEGPU_CAPI_H
 #define MLIR_DIALECTS_XEGPU_CAPI_H
@@ -26,10 +28,11 @@ mlirXeGPUMemorySpaceAttrGet(MlirContext context, uint32_t value);
 MLIR_CAPI_EXPORTED uint32_t
 mlirXeGPUMemorySpaceAttrGetValue(MlirAttribute attr);
 
-MLIR_CAPI_EXPORTED bool mlirAttributeIsAXeGPUCacheHint(MlirAttribute attr);
-MLIR_CAPI_EXPORTED MlirAttribute mlirXeGPUCacheHintAttrGet(MlirContext context,
-                                                           uint32_t value);
-MLIR_CAPI_EXPORTED uint32_t mlirXeGPUCacheHintAttrGetValue(MlirAttribute attr);
+MLIR_CAPI_EXPORTED bool mlirAttributeIsAXeGPUCachePolicy(MlirAttribute attr);
+MLIR_CAPI_EXPORTED MlirAttribute
+mlirXeGPUCachePolicyAttrGet(MlirContext context, uint32_t value);
+MLIR_CAPI_EXPORTED uint32_t
+mlirXeGPUCachePolicyAttrGetValue(MlirAttribute attr);
 
 MLIR_CAPI_EXPORTED bool mlirAttributeIsAXeGPUFenceScope(MlirAttribute attr);
 MLIR_CAPI_EXPORTED MlirAttribute mlirXeGPUFenceScopeAttrGet(MlirContext context,

@@ -58,11 +58,11 @@ uint32_t mlirXeGPUMemorySpaceAttrGetValue(MlirAttribute attr) {
       llvm::cast<mlir::xegpu::MemorySpaceAttr>(unwrap(attr)).getValue());
 }
 
-bool mlirAttributeIsAXeGPUCacheHint(MlirAttribute attr) {
+bool mlirAttributeIsAXeGPUCachePolicy(MlirAttribute attr) {
   return llvm::isa_and_nonnull<mlir::xegpu::CachePolicyAttr>(unwrap(attr));
 }
 
-MlirAttribute mlirXeGPUCacheHintAttrGet(MlirContext context, uint32_t value) {
+MlirAttribute mlirXeGPUCachePolicyAttrGet(MlirContext context, uint32_t value) {
   mlir::MLIRContext *ctx = loadXeGPU(context);
   std::optional<mlir::xegpu::CachePolicy> sym =
       mlir::xegpu::symbolizeCachePolicy(value);
@@ -71,7 +71,7 @@ MlirAttribute mlirXeGPUCacheHintAttrGet(MlirContext context, uint32_t value) {
   return wrap(mlir::xegpu::CachePolicyAttr::get(ctx, *sym));
 }
 
-uint32_t mlirXeGPUCacheHintAttrGetValue(MlirAttribute attr) {
+uint32_t mlirXeGPUCachePolicyAttrGetValue(MlirAttribute attr) {
   return static_cast<uint32_t>(
       llvm::cast<mlir::xegpu::CachePolicyAttr>(unwrap(attr)).getValue());
 }

@@ -55,7 +55,8 @@ pub const LaneShuffleMode = enum(u32) {
 // Attributes
 // =============================================================================
 
-/// `#xegpu.memory_space<...>`: Global device memory or shared local memory.
+/// `#xegpu.memory_space`: Describe the location of data described by a
+/// `TensorDesc`: Global device memory (`Global`) or Shared local memory (`SLM`).
 pub const MemorySpaceAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -84,11 +85,11 @@ pub const MemorySpaceAttr = opaque {
     }
 };
 
-/// `#xegpu.cache_hint<...>`: Cache policy hint for memory operations.
-pub const CacheHintAttr = opaque {
+/// `#xegpu.cache_hint`: Describe the cache settings for prefetch/load/store operators
+pub const CachePolicyAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
-    pub const isAFn = c.mlirAttributeIsAXeGPUCacheHint;
+    pub const isAFn = c.mlirAttributeIsAXeGPUCachePolicy;
     pub const ptr = M.ptr;
     pub const eql = M.eql(c.mlirAttributeEqual);
     pub const format = M.format(c.mlirAttributePrint);
@@ -100,7 +101,7 @@ pub const CacheHintAttr = opaque {
     };
 
     pub fn get(ctx: *mlir.Context, args: InitArgs) mlir.Error!*const Self {
-        const result = c.mlirXeGPUCacheHintAttrGet(ctx.ptr(), @backingInt(args.value));
+        const result = c.mlirXeGPUCachePolicyAttrGet(ctx.ptr(), @backingInt(args.value));
         return @ptrCast(result.ptr orelse return error.InvalidMlir);
     }
 
@@ -109,11 +110,11 @@ pub const CacheHintAttr = opaque {
     }
 
     pub fn value(self: *const Self) CachePolicy {
-        return @fromBackingInt(@intCast(c.mlirXeGPUCacheHintAttrGetValue(self.ptr())));
+        return @fromBackingInt(@intCast(c.mlirXeGPUCachePolicyAttrGetValue(self.ptr())));
     }
 };
 
-/// `#xegpu.fence_scope<...>`: Synchronization scope of `xegpu.fence`.
+/// `#xegpu.fence_scope`: Describes the scope of fence.
 pub const FenceScopeAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -142,7 +143,7 @@ pub const FenceScopeAttr = opaque {
     }
 };
 
-/// `#xegpu.lane_shuffle_mode<...>`: Pack/unpack mode of `xegpu.lane_shuffle`.
+/// `#xegpu.lane_shuffle_mode`: Describes the direction of a lane shuffle.
 pub const LaneShuffleModeAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -171,7 +172,7 @@ pub const LaneShuffleModeAttr = opaque {
     }
 };
 
-/// `#xegpu.block_tdesc_attr<...>`: Composite properties for `TensorDescType`.
+/// `#xegpu.block_tdesc_attr`: a composite attribute for `TensorDescType`
 pub const BlockTensorDescAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -221,7 +222,8 @@ pub fn isDistributeLayoutAttr(attr: *const mlir.Attribute) bool {
     return c.mlirAttributeIsAXeGPUDistributeLayout(attr.ptr());
 }
 
-/// `#xegpu.layout<...>`: Data distribution across subgroups and lanes.
+/// `#xegpu.layout`: Describes the data distribution to subgroups and work-items
+/// for a tensor specified by the tensor descriptor.
 pub const LayoutAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -313,7 +315,8 @@ pub const LayoutAttr = opaque {
     }
 };
 
-/// `#xegpu.slice<parent, dims = [...]>`: Lower-rank sliced distribution layout.
+/// `#xegpu.slice`: Describes the data distribution and sharing among subgroups
+/// or work-items.
 pub const SliceAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -356,7 +359,7 @@ pub const SliceAttr = opaque {
     }
 };
 
-/// `#xegpu.range<[start, end]>`: Half-open subgroup ID range `[start, end)`.
+/// `#xegpu.range`: Specifies a half-open range
 pub const RangeAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -390,7 +393,7 @@ pub const RangeAttr = opaque {
     }
 };
 
-/// `#xegpu.mem_layout<...>`: Memory layout properties for `MemDescType`.
+/// `#xegpu.mem_layout`: Specifies memory layouts with named attributes.
 pub const MemLayoutAttr = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirAttribute);
@@ -443,7 +446,7 @@ pub const MemLayoutAttr = opaque {
 // Types
 // =============================================================================
 
-/// `!xegpu.tensor_desc<...>`: Descriptor for an n-D memory tile.
+/// `!xegpu.tensor_desc`: TensorDesc describing regions of interested data.
 pub const TensorDescType = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirType);
@@ -456,7 +459,7 @@ pub const TensorDescType = opaque {
 
     pub const InitArgs = struct {
         shape: []const i64,
-        element_type: *const mlir.Type,
+        elementType: *const mlir.Type,
         encoding: ?*const mlir.Attribute = null,
         layout: ?*const mlir.Attribute = null,
     };
@@ -466,7 +469,7 @@ pub const TensorDescType = opaque {
             ctx.ptr(),
             if (args.shape.len > 0) args.shape.ptr else null,
             @intCast(args.shape.len),
-            args.element_type.ptr(),
+            args.elementType.ptr(),
             if (args.encoding) |e| e.ptr() else .{ .ptr = null },
             if (args.layout) |l| l.ptr() else .{ .ptr = null },
         );
@@ -500,7 +503,7 @@ pub const TensorDescType = opaque {
     }
 };
 
-/// `!xegpu.nbarrier`: Named hardware barrier handle.
+/// `!xegpu.nbarrier`: a custom XeGPU type representing a barrier.
 pub const NbarrierType = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirType);
@@ -523,7 +526,7 @@ pub const NbarrierType = opaque {
     }
 };
 
-/// `!xegpu.mem_desc<...>`: Shared local memory matrix descriptor.
+/// `!xegpu.mem_desc`: MemDesc describing the data in SLM
 pub const MemDescType = opaque {
     const Self = @This();
     const M = mlir.Methods(Self, c.MlirType);
@@ -536,7 +539,7 @@ pub const MemDescType = opaque {
 
     pub const InitArgs = struct {
         shape: []const i64,
-        element_type: *const mlir.Type,
+        elementType: *const mlir.Type,
         mem_layout: ?*const MemLayoutAttr = null,
     };
 
@@ -545,7 +548,7 @@ pub const MemDescType = opaque {
             ctx.ptr(),
             if (args.shape.len > 0) args.shape.ptr else null,
             @intCast(args.shape.len),
-            args.element_type.ptr(),
+            args.elementType.ptr(),
             if (args.mem_layout) |l| l.ptr() else .{ .ptr = null },
         );
         return @ptrCast(result.ptr orelse return error.InvalidMlir);
@@ -581,8 +584,8 @@ pub fn memorySpaceAttr(ctx: *mlir.Context, value: MemorySpace) *const mlir.Attri
     return (MemorySpaceAttr.get(ctx, .{ .value = value }) catch unreachable).attribute();
 }
 
-pub fn cacheHintAttr(ctx: *mlir.Context, value: CachePolicy) *const mlir.Attribute {
-    return (CacheHintAttr.get(ctx, .{ .value = value }) catch unreachable).attribute();
+pub fn cachePolicyAttr(ctx: *mlir.Context, value: CachePolicy) *const mlir.Attribute {
+    return (CachePolicyAttr.get(ctx, .{ .value = value }) catch unreachable).attribute();
 }
 
 pub fn fenceScopeAttr(ctx: *mlir.Context, value: FenceScope) *const mlir.Attribute {
@@ -609,8 +612,8 @@ pub fn rangeAttr(ctx: *mlir.Context, start: i64, end: i64) mlir.Error!*const mli
     return (try RangeAttr.get(ctx, .{ .start = start, .end = end })).attribute();
 }
 
-pub fn memLayoutAttr(ctx: *mlir.Context, args: MemLayoutAttr.StrideBlockArgs) mlir.Error!*const MemLayoutAttr {
-    return MemLayoutAttr.getStrideBlock(ctx, args);
+pub fn memLayoutAttr(ctx: *mlir.Context, args: MemLayoutAttr.StrideBlockArgs) mlir.Error!*const mlir.Attribute {
+    return (try MemLayoutAttr.getStrideBlock(ctx, args)).attribute();
 }
 
 pub fn tensorDescType(ctx: *mlir.Context, args: TensorDescType.InitArgs) mlir.Error!*const mlir.Type {
@@ -655,16 +658,16 @@ fn appendCacheHints(
     l2_hint: ?CachePolicy,
     l3_hint: ?CachePolicy,
 ) void {
-    if (l1_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l1_hint", cacheHintAttr(ctx, h)));
-    if (l2_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l2_hint", cacheHintAttr(ctx, h)));
-    if (l3_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l3_hint", cacheHintAttr(ctx, h)));
+    if (l1_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l1_hint", cachePolicyAttr(ctx, h)));
+    if (l2_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l2_hint", cachePolicyAttr(ctx, h)));
+    if (l3_hint) |h| attrs.appendAssumeCapacity(.named(ctx, "l3_hint", cachePolicyAttr(ctx, h)));
 }
 
 // =============================================================================
 // Operations (all 21 operations of upstream XeGPU, sorted by mnemonic)
 // =============================================================================
 
-/// `xegpu.alloc_nbarrier`. Allocates a set of named barriers.
+/// `xegpu.alloc_nbarrier`. It allocates a set of named barriers.
 pub fn alloc_nbarrier(
     ctx: *mlir.Context,
     nbarrier_num: i64,
@@ -682,10 +685,10 @@ pub const AtomicRmwOpts = struct {
     layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.atomic_rmw`. Atomic read-modify-write on a tensor descriptor.
+/// `xegpu.atomic_rmw`. Atomic read-modify-write operation on the TensorDesc.
 pub fn atomic_rmw(
     ctx: *mlir.Context,
-    tensor_desc: *const mlir.Value,
+    tensorDesc: *const mlir.Value,
     mask: *const mlir.Value,
     value: *const mlir.Value,
     result_type: *const mlir.Type,
@@ -697,7 +700,7 @@ pub fn atomic_rmw(
     attrs.appendAssumeCapacity(.named(ctx, "kind", .int(ctx, .i64, @backingInt(kind))));
     if (opts.layout) |l| attrs.appendAssumeCapacity(.named(ctx, "layout", l));
     return mlir.Operation.make(ctx, "xegpu.atomic_rmw", .{
-        .operands = .{ .flat = &.{ tensor_desc, mask, value } },
+        .operands = .{ .flat = &.{ tensorDesc, mask, value } },
         .results = .{ .flat = &.{result_type} },
         .attributes = attrs.constSlice(),
         .location = location,
@@ -708,7 +711,7 @@ pub const ConvertLayoutOpts = struct {
     input_layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.convert_layout`. Redistributes data between XeGPU layouts.
+/// `xegpu.convert_layout`. Convert the layout of the input operand
 pub fn convert_layout(
     ctx: *mlir.Context,
     source: *const mlir.Value,
@@ -727,7 +730,7 @@ pub fn convert_layout(
     });
 }
 
-/// `xegpu.create_mem_desc`. Creates an SLM memory descriptor from a static shared memref.
+/// `xegpu.create_mem_desc`. Create a memory descriptor.
 pub fn create_mem_desc(
     ctx: *mlir.Context,
     source: *const mlir.Value,
@@ -746,11 +749,11 @@ pub const CreateNdTdescOpts = struct {
     strides: []const IndexArg = &.{},
 };
 
-/// `xegpu.create_nd_tdesc`. Creates an n-D tensor descriptor over a memref or pointer.
+/// `xegpu.create_nd_tdesc`. Create nd-tensor descriptor operation
 pub fn create_nd_tdesc(
     ctx: *mlir.Context,
     source: *const mlir.Value,
-    tensor_desc_type: *const mlir.Type,
+    TensorDesc_type: *const mlir.Type,
     opts: CreateNdTdescOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
@@ -769,7 +772,7 @@ pub fn create_nd_tdesc(
             shape.dynamic.constSlice(),
             strides.dynamic.constSlice(),
         } },
-        .results = .{ .flat = &.{tensor_desc_type} },
+        .results = .{ .flat = &.{TensorDesc_type} },
         .attributes = attrs.constSlice(),
         .location = location,
     });
@@ -782,7 +785,7 @@ pub const DpasOpts = struct {
     layout_cd: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.dpas`. Matrix multiply-accumulate (DPAS).
+/// `xegpu.dpas`. It performs mma computation
 pub fn dpas(
     ctx: *mlir.Context,
     lhs: *const mlir.Value,
@@ -819,7 +822,7 @@ pub const DpasMxOpts = struct {
     layout_b_scale: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.dpas_mx`. Microscaling matrix multiply-accumulate (DPAS MX).
+/// `xegpu.dpas_mx`. It performs scaled mma computation
 pub fn dpas_mx(
     ctx: *mlir.Context,
     a: *const mlir.Value,
@@ -853,7 +856,7 @@ pub fn dpas_mx(
     });
 }
 
-/// `xegpu.fence`. Synchronizes memory accesses within a scope.
+/// `xegpu.fence`. It synchronizes memory accesses.
 pub fn fence(
     ctx: *mlir.Context,
     memory_kind: MemorySpace,
@@ -869,7 +872,7 @@ pub fn fence(
     });
 }
 
-/// `xegpu.init_nbarrier`. Assigns a named barrier ID to the current thread.
+/// `xegpu.init_nbarrier`. It assigns a named barrier to the current thread.
 pub fn init_nbarrier(
     ctx: *mlir.Context,
     nbarrier_id: *const mlir.Value,
@@ -883,7 +886,7 @@ pub fn init_nbarrier(
     });
 }
 
-/// `xegpu.lane_shuffle`. Redistributes a subgroup's fragments across lanes.
+/// `xegpu.lane_shuffle`. Re-distributes a subgroup's fragments across its lanes.
 pub fn lane_shuffle(
     ctx: *mlir.Context,
     source: *const mlir.Value,
@@ -908,13 +911,13 @@ pub const LoadOpts = struct {
     contiguity: ?i64 = null,
 };
 
-/// `xegpu.load`. Gathers scattered data points from memory.
+/// `xegpu.load`. load a set of scattered data points from memory.
 pub fn load(
     ctx: *mlir.Context,
     source: *const mlir.Value,
     offsets: *const mlir.Value,
     mask: *const mlir.Value,
-    result_type: *const mlir.Type,
+    value_type: *const mlir.Type,
     opts: LoadOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
@@ -924,7 +927,7 @@ pub fn load(
     if (opts.contiguity) |n| attrs.appendAssumeCapacity(.named(ctx, "contiguity", .int(ctx, .i64, n)));
     return mlir.Operation.make(ctx, "xegpu.load", .{
         .operands = .{ .flat = &.{ source, offsets, mask } },
-        .results = .{ .flat = &.{result_type} },
+        .results = .{ .flat = &.{value_type} },
         .attributes = attrs.constSlice(),
         .location = location,
     });
@@ -940,7 +943,7 @@ pub fn load_matrix(
     ctx: *mlir.Context,
     mem_desc: *const mlir.Value,
     offsets: []const IndexArg,
-    result_type: *const mlir.Type,
+    res_type: *const mlir.Type,
     opts: LoadMatrixOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
@@ -956,7 +959,7 @@ pub fn load_matrix(
 
     return mlir.Operation.make(ctx, "xegpu.load_matrix", .{
         .operands = .{ .flat = operands.constSlice() },
-        .results = .{ .flat = &.{result_type} },
+        .results = .{ .flat = &.{res_type} },
         .attributes = attrs.constSlice(),
         .location = location,
     });
@@ -971,18 +974,19 @@ pub const LoadNdOpts = struct {
     layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.load_nd`. Loads an n-D block from memory into registers.
+/// `xegpu.load_nd`. loads a n-D block from memory (represented by TensorDesc)
+/// to registers (represented by vector)
 pub fn load_nd(
     ctx: *mlir.Context,
-    tensor_desc: *const mlir.Value,
+    TensorDesc: *const mlir.Value,
     offsets: []const IndexArg,
-    result_type: *const mlir.Type,
+    value_type: *const mlir.Type,
     opts: LoadNdOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
     const packed_offsets = packIndexList(offsets);
     var operands: stdx.BoundedArray(*const mlir.Value, 17) = .empty;
-    operands.appendAssumeCapacity(tensor_desc);
+    operands.appendAssumeCapacity(TensorDesc);
     operands.appendSliceAssumeCapacity(packed_offsets.dynamic.constSlice());
 
     var attrs: stdx.BoundedArray(mlir.NamedAttribute, 7) = .empty;
@@ -994,13 +998,13 @@ pub fn load_nd(
 
     return mlir.Operation.make(ctx, "xegpu.load_nd", .{
         .operands = .{ .flat = operands.constSlice() },
-        .results = .{ .flat = &.{result_type} },
+        .results = .{ .flat = &.{value_type} },
         .attributes = attrs.constSlice(),
         .location = location,
     });
 }
 
-/// `xegpu.nbarrier_arrive`. Signals arrival at a named barrier.
+/// `xegpu.nbarrier_arrive`. It signals the arrival at the named barrier.
 pub fn nbarrier_arrive(
     ctx: *mlir.Context,
     nbarrier: *const mlir.Value,
@@ -1012,7 +1016,7 @@ pub fn nbarrier_arrive(
     });
 }
 
-/// `xegpu.nbarrier_wait`. Waits for a named barrier.
+/// `xegpu.nbarrier_wait`. It waits for a named barrier.
 pub fn nbarrier_wait(
     ctx: *mlir.Context,
     nbarrier: *const mlir.Value,
@@ -1032,7 +1036,7 @@ pub const PrefetchOpts = struct {
     layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.prefetch`. Prefetches scattered data points to cache.
+/// `xegpu.prefetch`. prefetches a set of scattered data points to cache
 pub fn prefetch(
     ctx: *mlir.Context,
     source: *const mlir.Value,
@@ -1058,17 +1062,17 @@ pub const PrefetchNdOpts = struct {
     layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.prefetch_nd`. Prefetches an n-D block to cache.
+/// `xegpu.prefetch_nd`. prefetches a n-D block to cache
 pub fn prefetch_nd(
     ctx: *mlir.Context,
-    tensor_desc: *const mlir.Value,
+    TensorDesc: *const mlir.Value,
     offsets: []const IndexArg,
     opts: PrefetchNdOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
     const packed_offsets = packIndexList(offsets);
     var operands: stdx.BoundedArray(*const mlir.Value, 17) = .empty;
-    operands.appendAssumeCapacity(tensor_desc);
+    operands.appendAssumeCapacity(TensorDesc);
     operands.appendSliceAssumeCapacity(packed_offsets.dynamic.constSlice());
 
     var attrs: stdx.BoundedArray(mlir.NamedAttribute, 5) = .empty;
@@ -1091,7 +1095,7 @@ pub const StoreOpts = struct {
     contiguity: ?i64 = null,
 };
 
-/// `xegpu.store`. Scatters data points to memory.
+/// `xegpu.store`. store data to scattered memory locations.
 pub fn store(
     ctx: *mlir.Context,
     value: *const mlir.Value,
@@ -1150,18 +1154,18 @@ pub const StoreNdOpts = struct {
     layout: ?*const mlir.Attribute = null,
 };
 
-/// `xegpu.store_nd`. Stores an n-D block from registers back to memory.
+/// `xegpu.store_nd`. stores a n-D block register region back to memory
 pub fn store_nd(
     ctx: *mlir.Context,
     value: *const mlir.Value,
-    tensor_desc: *const mlir.Value,
+    TensorDesc: *const mlir.Value,
     offsets: []const IndexArg,
     opts: StoreNdOpts,
     location: *const mlir.Location,
 ) *mlir.Operation {
     const packed_offsets = packIndexList(offsets);
     var operands: stdx.BoundedArray(*const mlir.Value, 18) = .empty;
-    operands.appendSliceAssumeCapacity(&.{ value, tensor_desc });
+    operands.appendSliceAssumeCapacity(&.{ value, TensorDesc });
     operands.appendSliceAssumeCapacity(packed_offsets.dynamic.constSlice());
 
     var attrs: stdx.BoundedArray(mlir.NamedAttribute, 5) = .empty;
@@ -1176,7 +1180,8 @@ pub fn store_nd(
     });
 }
 
-/// `xegpu.truncf`. Floating-point truncation to microscaling float types.
+/// `xegpu.truncf`. It performs floating point truncation from higher precision
+/// to lower precision.
 pub fn truncf(
     ctx: *mlir.Context,
     source: *const mlir.Value,

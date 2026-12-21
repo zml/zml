@@ -96,9 +96,9 @@ test "xegpu enum attributes round-trip through the C API" {
     }
     inline for (@typeInfo(xegpu.CachePolicy).@"enum".field_names) |name| {
         const value: xegpu.CachePolicy = @field(xegpu.CachePolicy, name);
-        const attr = try xegpu.CacheHintAttr.get(ctx, .{ .value = value });
+        const attr = try xegpu.CachePolicyAttr.get(ctx, .{ .value = value });
         try std.testing.expectEqual(value, attr.value());
-        try std.testing.expect(attr.attribute().isA(xegpu.CacheHintAttr) != null);
+        try std.testing.expect(attr.attribute().isA(xegpu.CachePolicyAttr) != null);
         try roundTripAttr(ctx, attr.attribute());
     }
     inline for (@typeInfo(xegpu.FenceScope).@"enum".field_names) |name| {
@@ -174,7 +174,7 @@ test "xegpu composite attributes and types round-trip" {
 
     const tdesc = try xegpu.TensorDescType.get(ctx, .{
         .shape = &.{ 64, 128 },
-        .element_type = .float(ctx, .f16),
+        .elementType = .float(ctx, .f16),
         .encoding = block_attr.attribute(),
         .layout = layout.attribute(),
     });
@@ -192,7 +192,7 @@ test "xegpu composite attributes and types round-trip" {
 
     const mdesc = try xegpu.MemDescType.get(ctx, .{
         .shape = &.{ 32, 64 },
-        .element_type = .float(ctx, .f16),
+        .elementType = .float(ctx, .f16),
         .mem_layout = mem_layout,
     });
     try std.testing.expectEqual(@as(usize, 2), mdesc.rank());
@@ -217,9 +217,9 @@ test "xegpu operations build and verify" {
 
     const block = mlir.Block.init(&.{ mem_a_ty, mem_a_ty, mem_c_ty, slm_ty }, &.{ loc, loc, loc, loc });
 
-    const td_a_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 8, 16 }, .element_type = f16_ty });
-    const td_b_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 16, 16 }, .element_type = f16_ty });
-    const td_c_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 8, 16 }, .element_type = f32_ty });
+    const td_a_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f16_ty });
+    const td_b_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 16, 16 }, .elementType = f16_ty });
+    const td_c_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f32_ty });
 
     const td_a = xegpu.create_nd_tdesc(ctx, block.argument(0), td_a_ty, .{}, loc).appendTo(block).result(0);
     const td_b = xegpu.create_nd_tdesc(ctx, block.argument(1), td_b_ty, .{}, loc).appendTo(block).result(0);
@@ -245,7 +245,7 @@ test "xegpu operations build and verify" {
     _ = xegpu.nbarrier_arrive(ctx, nbar, loc).appendTo(block);
     _ = xegpu.nbarrier_wait(ctx, nbar, loc).appendTo(block);
 
-    const mdesc_ty = try xegpu.memDescType(ctx, .{ .shape = &.{ 32, 32 }, .element_type = f32_ty });
+    const mdesc_ty = try xegpu.memDescType(ctx, .{ .shape = &.{ 32, 32 }, .elementType = f32_ty });
     const mdesc = xegpu.create_mem_desc(ctx, block.argument(3), mdesc_ty, loc).appendTo(block).result(0);
     const mval = xegpu.load_matrix(ctx, mdesc, &.{ .{ .static = 0 }, .{ .static = 0 } }, f32_ty, .{}, loc).appendTo(block).result(0);
     _ = xegpu.store_matrix(ctx, mval, mdesc, &.{ .{ .static = 0 }, .{ .static = 0 } }, .{}, loc).appendTo(block);
@@ -253,10 +253,79 @@ test "xegpu operations build and verify" {
     _ = xegpu.lane_shuffle(ctx, va, .pack, loc).appendTo(block);
     _ = gpu.return_(ctx, &.{}, loc).appendTo(block);
 
+    try expectKernelVerifies(ctx, block, &.{ mem_a_ty, mem_a_ty, mem_c_ty, slm_ty });
+}
+
+test "xegpu scattered, layout and microscaling operations build and verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc: *const mlir.Location = .unknown(ctx);
+
+    const i1_ty: *const mlir.Type = .int(ctx, .i1);
+    const index_ty: *const mlir.Type = .index(ctx);
+    const f16_ty: *const mlir.Type = .float(ctx, .f16);
+    const f32_ty: *const mlir.Type = .float(ctx, .f32);
+    const f8_ty: *const mlir.Type = .float(ctx, .f8e5m2);
+    const scale_ty: *const mlir.Type = .float(ctx, .f8e8m0fnu);
+    const args = [_]*const mlir.Type{
+        mlir.Type.memRef(f16_ty, &.{256}, null, null),
+        mlir.Type.vector(&.{8}, index_ty),
+        mlir.Type.vector(&.{8}, i1_ty),
+        mlir.Type.vector(&.{8}, f16_ty),
+        mlir.Type.vector(&.{ 32, 64 }, f16_ty),
+        mlir.Type.vector(&.{ 8, 16 }, i1_ty),
+        mlir.Type.vector(&.{ 8, 16 }, f32_ty),
+        .int(ctx, .i64),
+        index_ty,
+        index_ty,
+        mlir.Type.vector(&.{16}, f16_ty),
+        mlir.Type.vector(&.{ 8, 32 }, f8_ty),
+        mlir.Type.vector(&.{ 32, 16 }, f8_ty),
+        scale_ty,
+    };
+    var locs: [args.len]*const mlir.Location = @splat(loc);
+    const block = mlir.Block.init(&args, &locs);
+    const mem = block.argument(0);
+    const offsets = block.argument(1);
+    const mask = block.argument(2);
+    const ptr = block.argument(7);
+    const h = block.argument(8);
+    const w = block.argument(9);
+
+    const v8_ty = mlir.Type.vector(&.{8}, f16_ty);
+    const v = xegpu.load(ctx, mem, offsets, mask, v8_ty, .{ .l1_hint = .cached, .contiguity = 4 }, loc).appendTo(block).result(0);
+    _ = xegpu.store(ctx, v, mem, offsets, mask, .{ .l1_hint = .write_back }, loc).appendTo(block);
+    _ = xegpu.prefetch(ctx, mem, offsets, .{ .l2_hint = .uncached }, loc).appendTo(block);
+
+    const td_ty = try xegpu.tensorDescType(ctx, .{ .shape = &.{ 8, 16 }, .elementType = f32_ty });
+    const td = xegpu.create_nd_tdesc(ctx, ptr, td_ty, .{
+        .shape = &.{ .{ .dynamic = h }, .{ .dynamic = w } },
+        .strides = &.{ .{ .dynamic = w }, .{ .static = 1 } },
+    }, loc).appendTo(block).result(0);
+    const tile_ty = mlir.Type.vector(&.{ 8, 16 }, f32_ty);
+    _ = xegpu.load_nd(ctx, td, &.{ .{ .dynamic = h }, .{ .static = 0 } }, tile_ty, .{}, loc).appendTo(block);
+    _ = xegpu.atomic_rmw(ctx, td, block.argument(5), block.argument(6), tile_ty, .addf, .{}, loc).appendTo(block);
+
+    const input_layout = try xegpu.layoutAttr(ctx, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{ 2, 1 } });
+    const target_layout = try xegpu.layoutAttr(ctx, .{ .lane_layout = &.{ 1, 16 }, .lane_data = &.{ 1, 1 } });
+    _ = xegpu.convert_layout(ctx, block.argument(4), target_layout, .{ .input_layout = input_layout }, loc).appendTo(block);
+
+    _ = xegpu.truncf(ctx, block.argument(10), mlir.Type.vector(&.{16}, f8_ty), loc).appendTo(block);
+    _ = xegpu.dpas_mx(ctx, block.argument(11), block.argument(12), mlir.Type.vector(&.{ 8, 16 }, .float(ctx, .bf16)), .{
+        .scale_a = block.argument(13),
+        .scale_b = block.argument(13),
+    }, loc).appendTo(block);
+    _ = gpu.return_(ctx, &.{}, loc).appendTo(block);
+
+    try expectKernelVerifies(ctx, block, &args);
+}
+
+fn expectKernelVerifies(ctx: *mlir.Context, block: *mlir.Block, args: []const *const mlir.Type) !void {
+    const loc: *const mlir.Location = .unknown(ctx);
     const mod_body = mlir.Block.init(&.{}, &.{});
     _ = gpu.func(ctx, .{
         .name = "k",
-        .args = &.{ mem_a_ty, mem_a_ty, mem_c_ty, slm_ty },
+        .args = args,
         .block = block,
         .location = loc,
     }).appendTo(mod_body);

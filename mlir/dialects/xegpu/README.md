@@ -6,7 +6,7 @@ Zig bindings and C API for upstream MLIR's `xegpu` dialect
 ## Surface
 
 - **Enums & enum attributes**: `MemorySpace` (`MemorySpaceAttr`),
-  `CachePolicy` (`CacheHintAttr`), `FenceScope` (`FenceScopeAttr`),
+  `CachePolicy` (`CachePolicyAttr`), `FenceScope` (`FenceScopeAttr`),
   `LaneShuffleMode` (`LaneShuffleModeAttr`).
 - **Composite attributes**: `BlockTensorDescAttr`, `LayoutAttr`, `SliceAttr`,
   `RangeAttr`, `MemLayoutAttr`, and `isDistributeLayoutAttr`.

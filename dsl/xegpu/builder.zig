@@ -1171,7 +1171,7 @@ pub const Builder = struct {
         const layout = resolveLayout(self.ctx, opts.layout);
         const td_ty = xegpu.tensorDescType(self.ctx, .{
             .shape = tile_shape,
-            .element_type = dtype.toMlir(self.ctx),
+            .elementType = dtype.toMlir(self.ctx),
             .encoding = enc,
             .layout = layout,
         }) catch |err| std.debug.panic("xegpu.ndDesc: invalid tensor_desc type: {}", .{err});
@@ -1359,13 +1359,13 @@ pub const Builder = struct {
     /// `xegpu.create_mem_desc`: creates an SLM matrix descriptor.
     pub fn memDesc(self: *Builder, slm: Value, shape: []const i64, dt: DType, opts: MemDescOpts) Value {
         const ml = if (opts.stride.len > 0 or opts.block.len > 0)
-            (xegpu.memLayoutAttr(self.ctx, .{ .stride = opts.stride, .block = opts.block }) catch |err|
+            (xegpu.MemLayoutAttr.getStrideBlock(self.ctx, .{ .stride = opts.stride, .block = opts.block }) catch |err|
                 std.debug.panic("xegpu.memDesc: invalid mem_layout: {}", .{err}))
         else
             null;
         const ty = xegpu.memDescType(self.ctx, .{
             .shape = shape,
-            .element_type = dt.toMlir(self.ctx),
+            .elementType = dt.toMlir(self.ctx),
             .mem_layout = ml,
         }) catch |err| std.debug.panic("xegpu.memDesc: invalid mem_desc type: {}", .{err});
         return self.emit(xegpu.create_mem_desc(self.ctx, slm.inner, ty, self.loc()));
