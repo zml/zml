@@ -65,6 +65,7 @@ zig_library(
         "//dsl/triton:builder",
         "//ffi:zig",
         "//mlir",
+        "//mlir/dialects/enzyme",
         "//mlir/dialects/func",
         "//mlir/dialects/mosaic_tpu",
         "//mlir/dialects/shardy",

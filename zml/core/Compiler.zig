@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const c = @import("c");
+const enzyme = @import("mlir/dialects/enzyme");
 const func = @import("mlir/dialects/func");
 const meta = @import("zml/meta");
 const mlir = @import("mlir");
@@ -61,13 +62,15 @@ fn mlirRegistry(io: std.Io) *mlir.DialectRegistry {
     defer mlir_global_init_mutex.unlock(io);
 
     if (mlir_global_registry == null) {
-        mlir.registerPasses("Transforms");
+        enzyme.registerStablehloPasses();
 
         const mlir_registry = mlir.DialectRegistry.init() catch unreachable;
         func.registerDialect(mlir_registry);
         stablehlo.registerDialect(mlir_registry);
         shardy.registerDialect(mlir_registry);
         func.registerExtensions(mlir_registry);
+        enzyme.registerDialect(mlir_registry);
+        enzyme.registerStablehloExtensions(mlir_registry);
 
         mlir_global_registry = mlir_registry;
     }
@@ -175,6 +178,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform,
     const pass_manager = mlir.PassManager.init(mlir_ctx);
     {
         var opm = pass_manager.asOpPassManager();
+        enzyme.addStablehloGradientPipeline(opm) catch unreachable;
         const passes: []const []const u8 = &.{
             "canonicalize",
             "cse",
@@ -543,6 +547,8 @@ pub fn compileInternal(
         },
     };
 
+    checkNoAutodiffLeftovers(compiler.module.operation());
+
     const loaded_executable = compiler.compileModuleToPjrtExecutable(opts) catch |err| {
         compiler.handleCompilationError(io, compiler.arena.allocator(), opts, err, "Pjrt failed to compile the following MLIR");
         return err;
@@ -569,6 +575,21 @@ pub fn compileInternal(
 }
 
 /// Declare all logical meshes used by this program
+/// Panics if the Enzyme pipeline left ops that XLA can't compile.
+fn checkNoAutodiffLeftovers(module_op: *mlir.Operation) void {
+    module_op.walk(.pre_order, {}, struct {
+        fn check(_: void, op: *mlir.Operation) mlir.Operation.WalkResult {
+            const name = op.name();
+            for ([_][]const u8{ "enzyme.", "arith.", "math.", "complex." }) |prefix| {
+                if (std.mem.startsWith(u8, name, prefix)) {
+                    stdx.debug.panic("Autodiff left an unsupported op in the module: {s}", .{name});
+                }
+            }
+            return .advance;
+        }
+    }.check);
+}
+
 fn addPartitionerOperations(ctx: *Compiler) !void {
     const mlir_ctx = ctx.mlir_ctx;
     const module = ctx.module;
