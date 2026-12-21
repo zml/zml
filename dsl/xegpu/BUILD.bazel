@@ -1,0 +1,31 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+zig_library(
+    name = "builder",
+    srcs = [
+        "dtype.zig",
+    ],
+    import_name = "dsl/xegpu/builder",
+    main = "builder.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//dsl/common:builder",
+        "//mlir",
+        "//mlir/dialects/arith",
+        "//mlir/dialects/func",
+        "//mlir/dialects/gpu",
+        "//mlir/dialects/math",
+        "//mlir/dialects/memref",
+        "//mlir/dialects/scf",
+        "//mlir/dialects/ub",
+        "//mlir/dialects/vector",
+        "//mlir/dialects/xegpu",
+        "//stdx",
+    ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":builder"],
+)
