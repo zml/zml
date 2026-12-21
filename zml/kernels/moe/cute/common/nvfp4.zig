@@ -3,7 +3,7 @@
 //! activation scales.
 const std = @import("std");
 
-const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
+const Quantizer = @import("zml/quantization").Quantizer;
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
@@ -175,7 +175,7 @@ pub const RowQuantConfig = struct {
     capacity: i64,
     /// Route `r` goes to row `r * group_size`; `route_map` is not read.
     direct: bool = false,
-    strategy: Nvfp4QuantizationStrategy,
+    strategy: Quantizer.Scaling,
     /// Input rows hold interleaved gate and up values, activated before their quantization.
     activation: ?CappedSwiglu = null,
     /// Input rows per entry of `pre_scale`, which multiplies them first; null leaves them as they are.
@@ -357,13 +357,14 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
 
     const six = blockCandidate(b, values, block_maximum, 6);
     const chosen: struct { word: V, bits: V } = switch (cfg.strategy) {
-        .largest_maps_to_six => .{ .word = six.word, .bits = six.bits },
-        .best_of_four_or_six => blk: {
+        .amax => .{ .word = six.word, .bits = six.bits },
+        .four_over_six => blk: {
             // The finer steps of amax/4 give up the largest value; ties keep amax/6.
             const four = blockCandidate(b, values, block_maximum, 4);
             const use_four = four.err.lt(six.err);
             break :blk .{ .word = b.select(use_four, four.word, six.word), .bits = b.select(use_four, four.bits, six.bits) };
         },
+        else => std.debug.panic("CuTe NVFP4 row quantization only supports .amax or .four_over_six, got .{s}", .{@tagName(cfg.strategy)}),
     };
 
     const block = safe_word.div(2);
@@ -435,7 +436,7 @@ test "NVFP4 CuTe row quantization emits with and without the activation" {
             .group_size = 16,
             .capacity = tokens * 8,
             .direct = tokens == 1,
-            .strategy = .best_of_four_or_six,
+            .strategy = .four_over_six,
         });
         defer std.testing.allocator.free(plain);
         try std.testing.expect(std.mem.indexOf(u8, plain, "cvt.rn.satfinite.e2m1x2.f32") != null);
@@ -446,7 +447,7 @@ test "NVFP4 CuTe row quantization emits with and without the activation" {
             .group_size = 16,
             .capacity = tokens * 8,
             .direct = tokens == 1,
-            .strategy = .best_of_four_or_six,
+            .strategy = .four_over_six,
             .activation = .{ .gate_cap = 4, .up_cap = 25 },
             .pre_scale_rows = 8,
             .weights = true,

@@ -162,8 +162,9 @@ fn emulateInput(x: Tensor, axis: anytype, mode: QuantMode, linear: nn.Linear, op
     return values.convert(.bf16);
 }
 
-fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale, strategy: quantization.Nvfp4QuantizationStrategy) Tensor {
-    if (strategy == .largest_maps_to_six) {
+fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale, strategy: quantization.Quantizer.Scaling) Tensor {
+    stdx.debug.assert(strategy == .amax or strategy == .four_over_six, "Metal NVFP4 emulation only supports .amax or .four_over_six, got .{s}", .{@tagName(strategy)});
+    if (strategy == .amax) {
         if (input_scale) |gs| {
             const global = gs.asMultiplier().asScalar();
             const blocks = rows.div(global).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
@@ -178,11 +179,12 @@ fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalSc
     const blocks = rows.div(row_scale).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
     const six = nvfp4Candidate(blocks, 6);
     const values = switch (strategy) {
-        .largest_maps_to_six => six.values,
-        .best_of_four_or_six => blk: {
+        .amax => six.values,
+        .four_over_six => blk: {
             const four = nvfp4Candidate(blocks, 4);
             break :blk four.err.cmp(.LT, six.err).broad(blocks.shape().withDtype(.bool)).select(four.values, six.values);
         },
+        else => unreachable,
     };
     return values.reshape(rows.shape()).mul(row_scale);
 }

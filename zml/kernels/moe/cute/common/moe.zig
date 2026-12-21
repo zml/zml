@@ -6,7 +6,7 @@
 const std = @import("std");
 
 const Activation = @import("zml/kernels/moe/api").Activation;
-const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
+const Quantizer = @import("zml/quantization").Quantizer;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const stdx = @import("stdx");
 const triton_kernels = @import("zml/kernels/moe/triton").kernels;
@@ -181,7 +181,7 @@ pub const Nvfp4Options = struct {
 /// scale, computed from its largest value, and each of its blocks the E4M3 scale
 /// `strategy` picks. See `nvfp4.quantizeRows`.
 pub const Nvfp4RowScaled = struct {
-    strategy: Nvfp4QuantizationStrategy,
+    strategy: Quantizer.Scaling,
 };
 
 /// `[tokens, hidden]` BF16 output of the NVFP4 MoE layer, with the persistent

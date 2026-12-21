@@ -42,6 +42,7 @@ pub const Platform = core.Platform;
 pub const Target = core.Target;
 pub const quantization = @import("zml/quantization");
 pub const Quantization = quantization.Quantization;
+pub const Quantizer = quantization.Quantizer;
 pub const safetensors = core.safetensors;
 pub const shape = core.shape;
 pub const Shape = core.Shape;

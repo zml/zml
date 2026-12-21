@@ -567,13 +567,13 @@ const RowPrologue = struct {
 /// BF16 GEMMs, then normalized by a power of two that keeps their block scales in E4M3's
 /// normal range, so no calibrated input scale is needed. The row scale and the expert's
 /// global scale dequantize the output of each route.
-fn nvfp4Operand(x: Tensor, linear: nn.Linear, ids: Tensor, strategy: quantization.Nvfp4QuantizationStrategy, prologue: RowPrologue) Operand {
+fn nvfp4Operand(x: Tensor, linear: nn.Linear, ids: Tensor, strategy: quantization.Quantizer.Scaling, prologue: RowPrologue) Operand {
     const quantized = quantizeNvfp4Rows(x, strategy, prologue);
     return .{ .input = quantized.values, .input_scale = quantized.scales, .output_scale = nvfp4OutputScale(quantized.global_scale, linear.quantization.?, ids) };
 }
 
 /// The rows of `x` after their prologue, as packed FP4 bytes, block scales and row scales.
-fn quantizeNvfp4Rows(x: Tensor, strategy: quantization.Nvfp4QuantizationStrategy, prologue: RowPrologue) quantization.QuantizedInput {
+fn quantizeNvfp4Rows(x: Tensor, strategy: quantization.Quantizer.Scaling, prologue: RowPrologue) quantization.QuantizedInput {
     const input = x.withTags(.{ .token, .in });
     const rows = input.dim(.token);
     const width = if (prologue.activation != null) @divExact(input.dim(.in), 2) else input.dim(.in);
@@ -843,7 +843,7 @@ test "NVFP4 row quantization matches the reference quantizer" {
             return quantization.dequantizeNvfp4(.{ .values = quantized.values, .scales = scales, .global_scale = quantized.global_scale }, .in).reshape(shape);
         }
 
-        fn forward(tokens: i64, width: i64, activated: bool, strategy: quantization.Nvfp4QuantizationStrategy) Outputs {
+        fn forward(tokens: i64, width: i64, activated: bool, strategy: quantization.Quantizer.Scaling) Outputs {
             const x = rows(tokens, if (activated) 2 * width else width);
             const weights: ?Tensor = if (activated) Tensor.iota(Shape.init(.{ .token = tokens }, .i32), .token).addConstant(1).convert(.f32).scale(0.125) else null;
             const shape = Shape.init(.{ .token = tokens, .in = width }, .f32);
@@ -859,11 +859,11 @@ test "NVFP4 row quantization matches the reference quantizer" {
         }
     };
 
-    const cases = [_]struct { tokens: i64, width: i64, activated: bool, strategy: quantization.Nvfp4QuantizationStrategy }{
-        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .largest_maps_to_six },
-        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .best_of_four_or_six },
-        .{ .tokens = 9, .width = 1152, .activated = true, .strategy = .best_of_four_or_six },
-        .{ .tokens = 3, .width = 256, .activated = false, .strategy = .best_of_four_or_six },
+    const cases = [_]struct { tokens: i64, width: i64, activated: bool, strategy: quantization.Quantizer.Scaling }{
+        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .amax },
+        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .four_over_six },
+        .{ .tokens = 9, .width = 1152, .activated = true, .strategy = .four_over_six },
+        .{ .tokens = 3, .width = 256, .activated = false, .strategy = .four_over_six },
     };
     for (cases) |case| {
         var exe = try platform.compileFn(allocator, io, Local.forward, .{ case.tokens, case.width, case.activated, case.strategy }, .{});
@@ -891,7 +891,7 @@ test "NVFP4 routed GEMM matches dequantized operands" {
     const Local = struct {
         const Outputs = struct { actual: Tensor, expected: Tensor };
 
-        fn forward(x: Tensor, w: Tensor, scales: Tensor, ids: Tensor, strategy: quantization.Nvfp4QuantizationStrategy) Outputs {
+        fn forward(x: Tensor, w: Tensor, scales: Tensor, ids: Tensor, strategy: quantization.Quantizer.Scaling) Outputs {
             const linear: nn.Linear = .{
                 .weight = w.convert(.f4e2m1),
                 .tag = Shape.toTag(.in),
@@ -931,11 +931,11 @@ test "NVFP4 routed GEMM matches dequantized operands" {
         }
     };
 
-    const cases = [_]struct { tokens: i64, strategy: quantization.Nvfp4QuantizationStrategy }{
-        .{ .tokens = 1, .strategy = .largest_maps_to_six },
-        .{ .tokens = 17, .strategy = .largest_maps_to_six },
-        .{ .tokens = 40, .strategy = .largest_maps_to_six },
-        .{ .tokens = 17, .strategy = .best_of_four_or_six },
+    const cases = [_]struct { tokens: i64, strategy: quantization.Quantizer.Scaling }{
+        .{ .tokens = 1, .strategy = .amax },
+        .{ .tokens = 17, .strategy = .amax },
+        .{ .tokens = 40, .strategy = .amax },
+        .{ .tokens = 17, .strategy = .four_over_six },
     };
     for (cases) |case| {
         const x: Tensor = .init(.{ .token = case.tokens, .in = 256 }, .bf16);

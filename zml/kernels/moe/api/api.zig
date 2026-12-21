@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
 const Quantization = @import("zml/quantization").Quantization;
+const Quantizer = @import("zml/quantization").Quantizer;
 const stdx = @import("stdx");
 const Tensor = @import("zml/core").Tensor;
 
@@ -19,7 +19,7 @@ pub const Options = struct {
     /// Norms computed inside the MoE; none by default.
     normalize: Normalize = .{},
     /// How quantized NVFP4 activations pick the E4M3 scale of each block.
-    nvfp4_input_scale: Nvfp4QuantizationStrategy = .largest_maps_to_six,
+    nvfp4_input_scale: Quantizer.Scaling = .amax,
 };
 
 /// Where the MoE normalizes. Sites are independent; null skips a site.

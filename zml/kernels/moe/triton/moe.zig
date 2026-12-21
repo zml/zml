@@ -9,7 +9,7 @@ const std = @import("std");
 
 const Activation = @import("zml/kernels/moe/api").Activation;
 const quantization = @import("zml/quantization");
-const Nvfp4QuantizationStrategy = quantization.Nvfp4QuantizationStrategy;
+const Quantizer = quantization.Quantizer;
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const zml = @import("zml/core");
@@ -1144,7 +1144,7 @@ pub const QuantizeNvfp4Rows = struct {
         input_dtype: DType,
         /// E4M3FN block scales, optionally stored as I8 bytes.
         scale_dtype: DType,
-        strategy: Nvfp4QuantizationStrategy,
+        strategy: Quantizer.Scaling,
         /// Applied to input rows holding the gate values then the up values.
         activation: ?Activation,
         /// The dtype of each row's weight, applied after the activation.
@@ -1210,8 +1210,8 @@ pub const QuantizeNvfp4Rows = struct {
         const odd = b.reshape(parts[1].div(row_scale), &.{ @divExact(half, 8), 8 });
         const six = candidate(b, even, odd, 6);
         const chosen: Candidate = switch (c.strategy) {
-            .largest_maps_to_six => six,
-            .best_of_four_or_six => blk: {
+            .amax => six,
+            .four_over_six => blk: {
                 // The finer steps of amax/4 give up the largest value; ties keep amax/6.
                 const four = candidate(b, even, odd, 4);
                 const use_four = four.err.lt(six.err);
@@ -1223,6 +1223,7 @@ pub const QuantizeNvfp4Rows = struct {
                     .err = six.err,
                 };
             },
+            else => std.debug.panic("Triton NVFP4 row quantization only supports .amax or .four_over_six, got .{s}", .{@tagName(c.strategy)}),
         };
 
         const packed_values = b.reshape(chosen.even.add(chosen.odd.mul(16)), &.{half}).to(.i8);
@@ -1282,7 +1283,7 @@ test "NVFP4 row quantization emits native E4M3FN or byte scales" {
             .width = 80,
             .input_dtype = .bf16,
             .scale_dtype = scale_dtype,
-            .strategy = .best_of_four_or_six,
+            .strategy = .four_over_six,
             .activation = null,
             .weight_dtype = null,
         });

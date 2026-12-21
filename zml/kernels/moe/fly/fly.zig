@@ -379,7 +379,7 @@ test "RoundNvfp4 matches quantizeNvfp4Rows" {
     if (platform.target != .rocm) return error.SkipZigTest;
     const Outputs = struct { bf16: Tensor, f16: Tensor, reference: Tensor };
     const Local = struct {
-        fn forward(x: Tensor, strategy: quantization.Nvfp4QuantizationStrategy) Outputs {
+        fn forward(x: Tensor, strategy: quantization.Quantizer.Scaling) Outputs {
             const quantized = quantization.quantizeNvfp4Rows(x.convert(.f32), .in, strategy);
             const normalized, const row_scales = fly.RoundNvfp4.call(x, strategy, .f16);
             return .{
@@ -402,7 +402,7 @@ test "RoundNvfp4 matches quantizeNvfp4Rows" {
     }
     var input = try zml.Buffer.fromSlice(io, platform, host);
     defer input.deinit();
-    for ([_]quantization.Nvfp4QuantizationStrategy{ .largest_maps_to_six, .best_of_four_or_six }) |strategy| {
+    for ([_]quantization.Quantizer.Scaling{ .amax, .four_over_six }) |strategy| {
         var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, strategy }, .{});
         defer exe.deinit();
         var runner = try exe.runner(allocator);

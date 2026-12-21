@@ -151,7 +151,7 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
     const global_scale: ?Tensor = if (quantization.input_scale) |scale| scale.asMultiplier() else null;
 
     return switch (quantization.scheme) {
-        .nvfp4 => if (supportsNvfp4InputQuantization(platform)) quantizeNvfp4(input.convert(.bf16), global_scale, axis, .largest_maps_to_six) else null,
+        .nvfp4 => if (supportsNvfp4InputQuantization(platform)) quantizeNvfp4(input.convert(.bf16), global_scale, axis, .amax) else null,
         .fp8_block32, .fp8_block128 => blk: {
             const dtype: DataType = switch (platform.target) {
                 .cuda => .f8e4m3fn,
@@ -166,8 +166,8 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
             };
 
             break :blk switch (quantization.scheme) {
-                .fp8_block32 => quantizeBlockFp8(input, axis, 32, dtype, .f8e8m0),
-                .fp8_block128 => quantizeBlockFp8(input.convert(.bf16), axis, 128, dtype, .f32),
+                .fp8_block32 => quantizeBlockFp8(input, axis, 32, dtype, .f8e8m0, .ceil_pow2),
+                .fp8_block128 => quantizeBlockFp8(input.convert(.bf16), axis, 128, dtype, .f32, .amax),
                 else => unreachable,
             };
         },
@@ -175,12 +175,16 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
     };
 }
 
-pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
+pub fn quantizeMxfp4(x: Tensor, axis: anytype, scaling: Quantizer.Scaling) QuantizedInput {
     stdx.debug.assert(@mod(x.dim(axis), mx_block_size) == 0, "MXFP4 activation width must be divisible by {}, got {f}", .{ mx_block_size, x.shape() });
 
     const grouped = x.convert(.f32).splitAxis(axis, .{ .mx_ks = -1, .mx_block = mx_block_size });
     const raw_scale = grouped.abs().max(.mx_block).maximum(.scalar(6 * 0x1p-126, .f32)).scale(1.0 / 6.0);
-    const scales = ceilPowerOfTwo(raw_scale);
+    const scales = switch (scaling) {
+        .ceil_pow2 => ceilPowerOfTwo(raw_scale),
+        .floor_pow2 => floorPowerOfTwo(raw_scale),
+        else => stdx.debug.panic("MXFP4 requires power-of-two scaling (.ceil_pow2 or .floor_pow2), got .{s}", .{@tagName(scaling)}),
+    };
 
     return .{
         .values = grouped.div(scales.broad(grouped.shape()))
@@ -192,7 +196,7 @@ pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
     };
 }
 
-pub fn quantizeMxfp8(x: Tensor, axis: anytype) QuantizedInput {
+pub fn quantizeMxfp8(x: Tensor, axis: anytype, scaling: Quantizer.Scaling) QuantizedInput {
     const platform = zml.Compiler.current().platform;
 
     const dtype: ?DataType = switch (platform.target) {
@@ -206,13 +210,18 @@ pub fn quantizeMxfp8(x: Tensor, axis: anytype) QuantizedInput {
     };
 
     if (dtype == null) std.debug.panic("MXFP8 is not supported on {}", .{platform.target});
-    return quantizeBlockFp8(x, axis, mx_block_size, dtype.?, .f8e8m0);
+    return quantizeBlockFp8(x, axis, mx_block_size, dtype.?, .f8e8m0, scaling);
 }
 
 /// The smallest power of two at least `raw_scale`, for positive normal values.
 pub fn ceilPowerOfTwo(raw_scale: Tensor) Tensor {
     const bits = raw_scale.bitCast(.u32);
     return bits.addConstant(0x7fffff).logical(.AND, .scalar(0xff800000, .u32)).bitCast(.f32);
+}
+
+/// The largest power of two at most `raw_scale`, for positive normal values.
+pub fn floorPowerOfTwo(raw_scale: Tensor) Tensor {
+    return raw_scale.bitCast(.u32).logical(.AND, .scalar(0xff800000, .u32)).bitCast(.f32);
 }
 
 /// E2M1 round-to-nearest, ties-to-even, in FP32 and independent of native FP4 lowering.
@@ -244,8 +253,7 @@ pub fn nvfp4RowScale(rows: Tensor, axis: anytype) Tensor {
 }
 
 /// Quantize activation blocks, preserving the input's axes.
-/// E8M0 scales round upward to a power of two to avoid overflowing FP8 values.
-pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataType, scale_dtype: DataType) QuantizedInput {
+pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataType, scale_dtype: DataType, scaling: Quantizer.Scaling) QuantizedInput {
     stdx.debug.assert(block_size > 0, "block FP8 size must be positive, got {}", .{block_size});
     stdx.debug.assert(@mod(x.dim(axis), block_size) == 0, "block FP8 activation width must be divisible by {}, got {f}", .{ block_size, x.shape() });
     // Match the routed-MoE quantizer's FNUZ range.
@@ -254,18 +262,25 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
         .f8e4m3fnuz => 224.0,
         else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
     };
-    const grouped = x.convert(.f32).splitAxis(axis, .{ .fp8_ks = -1, .fp8_block = block_size });
-    const scales = switch (scale_dtype) {
-        // Put scale arithmetic before the reduction so it can fuse into the producer.
-        .f32 => grouped.abs()
-            .maximum(.scalar(1e-10, .f32))
-            .scale(1.0 / fp8_max)
-            .max(.fp8_block),
+    const epsilon: f32 = switch (scale_dtype) {
+        .f32 => 1e-10,
         .f8e8m0 => blk: {
-            const raw_scale = grouped.abs().maximum(.scalar(1e-4, .f32)).scale(1.0 / fp8_max).max(.fp8_block);
-            break :blk ceilPowerOfTwo(raw_scale);
+            stdx.debug.assert(scaling == .ceil_pow2 or scaling == .floor_pow2, "E8M0 scale requires power-of-two scaling, got .{s}", .{@tagName(scaling)});
+            break :blk 1e-4;
         },
         else => stdx.debug.panic("expected F32 or E8M0 scale dtype, got {s}", .{@tagName(scale_dtype)}),
+    };
+    const grouped = x.convert(.f32).splitAxis(axis, .{ .fp8_ks = -1, .fp8_block = block_size });
+    // Put scale arithmetic before the reduction so it can fuse into the producer.
+    const raw_scale = grouped.abs()
+        .maximum(.scalar(epsilon, .f32))
+        .scale(1.0 / fp8_max)
+        .max(.fp8_block);
+    const scales = switch (scaling) {
+        .amax => raw_scale,
+        .ceil_pow2 => ceilPowerOfTwo(raw_scale),
+        .floor_pow2 => floorPowerOfTwo(raw_scale),
+        else => stdx.debug.panic("quantizeBlockFp8 does not support .{s} scaling", .{@tagName(scaling)}),
     };
     const values = grouped.div(scales.broad(grouped.shape()))
         .clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32))
@@ -278,21 +293,126 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
     };
 }
 
-/// How NVFP4 quantization picks the E4M3 scale of each 16-value block.
-pub const Nvfp4QuantizationStrategy = enum {
-    /// The block's largest magnitude maps to 6, the largest E2M1 value.
-    largest_maps_to_six,
-    /// Whichever of amax/6 and amax/4 reconstructs the block with the lower absolute error.
-    /// amax/4 gives up the largest value for finer steps; ties keep amax/6.
-    best_of_four_or_six,
+/// Quantize an entire tensor to FP8 with a single scalar scale, preserving the input's axes.
+pub fn quantizePerTensorFp8(x: Tensor, dtype: DataType, scaling: Quantizer.Scaling, input_scale: ?Tensor) QuantizedInput {
+    if (scaling == .static) {
+        const scale = input_scale orelse @panic("static per-tensor FP8 quantize requires input_scale");
+        stdx.debug.assert(scale.rank() == 0, "per-tensor FP8 input scale must be scalar", .{});
+        const fp8_max: f32 = switch (dtype) {
+            .f8e4m3fn => 448.0,
+            .f8e4m3fnuz => 224.0,
+            else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
+        };
+        const values = x.convert(.f32).div(scale).clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32)).convert(dtype);
+        return .{ .values = values, .scales = scale, .global_scale = null };
+    }
+    const flat_x = x.flatten();
+    const flat = quantizeBlockFp8(flat_x, 0, flat_x.dim(0), dtype, .f32, scaling);
+    return .{
+        .values = flat.values.reshape(x.shape().withDtype(dtype)),
+        .scales = flat.scales.asScalar(),
+        .global_scale = null,
+    };
+}
+
+/// Describes the quantization configuration. The target : Scheme, the Scaling for the scales (how they are computed/retrieved)
+pub const Quantizer = struct {
+    /// Target format
+    scheme: Quantization.Scheme,
+    /// Primary scale derivation
+    scale: Scaling,
+    /// Second scale, optional. Defaults to null.
+    outer_scale: ?Scaling = null,
+
+    /// How a quantization scale is obtained.
+    pub const Scaling = enum {
+        /// Pre-calibrated scale provided by the checkpoint.
+        static,
+        /// Standard absmax / dtype_max mapping (FP8 f32/bf16 scales, NVFP4 E4M3 amax/6).
+        amax,
+        /// Smallest power of two at least the raw scale (RCEIL: MXFP8, MXFP4, FP8 block32, NVFP4 row scale).
+        ceil_pow2,
+        /// Largest power of two at most the raw scale (OCP MX spec FLOOR).
+        floor_pow2,
+        /// Whichever of amax/6 and amax/4 reconstructs each 16-value E2M1 block with lower
+        /// absolute error; ties keep amax/6 (Four-Over-Six).
+        four_over_six,
+
+        pub fn isDynamic(self: Scaling) bool {
+            return self != .static;
+        }
+    };
+
+    /// Verify format invariants for Quantizer fields.
+    /// Implementation and backend restrictions are checked where executed.
+    pub fn validate(self: Quantizer) void {
+        switch (self.scheme) {
+            .nvfp4 => {
+                const outer = self.outer_scale orelse stdx.debug.panic("NVFP4 quantizer requires an outer_scale", .{});
+                stdx.debug.assert(outer != .four_over_six, "NVFP4 outer_scale does not support .four_over_six", .{});
+                stdx.debug.assert(self.scale != .static, "NVFP4 block scale cannot be .static", .{});
+            },
+            .mxfp8, .mxfp4 => {
+                stdx.debug.assert(self.outer_scale == null, "{s} quantizer does not take an outer_scale", .{@tagName(self.scheme)});
+                stdx.debug.assert(self.scale == .ceil_pow2 or self.scale == .floor_pow2, "{s} E8M0 scale must be power-of-two (.ceil_pow2 or .floor_pow2), got .{s}", .{ @tagName(self.scheme), @tagName(self.scale) });
+            },
+            .fp8_per_tensor => {
+                stdx.debug.assert(self.outer_scale == null, "fp8_per_tensor quantizer does not take an outer_scale", .{});
+                stdx.debug.assert(self.scale != .four_over_six, "fp8_per_tensor does not support .four_over_six", .{});
+            },
+            .fp8_per_channel, .fp8_block128, .fp8_block32 => {
+                stdx.debug.assert(self.outer_scale == null, "{s} quantizer does not take an outer_scale", .{@tagName(self.scheme)});
+                stdx.debug.assert(self.scale != .static and self.scale != .four_over_six, "{s} scale does not support .{s}", .{ @tagName(self.scheme), @tagName(self.scale) });
+            },
+        }
+    }
+
+    pub fn eql(a: Quantizer, b: Quantizer) bool {
+        return std.meta.eql(a, b);
+    }
+
+    /// StableHLO quantizations.
+    /// Pass `input_scale` when `scale == .static` or `outer_scale == .static`.
+    pub fn quantize(self: Quantizer, x: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale) QuantizedInput {
+        self.validate();
+        return switch (self.scheme) {
+            .nvfp4 => blk: {
+                break :blk switch (self.outer_scale.?) {
+                    .static => quantizeNvfp4(x, if (input_scale) |s| s.asMultiplier() else null, axis, self.scale),
+                    .ceil_pow2 => quantizeNvfp4Rows(x, axis, self.scale),
+                    else => stdx.debug.panic("NVFP4 quantize does not support .{s} outer scaling", .{@tagName(self.outer_scale.?)}),
+                };
+            },
+            .mxfp4 => quantizeMxfp4(x, axis, self.scale),
+            .mxfp8 => quantizeMxfp8(x, axis, self.scale),
+            .fp8_block32 => blk: {
+                // TODO: select f8e4m3fn vs CDNA3 f8e4m3fnuz from platform.
+                const scale_dtype: DataType = if (self.scale == .amax) .f32 else .f8e8m0;
+                break :blk quantizeBlockFp8(x, axis, 32, .f8e4m3fn, scale_dtype, self.scale);
+            },
+            .fp8_block128 => blk: {
+                // TODO: select f8e4m3fn vs CDNA3 f8e4m3fnuz from platform.
+                break :blk quantizeBlockFp8(x, axis, 128, .f8e4m3fn, .f32, self.scale);
+            },
+            .fp8_per_channel => blk: {
+                // TODO: select f8e4m3fn vs CDNA3 f8e4m3fnuz from platform.
+                break :blk quantizeBlockFp8(x, axis, x.dim(axis), .f8e4m3fn, .f32, self.scale);
+            },
+            .fp8_per_tensor => blk: {
+                // TODO: select f8e4m3fn vs CDNA3 f8e4m3fnuz from platform.
+                break :blk quantizePerTensorFp8(x, .f8e4m3fn, self.scale, if (input_scale) |s| s.asMultiplier() else null);
+            },
+        };
+    }
 };
 
-pub fn quantizeNvfp4(x: Tensor, input_global_scale: ?Tensor, axis: anytype, strategy: Nvfp4QuantizationStrategy) QuantizedInput {
+pub fn quantizeNvfp4(x: Tensor, input_global_scale: ?Tensor, axis: anytype, scaling: Quantizer.Scaling) QuantizedInput {
+    stdx.debug.assert(scaling == .amax or scaling == .four_over_six, "quantizeNvfp4 only supports .amax or .four_over_six, got .{s}", .{@tagName(scaling)});
     const grouped = nvfp4Blocks(x, input_global_scale, axis);
     const six = nvfp4Candidate(grouped, 6);
-    const values, const scales = switch (strategy) {
-        .largest_maps_to_six => .{ six.values, six.scales },
-        .best_of_four_or_six => blk: {
+    const values, const scales = switch (scaling) {
+        .amax => .{ six.values, six.scales },
+        .four_over_six => blk: {
             const four = nvfp4Candidate(grouped, 4);
             const use_four = nvfp4Error(four, grouped).cmp(.LT, nvfp4Error(six, grouped));
             break :blk .{
@@ -300,6 +420,7 @@ pub fn quantizeNvfp4(x: Tensor, input_global_scale: ?Tensor, axis: anytype, stra
                 use_four.select(four.scales, six.scales),
             };
         },
+        else => unreachable,
     };
     return .{
         .values = values.reshape(x.shape().withDtype(.f4e2m1)),
@@ -310,8 +431,8 @@ pub fn quantizeNvfp4(x: Tensor, input_global_scale: ?Tensor, axis: anytype, stra
 
 /// NVFP4 quantization of activation rows over their `nvfp4RowScale`, which becomes
 /// the result's global scale, with the reduced axis kept as size 1.
-pub fn quantizeNvfp4Rows(rows: Tensor, axis: anytype, strategy: Nvfp4QuantizationStrategy) QuantizedInput {
-    return quantizeNvfp4(rows, nvfp4RowScale(rows, axis), axis, strategy);
+pub fn quantizeNvfp4Rows(rows: Tensor, axis: anytype, scaling: Quantizer.Scaling) QuantizedInput {
+    return quantizeNvfp4(rows, nvfp4RowScale(rows, axis), axis, scaling);
 }
 
 /// The FP32 values an NVFP4 input along `axis` represents.
@@ -525,7 +646,7 @@ test "block FP8 quantization preserves axes and reconstructs constant blocks in 
         const Local = struct {
             const Outputs = struct { values: Tensor, scales: Tensor };
             fn forward(x: Tensor) Outputs {
-                const input = quantizeBlockFp8(x, .k, 128, dtype, .f32);
+                const input = quantizeBlockFp8(x, .k, 128, dtype, .f32, .amax);
                 return .{ .values = input.values.convert(.f32), .scales = input.scales };
             }
         };
@@ -576,8 +697,8 @@ test "NVFP4 four-or-six keeps the block scale with the lower error" {
         }
 
         fn forward(x: Tensor) Outputs {
-            const best = quantizeNvfp4(x, null, .k, .best_of_four_or_six);
-            return .{ .six = reconstruct(quantizeNvfp4(x, null, .k, .largest_maps_to_six)), .best = reconstruct(best), .scales = best.scales.convert(.f32) };
+            const best = quantizeNvfp4(x, null, .k, .four_over_six);
+            return .{ .six = reconstruct(quantizeNvfp4(x, null, .k, .amax)), .best = reconstruct(best), .scales = best.scales.convert(.f32) };
         }
     };
     const x: Tensor = .init(.{ .k = 2 * nvfp4_block_size }, .f32);
@@ -654,7 +775,7 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
         const Local = struct {
             const Outputs = struct { values: Tensor, scales: Tensor };
             fn forward(x: Tensor) Outputs {
-                const input = quantizeBlockFp8(x, .k, 32, dtype, .f8e8m0);
+                const input = quantizeBlockFp8(x, .k, 32, dtype, .f8e8m0, .ceil_pow2);
                 return .{ .values = input.values.convert(.f32), .scales = input.scales.convert(.f32) };
             }
         };
@@ -705,4 +826,116 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
             try std.testing.expectEqual(expected, value);
         }
     }
+}
+
+test "Quantizer validation and equality" {
+    const nvfp4_static: Quantizer = .{ .scheme = .nvfp4, .scale = .amax, .outer_scale = .static };
+    const nvfp4_dynamic: Quantizer = .{ .scheme = .nvfp4, .scale = .amax, .outer_scale = .ceil_pow2 };
+    const nvfp4_46: Quantizer = .{ .scheme = .nvfp4, .scale = .four_over_six, .outer_scale = .ceil_pow2 };
+
+    inline for (.{
+        Quantizer{ .scheme = .mxfp8, .scale = .ceil_pow2 },
+        Quantizer{ .scheme = .mxfp8, .scale = .floor_pow2 },
+        Quantizer{ .scheme = .mxfp4, .scale = .ceil_pow2 },
+        Quantizer{ .scheme = .mxfp4, .scale = .floor_pow2 },
+        Quantizer{ .scheme = .fp8_block128, .scale = .amax },
+        Quantizer{ .scheme = .fp8_block128, .scale = .ceil_pow2 },
+        Quantizer{ .scheme = .fp8_block32, .scale = .amax },
+        Quantizer{ .scheme = .fp8_block32, .scale = .ceil_pow2 },
+        Quantizer{ .scheme = .fp8_per_channel, .scale = .amax },
+        Quantizer{ .scheme = .fp8_per_tensor, .scale = .amax },
+        Quantizer{ .scheme = .fp8_per_tensor, .scale = .ceil_pow2 },
+        Quantizer{ .scheme = .fp8_per_tensor, .scale = .static },
+        nvfp4_static,
+        nvfp4_dynamic,
+        nvfp4_46,
+    }) |q| {
+        q.validate();
+        try std.testing.expect(q.eql(q));
+    }
+    try std.testing.expect(!nvfp4_static.eql(nvfp4_dynamic));
+    try std.testing.expect(!nvfp4_dynamic.eql(nvfp4_46));
+}
+
+test "Quantizer.quantize lowers supported configs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const Local = struct {
+        const Outputs = struct { values: Tensor, scales: Tensor };
+        fn call(x: Tensor, q: Quantizer) Outputs {
+            const input_scale: ?Quantization.GlobalScale = if (q.scale == .static or q.outer_scale == .static)
+                .{ .value = Tensor.scalar(1.0, .f32), .operation = .multiply }
+            else
+                null;
+            const res = q.quantize(x, .in, input_scale);
+            return .{ .values = res.values.convert(.f32), .scales = res.scales.convert(.f32) };
+        }
+    };
+    const x: Tensor = .init(.{ .r = 2, .in = 128 }, .f32);
+    const configs = [_]Quantizer{
+        .{ .scheme = .nvfp4, .scale = .amax, .outer_scale = .static },
+        .{ .scheme = .nvfp4, .scale = .amax, .outer_scale = .ceil_pow2 },
+        .{ .scheme = .nvfp4, .scale = .four_over_six, .outer_scale = .ceil_pow2 },
+        .{ .scheme = .mxfp4, .scale = .ceil_pow2 },
+        .{ .scheme = .mxfp4, .scale = .floor_pow2 },
+        .{ .scheme = .mxfp8, .scale = .ceil_pow2 },
+        .{ .scheme = .mxfp8, .scale = .floor_pow2 },
+        .{ .scheme = .fp8_block32, .scale = .amax },
+        .{ .scheme = .fp8_block32, .scale = .ceil_pow2 },
+        .{ .scheme = .fp8_block32, .scale = .floor_pow2 },
+        .{ .scheme = .fp8_block128, .scale = .amax },
+        .{ .scheme = .fp8_block128, .scale = .ceil_pow2 },
+        .{ .scheme = .fp8_block128, .scale = .floor_pow2 },
+        .{ .scheme = .fp8_per_channel, .scale = .amax },
+        .{ .scheme = .fp8_per_channel, .scale = .ceil_pow2 },
+        .{ .scheme = .fp8_per_tensor, .scale = .amax },
+        .{ .scheme = .fp8_per_tensor, .scale = .ceil_pow2 },
+        .{ .scheme = .fp8_per_tensor, .scale = .floor_pow2 },
+        .{ .scheme = .fp8_per_tensor, .scale = .static },
+    };
+    for (configs) |cfg| {
+        var exe = try platform.compileFn(allocator, io, Local.call, .{ x, cfg }, .{});
+        defer exe.deinit();
+        try zml.testing.expectEqualShapes(x.shape(), exe.output_shapes[0]);
+        if (cfg.scheme == .fp8_per_tensor) {
+            try zml.testing.expectEqualShapes(Shape.init(.{}, .f32), exe.output_shapes[1]);
+        }
+    }
+}
+
+test "floorPowerOfTwo rounds positive normal values down to power-of-two boundaries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const Local = struct {
+        fn call(x: Tensor) Tensor {
+            return floorPowerOfTwo(x);
+        }
+    };
+    const one_bits: u32 = @bitCast(@as(f32, 1.0));
+    const host = [_]f32{
+        @bitCast(one_bits - 1), // just below 1.0 -> 0.5
+        1.0,
+        @bitCast(one_bits + 1), // just above 1.0 -> 1.0
+        1.9999999,
+        2.0,
+        3.5,
+        0.125,
+        0.24,
+    };
+    const expected = [_]f32{ 0.5, 1.0, 1.0, 1.0, 2.0, 2.0, 0.125, 0.125 };
+    const x: Tensor = .init(.{ .n = host.len }, .f32);
+    var exe = try platform.compileFn(allocator, io, Local.call, .{x}, .{});
+    defer exe.deinit();
+    var buffer = try zml.Buffer.fromBytes(io, platform, x.shape(), std.mem.asBytes(&host));
+    defer buffer.deinit();
+    var output: zml.Buffer = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{buffer}, .{&output}, .{ .wait = true });
+    defer output.deinit();
+    var result = try output.toSliceAlloc(allocator, io);
+    defer result.free(allocator);
+    try std.testing.expectEqualSlices(f32, &expected, result.constItems(f32));
 }
