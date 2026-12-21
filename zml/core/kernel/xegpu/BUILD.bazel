@@ -1,0 +1,9 @@
+package(default_visibility = ["//zml/core/kernel:__pkg__"])
+
+filegroup(
+    name = "xegpu",
+    srcs = [
+        "test.zig",
+        "xegpu.zig",
+    ],
+)
