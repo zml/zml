@@ -946,6 +946,13 @@ const rocm = struct {
             return c.avcodec_default_get_format(context, formats);
         }
 
+        // The driver decodes an H.264 picture to zeros when its first slice has an escape byte (00 00 03)
+        // in its first 64 bytes, as flat pictures do, and reports success.
+        // shortcut: H.264 is decoded in software; remove this once the driver ROCm ships decodes them.
+        if (context.*.codec_id == c.AV_CODEC_ID_H264) {
+            return softwareFormat(formats);
+        }
+
         const hip = loadHip() catch return softwareFormat(formats);
         var maybe_frames_reference: ?*c.AVBufferRef = null;
         // A stream the hardware can't decode (a profile, a size) decodes in software.
@@ -1056,22 +1063,16 @@ const rocm = struct {
             return error.HipSetDeviceFailed;
         }
 
-        // HIP owns the descriptor it imports, and the mapping owns this one.
-        const fd = std.c.dup(object.fd);
-        if (fd < 0) {
-            return error.DmaBufDupFailed;
-        }
-
         const handle_desc: ExternalMemoryHandleDesc = .{
             .type = external_memory_handle_type_opaque_fd,
-            .handle = .{ .fd = fd },
+            // Not a duplicate: HIP does not close the descriptor it imports.
+            .handle = .{ .fd = object.fd },
             .size = object.size,
             .flags = 0,
             .reserved = @splat(0),
         };
         var maybe_external_memory: ?*anyopaque = null;
         if (hip.import_external_memory(&maybe_external_memory, &handle_desc) != 0) {
-            _ = std.c.close(fd);
             return error.HipDmaBufImportFailed;
         }
 
