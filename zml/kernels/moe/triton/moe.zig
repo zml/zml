@@ -9,7 +9,6 @@ const std = @import("std");
 
 const Activation = @import("zml/kernels/moe/api").Activation;
 const quantization = @import("zml/quantization");
-const Quantizer = quantization.Quantizer;
 const Quantization = quantization.Quantization;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const zml = @import("zml/core");
@@ -1144,7 +1143,7 @@ pub const QuantizeNvfp4Rows = struct {
         input_dtype: DType,
         /// E4M3FN block scales, optionally stored as I8 bytes.
         scale_dtype: DType,
-        strategy: Quantizer.Scaling,
+        four_over_six: bool,
         /// Applied to input rows holding the gate values then the up values.
         activation: ?Activation,
         /// The dtype of each row's weight, applied after the activation.
@@ -1209,22 +1208,18 @@ pub const QuantizeNvfp4Rows = struct {
         const even = b.reshape(parts[0].div(row_scale), &.{ @divExact(half, 8), 8 });
         const odd = b.reshape(parts[1].div(row_scale), &.{ @divExact(half, 8), 8 });
         const six = candidate(b, even, odd, 6);
-        const chosen: Candidate = switch (c.strategy) {
-            .amax => six,
-            .four_over_six => blk: {
-                // The finer steps of amax/4 give up the largest value; ties keep amax/6.
-                const four = candidate(b, even, odd, 4);
-                const use_four = four.err.lt(six.err);
-                const use_four_values = use_four.expandDims(1);
-                break :blk .{
-                    .even = b.select(b.broadcastTo(use_four_values, six.even.shape().constSlice()), four.even, six.even),
-                    .odd = b.select(b.broadcastTo(use_four_values, six.odd.shape().constSlice()), four.odd, six.odd),
-                    .scales = b.select(use_four, four.scales, six.scales),
-                    .err = six.err,
-                };
-            },
-            else => std.debug.panic("Triton NVFP4 row quantization only supports .amax or .four_over_six, got .{s}", .{@tagName(c.strategy)}),
-        };
+        const chosen: Candidate = if (c.four_over_six) blk: {
+            // The finer steps of amax/4 give up the largest value; ties keep amax/6.
+            const four = candidate(b, even, odd, 4);
+            const use_four = four.err.lt(six.err);
+            const use_four_values = use_four.expandDims(1);
+            break :blk .{
+                .even = b.select(b.broadcastTo(use_four_values, six.even.shape().constSlice()), four.even, six.even),
+                .odd = b.select(b.broadcastTo(use_four_values, six.odd.shape().constSlice()), four.odd, six.odd),
+                .scales = b.select(use_four, four.scales, six.scales),
+                .err = six.err,
+            };
+        } else six;
 
         const packed_values = b.reshape(chosen.even.add(chosen.odd.mul(16)), &.{half}).to(.i8);
         b.storeOpts(a.values.addPtr(row.mul(pairs).add(pair)), packed_values, .{ .mask = in_row });
@@ -1283,7 +1278,7 @@ test "NVFP4 row quantization emits native E4M3FN or byte scales" {
             .width = 80,
             .input_dtype = .bf16,
             .scale_dtype = scale_dtype,
-            .strategy = .four_over_six,
+            .four_over_six = true,
             .activation = null,
             .weight_dtype = null,
         });

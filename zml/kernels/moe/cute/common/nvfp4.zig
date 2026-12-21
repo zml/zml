@@ -3,7 +3,6 @@
 //! activation scales.
 const std = @import("std");
 
-const Quantizer = @import("zml/quantization").Quantizer;
 const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
@@ -175,7 +174,7 @@ pub const RowQuantConfig = struct {
     capacity: i64,
     /// Route `r` goes to row `r * group_size`; `route_map` is not read.
     direct: bool = false,
-    strategy: Quantizer.Scaling,
+    four_over_six: bool = false,
     /// Input rows hold interleaved gate and up values, activated before their quantization.
     activation: ?CappedSwiglu = null,
     /// Input rows per entry of `pre_scale`, which multiplies them first; null leaves them as they are.
@@ -197,7 +196,7 @@ const quantize_rows_kernel_name = "nvfp4_cute_quantize_rows_kernel";
 /// without calibrated activation scales. As `quantization.quantizeNvfp4Rows`, for each row:
 ///   1. `row_scale` is the power of two at or above `max|row| / 1536`, computed from the
 ///      row itself: the block scales of `row / row_scale` then fit E4M3;
-///   2. every 16-value block of `row / row_scale` takes the E4M3 scale `cfg.strategy` picks;
+///   2. every 16-value block of `row / row_scale` takes the E4M3 scale `cfg.four_over_six` selects;
 ///   3. values are rounded to E2M1 against the scale of their block.
 /// The GEMM reads `q` and `s`, and its output for the row is then multiplied by its entry
 /// of `row_scale`, `[rows]` FP32. Rows are scattered to the physical rows of their routes
@@ -356,16 +355,12 @@ fn quantizeRowsKernel(b: *B, cfg: RowQuantConfig) cute.FinishError!void {
     block_maximum = block_maximum.maximum(b.shuffleXor(block_maximum, 1));
 
     const six = blockCandidate(b, values, block_maximum, 6);
-    const chosen: struct { word: V, bits: V } = switch (cfg.strategy) {
-        .amax => .{ .word = six.word, .bits = six.bits },
-        .four_over_six => blk: {
-            // The finer steps of amax/4 give up the largest value; ties keep amax/6.
-            const four = blockCandidate(b, values, block_maximum, 4);
-            const use_four = four.err.lt(six.err);
-            break :blk .{ .word = b.select(use_four, four.word, six.word), .bits = b.select(use_four, four.bits, six.bits) };
-        },
-        else => std.debug.panic("CuTe NVFP4 row quantization only supports .amax or .four_over_six, got .{s}", .{@tagName(cfg.strategy)}),
-    };
+    const chosen: struct { word: V, bits: V } = if (cfg.four_over_six) blk: {
+        // The finer steps of amax/4 give up the largest value; ties keep amax/6.
+        const four = blockCandidate(b, values, block_maximum, 4);
+        const use_four = four.err.lt(six.err);
+        break :blk .{ .word = b.select(use_four, four.word, six.word), .bits = b.select(use_four, four.bits, six.bits) };
+    } else .{ .word = six.word, .bits = six.bits };
 
     const block = safe_word.div(2);
     var in_range_scope = b.openIf(in_range);
@@ -436,7 +431,7 @@ test "NVFP4 CuTe row quantization emits with and without the activation" {
             .group_size = 16,
             .capacity = tokens * 8,
             .direct = tokens == 1,
-            .strategy = .four_over_six,
+            .four_over_six = true,
         });
         defer std.testing.allocator.free(plain);
         try std.testing.expect(std.mem.indexOf(u8, plain, "cvt.rn.satfinite.e2m1x2.f32") != null);
@@ -447,7 +442,7 @@ test "NVFP4 CuTe row quantization emits with and without the activation" {
             .group_size = 16,
             .capacity = tokens * 8,
             .direct = tokens == 1,
-            .strategy = .four_over_six,
+            .four_over_six = true,
             .activation = .{ .gate_cap = 4, .up_cap = 25 },
             .pre_scale_rows = 8,
             .weights = true,

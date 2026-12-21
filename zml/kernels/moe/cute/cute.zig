@@ -179,7 +179,7 @@ pub fn fusedExperts(
                 .activation = options.activation,
                 .routing_weight_placement = options.routing_weight_placement,
                 // Without calibrated input scales, activations are quantized row by row.
-                .row_scaled = if (f.act == null) .{ .strategy = options.nvfp4_input_scale } else null,
+                .row_scaled = if (f.act == null) .{ .scaling = options.nvfp4_input_scale } else null,
             };
             break :nvfp4 switch (currentArch()) {
                 .sm10x => common.forwardNvfp4(sm10x.nvfp4_persistent, tokens, hidden, intermediate, experts, topk, a, opts),

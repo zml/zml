@@ -567,13 +567,14 @@ const RowPrologue = struct {
 /// BF16 GEMMs, then normalized by a power of two that keeps their block scales in E4M3's
 /// normal range, so no calibrated input scale is needed. The row scale and the expert's
 /// global scale dequantize the output of each route.
-fn nvfp4Operand(x: Tensor, linear: nn.Linear, ids: Tensor, strategy: quantization.Quantizer.Scaling, prologue: RowPrologue) Operand {
-    const quantized = quantizeNvfp4Rows(x, strategy, prologue);
+fn nvfp4Operand(x: Tensor, linear: nn.Linear, ids: Tensor, scaling: quantization.Quantizer.Scaling, prologue: RowPrologue) Operand {
+    const quantized = quantizeNvfp4Rows(x, scaling, prologue);
     return .{ .input = quantized.values, .input_scale = quantized.scales, .output_scale = nvfp4OutputScale(quantized.global_scale, linear.quantization.?, ids) };
 }
 
 /// The rows of `x` after their prologue, as packed FP4 bytes, block scales and row scales.
-fn quantizeNvfp4Rows(x: Tensor, strategy: quantization.Quantizer.Scaling, prologue: RowPrologue) quantization.QuantizedInput {
+fn quantizeNvfp4Rows(x: Tensor, scaling: quantization.Quantizer.Scaling, prologue: RowPrologue) quantization.QuantizedInput {
+    stdx.debug.assert(scaling.eql(.{ .strategy = .amax }) or scaling.eql(.{ .strategy = .four_over_six }), "Triton NVFP4 row quantization only supports unrounded .amax or .four_over_six, got .{s}", .{@tagName(scaling.strategy)});
     const input = x.withTags(.{ .token, .in });
     const rows = input.dim(.token);
     const width = if (prologue.activation != null) @divExact(input.dim(.in), 2) else input.dim(.in);
@@ -590,7 +591,7 @@ fn quantizeNvfp4Rows(x: Tensor, strategy: quantization.Quantizer.Scaling, prolog
                 .width = width,
                 .input_dtype = toDType(input.dtype()),
                 .scale_dtype = toDType(scale_dtype),
-                .strategy = strategy,
+                .four_over_six = scaling.strategy == .four_over_six,
                 .activation = prologue.activation,
                 .weight_dtype = if (prologue.weights) |weights| toDType(weights.dtype()) else null,
             },
@@ -843,30 +844,30 @@ test "NVFP4 row quantization matches the reference quantizer" {
             return quantization.dequantizeNvfp4(.{ .values = quantized.values, .scales = scales, .global_scale = quantized.global_scale }, .in).reshape(shape);
         }
 
-        fn forward(tokens: i64, width: i64, activated: bool, strategy: quantization.Quantizer.Scaling) Outputs {
+        fn forward(tokens: i64, width: i64, activated: bool, scaling: quantization.Quantizer.Scaling) Outputs {
             const x = rows(tokens, if (activated) 2 * width else width);
             const weights: ?Tensor = if (activated) Tensor.iota(Shape.init(.{ .token = tokens }, .i32), .token).addConstant(1).convert(.f32).scale(0.125) else null;
             const shape = Shape.init(.{ .token = tokens, .in = width }, .f32);
 
             var reference = if (activated) activation.applyActivation(x.rename(.{ .in = .out }), .concatenated).rename(.{ .out = .in }) else x.convert(.f32);
             if (weights) |w| reference = reference.mul(w.broad(reference.shape()));
-            const expected = quantization.quantizeNvfp4Rows(reference.convert(.bf16).optimizationBarrier().convert(.f32), .in, strategy);
+            const expected = quantization.quantizeNvfp4Rows(reference.convert(.bf16).optimizationBarrier().convert(.f32), .in, scaling);
 
-            var actual = quantizeNvfp4Rows(x, strategy, .{ .activation = if (activated) activation else null, .weights = weights });
+            var actual = quantizeNvfp4Rows(x, scaling, .{ .activation = if (activated) activation else null, .weights = weights });
             // The kernel packs two FP4 values per byte.
             actual.values = actual.values.bitCast(.f4e2m1).reshape(shape.withDtype(.f4e2m1));
             return .{ .actual = dequantize(actual, shape), .expected = dequantize(expected, shape) };
         }
     };
 
-    const cases = [_]struct { tokens: i64, width: i64, activated: bool, strategy: quantization.Quantizer.Scaling }{
-        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .amax },
-        .{ .tokens = 7, .width = 2304, .activated = false, .strategy = .four_over_six },
-        .{ .tokens = 9, .width = 1152, .activated = true, .strategy = .four_over_six },
-        .{ .tokens = 3, .width = 256, .activated = false, .strategy = .four_over_six },
+    const cases = [_]struct { tokens: i64, width: i64, activated: bool, scaling: quantization.Quantizer.Scaling }{
+        .{ .tokens = 7, .width = 2304, .activated = false, .scaling = .{ .strategy = .amax } },
+        .{ .tokens = 7, .width = 2304, .activated = false, .scaling = .{ .strategy = .four_over_six } },
+        .{ .tokens = 9, .width = 1152, .activated = true, .scaling = .{ .strategy = .four_over_six } },
+        .{ .tokens = 3, .width = 256, .activated = false, .scaling = .{ .strategy = .four_over_six } },
     };
     for (cases) |case| {
-        var exe = try platform.compileFn(allocator, io, Local.forward, .{ case.tokens, case.width, case.activated, case.strategy }, .{});
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{ case.tokens, case.width, case.activated, case.scaling }, .{});
         defer exe.deinit();
         var output: zml.Bufferized(Local.Outputs) = undefined;
         var runner = try exe.runner(allocator);
@@ -876,7 +877,7 @@ test "NVFP4 row quantization matches the reference quantizer" {
         // Plain rows quantize exactly; activated rows may round a BF16 ulp apart.
         const tolerance: f32 = if (case.activated) 0.02 else 0;
         zml.testing.expectClose(io, output.expected, output.actual, .{ .absolute_tolerance = tolerance, .relative_tolerance = tolerance }) catch |err| {
-            log.warn("NVFP4 row quantization failed for tokens={}, width={}, activated={}, strategy={s}", .{ case.tokens, case.width, case.activated, @tagName(case.strategy) });
+            log.warn("NVFP4 row quantization failed for tokens={}, width={}, activated={}, scaling={s}", .{ case.tokens, case.width, case.activated, @tagName(case.scaling.strategy) });
             return err;
         };
     }
@@ -891,7 +892,7 @@ test "NVFP4 routed GEMM matches dequantized operands" {
     const Local = struct {
         const Outputs = struct { actual: Tensor, expected: Tensor };
 
-        fn forward(x: Tensor, w: Tensor, scales: Tensor, ids: Tensor, strategy: quantization.Quantizer.Scaling) Outputs {
+        fn forward(x: Tensor, w: Tensor, scales: Tensor, ids: Tensor, scaling: quantization.Quantizer.Scaling) Outputs {
             const linear: nn.Linear = .{
                 .weight = w.convert(.f4e2m1),
                 .tag = Shape.toTag(.in),
@@ -901,7 +902,7 @@ test "NVFP4 routed GEMM matches dequantized operands" {
                 .activation = .{ .swiglu = .{} },
                 .quantize_input = false,
                 .routing_weight_placement = .before_down,
-                .nvfp4_input_scale = strategy,
+                .nvfp4_input_scale = scaling,
             }, .{});
             const config = launchConfig(zml.Compiler.current().platform, .nvfp4, x.dim(.token));
             const routing = prepareRouting(ids, w.dim(.expert), @intCast(config.block_size_m));
@@ -931,18 +932,18 @@ test "NVFP4 routed GEMM matches dequantized operands" {
         }
     };
 
-    const cases = [_]struct { tokens: i64, strategy: quantization.Quantizer.Scaling }{
-        .{ .tokens = 1, .strategy = .amax },
-        .{ .tokens = 17, .strategy = .amax },
-        .{ .tokens = 40, .strategy = .amax },
-        .{ .tokens = 17, .strategy = .four_over_six },
+    const cases = [_]struct { tokens: i64, scaling: quantization.Quantizer.Scaling }{
+        .{ .tokens = 1, .scaling = .{ .strategy = .amax } },
+        .{ .tokens = 17, .scaling = .{ .strategy = .amax } },
+        .{ .tokens = 40, .scaling = .{ .strategy = .amax } },
+        .{ .tokens = 17, .scaling = .{ .strategy = .four_over_six } },
     };
     for (cases) |case| {
         const x: Tensor = .init(.{ .token = case.tokens, .in = 256 }, .bf16);
         const w: Tensor = .init(.{ .expert = 8, .out = 48, .in = 256 }, .f32);
         const scales: Tensor = .init(.{ .expert = 8, .out = 48, .sc = 16 }, .f32);
         const ids: Tensor = .init(.{ .token = case.tokens, .topk = 1 }, .i32);
-        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales, ids, case.strategy }, .{});
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, w, scales, ids, case.scaling }, .{});
         defer exe.deinit();
         var buffers: [4]zml.Buffer = undefined;
         var initialized: usize = 0;

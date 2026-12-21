@@ -19,7 +19,7 @@ pub const Options = struct {
     /// Norms computed inside the MoE; none by default.
     normalize: Normalize = .{},
     /// How quantized NVFP4 activations pick the E4M3 scale of each block.
-    nvfp4_input_scale: Quantizer.Scaling = .amax,
+    nvfp4_input_scale: Quantizer.Scaling = .{ .strategy = .amax },
 };
 
 /// Where the MoE normalizes. Sites are independent; null skips a site.

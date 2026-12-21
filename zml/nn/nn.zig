@@ -253,7 +253,7 @@ test "block128 scaled dot layouts" {
 
         fn forward(x: Tensor, w: Tensor, scales: Tensor, fp8: DataType, prequantized: bool) Outputs {
             const weight = w.convert(fp8);
-            const input = quantization.quantizeBlockFp8(x, .k, 128, fp8, .f32, .amax);
+            const input = quantization.quantizeBlockFp8(x, .k, 128, fp8, .f32, .{ .strategy = .amax });
             const linear: Linear = .{ .weight = weight, .tag = Shape.toTag(.k), .quantization = .{ .scheme = .fp8_block128, .scales = scales } };
             return .{
                 .linear = linear.forward(x, .bf16),

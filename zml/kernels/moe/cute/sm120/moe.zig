@@ -26,10 +26,10 @@ pub fn validateOptions(opts: ApiOptions) void {
         .swiglu => |swiglu| {
             stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
             stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
-            stdx.debug.assert(opts.nvfp4_input_scale == .amax, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
+            stdx.debug.assert(opts.nvfp4_input_scale.eql(.{ .strategy = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
         },
-        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale == .amax, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
-        .geglu_tanh => stdx.debug.assert(!opts.quantize_input and opts.nvfp4_input_scale == .amax, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
+        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale.eql(.{ .strategy = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
+        .geglu_tanh => stdx.debug.assert(!opts.quantize_input and opts.nvfp4_input_scale.eql(.{ .strategy = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
         else => stdx.debug.panic("cute SM120 backend only accepts relu2, swiglu, capped swiglu and geglu_tanh activations, got {}", .{opts.activation}),
     }
 }
