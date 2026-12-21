@@ -5,7 +5,7 @@ def repo():
         name = "translate-c",
         # Use the ZML GitHub mirror because Codeberg is unreliable.
         remote = "https://github.com/zml/translate-c",
-        # 2.0.0
-        commit = "0da7a16c3235b935b82421646076e0657cda21f6",
+        # benjamin/dpdk-0.17.1
+        commit = "80d4c99be401632e6db4c43a26a97cea2da21715",
         build_file = Label("//third_party/translate-c:translate-c.bazel"),
     )
