@@ -680,70 +680,10 @@ pub fn View(comptime T: type) type {
             offset: usize,
         };
 
-        /// The parts of the view this process holds, one per region of the
-        /// array it holds, in device order. In a job of several processes, a
-        /// sharded array's regions are only on the processes of their devices,
-        /// and the others must not be accessed: a process writes its part
-        /// through these, as through JAX's `Array.addressable_shards`. Each
-        /// region must be a range of the array's row-major order, as when the
-        /// array is split on its leading axis.
-        pub fn addressableShards(self: Self) ShardIterator {
-            return .{ .view = self };
-        }
-
-        /// A part of a view that this process holds.
-        pub const Shard = struct {
-            /// Position of the first element, relative to the view it comes from.
-            offset: usize,
-            view: Self,
-        };
-
-        pub const ShardIterator = struct {
-            view: Self,
-            next_region: usize = 0,
-
-            pub fn next(self: *ShardIterator) ?Shard {
-                const v = self.view;
-                // An empty view, such as `empty`, may have no mapping.
-                if (v.len == 0) return null;
-                const regions = v.mapping.allocations.regions.constSlice();
-                const origins = v.mapping.allocations.entries.items(.origin);
-                while (self.next_region < regions.len) {
-                    const region = regions[self.next_region];
-                    self.next_region += 1;
-                    const bounds = v.regionBounds(origins[region.start]);
-                    const start = @max(bounds.start, v.start);
-                    const end = @min(bounds.end, v.start + v.len);
-                    if (start < end) return .{ .offset = start - v.start, .view = v.slice(start - v.start, end - start) };
-                }
-                return null;
-            }
-        };
-
-        /// The region starting at `origin` as a range of the array's row-major
-        /// order, which it must be: axes of one element, then any axis, then
-        /// whole axes.
-        fn regionBounds(self: *const Self, origin: Coordinates) Bounds {
-            const shape_ = self.mapping.packed_shape;
-            var start: usize = 0;
-            var len: usize = 1;
-            var whole_axes_only = false;
-            for (0..shape_.rank()) |axis| {
-                const dim: usize = @intCast(shape_.dim(axis));
-                // The last region of an uneven split stops at the array's end.
-                const extent = @min(@as(usize, @intCast(self.mapping.shard_shape.dim(axis))), dim - origin.axes[axis]);
-                stdx.debug.assert(!whole_axes_only or extent == dim, "addressableShards needs regions that are ranges of the array's row-major order, as when the array is split on its leading axis, got shards of {f} in {f}", .{ self.mapping.shard_shape, shape_ });
-                if (extent != 1) whole_axes_only = true;
-                start = start * dim + origin.axes[axis];
-                len *= extent;
-            }
-            return .{ .start = start, .end = start + len };
-        }
-
         /// Locate the region holding an element, retaining its shard-local
         /// coordinates for physical addressing.
         fn locate(self: *const Self, global: Coordinates) Location {
-            return self.find(global) orelse @panic("No region of this process holds the element: in a job of several processes, write through `addressableShards`.");
+            return self.find(global) orelse @panic("No region of this process holds the element: in a job of several processes, only the shards of its own devices are accessible.");
         }
 
         fn find(self: *const Self, global: Coordinates) ?Location {
