@@ -257,6 +257,14 @@ fn openDecoderDevice(platform: *const zml.Platform, pjrt_device: *const pjrt.Dev
 
 /// Makes `context` decode on `hardware_device` (from HardwarePool); call before avcodec_open2.
 pub fn useDecoderDevice(platform: *const zml.Platform, context: *c.AVCodecContext, hardware_device: *c.AVBufferRef) !void {
+    // The driver decodes an H.264 picture to zeros when its first slice has an escape byte (00 00 03)
+    // in its first 64 bytes, as flat pictures do, and reports success.
+    // shortcut: H.264 is decoded in software; remove this once the driver ROCm ships decodes them.
+    if (platform.target == .rocm and context.codec_id == c.AV_CODEC_ID_H264) {
+        context.thread_count = rocm.software_thread_count;
+        return;
+    }
+
     context.hw_device_ctx = c.av_buffer_ref(hardware_device) orelse return error.OutOfMemory;
     switch (platform.target) {
         .rocm => {
@@ -878,6 +886,9 @@ const oneapi = struct {
 /// VA-API decoding on AMD GPUs. Each surface of a decoder's pool is imported into HIP once, and
 /// every frame decoded into it is viewed in place, so XLA reads the decoder's memory directly.
 const rocm = struct {
+    /// FFmpeg decodes on one thread by default.
+    const software_thread_count = 8;
+
     /// hipExternalMemoryHandleDesc and hipExternalMemoryBufferDesc from hip/hip_runtime_api.h,
     /// declared here rather than translating the whole header.
     const ExternalMemoryHandleDesc = extern struct {
@@ -944,13 +955,6 @@ const rocm = struct {
     pub fn getFormat(context: [*c]c.AVCodecContext, formats: [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
         if (!offersVaapi(formats)) {
             return c.avcodec_default_get_format(context, formats);
-        }
-
-        // The driver decodes an H.264 picture to zeros when its first slice has an escape byte (00 00 03)
-        // in its first 64 bytes, as flat pictures do, and reports success.
-        // shortcut: H.264 is decoded in software; remove this once the driver ROCm ships decodes them.
-        if (context.*.codec_id == c.AV_CODEC_ID_H264) {
-            return softwareFormat(formats);
         }
 
         const hip = loadHip() catch return softwareFormat(formats);
