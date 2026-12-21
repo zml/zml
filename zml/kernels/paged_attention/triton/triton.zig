@@ -132,7 +132,7 @@ fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Co
     }
     const platform = zml.Compiler.current().platform;
     if (platform.target == .oneapi) {
-        if (long_prefill and options.head_dim >= 256) {
+        if (long_prefill) {
             tile_size = 64;
             num_warps = 32;
         }

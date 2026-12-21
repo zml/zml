@@ -284,6 +284,19 @@ test "Backend.auto selects triton on oneAPI" {
 }
 
 test pagedAttention {
+    try expectBackendsAgree(16, 32);
+}
+
+test "pagedAttention with the oneAPI kernel of long prefills" {
+    if (zml.testing.env().target != .oneapi) {
+        return error.SkipZigTest;
+    }
+
+    try expectBackendsAgree(128, 128);
+}
+
+/// Prefills two pages of a sequence beside decoding ones, on every available backend.
+fn expectBackendsAgree(comptime page_size: comptime_int, comptime head_dim: comptime_int) !void {
     const platform = zml.testing.env();
     const reference_backend: Backend = if (Backend.triton.isAvailable(platform))
         .triton
@@ -298,9 +311,8 @@ test pagedAttention {
     const arena = arena_state.allocator();
 
     const num_pages = 64;
-    const page_size = 16;
     const max_num_pages = 16;
-    const prefill_token_count = 32;
+    const prefill_token_count = 2 * page_size;
     const num_prefill = 1;
     const num_decode = 6;
     const active_batch_size = num_prefill + num_decode;
@@ -311,13 +323,13 @@ test pagedAttention {
     const num_kv_heads = tp.numPartitionsForLogicalAxis(.model);
     const partition = .{ .hkv = .model };
     const tensors: struct { q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, kv_cache: KvCache } = .{
-        .q = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hg = 4, .hd = 32 }, dt)).withPartitioning(tp, partition),
-        .k = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
-        .v = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
+        .q = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hg = 4, .hd = head_dim }, dt)).withPartitioning(tp, partition),
+        .k = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = head_dim }, dt)).withPartitioning(tp, partition),
+        .v = zml.Tensor.fromShape(.init(.{ .b = query_token_count, .hkv = num_kv_heads, .hd = head_dim }, dt)).withPartitioning(tp, partition),
         .kv_cache = .{
             .split = .{
-                .k = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
-                .v = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = 32 }, dt)).withPartitioning(tp, partition),
+                .k = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = head_dim }, dt)).withPartitioning(tp, partition),
+                .v = zml.Tensor.fromShape(.init(.{ .page = num_pages, .k_chunk = page_size, .hkv = num_kv_heads, .hd = head_dim }, dt)).withPartitioning(tp, partition),
             },
         },
     };
@@ -342,7 +354,7 @@ test pagedAttention {
         .num_heads = @intCast(tensors.q.dim(.hg) * tensors.q.dim(.hkv)),
         .num_kv_heads = @intCast(tensors.q.dim(.hkv)),
         .head_dim = @intCast(tensors.q.dim(.hd)),
-        .max_seqlen_q = 16 * 2,
+        .max_seqlen_q = prefill_token_count,
     };
     const triton_parameters: Parameters = .init(.fromBackend(triton_options_args));
     var q = try rng_q.eval(allocator, io, {});
@@ -382,7 +394,11 @@ test pagedAttention {
         0,
     };
 
-    const query_start_len: [batch_size + 1]i32 = .{ 0, 32, 33, 34, 35, 36, 37, 38, 38 };
+    var query_start_len: [batch_size + 1]i32 = @splat(query_token_count);
+    query_start_len[0] = 0;
+    for (query_start_len[num_prefill..active_batch_size], prefill_token_count..) |*start, token_index| {
+        start.* = @intCast(token_index);
+    }
     var triton_parameters_d: zml.Bufferized(Parameters) = .{ .triton = .{
         .block_table = try .fromBytes(io, platform, triton_parameters.triton.block_table.shape(), @ptrCast(&block_table)),
         .seq_lens = try .fromBytes(io, platform, triton_parameters.triton.seq_lens.shape(), @ptrCast(&seq_lens)),
