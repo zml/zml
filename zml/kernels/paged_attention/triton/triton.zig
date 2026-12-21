@@ -15,9 +15,121 @@ fn isOneapiTarget() bool {
     return zml.Compiler.current().platform.target == .oneapi;
 }
 
-fn use2dKernel(all_decode: bool, batch_size: usize, num_kv_heads: usize) bool {
-    // Intel decode spills the 2D whole-sequence kernel; force the 3D split-K path.
-    if (all_decode and isOneapiTarget()) return false;
+fn oneapiSyclAttnDisabled() bool {
+    const raw = std.c.getenv("ZML_ONEAPI_DISABLE_SYCL_ATTN") orelse return false;
+    const val = std.mem.span(raw);
+    return val.len > 0 and !std.mem.eql(u8, val, "0");
+}
+
+fn oneapiPagedDecodeQTile(head_dim: usize, num_queries_per_kv: usize) usize {
+    if (head_dim <= 128) return 4;
+    if (head_dim == 256) return if (num_queries_per_kv <= 2) 2 else 4;
+    return 2;
+}
+
+fn computeOneapiPagedDecodeSplits(
+    batch_size: usize,
+    num_kv_heads: usize,
+    num_queries_per_kv: usize,
+    head_dim: usize,
+    cu_count: usize,
+) usize {
+    const q_tile = oneapiPagedDecodeQTile(head_dim, num_queries_per_kv);
+    const num_q_tiles = std.math.divCeil(usize, num_queries_per_kv, q_tile) catch unreachable;
+    const active_2d = batch_size * num_kv_heads * num_q_tiles;
+    const target = @max(cu_count, 1);
+    if (active_2d == 0 or active_2d >= target) return 1;
+    const needed = std.math.divCeil(usize, target, active_2d) catch unreachable;
+    var splits: usize = 1;
+    while (splits < needed and splits < 16) : (splits <<= 1) {}
+    return splits;
+}
+
+fn computeOneapiPagedDecodeScratchBytes(
+    num_tokens: usize,
+    num_q_heads: usize,
+    head_dim: usize,
+    num_splits: usize,
+) i64 {
+    if (num_splits <= 1) return 256;
+    const align256 = struct {
+        fn f(n: usize) usize {
+            return ((n + 255) / 256) * 256;
+        }
+    }.f;
+    const t_h_s = num_tokens * num_q_heads * num_splits;
+    var bytes: usize = 0;
+    bytes += align256(t_h_s * head_dim * 4);
+    bytes += align256(t_h_s * 4);
+    bytes += align256(t_h_s * 4);
+    return @intCast(bytes);
+}
+
+test "OneAPI SYCL paged decode split-K selection and scratch sizing" {
+    // B70 has 32 Xe-cores (cu_count = 32).
+    // Single-pass zero-reduce (splits == 1) when active_2d >= 32:
+    try std.testing.expectEqual(@as(usize, 1), computeOneapiPagedDecodeSplits(16, 2, 4, 128, 32)); // Llama 4G b16
+    try std.testing.expectEqual(@as(usize, 1), computeOneapiPagedDecodeSplits(16, 2, 2, 256, 32)); // Gemma4 sliding 4G b16
+    try std.testing.expectEqual(@as(usize, 1), computeOneapiPagedDecodeSplits(16, 1, 16, 512, 32)); // Gemma4 global 4G b16 (q_tile=2 -> 128 WGs)
+    try std.testing.expectEqual(@as(usize, 1), computeOneapiPagedDecodeSplits(16, 1, 6, 256, 32)); // Qwen3.8 4G b16 (q_tile=4 -> 32 WGs)
+    try std.testing.expectEqual(@as(usize, 1), computeOneapiPagedDecodeSplits(16, 1, 8, 256, 32)); // Qwen3.5/4 4G b16 (q_tile=4 -> 32 WGs)
+    // Split-K fan-out at smaller batches:
+    try std.testing.expectEqual(@as(usize, 2), computeOneapiPagedDecodeSplits(8, 2, 4, 128, 32)); // Llama 4G b8
+    try std.testing.expectEqual(@as(usize, 4), computeOneapiPagedDecodeSplits(4, 2, 4, 128, 32)); // Llama 4G b4
+    try std.testing.expectEqual(@as(usize, 16), computeOneapiPagedDecodeSplits(1, 2, 4, 128, 32)); // Llama 4G b1
+    try std.testing.expectEqual(@as(usize, 4), computeOneapiPagedDecodeSplits(4, 1, 8, 256, 32)); // Qwen3.5 4G b4
+    // Scratch sizing: 256B sentinel when single-pass, 256B-aligned buffers when split-K.
+    try std.testing.expectEqual(@as(i64, 256), computeOneapiPagedDecodeScratchBytes(16, 8, 128, 1));
+    try std.testing.expectEqual(@as(i64, 66560), computeOneapiPagedDecodeScratchBytes(8, 8, 128, 2));
+}
+
+const OneapiPagedDecodeAttrs = struct {
+    scale: f32,
+    sliding_window: i32,
+    num_splits: i32,
+    has_sink: i32,
+    per_token_sinks: i32,
+};
+
+fn canUseOneapiSyclPagedDecode(
+    q: zml.Tensor,
+    k_cache: zml.Tensor,
+    v_cache: zml.Tensor,
+    opts: AttentionOptions,
+    paged_opts: paged.PagedAttentionOptions,
+) bool {
+    const compiler = zml.Compiler.current();
+    if (compiler.platform.target != .oneapi or compiler.manual_computation_depth == 0 or oneapiSyclAttnDisabled()) {
+        return false;
+    }
+    if (!paged_opts.all_decode or paged_opts.max_seqlen_q != 1) return false;
+    if (paged_opts.num_tokens != paged_opts.batch_size) return false;
+    if (opts.mask != .standard or opts.rel_bias != null) return false;
+    if (q.dtype() != .bf16 or k_cache.dtype() != .bf16 or v_cache.dtype() != .bf16) return false;
+    if (paged_opts.head_dim != 64 and paged_opts.head_dim != 128 and paged_opts.head_dim != 256 and paged_opts.head_dim != 512) {
+        return false;
+    }
+    if (q.rank() != 4 or k_cache.rank() != 4 or v_cache.rank() != 4) return false;
+    if (q.shape().hasTag(.b) != 0 or q.shape().hasTag(.hkv) != 1 or q.shape().hasTag(.hg) != 2 or q.shape().hasTag(.hd) != 3) {
+        return false;
+    }
+    if (k_cache.shape().hasTag(.page) != 0 or k_cache.shape().hasTag(.k_chunk) != 1 or k_cache.shape().hasTag(.hkv) != 2 or k_cache.shape().hasTag(.hd) != 3) {
+        return false;
+    }
+    if (v_cache.shape().hasTag(.page) != 0 or v_cache.shape().hasTag(.k_chunk) != 1 or v_cache.shape().hasTag(.hkv) != 2 or v_cache.shape().hasTag(.hd) != 3) {
+        return false;
+    }
+    return k_cache.dim(.hd) == q.dim(.hd) and v_cache.dim(.hd) == q.dim(.hd) and k_cache.dim(.k_chunk) == v_cache.dim(.k_chunk);
+}
+
+fn use2dKernel(all_decode: bool, batch_size: usize, num_kv_heads: usize, cu_count: usize) bool {
+    // On Intel Xe2 (.oneapi), use the zero-reduce 2D kernel once active decode
+    // (sequence * kv_head) programs provide >= 2 workgroups per Xe-core; at
+    // 1 WG/Xe-core, 3D split-K (`unified_attention_oneapi.zig`) hides latency
+    // better via 2x WGs/Xe-core + unmasked 2D block IO.
+    if (all_decode and isOneapiTarget()) {
+        return batch_size * num_kv_heads >= 2 * cu_count;
+    }
     // prefill uses 2D; decode uses 3D until the batch is large enough to
     // provide at least 128 2D launch programs across KV heads.
     if (all_decode) {
@@ -132,9 +244,16 @@ fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Co
     }
     const platform = zml.Compiler.current().platform;
     if (platform.target == .oneapi) {
-        if (long_prefill and options.head_dim >= 256) {
+        if (options.all_decode) {
+            // Avoid triple-buffered K/V register spills in 2D decode and match
+            // Xe2 256-GRF subgroup occupancy (4 warps for hd<=128, 8 for wide heads).
+            num_stages_2d = 1;
+            num_warps = if (options.head_dim >= 256) 8 else 4;
+        } else if (long_prefill and options.head_dim >= 256) {
+            // 32 warps caps Xe2 256-GRF mode to 1 WG/Xe-core; 8 (hd=256) or 16
+            // (hd>=512) warps keep multi-WG latency hiding without spilling.
             tile_size = 64;
-            num_warps = 32;
+            num_warps = if (options.head_dim >= 512) 16 else 8;
         }
         var shared_bytes: usize = std.math.maxInt(usize);
         for (platform.devices) |device| {
@@ -197,25 +316,29 @@ fn select3dConfig(options: paged.PagedAttentionOptions) Config3D {
     num_segments = std.math.ceilPowerOfTwoAssert(usize, num_segments);
     num_segments = @min(num_segments, 128);
     if (options.all_decode and isOneapiTarget()) {
-        // On Intel Xe2 (.oneapi), each 3D decode segment launches 8 warps (256 threads).
-        // Uncapped 64..128 segments saturate workgroup dispatch and force ReduceSegmentsPtr
-        // to stream up to 128 f32 partial head vectors per token/head from VRAM.
-        // Scale the segment cap inversely with 2D (q_block * kv_head) parallelism so we
-        // keep all Xe2 cores busy at b1..b4 while slashing global reduction traffic at b8..b16.
-        const max_oneapi_segments: usize = if (options.num_2d_prgms >= 2 * options.cu_count)
+        // On Intel Xe2 (.oneapi), each 3D decode segment launches 8 warps.
+        // Scale segment count against active (batch * kv_head) programs (rather
+        // than double-counted guard q-blocks) so we keep Xe2 cores busy at b1..b4
+        // while halving ReduceSegmentsPtr VRAM traffic at medium batches.
+        const active_2d_prgms = options.batch_size * options.num_kv_heads;
+        const max_oneapi_segments: usize = if (active_2d_prgms >= options.cu_count / 2)
             4
-        else if (options.num_2d_prgms >= options.cu_count / 2)
+        else if (active_2d_prgms >= options.cu_count / 4)
             8
         else
             16;
-        const min_oneapi_segments: usize = if (options.num_2d_prgms >= options.cu_count)
-            4
+        const min_oneapi_segments: usize = if (active_2d_prgms >= options.cu_count / 2)
+            2
         else
-            8;
+            4;
         num_segments = std.math.clamp(num_segments, min_oneapi_segments, max_oneapi_segments);
-        if (num_segments <= 8) {
-            reduce_num_warps = 1;
-        }
+        // ReduceSegmentsPtr reduces [num_segments, head_dim_padded] f32 along
+        // axis 0. With SIMD16 warps and 128-bit coalesced loads (4 f32/lane),
+        // 1 warp spans 64 head elements, so matching warps to head_dim_padded/64
+        // maps every warp onto axis 1 (zero cross-warp SLM barriers) and keeps
+        // wide heads (hd=256/512) spill-free in 128-GRF mode.
+        const head_dim_padded = std.math.ceilPowerOfTwoAssert(usize, options.head_dim);
+        reduce_num_warps = std.math.clamp(head_dim_padded / 64, 1, 8);
     } else {
         if (options.all_decode) {
             // Keep the number of segments small to then limit reduce cost.
@@ -268,13 +391,13 @@ fn selectSparseConfig(count: usize, batch_size: usize, num_kv_heads: usize, cu_c
         // segment fan-out to <= 16 (<= 8 at medium batch, <= 4 at high batch) avoids
         // launching 64..256 under-utilized segments and slashes SparseReducePtr VRAM traffic.
         const num_2d_prgms = batch_size * num_kv_heads;
-        const max_oneapi_segments: usize = if (num_2d_prgms >= 2 * cu_count)
+        const max_oneapi_segments: usize = if (num_2d_prgms >= cu_count / 2)
             4
-        else if (num_2d_prgms >= cu_count / 2)
+        else if (num_2d_prgms >= cu_count / 4)
             8
         else
             16;
-        const min_oneapi_segments: usize = if (num_2d_prgms >= cu_count) 4 else 8;
+        const min_oneapi_segments: usize = if (num_2d_prgms >= cu_count / 2) 2 else 4;
         const target_segments = std.math.clamp(occupancy_splits, min_oneapi_segments, max_oneapi_segments);
         return .{
             .tile_size = tile,
@@ -418,10 +541,15 @@ pub const paged = struct {
             .scale = opts.scale,
         };
 
+        if (canUseOneapiSyclPagedDecode(q, k_cache, v_cache, opts, paged_attention_opts)) {
+            return pagedDecodeOneapiSycl(parameters, q, k_cache, v_cache, opts, paged_attention_opts);
+        }
+
         const use_2d_kernel = use2dKernel(
             paged_attention_opts.all_decode,
             paged_attention_opts.batch_size,
             paged_attention_opts.num_kv_heads,
+            paged_attention_opts.cu_count,
         );
         const output = if (use_2d_kernel)
             pagedAttention2d(parameters, q, k_cache, v_cache, opts, paged_attention_opts)
@@ -668,7 +796,9 @@ pub const paged = struct {
             .block_q = @intCast(config.block_q),
             .block_m = @intCast(config.block_m),
             .use_fp8 = false,
-            .all_decode = paged_attention_opts.all_decode,
+            // On Intel Xe2 (.oneapi), `all_decode` only toggles `.cg` cache
+            // modifiers, which lower to uncached loads and defeat L2 prefetching.
+            .all_decode = paged_attention_opts.all_decode and !isOneapiTarget(),
             .is_causal = opts.mask.isCausal(),
         };
         log.debug("pagedAttention2d config: {any}", .{kernel_config});
@@ -985,5 +1115,57 @@ pub const paged = struct {
         );
 
         return output.output;
+    }
+
+    pub fn pagedDecodeOneapiSycl(
+        parameters: Parameters,
+        q: zml.Tensor,
+        k_cache: zml.Tensor,
+        v_cache: zml.Tensor,
+        opts: AttentionOptions,
+        paged_opts: PagedAttentionOptions,
+    ) zml.Tensor {
+        const num_queries_per_kv = paged_opts.numQueriesPerKv();
+        const num_splits = computeOneapiPagedDecodeSplits(
+            paged_opts.batch_size,
+            paged_opts.num_kv_heads,
+            num_queries_per_kv,
+            paged_opts.head_dim,
+            paged_opts.cu_count,
+        );
+        const scratch_bytes = computeOneapiPagedDecodeScratchBytes(
+            paged_opts.num_tokens,
+            paged_opts.num_heads,
+            paged_opts.head_dim,
+            num_splits,
+        );
+        const scale: f32 = paged_opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(paged_opts.head_dim))));
+        const sink = if (opts.sink) |s|
+            (if (s.rank() == 2) s.transpose(.{ .b, .h }) else s).convert(.f32)
+        else
+            zml.Tensor.scalar(0, .f32).reshape(.{1});
+        const attrs: OneapiPagedDecodeAttrs = .{
+            .scale = scale,
+            .sliding_window = @intCast(paged_opts.sliding_window),
+            .num_splits = @intCast(num_splits),
+            .has_sink = if (opts.sink != null) 1 else 0,
+            .per_token_sinks = if (opts.sink) |s| (if (s.rank() == 2) 1 else 0) else 0,
+        };
+        const results = zml.ops.customCall(
+            "__oneapi$paged_decode",
+            .{
+                q,
+                k_cache,
+                v_cache,
+                parameters.block_table,
+                parameters.seq_lens,
+                parameters.query_start_len,
+                sink,
+            },
+            .{ q.shape(), zml.Shape.init(.{scratch_bytes}, .u8) },
+            attrs,
+            .{ .has_side_effect = false },
+        );
+        return results[0];
     }
 };

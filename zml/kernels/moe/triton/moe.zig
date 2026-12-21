@@ -349,8 +349,10 @@ pub const FusedMoe = struct {
     });
     fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
         const fp8_block_size: usize = if (cfg.quant_scheme == .fp8_block32) 32 else 128;
-        if ((cfg.quant_scheme == .fp8_block128 or cfg.quant_scheme == .fp8_block32) and cfg.block_size_k != fp8_block_size) {
-            log.err("fused_moe_kernel: block-scaled FP8 requires BLOCK_SIZE_K={}", .{fp8_block_size});
+        if ((cfg.quant_scheme == .fp8_block128 or cfg.quant_scheme == .fp8_block32) and
+            (cfg.block_size_k == 0 or cfg.block_size_k > fp8_block_size or fp8_block_size % cfg.block_size_k != 0))
+        {
+            log.err("fused_moe_kernel: block-scaled FP8 requires BLOCK_SIZE_K dividing {}", .{fp8_block_size});
             return error.InvalidMlir;
         }
 
@@ -437,7 +439,7 @@ pub const FusedMoe = struct {
         const stride_cm_raw = Dims.value(b, cfg.dims, "stride_cm", a.stride_cm_ptr);
         const n_block = blockFloor16(n_raw);
         const k_block = blockFloor16(k_raw);
-        const em_block = blockFloor16(em_raw);
+        const em_block = if (block_size_m < 16) em_raw.div(block_size_m).mul(block_size_m) else blockFloor16(em_raw);
         const stride_am_block = blockFloor16(stride_am_raw);
         const stride_be_block = blockFloor16(stride_be_raw);
         const stride_bn_block = blockFloor16(stride_bn_raw);
@@ -647,29 +649,45 @@ pub const FusedMoe = struct {
                 }),
                 .fp8_block32, .fp8_block128 => scaled: {
                     // Activation scales are [token, K/block] and weight scales are
-                    // [expert, N/block, K/block]. Compute their addresses from the
-                    // loop index; activation scales are optional.
+                    // [expert, N/block, K/block]. When BLOCK_SIZE_K divides the
+                    // scale block size (e.g. BK=64 for fp8_block128), consecutive
+                    // K iterations share one scale block.
+                    const fp8_block_size_i64: i64 = @intCast(fp8_block_size);
+                    const k_sub_steps: i64 = @intCast(@divExact(fp8_block_size, cfg.block_size_k));
+                    const scale_k_iter = if (k_sub_steps == 1) k_iter else k_iter.div(k_sub_steps);
                     const stride_bse = Dims.value(b, cfg.dims, "stride_bse", a.stride_bse_ptr);
                     const stride_bsk = Dims.value(b, cfg.dims, "stride_bsk", a.stride_bsk_ptr);
                     const stride_bsn = Dims.value(b, cfg.dims, "stride_bsn", a.stride_bsn_ptr);
-                    const b_scale_ptrs = a.b_scale_ptr.addPtr(
-                        off_experts.mul(stride_bse)
-                            .add(offs_bn.div(fp8_block_size).mul(stride_bsn))
-                            .add(k_iter.mul(stride_bsk)),
-                    );
                     const dot = b.dotOpts(a_val, if (cfg.a_scale_dtype != null) b_val else b_val.to(.bf16), b.zeros(&.{ block_size_m, block_size_n }, .f32), .{
                         .input_precision = .tf32,
                         .max_num_imprecise_acc = 0,
                     });
-                    const b_s = b.loadOpts(b_scale_ptrs, .{
-                        .mask = offs_bn.lt(n_block),
-                        .other = b.zeros(&.{block_size_n}, cfg.b_scale_dtype orelse .f32),
-                    }).to(.f32);
-                    var scaled_dot = dot.mul(b_s.expandDims(0));
+                    // When the N tile fits aligned inside one scale block
+                    // (e.g. BN=32/64/128 for fp8_block128 with N % BN == 0), all
+                    // BN columns share one scalar weight scale.
+                    const scalar_b_scale = whole_n and cfg.block_size_n <= fp8_block_size and fp8_block_size % cfg.block_size_n == 0;
+                    const b_s = if (scalar_b_scale) b.load(
+                        a.b_scale_ptr.addPtr(
+                            off_experts.mul(stride_bse)
+                                .add(pid_n_block_n.div(fp8_block_size_i64).mul(stride_bsn))
+                                .add(scale_k_iter.mul(stride_bsk)),
+                        ),
+                    ).to(.f32) else blk: {
+                        const b_scale_ptrs = a.b_scale_ptr.addPtr(
+                            off_experts.mul(stride_bse)
+                                .add(offs_bn.div(fp8_block_size_i64).mul(stride_bsn))
+                                .add(scale_k_iter.mul(stride_bsk)),
+                        );
+                        break :blk b.loadOpts(b_scale_ptrs, .{
+                            .mask = offs_bn.lt(n_block),
+                            .other = b.zeros(&.{block_size_n}, cfg.b_scale_dtype orelse .f32),
+                        }).to(.f32).expandDims(0);
+                    };
+                    var scaled_dot = dot.mul(b_s);
                     if (cfg.a_scale_dtype) |dtype| {
                         const a_scale_ptrs = a.a_scale_ptr.addPtr(
                             offs_token.div(top_k).mul(Dims.value(b, cfg.dims, "stride_asm", a.stride_asm_ptr))
-                                .add(k_iter.mul(Dims.value(b, cfg.dims, "stride_ask", a.stride_ask_ptr))),
+                                .add(scale_k_iter.mul(Dims.value(b, cfg.dims, "stride_ask", a.stride_ask_ptr))),
                         );
                         const a_s = b.loadOpts(a_scale_ptrs, .{
                             .mask = token_mask,

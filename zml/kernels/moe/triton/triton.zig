@@ -375,11 +375,12 @@ pub const Routing = struct {
 };
 
 pub fn prepareRouting(topk_ids: Tensor, num_experts: i64, block_size_m: i64) Routing {
-    stdx.debug.assert(block_size_m > 0 and @mod(block_size_m, 16) == 0, "routing block size must be a positive multiple of 16, got {}", .{block_size_m});
+    const is_oneapi = zml.Compiler.current().platform.target == .oneapi;
+    const block_m_align: i64 = if (is_oneapi) 8 else 16;
+    stdx.debug.assert(block_size_m > 0 and @mod(block_size_m, block_m_align) == 0, "routing block size must be a positive multiple of {}, got {}", .{ block_m_align, block_size_m });
     const ids = topk_ids.withTags(.{ .token, .topk }).convert(.i32);
     const num_assignments = ids.dim(.token) * ids.dim(.topk);
     const sparsity_factor: i64 = 4;
-    const is_oneapi = zml.Compiler.current().platform.target == .oneapi;
     // On .oneapi (Intel Xe2 GDDR6 bandwidth-bound MoE), naive ungrouped 16-row tiles
     // re-read duplicate expert weight matrices across b4 (32 routes) and b8 (64 routes),
     // making b8 slower per step than b16. Restrict naive assignment on .oneapi to
@@ -1142,11 +1143,24 @@ fn launchConfig(platform: *const zml.Platform, scheme: ?Quantization.Scheme, num
         .mxfp4, .mxfp8, .fp8_per_channel, .fp8_per_tensor => {},
     };
     if (platform.target == .oneapi) {
-        // Intel Xe2 (.oneapi) MoE tuning: keep BN <= 128 (critical when
-        // block_size_k = 128 for fp8_block128 to avoid GRF spilling), clamp
-        // pipeline stages <= 2, and use group_size_m = 8 at multi-token
-        // batches for L2 expert-weight reuse.
-        config.block_size_n = @min(config.block_size_n, 128);
+        // Intel Xe2 (.oneapi) MoE tuning:
+        // - For decode (tokens <= 16), use BM=8, BN=64, num_warps=4 (matching
+        //   Xe2 native DPAS repeatCount=8 and 1x4 subgroup layout) to halve
+        //   empty-row padding on sparse experts.
+        // - For fp8_block128, split the 128-element scale block into BK=64
+        //   sub-tiles to cut operand GRF pressure 2x while keeping one
+        //   pipelined K-loop and activating lazy FP8->BF16 DPAS conversion.
+        // - Keep BN <= 128, stages <= 2, and group_size_m = 8 for L2 reuse.
+        if (scheme == .fp8_block128) {
+            config.block_size_k = 64;
+        }
+        if (num_tokens <= 16) {
+            config.block_size_m = 8;
+            config.block_size_n = 64;
+            config.num_warps = 4;
+        } else {
+            config.block_size_n = @min(config.block_size_n, 128);
+        }
         config.num_stages = @min(config.num_stages, 2);
         if (num_tokens >= 2 and (config.group_size_m == 1 or config.group_size_m > 8)) {
             config.group_size_m = 8;

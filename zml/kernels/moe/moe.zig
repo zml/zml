@@ -37,6 +37,7 @@ pub const Backend = enum {
     mosaic_tpu,
     metal,
     tcl,
+    oneapi,
 
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
@@ -65,9 +66,11 @@ pub const Backend = enum {
                 };
             },
             .oneapi => b: {
-                const s = scheme orelse break :b .triton;
+                if (oneapiSyclMoeDisabled()) break :b .triton;
+                const s = scheme orelse break :b if (dtype == .bf16) .oneapi else .triton;
                 break :b switch (s) {
-                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .triton,
+                    .fp8_block128, .fp8_per_tensor, .fp8_per_channel => if (dtype == .f8e4m3fn) .oneapi else .triton,
+                    .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .triton,
                 };
             },
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
@@ -104,6 +107,7 @@ pub const Backend = enum {
             .mosaic_tpu => platform.target == .tpu,
             .metal => platform.target == .metal,
             .tcl => platform.target == .furiosa,
+            .oneapi => platform.target == .oneapi,
         };
     }
 
@@ -116,7 +120,7 @@ pub const Backend = enum {
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
             } else error.UnsupportedQuantization,
-            .mosaic_tpu, .metal, .tcl => .{ .gate_up = .concatenated, .packing = .plain },
+            .mosaic_tpu, .metal, .tcl, .oneapi => .{ .gate_up = .concatenated, .packing = .plain },
             .triton, .fly => if (scheme == .mxfp4) .{ .gate_up = .row_interleaved_1, .packing = .plain } else .{ .gate_up = .concatenated, .packing = .plain },
         };
     }
@@ -245,6 +249,7 @@ pub fn forwardMoe(
                 .mosaic_tpu => mosaic_tpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
+                .oneapi => oneapiFusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
             return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
@@ -299,4 +304,235 @@ pub fn forwardMoe(
         },
         .out_specs = partitioning.out_specs,
     });
+}
+
+fn oneapiSyclMoeDisabled() bool {
+    const raw = std.c.getenv("ZML_ONEAPI_DISABLE_SYCL_MOE") orelse return false;
+    const val = std.mem.span(raw);
+    return val.len > 0 and !std.mem.eql(u8, val, "0");
+}
+
+fn alignUp256(n: i64) i64 {
+    return @divTrunc(n + 255, 256) * 256;
+}
+
+const oneapi_moe_max_chunk_tokens: i64 = 256;
+
+fn computeOneapiMoeScratchBytes(
+    num_tokens: i64,
+    top_k: i64,
+    num_experts: i64,
+    hidden_size: i64,
+    intermediate_size: i64,
+    act_width_divisor: i64,
+) i64 {
+    const chunk_tokens = @min(num_tokens, oneapi_moe_max_chunk_tokens);
+    const total_routes = chunk_tokens * top_k;
+    const max_tiles = @min(total_routes, num_experts + @divTrunc(total_routes, 8)) + 1;
+    const gate_up_n = intermediate_size * act_width_divisor;
+    const max_split_k: i64 = if (chunk_tokens <= 2) 4 else if (chunk_tokens <= 4) 2 else 1;
+    const down_bytes = if (max_split_k > 1)
+        max_split_k * total_routes * hidden_size * 4
+    else
+        total_routes * hidden_size * 2;
+    const gate_up_bytes = if (max_split_k > 1)
+        max_split_k * total_routes * gate_up_n * 4
+    else
+        total_routes * gate_up_n * 2;
+
+    var bytes: i64 = 0;
+    bytes += alignUp256(max_tiles * 4) * 3;
+    bytes += alignUp256(2 * 4);
+    bytes += alignUp256(total_routes * 4);
+    bytes += alignUp256(total_routes * 4);
+    bytes += alignUp256(down_bytes);
+    bytes += alignUp256(gate_up_bytes);
+    bytes += alignUp256(total_routes * intermediate_size * 2);
+    bytes += alignUp256(num_experts * 2 * 4);
+    return bytes;
+}
+
+const OneapiMoeAttrs = struct {
+    weight_mode: i32,
+    activation: i32,
+    weight_before_down: i32,
+    has_bias1: i32,
+    has_bias2: i32,
+    has_act_limit: i32,
+    act_limit: f32,
+    act_bias: f32,
+};
+
+fn oneapiFusedExperts(
+    input: zml.Tensor,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    opts: Options,
+) zml.Tensor {
+    if (input.dtype() != .bf16 or opts.quantize_input or opts.normalize.per_route_after_down != null) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+
+    const num_tokens = input.dim(.t);
+    const hidden_size = input.dim(.d);
+    const top_k = routing.ids.dim(.topk);
+    const w1 = gate_up.weight;
+    const w2 = down.weight;
+    if (w1.rank() != 3 or w2.rank() != 3) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+    const num_experts = w1.dim(0);
+    const gate_up_n = w1.dim(1);
+    const intermediate_size = w2.dim(2);
+
+    if (num_tokens <= 0 or top_k <= 0 or num_experts <= 0 or hidden_size <= 0 or intermediate_size <= 0) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+    if (@rem(hidden_size, 32) != 0 or @rem(intermediate_size, 32) != 0) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+    if (w1.dim(2) != hidden_size or w2.dim(0) != num_experts or w2.dim(1) != hidden_size) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+
+    var activation_i32: i32 = 0;
+    var has_act_limit_i32: i32 = 0;
+    var act_limit: f32 = 0.0;
+    var act_bias: f32 = 0.0;
+    switch (opts.activation) {
+        .swiglu => |p| {
+            if (p.scale != null) return triton.fusedExperts(input, routing, gate_up, down, opts);
+            activation_i32 = 0;
+            if (p.limit) |lim| {
+                has_act_limit_i32 = 1;
+                act_limit = lim;
+            }
+            act_bias = p.bias orelse 0.0;
+        },
+        .geglu_tanh, .geglu => activation_i32 = 1,
+        .silu => activation_i32 = 2,
+        .gelu => activation_i32 = 3,
+        .relu => activation_i32 = 4,
+        .relu2 => activation_i32 = 5,
+        .swiglu_step, .capped_swiglu => return triton.fusedExperts(input, routing, gate_up, down, opts),
+    }
+
+    const width_div = opts.activation.widthDivisor();
+    if (gate_up_n != intermediate_size * width_div) {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+
+    const dummy_f32 = zml.Tensor.scalar(0, .f32).reshape(.{1});
+    var weight_mode_i32: i32 = 0;
+    var s1: zml.Tensor = dummy_f32;
+    var s2: zml.Tensor = dummy_f32;
+
+    if (gate_up.quantization == null and down.quantization == null) {
+        if (w1.dtype() != .bf16 or w2.dtype() != .bf16) {
+            return triton.fusedExperts(input, routing, gate_up, down, opts);
+        }
+        weight_mode_i32 = 0;
+    } else if (gate_up.quantization != null and down.quantization != null) {
+        const q1 = gate_up.quantization.?;
+        const q2 = down.quantization.?;
+        if (q1.scheme != q2.scheme or
+            q1.global_scale != null or q2.global_scale != null or
+            q1.input_scale != null or q2.input_scale != null or
+            q1.swizzled_scales or q2.swizzled_scales or
+            w1.dtype() != .f8e4m3fn or w2.dtype() != .f8e4m3fn)
+        {
+            return triton.fusedExperts(input, routing, gate_up, down, opts);
+        }
+        switch (q1.scheme) {
+            .fp8_block128 => {
+                if (@rem(hidden_size, 128) != 0 or @rem(intermediate_size, 128) != 0 or @rem(gate_up_n, 128) != 0) {
+                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                }
+                const sd1 = q1.scales.dtype();
+                if (sd1 != q2.scales.dtype() or (sd1 != .f32 and sd1 != .bf16)) {
+                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                }
+                if (q1.scales.rank() != 3 or q1.scales.dim(0) != num_experts or
+                    q1.scales.dim(1) != @divExact(gate_up_n, 128) or q1.scales.dim(2) != @divExact(hidden_size, 128) or
+                    q2.scales.rank() != 3 or q2.scales.dim(0) != num_experts or
+                    q2.scales.dim(1) != @divExact(hidden_size, 128) or q2.scales.dim(2) != @divExact(intermediate_size, 128))
+                {
+                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                }
+                weight_mode_i32 = if (sd1 == .f32) 1 else 2;
+                s1 = q1.scales;
+                s2 = q2.scales;
+            },
+            .fp8_per_tensor => {
+                const c1: i64 = @intCast(q1.scales.count());
+                const c2: i64 = @intCast(q2.scales.count());
+                if ((c1 != 1 and c1 != num_experts) or (c2 != 1 and c2 != num_experts)) {
+                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                }
+                weight_mode_i32 = 3;
+                s1 = q1.scales.convert(.f32).reshape(.{c1});
+                s2 = q2.scales.convert(.f32).reshape(.{c2});
+            },
+            .fp8_per_channel => {
+                const c1: i64 = @intCast(q1.scales.count());
+                const c2: i64 = @intCast(q2.scales.count());
+                if (c1 != num_experts * gate_up_n or c2 != num_experts * hidden_size) {
+                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                }
+                weight_mode_i32 = 4;
+                s1 = q1.scales.convert(.f32).reshape(.{ num_experts, gate_up_n });
+                s2 = q2.scales.convert(.f32).reshape(.{ num_experts, hidden_size });
+            },
+            else => return triton.fusedExperts(input, routing, gate_up, down, opts),
+        }
+    } else {
+        return triton.fusedExperts(input, routing, gate_up, down, opts);
+    }
+
+    var has_bias1_i32: i32 = 0;
+    var b1: zml.Tensor = dummy_f32;
+    if (gate_up.bias) |bias1| {
+        if (bias1.rank() != 2 or bias1.dim(0) != num_experts or bias1.dim(1) != gate_up_n) {
+            return triton.fusedExperts(input, routing, gate_up, down, opts);
+        }
+        has_bias1_i32 = 1;
+        b1 = bias1.convert(.f32).reshape(.{ num_experts, gate_up_n });
+    }
+
+    var has_bias2_i32: i32 = 0;
+    var b2: zml.Tensor = dummy_f32;
+    if (down.bias) |bias2| {
+        if (bias2.rank() != 2 or bias2.dim(0) != num_experts or bias2.dim(1) != hidden_size) {
+            return triton.fusedExperts(input, routing, gate_up, down, opts);
+        }
+        has_bias2_i32 = 1;
+        b2 = bias2.convert(.f32).reshape(.{ num_experts, hidden_size });
+    }
+
+    const local_ids = routing.localIds().convert(.i32).reshape(.{ num_tokens, top_k });
+    const routing_weights = routing.weights.convert(.f32).reshape(.{ num_tokens, top_k });
+    const scratch_bytes = computeOneapiMoeScratchBytes(num_tokens, top_k, num_experts, hidden_size, intermediate_size, width_div);
+
+    const out_shape = zml.Shape.init(.{ .t = num_tokens, .d = hidden_size }, .bf16);
+    const scratch_shape = zml.Shape.init(.{scratch_bytes}, .u8);
+    const attrs: OneapiMoeAttrs = .{
+        .weight_mode = weight_mode_i32,
+        .activation = activation_i32,
+        .weight_before_down = if (opts.routing_weight_placement == .before_down) 1 else 0,
+        .has_bias1 = has_bias1_i32,
+        .has_bias2 = has_bias2_i32,
+        .has_act_limit = has_act_limit_i32,
+        .act_limit = act_limit,
+        .act_bias = act_bias,
+    };
+
+    const results = zml.ops.customCall(
+        "__oneapi$moe_forward",
+        .{ input, local_ids, routing_weights, w1, w2, s1, s2, b1, b2 },
+        .{ out_shape, scratch_shape },
+        attrs,
+        .{ .has_side_effect = false },
+    );
+    return results[0];
 }
