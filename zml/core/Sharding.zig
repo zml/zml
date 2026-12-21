@@ -1876,9 +1876,9 @@ pub const Mesh = struct {
         const ids = try self.gspmdTileAssignment(shape);
         const prefix = "{devices=[";
         const replica_suffix = " last_tile_dim_replicate";
-        const entry_width = std.fmt.comptimePrint("{d},", .{Platform.MAX_NUM_DEVICES}).len;
+        const entry_width = std.fmt.comptimePrint("{d},", .{Platform.MAX_NUM_GLOBAL_DEVICES}).len;
         // Tile sizes, replica counts, and partition indices all fit in entry_width.
-        const max_text_len = prefix.len + "]}".len + replica_suffix.len + (Shape.MAX_RANK + 1 + Platform.MAX_NUM_DEVICES) * entry_width;
+        const max_text_len = prefix.len + "]}".len + replica_suffix.len + (Shape.MAX_RANK + 1 + Platform.MAX_NUM_GLOBAL_DEVICES) * entry_width;
 
         var text: [max_text_len]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&text);
@@ -1904,7 +1904,7 @@ pub const Mesh = struct {
         return .string(ctx, writer.buffered());
     }
 
-    fn gspmdTileAssignment(self: *const Mesh, shape: Shape) error{IncompatibleSharding}!stdx.BoundedArray(u32, Platform.MAX_NUM_DEVICES) {
+    fn gspmdTileAssignment(self: *const Mesh, shape: Shape) error{IncompatibleSharding}!stdx.BoundedArray(u32, Platform.MAX_NUM_GLOBAL_DEVICES) {
         _ = try Sharding.Placement.init(&shape);
         const device_count = self.grid.device_count;
         var tile_axes: stdx.BoundedArray(u8, MAX_MESH_RANK) = .empty;
@@ -1919,8 +1919,8 @@ pub const Mesh = struct {
             tile_count *= self.grid.axis_sizes[logical_axis];
         }
         const replicas_per_tile = @divExact(device_count, tile_count);
-        var replica_indices: [Platform.MAX_NUM_DEVICES]usize = @splat(0);
-        var ids: stdx.BoundedArray(u32, Platform.MAX_NUM_DEVICES) = .{ .buffer = undefined, .len = device_count };
+        var replica_indices: [Platform.MAX_NUM_GLOBAL_DEVICES]usize = @splat(0);
+        var ids: stdx.BoundedArray(u32, Platform.MAX_NUM_GLOBAL_DEVICES) = .{ .buffer = undefined, .len = device_count };
         const partition_ids = ids.slice();
 
         for (0..device_count) |partition_index| {
