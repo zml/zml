@@ -17,7 +17,7 @@ single_version_override(
 bazel_dep(name = "bazel_lib", version = "3.7.2")
 bazel_dep(name = "aspect_rules_py", version = "1.8.4")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
-bazel_dep(name = "ffmpeg", version = "9.0.1.beta.bcr.6")
+bazel_dep(name = "ffmpeg", version = "9.0.1.beta.bcr.7")
 
 # nvdec.patch: the registry module never compiles libavcodec/nvdec.c and only links ffnvcodec
 # for NVENC, so enabling an NVDEC hwaccel fails to link without it.

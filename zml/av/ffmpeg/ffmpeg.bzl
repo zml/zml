@@ -123,6 +123,15 @@ FFMPEG_NVIDIA_COMPONENTS = [
     "hevc_nvenc_encoder",
 ]
 
+# VA-API links libva, so it is only built for oneAPI and ROCm.
+FFMPEG_VAAPI_COMPONENTS = [
+    "h264_vaapi_hwaccel",
+    "hevc_vaapi_hwaccel",
+    "vp9_vaapi_hwaccel",
+    "mjpeg_vaapi_hwaccel",
+    "mpeg4_vaapi_hwaccel",
+]
+
 def _enable_components(builder):
     builder = builder.set(Label("@ffmpeg//:enable_openssl"), False)
     for component in FFMPEG_COMPONENTS:
@@ -135,6 +144,11 @@ def _enable_components(builder):
     for component in FFMPEG_NVIDIA_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
             "@platforms//os:linux": True,
+            "//conditions:default": False,
+        }))
+    for component in FFMPEG_VAAPI_COMPONENTS:
+        builder = builder.set(Label("@ffmpeg//:enable_" + component), select({
+            Label("//zml/av/ffmpeg:vaapi_enabled"): True,
             "//conditions:default": False,
         }))
     return builder

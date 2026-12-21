@@ -25,6 +25,8 @@ fn hasRocmDevices(io: std.Io) bool {
 fn setupRocmEnv(rocm_data_dir: []const u8) !void {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     _ = c.setenv("ROCM_PATH", try stdx.Io.Dir.path.bufJoinZ(&buf, &.{rocm_data_dir}), 1); // must be zero terminated
+    // VA-API decoding (zml/av) loads the radeonsi driver the sandbox ships; hosts have none.
+    _ = c.setenv("LIBVA_DRIVERS_PATH", try stdx.Io.Dir.path.bufJoinZ(&buf, &.{ rocm_data_dir, "lib", "rocm_sysdeps", "lib" }), 0);
 
     // Use one HIP graph stream to reduce cross-stream synchronization overhead.
     _ = c.setenv("DEBUG_HIP_FORCE_GRAPH_QUEUES", "1", 0);
