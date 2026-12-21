@@ -68,6 +68,9 @@ pub fn main(init: std.process.Init) !void {
     var gcs_vfs: zml.io.VFS.GCS = try .auto(allocator, init.io, &http_client, init.environ_map);
     defer gcs_vfs.deinit();
 
+    var magnet_vfs: zml.io.VFS.Magnet = try .auto(allocator, init.io, init.environ_map);
+    defer magnet_vfs.deinit();
+
     var vfs: zml.io.VFS = try .init(allocator, init.io);
     defer vfs.deinit();
 
@@ -75,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
     try vfs.register("gs", gcs_vfs.io());
     try vfs.register("hf", hf_vfs.io());
     try vfs.register("s3", s3_vfs.io());
+    try vfs.register("magnet", magnet_vfs.io());
 
     const io = vfs.io();
 

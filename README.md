@@ -88,6 +88,7 @@ You can also load from:
 
 - a local directory: `--model=/var/models/meta-llama/Llama-3.2-1B-Instruct`
 - S3: `--model=s3://bucket/path/to/model`
+- BitTorrent: `--model='magnet://?xt=urn:btih:<hash>#/path/to/model'` ([magnet VFS usage](docs/howtos/magnet_vfs.md))
 
 ## Running Models on GPU / TPU
 
@@ -129,7 +130,7 @@ bazel test //zml:test
 - [`examples/llm`](./examples/llm): unified LLM CLI for Llama, Qwen, and LFM
 - [`examples/mnist`](./examples/mnist): smallest end-to-end model run
 - [`examples/sharding`](./examples/sharding): logical mesh, partitioners, shard-local execution, profiler output
-- [`examples/io`](./examples/io): inspect and load local, `hf://`, `https://`, and `s3://` repositories through the VFS layer
+- [`examples/io`](./examples/io): inspect and load local, `hf://`, `https://`, `s3://`, and `magnet://` repositories through the VFS layer
 - [`examples/benchmark`](./examples/benchmark): measure loading and execution performance
 
 # A Taste Of ZML

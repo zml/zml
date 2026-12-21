@@ -6,6 +6,7 @@ pub const File = @import("file.zig").File;
 pub const GCS = @import("gcs.zig").GCS;
 pub const HF = @import("hf.zig").HF;
 pub const HTTP = @import("http.zig").HTTP;
+pub const Magnet = @import("magnet.zig").Magnet;
 pub const S3 = @import("s3.zig").S3;
 pub const VFSBase = @import("base.zig").VFSBase;
 
@@ -32,7 +33,7 @@ closed_handles: std.ArrayList(u32) = .empty,
 base: VFSBase,
 
 pub fn init(allocator: std.mem.Allocator, base_io: std.Io) !VFS {
-    const base = VFSBase.init(base_io);
+    const base: VFSBase = .{ .inner = base_io, .file_fallback_allowed = fileFallbackAllowed, .dir_fallback_allowed = dirFallbackAllowed, .batch_operate = operate };
 
     var handles: @FieldType(@This(), "handles") = .{};
     errdefer handles.deinit(allocator);
@@ -146,6 +147,32 @@ fn getDirHandle(self: *VFS, dir: std.Io.Dir) Handle {
     return self.handles.at(@intCast(dir.handle)).*;
 }
 
+fn isMagnetHandle(self: *VFS, index: usize) bool {
+    self.mutex.lockUncancelable(self.base.inner);
+    defer self.mutex.unlock(self.base.inner);
+    if (index >= self.handles.len) return false;
+    const scheme = self.handles.at(index).scheme orelse return false;
+    return std.mem.eql(u8, scheme, "magnet");
+}
+
+fn fileFallbackAllowed(base: *VFSBase, file: std.Io.File) bool {
+    const self: *VFS = @fieldParentPtr("base", base);
+    const index = std.math.cast(usize, file.handle) orelse return true;
+    return !self.isMagnetHandle(index);
+}
+
+fn dirFallbackAllowed(base: *VFSBase, dir: std.Io.Dir, path: ?[]const u8) bool {
+    if (path) |value| {
+        if (parseScheme(value)) |parsed| {
+            if (std.mem.eql(u8, parsed.scheme, "magnet")) return false;
+        }
+    }
+    const self: *VFS = @fieldParentPtr("base", base);
+    if (std.meta.eql(dir, std.Io.Dir.cwd())) return true;
+    const index = std.math.cast(usize, dir.handle) orelse return true;
+    return !self.isMagnetHandle(index);
+}
+
 const LookupResult = struct {
     scheme: ?[]const u8,
     dir: std.Io.Dir,
@@ -153,6 +180,7 @@ const LookupResult = struct {
 };
 
 fn parseScheme(path: []const u8) ?struct { scheme: []const u8, rest: []const u8 } {
+    if (std.mem.startsWith(u8, path, "magnet:?")) return .{ .scheme = "magnet", .rest = path["magnet:".len..] };
     const sep = std.mem.indexOf(u8, path, "://") orelse return null;
     const scheme = path[0..sep];
 
@@ -221,7 +249,11 @@ fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable
                 .splat = o.splat,
             } });
         },
-        .device_io_control, .net_receive, .net_read, .net_send, .net_write => {
+        .device_io_control => |op| {
+            if (!fileFallbackAllowed(&self.base, op.file)) return .{ .device_io_control = -@as(i32, @backingInt(std.posix.E.NOTTY)) };
+            return self.base.inner.vtable.operate(self.base.inner.userdata, operation);
+        },
+        .net_receive, .net_read, .net_send, .net_write => {
             return self.base.inner.vtable.operate(self.base.inner.userdata, operation);
         },
     }
@@ -547,6 +579,7 @@ test "dirRealPathFile strips scheme" {
 
 test {
     _ = HF;
+    _ = Magnet;
     _ = @import("gcs.zig");
     _ = @import("parallel_read.zig");
 }

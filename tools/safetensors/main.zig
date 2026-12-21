@@ -50,6 +50,11 @@ pub fn main(init: std.process.Init) !void {
     else
         null;
     defer if (gcs_vfs) |*backend| backend.deinit();
+    var magnet_vfs: ?VFS.Magnet = if (std.mem.startsWith(u8, input, "magnet://") or std.mem.startsWith(u8, input, "magnet:?"))
+        try .auto(allocator, init.io, init.environ_map)
+    else
+        null;
+    defer if (magnet_vfs) |*backend| backend.deinit();
 
     var vfs: VFS = try .init(allocator, init.io);
     const io = vfs.io();
@@ -60,19 +65,24 @@ pub fn main(init: std.process.Init) !void {
     if (hf_vfs) |*backend| try vfs.register("hf", backend.io());
     if (s3_vfs) |*backend| try vfs.register("s3", backend.io());
     if (gcs_vfs) |*backend| try vfs.register("gs", backend.io());
+    if (magnet_vfs) |*backend| try vfs.register("magnet", backend.io());
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
 
     const repo = try zml.safetensors.resolveModelRepo(io, input);
+    defer repo.close(io);
     var registry: zml.safetensors.TensorRegistry = try .fromRepo(allocator, io, repo);
     defer registry.deinit();
     const loaded = std.Io.Clock.now(.awake, init.io);
 
     const index_json_file = if (args.output) |output|
         try std.Io.Dir.cwd().createFile(io, output, .{})
+    else if (magnet_vfs != null)
+        try std.Io.Dir.cwd().createFile(io, full_index_path, .{})
     else
         try repo.createFile(io, full_index_path, .{});
+    defer index_json_file.close(io);
     const out_buffer = try allocator.alloc(u8, 4096);
     defer allocator.free(out_buffer);
     var out_writer = index_json_file.writer(io, out_buffer);

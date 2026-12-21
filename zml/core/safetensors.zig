@@ -66,13 +66,7 @@ pub const TensorRegistry = struct {
             .index,
             => {
                 // resolve repo as parent folder then open
-                const repo_path = std.fs.path.dirname(path) orelse return ModelPathResolutionError.InvalidPath;
-                const repo = std.Io.Dir.openDir(.cwd(), io, repo_path, .{}) catch |e| {
-                    return switch (e) {
-                        error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                        else => ModelPathResolutionError.InvalidPath,
-                    };
-                };
+                const repo = try resolveModelRepo(io, path);
                 defer repo.close(io);
 
                 const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
@@ -90,12 +84,7 @@ pub const TensorRegistry = struct {
             },
             .unknown => {
                 // the path is possibly a folder, let's try that
-                const repo = std.Io.Dir.openDir(.cwd(), io, path, .{}) catch |e| {
-                    return switch (e) {
-                        error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                        else => ModelPathResolutionError.InvalidPath,
-                    };
-                };
+                const repo = try resolveModelRepo(io, path);
                 defer repo.close(io);
 
                 return try fromRepo(allocator, io, repo);
@@ -249,7 +238,7 @@ pub const TensorRegistry = struct {
 
         const self_arena = self.arena.allocator();
 
-        var repo_uri_buf = try tmp.alloc(u8, 1024);
+        var repo_uri_buf = try tmp.alloc(u8, std.fs.max_path_bytes);
         const repo_name = repo_uri_buf[0..try repo.realPath(io, repo_uri_buf)];
 
         // Note: this is relatively inefficient, we read the full file, copy most of it's content,
@@ -579,7 +568,11 @@ pub const FileType = enum {
     safetensors,
     unknown,
 
-    pub fn resolve(path: []const u8) FileType {
+    pub fn resolve(uri: []const u8) FileType {
+        const path = if (std.mem.startsWith(u8, uri, "magnet://") or std.mem.startsWith(u8, uri, "magnet:?"))
+            if (std.mem.indexOfScalar(u8, uri, '#')) |separator| uri[separator + 1 ..] else return .unknown
+        else
+            uri;
         if (std.mem.endsWith(u8, path, ".safetensors.index.json")) {
             return .index;
         } else if (std.mem.endsWith(u8, path, ".safetensors.full_index.json")) {
@@ -595,34 +588,69 @@ pub const FileType = enum {
 pub const ModelPathResolutionError = error{
     FileNotFound,
     InvalidPath,
-} || std.mem.Allocator.Error;
+} || std.mem.Allocator.Error || std.Io.Cancelable;
 
 pub fn resolveModelRepo(io: std.Io, path: []const u8) ModelPathResolutionError!std.Io.Dir {
-    switch (FileType.resolve(path)) {
-        .full_index, .index, .safetensors => {
-            // The path is a file, let's open it's folder
-            const dir_path = std.fs.path.dirname(path) orelse return ModelPathResolutionError.InvalidPath;
+    const file_type = FileType.resolve(path);
+    const dir_path = switch (file_type) {
+        .unknown => path,
+        .full_index, .index, .safetensors => std.fs.path.dirname(path) orelse return error.InvalidPath,
+    };
+    const discover = file_type == .unknown and isMagnetRoot(path);
+    const dir = try openModelDir(io, .cwd(), dir_path, discover);
+    errdefer dir.close(io);
 
-            const dir = std.Io.Dir.openDir(.cwd(), io, dir_path, .{}) catch |e| {
-                return switch (e) {
-                    error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                    else => ModelPathResolutionError.InvalidPath,
-                };
-            };
-
-            return dir;
-        },
-        .unknown => {
-            // The path is probably a directory, let's try to open it as such
-            const dir = std.Io.Dir.openDir(.cwd(), io, path, .{}) catch |e| {
-                return switch (e) {
-                    error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                    else => ModelPathResolutionError.InvalidPath,
-                };
-            };
-            return dir;
-        },
+    if (discover) {
+        if (try findWrappedModelRepo(io, dir)) |wrapped| {
+            dir.close(io);
+            return wrapped;
+        }
     }
+    return dir;
+}
+
+fn isMagnetRoot(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "magnet:?") and !std.mem.startsWith(u8, path, "magnet://")) return false;
+    const fragment = std.mem.indexOfScalar(u8, path, '#') orelse return true;
+    return std.mem.trim(u8, path[fragment + 1 ..], "/").len == 0;
+}
+
+fn openModelDir(io: std.Io, dir: std.Io.Dir, path: []const u8, iterate: bool) ModelPathResolutionError!std.Io.Dir {
+    return dir.openDir(io, path, .{ .iterate = iterate }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound => error.FileNotFound,
+        else => error.InvalidPath,
+    };
+}
+
+fn hasModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError!bool {
+    const entrypoint = resolveModelEntrypoint(io, repo) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    entrypoint[1].close(io);
+    return true;
+}
+
+fn findWrappedModelRepo(io: std.Io, root: std.Io.Dir) ModelPathResolutionError!?std.Io.Dir {
+    if (try hasModelEntrypoint(io, root)) return null;
+
+    var child: ?std.Io.Dir = null;
+    defer if (child) |dir| dir.close(io);
+    var iterator = root.iterate();
+    while (iterator.next(io) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        else => error.InvalidPath,
+    }) |entry| {
+        if (entry.kind != .directory) continue;
+        if (child != null) return null;
+        child = try openModelDir(io, root, entry.name, false);
+    }
+
+    const dir = child orelse return null;
+    if (!try hasModelEntrypoint(io, dir)) return null;
+    child = null;
+    return dir;
 }
 
 pub fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError!struct { FileType, std.Io.File } {
@@ -635,14 +663,47 @@ pub fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionE
         .{ .safetensors, "consolidated.safetensors" },
     };
 
+    var failure: ModelPathResolutionError = error.FileNotFound;
     for (default_entrypoints) |entrypoint| {
         const file_type, const file_name = entrypoint;
-        const file = repo.openFile(io, file_name, .{ .mode = .read_only }) catch continue;
+        const file = repo.openFile(io, file_name, .{ .mode = .read_only }) catch |err| {
+            switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound => {},
+                else => failure = error.InvalidPath,
+            }
+            continue;
+        };
 
         return .{ file_type, file };
     }
 
-    return error.FileNotFound;
+    return failure;
+}
+
+test "bare magnet model discovery recognizes a single wrapping directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "wrapped-model");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrapped-model/consolidated.safetensors.index.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "release.nfo", .data = "" });
+
+    const wrapped = (try findWrappedModelRepo(io, tmp.dir)).?;
+    defer wrapped.close(io);
+    const file_type, const file = try resolveModelEntrypoint(io, wrapped);
+    defer file.close(io);
+    try std.testing.expectEqual(FileType.index, file_type);
+    try std.testing.expect(isMagnetRoot("magnet:?xt=urn:btih:hash"));
+    try std.testing.expect(isMagnetRoot("magnet://?xt=urn:btih:hash#/"));
+    try std.testing.expect(!isMagnetRoot("magnet:?xt=urn:btih:hash#/wrapped-model"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+    try std.testing.expect((try findWrappedModelRepo(io, tmp.dir)) == null);
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.createDirPath(io, "another-directory");
+    try std.testing.expect((try findWrappedModelRepo(io, tmp.dir)) == null);
 }
 
 const safetensors_dtype_to_zml_dtype = std.StaticStringMap(DataType).initComptime(.{

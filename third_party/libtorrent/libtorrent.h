@@ -28,6 +28,11 @@ typedef struct lt_metadata {
     int32_t piece_length;
 } lt_metadata;
 
+typedef struct lt_info_hashes {
+    uint8_t v1[20];
+    uint8_t v2[32];
+} lt_info_hashes;
+
 typedef struct lt_file_info {
     int64_t size;
     int64_t offset;
@@ -55,6 +60,7 @@ typedef void (*lt_piece_callback)(void* context, const lt_piece_event* event);
 const char* lt_version(void);
 
 lt_result lt_session_create(const char* listen_interfaces, lt_session** out, lt_error* error);
+lt_result lt_session_listen_port(lt_session* session, uint16_t* out, lt_error* error);
 void lt_session_destroy(lt_session* session);
 
 lt_result lt_session_add_magnet(lt_session* session, const char* magnet, const char* save_path, bool download_all,
@@ -64,6 +70,8 @@ lt_result lt_session_add_metainfo(lt_session* session, const void* data, size_t 
 lt_result lt_session_remove(lt_session* session, lt_torrent* torrent, bool delete_files, lt_error* error);
 void lt_torrent_destroy(lt_torrent* torrent);
 uint32_t lt_torrent_id(const lt_torrent* torrent);
+lt_result lt_magnet_info_hashes(const char* magnet, lt_info_hashes* out, lt_error* error);
+lt_result lt_torrent_info_hashes(const lt_torrent* torrent, lt_info_hashes* out, lt_error* error);
 
 lt_result lt_torrent_status(const lt_torrent* torrent, lt_status* out, lt_error* error);
 lt_result lt_torrent_metadata(const lt_torrent* torrent, lt_metadata* out, lt_error* error);

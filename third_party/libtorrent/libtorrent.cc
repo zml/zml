@@ -59,11 +59,20 @@ lt_result add_torrent(lt_session* session, lt::add_torrent_params params, const 
     params.save_path = &require(save_path);
     params.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::auto_managed);
     params.flags |= lt::torrent_flags::duplicate_is_error;
-    if (!download_all) params.flags |= lt::torrent_flags::default_dont_download;
+    if (!download_all) {
+        params.file_priorities.clear();
+        params.flags |= lt::torrent_flags::default_dont_download;
+    }
     auto torrent = std::make_unique<lt_torrent>();
     torrent->value = require(session).value.add_torrent(std::move(params));
     *out = torrent.release();
     return LT_OK;
+}
+
+void copy_info_hashes(const lt::info_hash_t& hashes, lt_info_hashes* out) {
+    require(out) = {};
+    if (hashes.has_v1()) std::memcpy(out->v1, hashes.v1.data(), sizeof(out->v1));
+    if (hashes.has_v2()) std::memcpy(out->v2, hashes.v2.data(), sizeof(out->v2));
 }
 
 template <typename Function>
@@ -89,6 +98,8 @@ lt_result lt_session_create(const char* listen_interfaces, lt_session** out, lt_
         require(out) = nullptr;
         lt::settings_pack settings;
         if (listen_interfaces != nullptr) settings.set_str(lt::settings_pack::listen_interfaces, listen_interfaces);
+        settings.set_bool(lt::settings_pack::close_redundant_connections, false);
+        settings.set_int(lt::settings_pack::min_reconnect_time, 5);
         auto mask = lt::alert_category::error | lt::alert_category::storage;
         settings.set_int(lt::settings_pack::alert_mask, static_cast<int>(static_cast<uint32_t>(mask)));
         *out = new lt_session{lt::session{lt::session_params{std::move(settings)}}};
@@ -98,6 +109,13 @@ lt_result lt_session_create(const char* listen_interfaces, lt_session** out, lt_
 
 void lt_session_destroy(lt_session* session) {
     delete session;
+}
+
+lt_result lt_session_listen_port(lt_session* session, uint16_t* out, lt_error* error) {
+    return guard(error, [&] {
+        require(out) = require(session).value.listen_port();
+        return LT_OK;
+    });
 }
 
 lt_result lt_session_add_magnet(lt_session* session, const char* magnet, const char* save_path, bool download_all,
@@ -133,6 +151,20 @@ void lt_torrent_destroy(lt_torrent* torrent) {
 
 uint32_t lt_torrent_id(const lt_torrent* torrent) {
     return torrent == nullptr ? 0 : torrent->value.id();
+}
+
+lt_result lt_magnet_info_hashes(const char* magnet, lt_info_hashes* out, lt_error* error) {
+    return guard(error, [&] {
+        copy_info_hashes(lt::parse_magnet_uri(&require(magnet)).info_hashes, out);
+        return LT_OK;
+    });
+}
+
+lt_result lt_torrent_info_hashes(const lt_torrent* torrent, lt_info_hashes* out, lt_error* error) {
+    return guard(error, [&] {
+        copy_info_hashes(require(torrent).value.info_hashes(), out);
+        return LT_OK;
+    });
 }
 
 lt_result lt_torrent_status(const lt_torrent* torrent, lt_status* out, lt_error* error) {

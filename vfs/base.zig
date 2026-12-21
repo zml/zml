@@ -4,9 +4,20 @@ const stdx = @import("stdx");
 
 pub const VFSBase = struct {
     inner: std.Io,
+    file_fallback_allowed: ?*const fn (*VFSBase, std.Io.File) bool = null,
+    dir_fallback_allowed: ?*const fn (*VFSBase, std.Io.Dir, ?[]const u8) bool = null,
+    batch_operate: ?*const fn (?*anyopaque, std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result = null,
 
     pub fn init(io: std.Io) VFSBase {
         return .{ .inner = io };
+    }
+
+    fn canForwardFile(self: *VFSBase, file: std.Io.File) bool {
+        return if (self.file_fallback_allowed) |allowed| allowed(self, file) else true;
+    }
+
+    fn canForwardDir(self: *VFSBase, dir: std.Io.Dir, path: ?[]const u8) bool {
+        return if (self.dir_fallback_allowed) |allowed| allowed(self, dir, path) else true;
     }
 
     pub fn vtable(overrides: anytype) std.Io.VTable {
@@ -210,12 +221,53 @@ pub const VFSBase = struct {
 
     pub fn batchAwaitAsync(userdata: ?*anyopaque, batch: *std.Io.Batch) std.Io.Cancelable!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (self.batch_operate) |operate_fn| {
+            var previous: std.Io.Operation.OptionalIndex = .none;
+            var index = batch.submitted.head;
+            while (index != .none) {
+                const submission = batch.storage[index.toIndex()].submission;
+                if (self.needsBatchDispatch(submission.operation)) {
+                    const result = try operate_fn(userdata, submission.operation);
+                    if (previous == .none) {
+                        batch.submitted.head = submission.node.next;
+                    } else {
+                        batch.storage[previous.toIndex()].submission.node.next = submission.node.next;
+                    }
+                    if (batch.submitted.tail == index) batch.submitted.tail = previous;
+                    if (batch.completed.tail == .none) {
+                        batch.completed.head = index;
+                    } else {
+                        batch.storage[batch.completed.tail.toIndex()].completion.node.next = index;
+                    }
+                    batch.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+                    batch.completed.tail = index;
+                    return;
+                }
+                previous = index;
+                index = submission.node.next;
+            }
+        }
         return self.inner.vtable.batchAwaitAsync(self.inner.userdata, batch);
     }
 
     pub fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *std.Io.Batch, timeout: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        var index = batch.submitted.head;
+        while (index != .none) {
+            const submission = batch.storage[index.toIndex()].submission;
+            if (self.needsBatchDispatch(submission.operation)) return error.ConcurrencyUnavailable;
+            index = submission.node.next;
+        }
         return self.inner.vtable.batchAwaitConcurrent(self.inner.userdata, batch, timeout);
+    }
+
+    fn needsBatchDispatch(self: *VFSBase, operation: std.Io.Operation) bool {
+        return switch (operation) {
+            .file_read_streaming => |op| !self.canForwardFile(op.file),
+            .file_write_streaming => |op| !self.canForwardFile(op.file),
+            .device_io_control => |op| !self.canForwardFile(op.file),
+            else => false,
+        };
     }
 
     pub fn batchCancel(userdata: ?*anyopaque, batch: *std.Io.Batch) void {
@@ -225,16 +277,19 @@ pub const VFSBase = struct {
 
     pub fn dirCreateDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirCreateDir(self.inner.userdata, dir, sub_path, permissions);
     }
 
     pub fn dirCreateDirPath(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirPathError!std.Io.Dir.CreatePathStatus {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirCreateDirPath(self.inner.userdata, dir, sub_path, permissions);
     }
 
     pub fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions, options: std.Io.Dir.OpenOptions) std.Io.Dir.CreateDirPathOpenError!std.Io.Dir {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirCreateDirPathOpen(self.inner.userdata, dir, sub_path, permissions, options);
     }
 
@@ -260,11 +315,13 @@ pub const VFSBase = struct {
 
     pub fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirCreateFile(self.inner.userdata, dir, sub_path, flags);
     }
 
     pub fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.CreateFileAtomicOptions) std.Io.Dir.CreateFileAtomicError!std.Io.File.Atomic {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirCreateFileAtomic(self.inner.userdata, dir, sub_path, options);
     }
 
@@ -295,61 +352,73 @@ pub const VFSBase = struct {
 
     pub fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteFileError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirDeleteFile(self.inner.userdata, dir, sub_path);
     }
 
     pub fn dirDeleteDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteDirError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirDeleteDir(self.inner.userdata, dir, sub_path);
     }
 
     pub fn dirRename(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8) std.Io.Dir.RenameError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(old_dir, old_sub_path) or !self.canForwardDir(new_dir, new_sub_path)) return error.Unexpected;
         return self.inner.vtable.dirRename(self.inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
     }
 
     pub fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8) std.Io.Dir.RenamePreserveError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(old_dir, old_sub_path) or !self.canForwardDir(new_dir, new_sub_path)) return error.Unexpected;
         return self.inner.vtable.dirRenamePreserve(self.inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
     }
 
     pub fn dirSymLink(userdata: ?*anyopaque, dir: std.Io.Dir, target_path: []const u8, sym_link_path: []const u8, flags: std.Io.Dir.SymLinkFlags) std.Io.Dir.SymLinkError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sym_link_path)) return error.Unexpected;
         return self.inner.vtable.dirSymLink(self.inner.userdata, dir, target_path, sym_link_path, flags);
     }
 
     pub fn dirReadLink(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, buffer: []u8) std.Io.Dir.ReadLinkError!usize {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirReadLink(self.inner.userdata, dir, sub_path, buffer);
     }
 
     pub fn dirSetOwner(userdata: ?*anyopaque, dir: std.Io.Dir, uid: ?std.Io.File.Uid, gid: ?std.Io.File.Gid) std.Io.Dir.SetOwnerError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, null)) return error.Unexpected;
         return self.inner.vtable.dirSetOwner(self.inner.userdata, dir, uid, gid);
     }
 
     pub fn dirSetFileOwner(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, uid: ?std.Io.File.Uid, gid: ?std.Io.File.Gid, options: std.Io.Dir.SetFileOwnerOptions) std.Io.Dir.SetFileOwnerError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirSetFileOwner(self.inner.userdata, dir, sub_path, uid, gid, options);
     }
 
     pub fn dirSetPermissions(userdata: ?*anyopaque, dir: std.Io.Dir, permissions: std.Io.Dir.Permissions) std.Io.Dir.SetPermissionsError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, null)) return error.Unexpected;
         return self.inner.vtable.dirSetPermissions(self.inner.userdata, dir, permissions);
     }
 
     pub fn dirSetFilePermissions(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.File.Permissions, options: std.Io.Dir.SetFilePermissionsOptions) std.Io.Dir.SetFilePermissionsError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirSetFilePermissions(self.inner.userdata, dir, sub_path, permissions, options);
     }
 
     pub fn dirSetTimestamps(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.SetTimestampsOptions) std.Io.Dir.SetTimestampsError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(dir, sub_path)) return error.Unexpected;
         return self.inner.vtable.dirSetTimestamps(self.inner.userdata, dir, sub_path, options);
     }
 
     pub fn dirHardLink(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8, options: std.Io.Dir.HardLinkOptions) std.Io.Dir.HardLinkError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardDir(old_dir, old_sub_path) or !self.canForwardDir(new_dir, new_sub_path)) return error.Unexpected;
         return self.inner.vtable.dirHardLink(self.inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path, options);
     }
 
@@ -370,16 +439,19 @@ pub const VFSBase = struct {
 
     pub fn fileWritePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileWritePositional(self.inner.userdata, file, header, data, splat, offset);
     }
 
     pub fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.File.Writer.WriteFileError!usize {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileWriteFileStreaming(self.inner.userdata, file, header, reader, limit);
     }
 
     pub fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit, offset: u64) std.Io.File.WriteFilePositionalError!usize {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileWriteFilePositional(self.inner.userdata, file, header, reader, limit, offset);
     }
 
@@ -400,61 +472,73 @@ pub const VFSBase = struct {
 
     pub fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileSync(self.inner.userdata, file);
     }
 
     pub fn fileIsTty(userdata: ?*anyopaque, file: std.Io.File) std.Io.Cancelable!bool {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return false;
         return self.inner.vtable.fileIsTty(self.inner.userdata, file);
     }
 
     pub fn fileEnableAnsiEscapeCodes(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.EnableAnsiEscapeCodesError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.NotTerminalDevice;
         return self.inner.vtable.fileEnableAnsiEscapeCodes(self.inner.userdata, file);
     }
 
     pub fn fileSupportsAnsiEscapeCodes(userdata: ?*anyopaque, file: std.Io.File) std.Io.Cancelable!bool {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return false;
         return self.inner.vtable.fileSupportsAnsiEscapeCodes(self.inner.userdata, file);
     }
 
     pub fn fileSetLength(userdata: ?*anyopaque, file: std.Io.File, length: u64) std.Io.File.SetLengthError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileSetLength(self.inner.userdata, file, length);
     }
 
     pub fn fileSetOwner(userdata: ?*anyopaque, file: std.Io.File, uid: ?std.Io.File.Uid, gid: ?std.Io.File.Gid) std.Io.File.SetOwnerError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileSetOwner(self.inner.userdata, file, uid, gid);
     }
 
     pub fn fileSetPermissions(userdata: ?*anyopaque, file: std.Io.File, permissions: std.Io.File.Permissions) std.Io.File.SetPermissionsError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileSetPermissions(self.inner.userdata, file, permissions);
     }
 
     pub fn fileSetTimestamps(userdata: ?*anyopaque, file: std.Io.File, options: std.Io.File.SetTimestampsOptions) std.Io.File.SetTimestampsError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileSetTimestamps(self.inner.userdata, file, options);
     }
 
     pub fn fileLock(userdata: ?*anyopaque, file: std.Io.File, lock: std.Io.File.Lock) std.Io.File.LockError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileLock(self.inner.userdata, file, lock);
     }
 
     pub fn fileTryLock(userdata: ?*anyopaque, file: std.Io.File, lock: std.Io.File.Lock) std.Io.File.LockError!bool {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileTryLock(self.inner.userdata, file, lock);
     }
 
     pub fn fileUnlock(userdata: ?*anyopaque, file: std.Io.File) void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return;
         return self.inner.vtable.fileUnlock(self.inner.userdata, file);
     }
 
     pub fn fileDowngradeLock(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.DowngradeLockError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileDowngradeLock(self.inner.userdata, file);
     }
 
@@ -465,11 +549,13 @@ pub const VFSBase = struct {
 
     pub fn fileHardLink(userdata: ?*anyopaque, file: std.Io.File, dir: std.Io.Dir, path: []const u8, options: std.Io.File.HardLinkOptions) std.Io.File.HardLinkError!void {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file) or !self.canForwardDir(dir, path)) return error.Unexpected;
         return self.inner.vtable.fileHardLink(self.inner.userdata, file, dir, path, options);
     }
 
     pub fn fileMemoryMapCreate(userdata: ?*anyopaque, file: std.Io.File, options: std.Io.File.MemoryMap.CreateOptions) std.Io.File.MemoryMap.CreateError!std.Io.File.MemoryMap {
         const self: *VFSBase = @ptrCast(@alignCast(userdata.?));
+        if (!self.canForwardFile(file)) return error.Unexpected;
         return self.inner.vtable.fileMemoryMapCreate(self.inner.userdata, file, options);
     }
 
