@@ -887,8 +887,8 @@ pub const Platform = struct {
         defer platform.arena.deinit();
         platform.meshes = .empty;
         platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
-            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
-            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 0, .process_index = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .process_index = 0, .coords = @splat(0xff) } },
         }));
 
         const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
@@ -905,8 +905,8 @@ pub const Platform = struct {
         defer platform.arena.deinit();
         platform.meshes = .empty;
         platform.physical_mesh = try .fromTree(platform.arena.allocator(), .cpu, .axis(.link_x, .{ .mesh = .torus }, &.{
-            .{ .leaf = .{ .id = 0, .coords = @splat(0xff) } },
-            .{ .leaf = .{ .id = 1, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 0, .process_index = 0, .coords = @splat(0xff) } },
+            .{ .leaf = .{ .id = 1, .process_index = 0, .coords = @splat(0xff) } },
         }));
 
         const logical: Sharding.LogicalMesh = .mesh(.{ .batch = .high_bandwidth });
