@@ -1,0 +1,451 @@
+const std = @import("std");
+
+const stdx = @import("stdx");
+const zml = @import("zml/core");
+const xe = zml.kernel.xegpu;
+const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+
+pub const paged_attn = @import("paged_attn.zig");
+pub const paged_decode = @import("paged_decode.zig");
+pub const paged_prefill = @import("paged_prefill.zig");
+
+test {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Options);
+    std.testing.refAllDecls(Parameters);
+    _ = paged_attn;
+    _ = paged_decode;
+    _ = paged_prefill;
+}
+
+pub const Options = struct {
+    batch_size: usize,
+    max_num_pages: usize,
+    max_seqlen_q: usize,
+    is_prefill: bool,
+
+    pub fn isPrefill(self: Options) bool {
+        return self.is_prefill;
+    }
+
+    pub fn maxNumPages(self: Options) usize {
+        return self.max_num_pages;
+    }
+};
+
+pub const Parameters = struct {
+    block_table: zml.Tensor,
+    seq_lens: zml.Tensor,
+    query_start_len: zml.Tensor,
+    options_: Options,
+
+    pub fn init(options_: Options) Parameters {
+        return .{
+            .block_table = .init(.{ .b = options_.batch_size, .p = options_.max_num_pages }, .i32),
+            .seq_lens = .init(.{ .b = options_.batch_size }, .i32),
+            .query_start_len = .init(.{ .b = options_.batch_size + 1 }, .i32),
+            .options_ = options_,
+        };
+    }
+
+    pub fn allocationSize(self: Parameters) usize {
+        var allocation_size: usize = 0;
+
+        allocation_size += self.block_table.byteSize();
+        allocation_size += self.seq_lens.byteSize();
+        allocation_size += self.query_start_len.byteSize();
+
+        return allocation_size;
+    }
+
+    pub fn options(self: Parameters) Options {
+        return self.options_;
+    }
+};
+
+pub const KernelKind = enum {
+    auto,
+    sg16,
+    dpas,
+};
+
+pub fn pagedAttention(
+    parameters: Parameters,
+    q: zml.Tensor,
+    k_cache: zml.Tensor,
+    v_cache: zml.Tensor,
+    opts: AttentionOptions,
+) zml.Tensor {
+    return pagedAttentionWithKind(parameters, q, k_cache, v_cache, opts, .auto);
+}
+
+pub fn pagedAttentionWithKind(
+    parameters: Parameters,
+    q: zml.Tensor,
+    k_cache: zml.Tensor,
+    v_cache: zml.Tensor,
+    opts: AttentionOptions,
+    kind: KernelKind,
+) zml.Tensor {
+    const dtype = q.dtype();
+    if (dtype != .bf16 and dtype != .f16 and dtype != .f32) {
+        std.debug.panic("paged attention: XeGPU takes bf16, f16, or f32 queries, not {t}", .{dtype});
+    }
+    if (k_cache.dtype() != dtype or v_cache.dtype() != dtype) {
+        std.debug.panic("paged attention: XeGPU takes caches of the queries' {t}, not {t} and {t}", .{ dtype, k_cache.dtype(), v_cache.dtype() });
+    }
+
+    switch (opts.mask) {
+        .standard => {},
+        .indices => std.debug.panic("paged attention: XeGPU backend does not support sparse index masks", .{}),
+    }
+
+    const qh = q.transpose(.{ .b, .hkv, .hg, .hd }).merge(.{ .h = .{ .hkv, .hg } });
+    const kc = k_cache.transpose(.{ .page, .k_chunk, .hkv, .hd });
+    const vc = v_cache.transpose(.{ .page, .k_chunk, .hkv, .hd });
+
+    stdx.debug.assert(
+        kc.shape().eql(vc.shape()) and q.dim(.hkv) == kc.dim(.hkv) and q.dim(.hd) == kc.dim(.hd),
+        "paged attention: XeGPU requires matching KV cache shapes, KV heads, and head_dim (q={f}, k={f}, v={f})",
+        .{ q.shape(), kc.shape(), vc.shape() },
+    );
+    const head_dim = qh.dim(.hd);
+    stdx.debug.assert(
+        head_dim >= 16 and @rem(head_dim, 16) == 0,
+        "paged attention: XeGPU requires head_dim to be a positive multiple of 16, got {d}",
+        .{head_dim},
+    );
+
+    const block_table = if (parameters.block_table.shape().hasTags(.{ .b, .p }))
+        parameters.block_table.transpose(.{ .b, .p })
+    else
+        parameters.block_table;
+    stdx.debug.assert(
+        block_table.rank() == 2 and block_table.dtype() == .i32,
+        "paged attention: block_table must be rank-2 i32, got {f}",
+        .{block_table.shape()},
+    );
+    stdx.debug.assert(
+        parameters.seq_lens.rank() == 1 and parameters.seq_lens.dtype() == .i32 and parameters.seq_lens.dim(0) == block_table.dim(0),
+        "paged attention: seq_lens must be [num_seqs={d}] i32, got {f}",
+        .{ block_table.dim(0), parameters.seq_lens.shape() },
+    );
+    stdx.debug.assert(
+        parameters.query_start_len.rank() == 1 and parameters.query_start_len.dtype() == .i32 and parameters.query_start_len.dim(0) == block_table.dim(0) + 1,
+        "paged attention: query_start_len must be [num_seqs+1={d}] i32, got {f}",
+        .{ block_table.dim(0) + 1, parameters.query_start_len.shape() },
+    );
+
+    const scale: f32 = opts.scale orelse 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const sinks: zml.Tensor = if (opts.sink) |sink| switch (sink.rank()) {
+        1 => blk: {
+            stdx.debug.assert(
+                sink.dim(0) == qh.dim(.h),
+                "paged attention: 1D sink length {d} must match heads {d}",
+                .{ sink.dim(0), qh.dim(.h) },
+            );
+            break :blk sink.convert(.f32).withTags(.{.h}).broad(.init(.{ .b = qh.dim(.b), .h = qh.dim(.h) }, .f32));
+        },
+        2 => blk: {
+            const s = sink.convert(.f32).transpose(.{ .b, .h });
+            stdx.debug.assert(
+                s.dim(.b) == qh.dim(.b) and s.dim(.h) == qh.dim(.h),
+                "paged attention: 2D sink shape {f} must match [tokens={d}, heads={d}]",
+                .{ s.shape(), qh.dim(.b), qh.dim(.h) },
+            );
+            break :blk s;
+        },
+        else => std.debug.panic("paged attention: sink must be rank 1 or 2, got {f}", .{sink.shape()}),
+    } else zml.Tensor.zeroes(.init(.{ 1, 1 }, .f32));
+
+    const rel_bias: zml.Tensor = if (opts.rel_bias) |bias| blk: {
+        const rb = bias.convert(.f32).transpose(.{ .b, .h, .distance });
+        stdx.debug.assert(
+            rb.dim(.b) == qh.dim(.b) and rb.dim(.h) == qh.dim(.h) and rb.dim(.distance) > 0,
+            "paged attention: rel_bias shape {f} must match [tokens={d}, heads={d}, distance>0]",
+            .{ rb.shape(), qh.dim(.b), qh.dim(.h) },
+        );
+        break :blk rb;
+    } else zml.Tensor.zeroes(.init(.{ 1, 1, 1 }, .f32));
+
+    const sliding_window: i64 = if (opts.mask.slidingWindow()) |w| @intCast(w) else -1;
+
+    const out = dispatch(.{
+        .q = qh,
+        .k_cache = kc,
+        .v_cache = vc,
+        .block_table = block_table,
+        .seq_lens = parameters.seq_lens,
+        .query_start_len = parameters.query_start_len,
+        .sinks = sinks,
+        .rel_bias = rel_bias,
+        .is_prefill = parameters.options_.is_prefill,
+        .max_seqlen_q = @intCast(parameters.options_.max_seqlen_q),
+        .cfg = .{
+            .dtype = xe.from(dtype),
+            .total_q_tokens = qh.dim(0),
+            .num_heads = qh.dim(1),
+            .num_kv_heads = kc.dim(2),
+            .head_dim = head_dim,
+            .page_size = kc.dim(1),
+            .num_seqs = block_table.dim(0),
+            .max_blocks = block_table.dim(1),
+            .causal = opts.mask.isCausal(),
+            .sliding_window = sliding_window,
+            .scale = scale,
+            .has_sinks = opts.sink != null,
+            .bias_extent = if (opts.rel_bias) |bias| bias.dim(.distance) else 0,
+        },
+    }, kind);
+
+    return out.splitAxis(.h, .{ .hkv = q.dim(.hkv), .hg = .auto }).transpose(q.shape());
+}
+
+const DispatchCtx = struct {
+    q: zml.Tensor,
+    k_cache: zml.Tensor,
+    v_cache: zml.Tensor,
+    block_table: zml.Tensor,
+    seq_lens: zml.Tensor,
+    query_start_len: zml.Tensor,
+    sinks: zml.Tensor,
+    rel_bias: zml.Tensor,
+    is_prefill: bool,
+    max_seqlen_q: i64,
+    cfg: paged_attn.Config,
+};
+
+fn dispatchPrefill(ctx: DispatchCtx) zml.Tensor {
+    const cfg = ctx.cfg;
+    const plan = paged_prefill.choosePlan(
+        cfg.total_q_tokens,
+        cfg.num_seqs,
+        cfg.num_heads,
+        cfg.num_kv_heads,
+        cfg.head_dim,
+        ctx.max_seqlen_q,
+    );
+
+    const kv_rows = ctx.k_cache.dim(0) * cfg.page_size;
+    const kv_cols = cfg.num_kv_heads * cfg.head_dim;
+    const k_i32 = ctx.k_cache.reshape(.{ kv_rows, @divExact(kv_cols, 2), 2 }).bitCast(.i32);
+    const v_2d = ctx.v_cache.reshape(.{ kv_rows, kv_cols });
+
+    return paged_prefill.PagedPrefillDpas.Kernel.call(.{
+        .q = ctx.q,
+        .k_i32 = k_i32,
+        .v_2d = v_2d,
+        .block_table = ctx.block_table,
+        .seq_lens = ctx.seq_lens,
+        .query_start_len = ctx.query_start_len,
+        .sinks = ctx.sinks,
+        .rel_bias = ctx.rel_bias,
+    }, .{ .out = ctx.q.shape() }, .{
+        .cfg = .{
+            .dtype = cfg.dtype,
+            .total_q_tokens = cfg.total_q_tokens,
+            .num_heads = cfg.num_heads,
+            .num_kv_heads = cfg.num_kv_heads,
+            .head_dim = cfg.head_dim,
+            .page_size = cfg.page_size,
+            .num_seqs = cfg.num_seqs,
+            .max_blocks = cfg.max_blocks,
+            .causal = cfg.causal,
+            .sliding_window = cfg.sliding_window,
+            .scale = cfg.scale,
+            .has_sinks = cfg.has_sinks,
+            .bias_extent = cfg.bias_extent,
+            .n_m_sgs = plan.n_m_sgs,
+            .n_d_sgs = plan.n_d_sgs,
+            .grid_q_blocks = plan.grid_q_blocks,
+        },
+        .grid = .{
+            @intCast(cfg.num_kv_heads),
+            @intCast(plan.grid_q_blocks),
+            1,
+        },
+        .block = .{ @intCast(16 * plan.n_m_sgs * plan.n_d_sgs), 1, 1 },
+        .subgroup_size = 16,
+    }).out;
+}
+
+fn dispatchDecode(ctx: DispatchCtx) zml.Tensor {
+    const cfg = ctx.cfg;
+    const group = @divExact(cfg.num_heads, cfg.num_kv_heads);
+    const hg_tiles = @divTrunc(group + paged_decode.rows_per_tile - 1, paged_decode.rows_per_tile);
+    const plan = paged_decode.chooseSplitPlan(
+        cfg.total_q_tokens,
+        cfg.num_kv_heads,
+        group,
+        cfg.head_dim,
+        cfg.max_blocks,
+        cfg.page_size,
+    );
+
+    const kv_rows = ctx.k_cache.dim(0) * cfg.page_size;
+    const kv_cols = cfg.num_kv_heads * cfg.head_dim;
+    const k_i32 = ctx.k_cache.reshape(.{ kv_rows, @divExact(kv_cols, 2), 2 }).bitCast(.i32);
+    const v_2d = ctx.v_cache.reshape(.{ kv_rows, kv_cols });
+
+    const dec_cfg: paged_decode.DecodeConfig = .{
+        .dtype = cfg.dtype,
+        .total_q_tokens = cfg.total_q_tokens,
+        .num_heads = cfg.num_heads,
+        .num_kv_heads = cfg.num_kv_heads,
+        .head_dim = cfg.head_dim,
+        .page_size = cfg.page_size,
+        .num_seqs = cfg.num_seqs,
+        .max_blocks = cfg.max_blocks,
+        .causal = cfg.causal,
+        .sliding_window = cfg.sliding_window,
+        .scale = cfg.scale,
+        .has_sinks = cfg.has_sinks,
+        .bias_extent = cfg.bias_extent,
+        .grid_splits = plan.grid_splits,
+        .n_k_sgs = plan.n_k_sgs,
+        .n_d_sgs = plan.n_d_sgs,
+    };
+
+    const block_threads: i32 = @intCast(16 * plan.n_k_sgs * plan.n_d_sgs);
+
+    if (plan.grid_splits == 1) {
+        return paged_decode.PagedDecodeDirect.Kernel.call(.{
+            .q = ctx.q,
+            .k_i32 = k_i32,
+            .v_2d = v_2d,
+            .block_table = ctx.block_table,
+            .seq_lens = ctx.seq_lens,
+            .query_start_len = ctx.query_start_len,
+            .sinks = ctx.sinks,
+            .rel_bias = ctx.rel_bias,
+        }, .{ .out = ctx.q.shape() }, .{
+            .cfg = dec_cfg,
+            .grid = .{
+                @intCast(cfg.num_kv_heads * hg_tiles),
+                @intCast(cfg.total_q_tokens),
+                1,
+            },
+            .block = .{ block_threads, 1, 1 },
+            .subgroup_size = 16,
+        }).out;
+    }
+
+    const partials = paged_decode.PagedDecodeSplitK.Kernel.call(.{
+        .q = ctx.q,
+        .k_i32 = k_i32,
+        .v_2d = v_2d,
+        .block_table = ctx.block_table,
+        .seq_lens = ctx.seq_lens,
+        .query_start_len = ctx.query_start_len,
+        .rel_bias = ctx.rel_bias,
+    }, .{
+        .segm_o = .init(.{ cfg.total_q_tokens, cfg.num_heads, plan.grid_splits, cfg.head_dim }, .f32),
+        .segm_m = .init(.{ cfg.total_q_tokens, cfg.num_heads, plan.grid_splits }, .f32),
+        .segm_l = .init(.{ cfg.total_q_tokens, cfg.num_heads, plan.grid_splits }, .f32),
+    }, .{
+        .cfg = dec_cfg,
+        .grid = .{
+            @intCast(cfg.num_kv_heads * hg_tiles),
+            @intCast(cfg.total_q_tokens),
+            @intCast(plan.grid_splits),
+        },
+        .block = .{ block_threads, 1, 1 },
+        .subgroup_size = 16,
+    });
+
+    return paged_decode.PagedDecodeReduce.Kernel.call(.{
+        .segm_o = partials.segm_o,
+        .segm_m = partials.segm_m,
+        .segm_l = partials.segm_l,
+        .sinks = ctx.sinks,
+        .query_start_len = ctx.query_start_len,
+    }, .{ .out = ctx.q.shape() }, .{
+        .cfg = .{
+            .dtype = cfg.dtype,
+            .total_q_tokens = cfg.total_q_tokens,
+            .num_heads = cfg.num_heads,
+            .head_dim = cfg.head_dim,
+            .num_splits = plan.grid_splits,
+            .n_d_sgs = plan.n_d_sgs,
+            .has_sinks = cfg.has_sinks,
+            .num_seqs = cfg.num_seqs,
+        },
+        .grid = .{
+            @intCast(cfg.num_heads),
+            @intCast(cfg.total_q_tokens),
+            @intCast(plan.n_d_sgs),
+        },
+        .block = .{ 16, 1, 1 },
+        .subgroup_size = 16,
+    }).out;
+}
+
+fn dispatch(ctx: DispatchCtx, kind: KernelKind) zml.Tensor {
+    const kv_rows = ctx.k_cache.dim(0) * ctx.cfg.page_size;
+    if (kind == .auto) {
+        if (!ctx.is_prefill and paged_decode.isEligible(ctx.cfg.dtype, ctx.cfg.num_kv_heads, ctx.cfg.head_dim, ctx.cfg.page_size, kv_rows)) {
+            return dispatchDecode(ctx);
+        }
+        if (ctx.is_prefill and paged_prefill.isEligible(ctx.cfg.dtype, ctx.cfg.num_heads, ctx.cfg.num_kv_heads, ctx.cfg.head_dim, ctx.cfg.page_size, kv_rows)) {
+            return dispatchPrefill(ctx);
+        }
+    }
+    const group = @divExact(ctx.cfg.num_heads, ctx.cfg.num_kv_heads);
+    const dpas_eligible = paged_attn.PagedAttnDpas.isEligible(ctx.cfg.dtype, ctx.cfg.head_dim, group);
+    const use_dpas = switch (kind) {
+        .auto => dpas_eligible,
+        .dpas => blk: {
+            stdx.debug.assert(dpas_eligible, "paged attention: DPAS kernel requires bf16/f16, head_dim in [16..128], group >= 4", .{});
+            break :blk true;
+        },
+        .sg16 => false,
+    };
+
+    if (use_dpas) {
+        const hg_tiles = @divTrunc(group + paged_attn.PagedAttnDpas.rows_per_tile - 1, paged_attn.PagedAttnDpas.rows_per_tile);
+        return paged_attn.PagedAttnDpas.Kernel.call(.{
+            .q = ctx.q,
+            .k_cache = ctx.k_cache,
+            .v_cache = ctx.v_cache,
+            .block_table = ctx.block_table,
+            .seq_lens = ctx.seq_lens,
+            .query_start_len = ctx.query_start_len,
+            .sinks = ctx.sinks,
+            .rel_bias = ctx.rel_bias,
+        }, .{ .out = ctx.q.shape() }, .{
+            .cfg = ctx.cfg,
+            .grid = .{
+                @intCast(ctx.cfg.total_q_tokens),
+                @intCast(ctx.cfg.num_kv_heads * hg_tiles),
+                1,
+            },
+            .block = .{ 16, 1, 1 },
+            .subgroup_size = 16,
+        }).out;
+    }
+
+    var cfg = ctx.cfg;
+    const heads_per_wg = paged_attn.PagedAttnSg16.headsPerWg(group);
+    cfg.heads_per_wg = heads_per_wg;
+    const hg_blks = @divExact(group, heads_per_wg);
+    return paged_attn.PagedAttnSg16.Kernel.call(.{
+        .q = ctx.q,
+        .k_cache = ctx.k_cache,
+        .v_cache = ctx.v_cache,
+        .block_table = ctx.block_table,
+        .seq_lens = ctx.seq_lens,
+        .query_start_len = ctx.query_start_len,
+        .sinks = ctx.sinks,
+        .rel_bias = ctx.rel_bias,
+    }, .{ .out = ctx.q.shape() }, .{
+        .cfg = cfg,
+        .grid = .{
+            @intCast(cfg.total_q_tokens),
+            @intCast(cfg.num_kv_heads * hg_blks),
+            1,
+        },
+        .block = .{ @intCast(16 * heads_per_wg), 1, 1 },
+        .subgroup_size = 16,
+    }).out;
+}
