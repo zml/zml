@@ -1,5 +1,15 @@
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 load(":ffmpeg.bzl", "ffmpeg_library")
+
+selects.config_setting_group(
+    name = "vaapi_enabled",
+    match_any = [
+        "//platforms:oneapi.enabled",
+        "//platforms:rocm.enabled",
+    ],
+    visibility = ["//visibility:public"],
+)
 
 ffmpeg_library(
     name = "libffmpeg",
