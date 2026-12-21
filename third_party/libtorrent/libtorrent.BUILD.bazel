@@ -1,0 +1,50 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "libtorrent",
+    srcs = glob([
+        "src/*.cpp",
+        "src/ed25519/*.cpp",
+        "src/ed25519/*.h",
+        "src/kademlia/*.cpp",
+        "deps/try_signal/*.cpp",
+        "deps/try_signal/*.hpp",
+    ]),
+    hdrs = glob([
+        "include/libtorrent/**/*.h",
+        "include/libtorrent/**/*.hpp",
+    ]),
+    defines = [
+        "BOOST_ASIO_HAS_STD_CHRONO",
+        "BOOST_ASIO_NO_DEPRECATED",
+        "BOOST_SYSTEM_USE_UTF8",
+        "TORRENT_ABI_VERSION=2",
+        "TORRENT_SSL_PEERS",
+        "TORRENT_USE_LIBCRYPTO",
+        "TORRENT_USE_OPENSSL",
+        "TORRENT_USE_RTC=0",
+    ],
+    includes = [
+        "deps/try_signal",
+        "include",
+    ],
+    linkopts = select({
+        "@platforms//os:macos": [
+            "-Wl,-framework,CoreFoundation",
+            "-Wl,-framework,SystemConfiguration",
+        ],
+        "@platforms//os:linux": ["-pthread"],
+        "//conditions:default": [],
+    }),
+    linkstatic = True,
+    local_defines = [
+        "BOOST_EXCEPTION_DISABLE",
+        "TORRENT_BUILDING_LIBRARY",
+        "_FILE_OFFSET_BITS=64",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@boost_headers//:headers",
+        "@openssl//:ssl",
+    ],
+)

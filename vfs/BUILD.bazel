@@ -16,6 +16,7 @@ zig_library(
     visibility = ["//visibility:public"],
     deps = [
         "//stdx",
+        "//third_party/libtorrent",
     ],
 )
 

@@ -1,0 +1,23 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+cc_library(
+    name = "cc",
+    srcs = ["libtorrent.cc"],
+    hdrs = ["libtorrent.h"],
+    implementation_deps = ["@libtorrent"],
+    linkstatic = True,
+    visibility = ["//visibility:public"],
+)
+
+zig_library(
+    name = "libtorrent",
+    main = "libtorrent.zig",
+    visibility = ["//visibility:public"],
+    deps = [":cc"],
+)
+
+zig_test(
+    name = "test",
+    deps = [":libtorrent"],
+)

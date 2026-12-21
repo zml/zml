@@ -77,6 +77,7 @@ archive_override(
 bazel_dep(name = "tar.bzl", version = "0.10.4")
 bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libxml2", version = "2.15.3")
+bazel_dep(name = "openssl", version = "3.5.5.bcr.1")
 bazel_dep(name = "xz", version = "5.4.5.bcr.9", repo_name = "llvm_xz")
 bazel_dep(name = "zlib-ng", version = "2.3.3", repo_name = "llvm_zlib")
 
@@ -203,6 +204,8 @@ osx.frameworks(names = [
     "CoreFoundation",
     "Foundation",
     "IOKit",
+    "Security",
+    "SystemConfiguration",
 ])
 osx.libraries(names = ["libIOReport"])
 ###
@@ -373,12 +376,14 @@ non_module_deps = use_extension("//:third_party/non_module_deps.bzl", "non_modul
 use_repo(
     non_module_deps,
     "arocc",
+    "boost_headers",
     "cloud_accelerator_diagnostics",
     "com_google_sentencepiece",
     "cuda_tile",
     "cute_ir",
     "flydsl",
     "iree",
+    "libtorrent",
     "libvaxis",
     "linenoise",
     "mnist",
