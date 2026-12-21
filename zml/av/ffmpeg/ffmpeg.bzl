@@ -133,6 +133,9 @@ FFMPEG_VAAPI_COMPONENTS = [
 ]
 
 def _enable_components(builder):
+    # FFmpeg and the codec libraries rely on exact IEEE floats: under -ffast-math (from -Ofast)
+    # video decoding slows down a hundredfold and libopus refuses to build.
+    builder = builder.extend("copt", ["-fno-fast-math"])
     builder = builder.set(Label("@ffmpeg//:enable_openssl"), False)
     for component in FFMPEG_COMPONENTS:
         builder = builder.set(Label("@ffmpeg//:enable_" + component), True)
