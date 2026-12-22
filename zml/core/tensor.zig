@@ -1543,7 +1543,11 @@ pub const Tensor = struct {
     }
 
     /// Returns a Tensor containing the element-wise clamping operation of the input Tensor.
-    pub fn clamp(self: Tensor, min_: Tensor, max_: Tensor) Tensor {
+    pub fn clamp(self: Tensor, min_bound: Tensor, max_bound: Tensor) Tensor {
+        // Emit bounds with the operand's shape, since some consumers (e.g. autodiff rules)
+        // only handle the full-shape form.
+        const min_ = if (min_bound.rank() == 0) min_bound.broad(self.shape()) else min_bound;
+        const max_ = if (max_bound.rank() == 0) max_bound.broad(self.shape()) else max_bound;
         const op = stablehlo.clamp(mlirCtx(), min_.value(), self.value(), max_.value(), currentLoc()).appendTo(currentBlock());
         return _result(self._shape, op.result(0));
     }
