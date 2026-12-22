@@ -34,7 +34,33 @@ test {
 /// Remove once 8192-key chunks compile.
 const chunk_keys = 4096;
 const flash_chunk_pairs = 512 * 2048;
+/// WORKAROUND (TCC 2026.5.0b0): TCC's SRAM beam search fails to schedule `Flash`
+/// when an `f32` score chunk exceeds 64 MiB (`16 * 512 * 2048` elements), e.g.
+/// 1-chip 32-head prefill (`Hkv=8, G=4, B=64, I=32, Ck=512`). Bound total score
+/// elements across query heads as well as per-head query-key pairs.
+const flash_chunk_scores = 16 * flash_chunk_pairs;
 const prefill_chunk_keys = 2048;
+
+/// Bounds the key chunk length for `Flash` and `OneShot` so both per-head
+/// query-key pairs (`rows * chunk <= flash_chunk_pairs`) and total `f32` score
+/// elements (`query_heads * rows * chunk <= flash_chunk_scores`, 64 MiB) fit in
+/// RNGD SRAM while staying aligned to `alignment`.
+pub fn flashChunkKeys(
+    keys: i64,
+    rows: i64,
+    query_heads: i64,
+    alignment: i64,
+    decode: bool,
+) i64 {
+    const max_chunk: i64 = if (decode) chunk_keys else prefill_chunk_keys;
+    const pair_budget = @min(
+        flash_chunk_pairs,
+        @divTrunc(flash_chunk_scores, query_heads),
+    );
+    const key_budget = @min(max_chunk, @divTrunc(pair_budget, rows));
+    const chunk_limit = @max(1, @divTrunc(key_budget, alignment)) * alignment;
+    return @min(keys, chunk_limit);
+}
 
 /// WORKAROUND (TCC 2026.5.0b0): block counts that are not a power of two slow TCC's layout
 /// search or panic its allocator. Repro: repro_flash_allocator_block_group_panic.py.
@@ -145,9 +171,22 @@ pub const paged = struct {
         const block = if (decode) 1 else prefillBlock(q.dim(.b), parameters.seq_lens.dim(.b));
         const block_count = if (decode) q.dim(.b) else prefillBlocks(q.dim(.b), parameters.seq_lens.dim(.b), block);
         const rows = block_count * block;
-        // A flash chunk's query-key pairs are bounded: the largest chunks do not finish compiling.
-        const chunk_limit = @max(1, @divTrunc(@min(@as(i64, if (decode) chunk_keys else prefill_chunk_keys), @divTrunc(flash_chunk_pairs, rows)), alignment)) * alignment;
-        const chunk = @min(keys, chunk_limit);
+        // WORKAROUND (TCC 2026.5.0b0): attention over query groups of a size
+        // other than a power of two fails ("Inconsistent tensor group
+        // offsets"): pad the groups with zero queries, whose outputs are
+        // dropped. Repro:
+        // repro_flash_prefill_group6_inconsistent_offsets.py (zml/reproducer,
+        // platform/furiosa). Remove once any group size compiles.
+        const padded_groups: i64 = @intCast(
+            std.math.ceilPowerOfTwo(u64, @intCast(q.dim(.hg))) catch unreachable,
+        );
+        const chunk = flashChunkKeys(
+            keys,
+            rows,
+            q.dim(.hkv) * padded_groups,
+            alignment,
+            decode,
+        );
         var cfg: Cfg = .{
             .tokens = q.dim(.b),
             .sequences = parameters.seq_lens.dim(.b),
@@ -198,15 +237,8 @@ pub const paged = struct {
         cfg.chunk = if (plan.chunk > 0) plan.chunk else keys;
         cfg.a = (std.math.divCeil(i64, keys, cfg.chunk) catch unreachable) * cfg.chunk;
         const table = parameters.block_table.pad(-1, .{ .p = Tensor.Pad{ .high = @divExact(cfg.a, page) - parameters.block_table.dim(.p) } });
-        // WORKAROUND (TCC 2026.5.0b0): attention over query groups of a size
-        // other than a power of two fails ("Inconsistent tensor group
-        // offsets"): pad the groups with zero queries, whose outputs are
-        // dropped. Repro:
-        // repro_flash_prefill_group6_inconsistent_offsets.py (zml/reproducer,
-        // platform/furiosa). Remove once any group size compiles.
-        const groups: i64 = @intCast(std.math.ceilPowerOfTwo(u64, @intCast(cfg.g)) catch unreachable);
-        const extra = groups - cfg.g;
-        cfg.g = groups;
+        const extra = padded_groups - cfg.g;
+        cfg.g = padded_groups;
         const queries = q.convert(.bf16).pad(0, .{ .hg = Tensor.Pad{ .high = extra } });
         const inputs: OneShot.Inputs = .{
             .q = queries,
@@ -222,7 +254,7 @@ pub const paged = struct {
             OneShot.call(inputs, outputs, .{ .cfg = cfg }).out
         else
             Flash.call(inputs, outputs, .{ .cfg = cfg }).out;
-        return out.slice(.hg, .{ .end = groups - extra }).convert(q.dtype());
+        return out.slice(.hg, .{ .end = padded_groups - extra }).convert(q.dtype());
     }
 };
 
