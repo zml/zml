@@ -20,7 +20,6 @@ const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
 pub const MemorySpace = mosaic_tpu.MemorySpace;
 pub const ReductionKind = mosaic_tpu.ReductionKind;
 pub const ContractPrecision = mosaic_tpu.ContractPrecision;
-pub const RoundingMode = mosaic_tpu.RoundingMode;
 pub const DimensionSemantics = mosaic_tpu.DimensionSemantics;
 pub const CoreType = mosaic_tpu.CoreType;
 pub const PipelineMode = mosaic_tpu.PipelineMode;
@@ -494,8 +493,6 @@ pub const ScanCountResult = struct {
 };
 
 pub const CastOpts = struct {
-    /// Forwarded to `tpu.fptosi` / `tpu.fptoui` / etc.
-    rounding: ?RoundingMode = null,
     /// If true, perform a same-bitwidth `tpu.bitcast` instead of a numeric cast.
     bitcast: bool = false,
 };
@@ -1447,11 +1444,9 @@ pub const Builder = struct {
         return self.emit(mosaic_tpu.fptoui(self.ctx, src.inner, self.swapElem(src, dt), self.loc()));
     }
 
-    /// Numeric cast with auto-dispatch. Routes through `arith.*` ops for the
-    /// common float / int conversions (which don't carry a rounding-mode
-    /// attribute). The `tpu.*` cast variants (`tpuTruncf`, `tpuFptosi`, …)
-    /// are exposed separately for callers that need rounding-mode control —
-    /// pass `opts.rounding` to opt in.
+    /// Numeric cast with auto-dispatch through `arith.*` ops, as Pallas emits
+    /// them. Mosaic's canonicalizer turns them into `tpu.*` casts and picks
+    /// their rounding mode.
     pub fn cast(self: *Builder, src: Value, dt: DType) Value {
         return self.castOpts(src, dt, .{});
     }
