@@ -16,6 +16,8 @@ pub const tokenizer = @import("zml/tokenizer");
 pub const tracer = @import("zml/profiling").tracer;
 
 pub const attention = @import("attention/attention.zig");
+pub const autodiff = core.autodiff;
+pub const grad = core.autodiff.grad;
 pub const Buffer = core.Buffer;
 pub const Compiler = core.Compiler;
 pub const dtype = core.dtype;

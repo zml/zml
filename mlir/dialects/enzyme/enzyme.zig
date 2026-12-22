@@ -67,3 +67,34 @@ pub fn addStablehloGradientPipeline(opm: *mlir.OpPassManager) !void {
 pub fn activityAttr(ctx: *mlir.Context, activity: Activity) *const mlir.Attribute {
     return @ptrCast(c.enzymeActivityAttrGet(ctx.ptr(), @backingInt(activity)).ptr);
 }
+
+/// `enzyme.autodiff`: reverse-mode derivative of the function `callee`.
+///
+/// `inputs` holds one value per `activity` entry (an active argument passes its
+/// primal only), followed by one seed per active result. The op returns the
+/// primal results kept by `ret_activity`, then one gradient per active argument.
+pub fn autodiff(
+    ctx: *mlir.Context,
+    callee: []const u8,
+    inputs: []const *const mlir.Value,
+    result_types: []const *const mlir.Type,
+    activity: []const *const mlir.Attribute,
+    ret_activity: []const *const mlir.Attribute,
+    location: *const mlir.Location,
+) *mlir.Operation {
+    return @ptrCast(c.enzymeAutoDiffOpCreate(
+        ctx.ptr(),
+        mlir.stringRef(callee),
+        @ptrCast(result_types),
+        @intCast(result_types.len),
+        @ptrCast(inputs),
+        @intCast(inputs.len),
+        @ptrCast(activity),
+        @intCast(activity.len),
+        @ptrCast(ret_activity),
+        @intCast(ret_activity.len),
+        1,
+        false,
+        location.ptr(),
+    ).ptr);
+}

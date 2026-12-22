@@ -25,6 +25,7 @@ zig_library(
     srcs = [
         "Compiler.zig",
         "Sharding.zig",
+        "autodiff.zig",
         "buffer.zig",
         "buffer/HostAccessible.zig",
         "dtype.zig",
