@@ -1468,6 +1468,16 @@ pub const Builder = struct {
         const cur_bw = dtypeBitwidth(cur_dtype);
         const tgt_bw = dtypeBitwidth(dt);
 
+        if (dt == .i1) {
+            // Python's `bool(x)`: `x != 0`, compared in a 32-bit type as Pallas
+            // does. `one`, like `Value.ne`: older TPU compilers reject `une` and
+            // lower `one` to the same unordered compare (Pallas's
+            // `_cmp_lowering_rule`), so NaN is true.
+            const x = if (cur_bw < 32) self.castOpts(src, if (cur_is_float) .f32 else .i32, .{}) else src;
+            const l, const r = self.coerce(x, 0);
+            return if (cur_is_float) self.cmpf(.one, l, r) else self.cmpi(.ne, l, r);
+        }
+
         if (cur_is_float and tgt_is_float) {
             if (tgt_bw > cur_bw) return self.arithExtf(src, dt);
             // `extf`/`truncf` need a width change and Pallas never emits `convertf`:
@@ -2714,12 +2724,14 @@ test "range, sort, mask and memref helpers emit valid IR" {
 
 /// The ops `Value.to` emits for `src -> dst`, oldest first. Same-width floats
 /// go through f32: Pallas only ever emits `extf`/`truncf` between floats.
-/// Null for casts to `i1`: they truncate today, where Python's `bool(x)`
-/// tests `x != 0`.
-fn expectedCast(src: DType, dst: DType) ?[]const u8 {
-    if (dst == .i1) return null;
+/// Casts to `i1` compare against zero in a 32-bit type.
+fn expectedCast(src: DType, dst: DType) []const u8 {
     const sw = dtypeBitwidth(src);
     const dw = dtypeBitwidth(dst);
+    if (dst == .i1) {
+        if (isFloatDtype(src)) return if (sw < 32) "arith.extf arith.cmpf" else "arith.cmpf";
+        return if (sw < 32) "arith.extsi arith.cmpi" else "arith.cmpi";
+    }
     if (isFloatDtype(src) and isFloatDtype(dst)) {
         if (sw == dw) return "arith.extf arith.truncf";
         return if (dw > sw) "arith.extf" else "arith.truncf";
@@ -2762,7 +2774,7 @@ test "to emits the expected casts for every dtype pair" {
             if (src == dst) continue;
             const result = value.to(dst);
             try std.testing.expectEqual(dst, b.mlirElemToDType(result.elemType()));
-            const expected = expectedCast(src, dst) orelse continue;
+            const expected = expectedCast(src, dst);
             var buf: [128]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
             try writeCastOps(&w, value, result.inner);

@@ -1335,6 +1335,7 @@ pub const Builder = struct {
     ///   - f16 ↔ bf16: tt.fp_to_fp. fp8 ↔ fp8: tt.fp_to_fp through f16.
     ///   - fp → int: fptosi. int → fp: sitofp. int ↔ int: extsi/trunci by width.
     ///   - i1 is unsigned: uitofp/extui.
+    ///   - → i1: x != 0 (cmpi ne / cmpf une); fp8 compares in f16.
     pub fn castOpts(self: *Builder, src: Value, dtype: DType, opts: CastOpts) Value {
         if (opts.bitcast) return self.bitCast(src, dtype);
         const cur_elem = src.elemType();
@@ -1345,6 +1346,15 @@ pub const Builder = struct {
         const tgt_bw = dtypeBitwidth(dtype);
         const cur_is_float = isFloatDtype(cur_dtype);
         const tgt_is_float = isFloatDtype(dtype);
+
+        if (dtype == .i1) {
+            // Python's `bool(x)`: `x != 0`, unordered so NaN is true, as
+            // Triton's Python casts it. LLVM has no fp8 type, so fp8 compares
+            // in f16, which holds it exactly.
+            const x = if (cur_is_float and cur_bw == 8) self.fpToFpOpts(src, .f16, .{}) else src;
+            const l, const r = self.broadcast(x, 0);
+            return if (cur_is_float) self.cmpf(.une, l, r) else self.cmpi(.ne, l, r);
+        }
 
         if (cur_is_float and tgt_is_float) {
             const rounding = opts.fp_downcast_rounding orelse .rtne;
@@ -2231,12 +2241,15 @@ test "loads can expand pointer tensors while stores preserve their shape" {
 
 /// The ops `Value.to` emits for `src -> dst`, oldest first. The 8-bit floats
 /// are the fp8 formats; fp8 <-> fp8 goes through a wider float, as Triton's
-/// NVIDIA backend has no direct conversion. Null for casts to `i1`: they
-/// truncate today, where Python's `bool(x)` tests `x != 0`.
-fn expectedCast(src: DType, dst: DType) ?[]const u8 {
-    if (dst == .i1) return null;
+/// NVIDIA backend has no direct conversion. Casts to `i1` compare against
+/// zero, fp8 in f16.
+fn expectedCast(src: DType, dst: DType) []const u8 {
     const sw = dtypeBitwidth(src);
     const dw = dtypeBitwidth(dst);
+    if (dst == .i1) {
+        if (!isFloatDtype(src)) return "arith.cmpi";
+        return if (sw == 8) "tt.fp_to_fp arith.cmpf" else "arith.cmpf";
+    }
     if (isFloatDtype(src) and isFloatDtype(dst)) {
         if (sw == 8 and dw == 8) return "tt.fp_to_fp tt.fp_to_fp";
         if (sw == 8 or dw == 8 or sw == dw) return "tt.fp_to_fp";
@@ -2283,7 +2296,7 @@ test "to emits the expected casts for every dtype pair" {
             if (src == dst) continue;
             const result = value.to(dst);
             try std.testing.expectEqual(dst, b.mlirElemToDType(result.elemType()));
-            const expected = expectedCast(src, dst) orelse continue;
+            const expected = expectedCast(src, dst);
             var buf: [128]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
             try writeCastOps(&w, value, result.inner);

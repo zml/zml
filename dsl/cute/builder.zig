@@ -338,7 +338,8 @@ pub const Value = struct {
 
     /// Python `x.to(T)`: int <-> int is signed and int <-> float goes through
     /// `sitofp`/`fptosi`, except that `i1` is unsigned (`extui`/`uitofp`), so
-    /// true becomes 1. Same-width floats go through `convertf`.
+    /// true becomes 1, and a cast to `i1` is `x != 0`. Same-width floats go
+    /// through `convertf`.
     pub fn to(self: Value, dt: DType) Value {
         const src = self.dtype();
         if (src == dt) return self;
@@ -349,6 +350,14 @@ pub const Value = struct {
         const dst_f = isFloatDtype(dt);
         const sw = dtypeBitwidth(src);
         const dw = dtypeBitwidth(dt);
+        if (dt == .i1) {
+            // Python's `bool(x)`: `x != 0`, unordered so NaN is true. Floats
+            // narrower than 16 bits compare in f32: f8e8m0fnu has no zero, and
+            // f32 holds them all exactly.
+            const x = if (src_f and sw < 16) self.to(.f32) else self;
+            const zero = k.constant(x.dtype(), 0);
+            return k.emit(if (src_f) arith.cmpf(k.ctx, .une, x.inner, zero.inner, k.loc()) else arith.cmpi(k.ctx, .ne, x.inner, zero.inner, k.loc()));
+        }
         if (src_f and dst_f) {
             if (sw == dw) return k.emit(arith.convertf(k.ctx, self.inner, ty, .{}, k.loc()));
             return k.emit(if (dw > sw) arith.extf(k.ctx, self.inner, ty, k.loc()) else arith.truncf(k.ctx, self.inner, ty, k.loc()));
@@ -4287,10 +4296,9 @@ test "casts, select, if-else, integer widening" {
     try std.testing.expect(parsed.operation().verify());
 }
 
-/// The op `Value.to` emits for `src -> dst`. Null for casts to `i1`: they
-/// truncate today, where Python's `bool(x)` tests `x != 0`.
-fn expectedCast(src: DType, dst: DType) ?[]const u8 {
-    if (dst == .i1) return null;
+/// The op `Value.to` emits for `src -> dst`.
+fn expectedCast(src: DType, dst: DType) []const u8 {
+    if (dst == .i1) return if (isFloatDtype(src)) "arith.cmpf" else "arith.cmpi";
     const sw = dtypeBitwidth(src);
     const dw = dtypeBitwidth(dst);
     if (isFloatDtype(src) and isFloatDtype(dst)) {
@@ -4326,7 +4334,7 @@ test "to emits the expected cast for every dtype pair" {
             if (src == dst) continue;
             const result = value.to(dst);
             try std.testing.expectEqual(dst, result.dtype());
-            const expected = expectedCast(src, dst) orelse continue;
+            const expected = expectedCast(src, dst);
             const actual = result.inner.owner().?.name();
             if (!std.mem.eql(u8, expected, actual)) {
                 std.log.err("{s} -> {s}: expected {s}, got {s}", .{ @tagName(src), @tagName(dst), expected, actual });
