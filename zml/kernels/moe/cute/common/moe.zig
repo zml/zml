@@ -179,9 +179,9 @@ pub const Nvfp4Options = struct {
 
 /// NVFP4 activations without calibrated scales: each row takes a dynamic power-of-two
 /// scale, computed from its largest value, and each of its blocks the E4M3 scale
-/// `scaling` picks. See `nvfp4.quantizeRows`.
+/// `scaler` picks. See `nvfp4.quantizeRows`.
 pub const Nvfp4RowScaled = struct {
-    scaling: Quantizer.Scaling,
+    scaler: Quantizer.Scaler,
 };
 
 /// `[tokens, hidden]` BF16 output of the NVFP4 MoE layer, with the persistent
@@ -265,8 +265,8 @@ pub fn forwardNvfp4(comptime Gemm: type, tokens: i64, hidden: i64, intermediate:
 /// GEMM, whose output takes the row scales through its routing-weight operand.
 fn forwardNvfp4RowScaled(comptime Gemm: type, tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options, row_scaled: Nvfp4RowScaled) zml.Tensor {
     stdx.debug.assert(opts.activation == .capped_swiglu, "row-scaled NVFP4 activations take a capped SwiGLU, got {}", .{opts.activation});
-    stdx.debug.assert(row_scaled.scaling.eql(.{ .strategy = .amax }) or row_scaled.scaling.eql(.{ .strategy = .four_over_six }), "CuTe NVFP4 row quantization only supports unrounded .amax or .four_over_six, got .{s}", .{@tagName(row_scaled.scaling.strategy)});
-    const four_over_six = row_scaled.scaling.strategy == .four_over_six;
+    stdx.debug.assert(row_scaled.scaler.eql(.{ .method = .amax }) or row_scaled.scaler.eql(.{ .method = .four_over_six }), "CuTe NVFP4 row quantization only supports unrounded .amax or .four_over_six, got .{s}", .{@tagName(row_scaled.scaler.method)});
+    const four_over_six = row_scaled.scaler.method == .four_over_six;
     const caps = opts.activation.capped_swiglu;
     const n = opts.tile_n orelse Gemm.tileN(tokens, experts, topk);
     const direct = isDirect(tokens);

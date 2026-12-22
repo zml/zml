@@ -1030,13 +1030,13 @@ pub const RoundNvfp4 = struct {
     };
 
     /// The rounded rows and, for `f16`, the F32 scale of each row.
-    pub fn call(x: Tensor, scaling: @import("zml/quantization").Quantizer.Scaling, format: Format) struct { Tensor, ?Tensor } {
+    pub fn call(x: Tensor, scaler: @import("zml/quantization").Quantizer.Scaler, format: Format) struct { Tensor, ?Tensor } {
         std.debug.assert(x.rank() == 2 and x.dtype() == .bf16 and @mod(x.dim(1), 16) == 0 and x.dim(1) > 0);
-        std.debug.assert(scaling.eql(.{ .strategy = .amax }) or scaling.eql(.{ .strategy = .four_over_six }));
+        std.debug.assert(scaler.eql(.{ .method = .amax }) or scaler.eql(.{ .method = .four_over_six }));
         const cfg: Config = .{
             .words = @divExact(x.dim(1), 2),
             .blocks = @divExact(x.dim(1), 16),
-            .four_or_six = @intFromBool(scaling.strategy == .four_over_six),
+            .four_or_six = @intFromBool(scaler.method == .four_over_six),
             .f16 = @intFromBool(format == .f16),
         };
         const words = x.reshape(.{ x.dim(0), cfg.words, 2 }).bitCast(.i32);

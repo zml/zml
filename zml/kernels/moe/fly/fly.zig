@@ -379,11 +379,11 @@ test "RoundNvfp4 matches quantizeNvfp4Rows" {
     if (platform.target != .rocm) return error.SkipZigTest;
     const Outputs = struct { bf16: Tensor, f16: Tensor, reference: Tensor };
     const Local = struct {
-        fn forward(x: Tensor, scaling: quantization.Quantizer.Scaling) Outputs {
-            const quantized = quantization.quantizeNvfp4Rows(x.convert(.f32), .in, scaling);
-            const normalized, const row_scales = fly.RoundNvfp4.call(x, scaling, .f16);
+        fn forward(x: Tensor, scaler: quantization.Quantizer.Scaler) Outputs {
+            const quantized = quantization.quantizeNvfp4Rows(x.convert(.f32), .in, scaler);
+            const normalized, const row_scales = fly.RoundNvfp4.call(x, scaler, .f16);
             return .{
-                .bf16 = fly.RoundNvfp4.call(x, scaling, .bf16)[0],
+                .bf16 = fly.RoundNvfp4.call(x, scaler, .bf16)[0],
                 .f16 = normalized.convert(.f32).mul(row_scales.?.withTags(.{.t}).broad(normalized.shape().withDtype(.f32))).convert(.bf16),
                 .reference = quantization.dequantizeNvfp4(quantized, .in).convert(.bf16),
             };
@@ -402,8 +402,8 @@ test "RoundNvfp4 matches quantizeNvfp4Rows" {
     }
     var input = try zml.Buffer.fromSlice(io, platform, host);
     defer input.deinit();
-    for ([_]quantization.Quantizer.Scaling{ .{ .strategy = .amax }, .{ .strategy = .four_over_six } }) |scaling| {
-        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, scaling }, .{});
+    for ([_]quantization.Quantizer.Scaler{ .{ .method = .amax }, .{ .method = .four_over_six } }) |scaler| {
+        var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, scaler }, .{});
         defer exe.deinit();
         var runner = try exe.runner(allocator);
         defer runner.deinit(allocator);

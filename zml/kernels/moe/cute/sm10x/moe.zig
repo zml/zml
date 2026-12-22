@@ -25,10 +25,10 @@ pub fn validateOptions(opts: Options) void {
         .swiglu => |swiglu| {
             stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
             stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
-            stdx.debug.assert(opts.nvfp4_input_scale.eql(.{ .strategy = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
+            stdx.debug.assert(opts.nvfp4_input_scale.eql(.{ .method = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
         },
         // NVFP4 only. Activations take calibrated scales (amax/6 blocks) or are quantized row by row.
-        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale.eql(.{ .strategy = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
+        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale.eql(.{ .method = .amax }), "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
         else => stdx.debug.panic("cute backend only accepts swiglu and capped swiglu activations, got {}", .{opts.activation}),
     }
 }

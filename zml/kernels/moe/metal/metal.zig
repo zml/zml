@@ -162,9 +162,9 @@ fn emulateInput(x: Tensor, axis: anytype, mode: QuantMode, linear: nn.Linear, op
     return values.convert(.bf16);
 }
 
-fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale, scaling: quantization.Quantizer.Scaling) Tensor {
-    stdx.debug.assert(scaling.eql(.{ .strategy = .amax }) or scaling.eql(.{ .strategy = .four_over_six }), "Metal NVFP4 emulation only supports unrounded .amax or .four_over_six, got .{s}", .{@tagName(scaling.strategy)});
-    if (scaling.strategy == .amax) {
+fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalScale, scaler: quantization.Quantizer.Scaler) Tensor {
+    stdx.debug.assert(scaler.eql(.{ .method = .amax }) or scaler.eql(.{ .method = .four_over_six }), "Metal NVFP4 emulation only supports unrounded .amax or .four_over_six, got .{s}", .{@tagName(scaler.method)});
+    if (scaler.method == .amax) {
         if (input_scale) |gs| {
             const global = gs.asMultiplier().asScalar();
             const blocks = rows.div(global).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
@@ -178,13 +178,13 @@ fn emulateNvfp4(rows: Tensor, axis: anytype, input_scale: ?Quantization.GlobalSc
     const row_scale = quantization.nvfp4RowScale(rows, axis).broad(rows.shape());
     const blocks = rows.div(row_scale).splitAxis(axis, .{ .sc = -1, .blk = quantization.nvfp4_block_size });
     const six = nvfp4Candidate(blocks, 6);
-    const values = switch (scaling.strategy) {
+    const values = switch (scaler.method) {
         .amax => six.values,
         .four_over_six => blk: {
             const four = nvfp4Candidate(blocks, 4);
             break :blk four.err.cmp(.LT, six.err).broad(blocks.shape().withDtype(.bool)).select(four.values, six.values);
         },
-        .static => unreachable,
+        .calibrated => unreachable,
     };
     return values.reshape(rows.shape()).mul(row_scale);
 }
