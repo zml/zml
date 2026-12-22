@@ -7,10 +7,12 @@
 extern "C" {
 #endif
 
+MLIR_DECLARE_CAPI_DIALECT_REGISTRATION(EnzymeXLA, enzymexla);
+
 MLIR_CAPI_EXPORTED void
 mlirEnzymeRegisterStablehloExtensions(MlirDialectRegistry registry);
 
-MLIR_CAPI_EXPORTED void mlirEnzymeRegisterStablehloPasses(void);
+MLIR_CAPI_EXPORTED void mlirRegisterEnzymeXLAPasses(void);
 
 #ifdef __cplusplus
 }

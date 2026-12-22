@@ -17,15 +17,16 @@ pub const DifferentiateOptions = struct {
 
 pub fn registerDialect(registry: *mlir.DialectRegistry) void {
     registry.registerDialect("enzyme");
+    registry.registerDialect("enzymexla");
 }
 
 pub fn registerStablehloExtensions(registry: *mlir.DialectRegistry) void {
     c.mlirEnzymeRegisterStablehloExtensions(registry.ptr());
 }
 
-pub fn registerStablehloPasses() void {
-    mlir.registerPasses("Transforms");
-    c.mlirEnzymeRegisterStablehloPasses();
+pub fn registerPasses() void {
+    mlir.registerPasses("Enzyme");
+    mlir.registerPasses("EnzymeXLA");
 }
 
 pub fn batchPass() *mlir.Pass {
@@ -61,13 +62,6 @@ pub fn addStablehloGradientPipeline(opm: *mlir.OpPassManager) !void {
     }));
     try opm.addPipeline("arith-raise{stablehlo=true}");
     try opm.addPipeline("enzyme-batch-to-stablehlo");
-
-    const func_opm = opm.nestedUnder("func.func");
-    try func_opm.addPipeline("chlo-legalize-to-stablehlo");
-    try func_opm.addPipeline("stablehlo-aggressive-simplification");
-
-    try opm.addPipeline("canonicalize");
-    try opm.addPipeline("cse");
 }
 
 pub fn activityAttr(ctx: *mlir.Context, activity: Activity) *const mlir.Attribute {

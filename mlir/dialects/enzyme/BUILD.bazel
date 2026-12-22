@@ -9,13 +9,8 @@ cc_library(
     deps = [
         "@enzyme//:EnzymeMLIR",
         "@enzyme_jax//:StableHLOAD",
-        "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:CAPIIR",
-        "@llvm-project//mlir:ComplexDialect",
         "@llvm-project//mlir:IR",
-        "@shardy//shardy/dialect/sdy/ir:dialect",
-        "@stablehlo//:chlo_ops",
-        "@stablehlo//:stablehlo_passes",
     ],
 )
 
