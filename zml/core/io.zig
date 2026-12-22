@@ -687,8 +687,8 @@ pub const ProgressWriter = struct {
     pub fn post(self: *ProgressWriter, len_pre: usize, total: usize) void {
         self.interface.buffer = self.inner.buffer;
         self.interface.end = self.inner.end;
-        // Bytes left in the buffer, e.g. by `sendFile`, count once drained.
-        self.total += (len_pre + total) -| self.interface.end;
+        const drained_pre = len_pre -| self.interface.end;
+        self.total += drained_pre + total;
         self.progress.setCompletedItems(self.total / self.scale);
     }
 
