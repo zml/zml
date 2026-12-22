@@ -135,7 +135,8 @@ fn runAndVerify(ctx: *mlir.Context, source: []const u8, check_vhlo: bool) ![]u8 
     try out.writer.print("{f}", .{module.operation()});
     const ir = out.written();
 
-    for ([_][]const u8{ "enzyme.", "arith.", "chlo.", "complex." }) |forbidden| {
+    // CHLO is left to XLA, which legalizes it when compiling.
+    for ([_][]const u8{ "enzyme.", "arith.", "complex." }) |forbidden| {
         try std.testing.expect(std.mem.find(u8, ir, forbidden) == null);
     }
 
@@ -211,7 +212,7 @@ test "forward-mode, complex, and while-loop AD" {
         \\}
     , true);
     defer std.testing.allocator.free(cpx);
-    try std.testing.expect(std.mem.find(u8, cpx, "stablehlo.complex") != null);
+    try std.testing.expect(std.mem.find(u8, cpx, "chlo.conj") != null);
 
     const loop = try runAndVerify(ctx,
         \\func.func @loop_pow(%x: tensor<4xf32>) -> tensor<4xf32> {
