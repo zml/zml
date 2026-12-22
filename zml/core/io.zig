@@ -1078,8 +1078,8 @@ const DispatchSpans = struct {
         var mirror_writers: std.ArrayList(usize) = try .initCapacity(allocator, placement_spans.items.len);
         errdefer mirror_writers.deinit(allocator);
 
-        const allow_gaps = local_devices.len < placement.mesh().?.numDevices();
-        try deduplicateByRange(allocator, placement_spans.items, shape.byteSize(), allow_gaps, &spans, &mirror_writers);
+        const has_remote_devices = local_devices.len < placement.mesh().?.numDevices();
+        try deduplicateByRange(allocator, placement_spans.items, shape.byteSize(), has_remote_devices, &spans, &mirror_writers);
 
         const spans_ = try spans.toOwnedSlice(allocator);
         errdefer allocator.free(spans_);
@@ -1109,7 +1109,7 @@ const DispatchSpans = struct {
         allocator: std.mem.Allocator,
         placement_spans: []PlacementSpan,
         total_bytes: usize,
-        allow_gaps: bool,
+        has_remote_devices: bool,
         spans: *std.ArrayList(DispatchSpan),
         mirror_writers: *std.ArrayList(usize),
     ) !void {
@@ -1127,7 +1127,7 @@ const DispatchSpans = struct {
         var cursor: usize = 0;
         while (i < placement_spans.len) {
             const span = placement_spans[i];
-            if (span.start < cursor or (span.start > cursor and !allow_gaps)) return error.NonContiguousShardPlacement;
+            if (span.start < cursor or (span.start > cursor and !has_remote_devices)) return error.NonContiguousShardPlacement;
 
             const mirror_writer_start = mirror_writers.items.len;
             var j = i + 1;
@@ -1148,7 +1148,7 @@ const DispatchSpans = struct {
             i = j;
         }
 
-        if (cursor > total_bytes or (cursor < total_bytes and !allow_gaps)) return error.NonContiguousShardPlacement;
+        if (cursor > total_bytes or (cursor < total_bytes and !has_remote_devices)) return error.NonContiguousShardPlacement;
     }
 
     fn appendPlacementSpan(placement_spans: *std.ArrayList(PlacementSpan), writer_index: usize, start: usize, len: usize) void {
