@@ -20,11 +20,14 @@ const mosaic_tpu = @import("mlir/dialects/mosaic_tpu");
 pub const MemorySpace = mosaic_tpu.MemorySpace;
 pub const ReductionKind = mosaic_tpu.ReductionKind;
 pub const ContractPrecision = mosaic_tpu.ContractPrecision;
-pub const RoundingMode = mosaic_tpu.RoundingMode;
 pub const DimensionSemantics = mosaic_tpu.DimensionSemantics;
 pub const CoreType = mosaic_tpu.CoreType;
 pub const PipelineMode = mosaic_tpu.PipelineMode;
 pub const RevisitMode = mosaic_tpu.RevisitMode;
+pub const MatmulPushRhsOpts = mosaic_tpu.MatmulPushRhsOpts;
+pub const MatmulAccLhsOpts = mosaic_tpu.MatmulAccLhsOpts;
+pub const DynamicRotateOpts = mosaic_tpu.DynamicRotateOpts;
+pub const AnnotateOpts = mosaic_tpu.AnnotateOpts;
 const scf = @import("mlir/dialects/scf");
 const stdx = @import("stdx");
 const vector = @import("mlir/dialects/vector");
@@ -390,9 +393,6 @@ pub const MatmulOpts = struct {
     dimension_numbers: ?*const mlir.Attribute = null,
 };
 
-pub const MatmulPushRhsOpts = mosaic_tpu.MatmulPushRhsOpts;
-pub const MatmulAccLhsOpts = mosaic_tpu.MatmulAccLhsOpts;
-
 /// Target TensorCore geometry used by `Builder.allocAcc` and pipeline tiling.
 /// Plain value struct so `dsl/mosaic_tpu` stays free of `zml/core` dependencies;
 /// `zml.kernel.mosaic_tpu.targetGeometry` populates it from `ComputeCapability`.
@@ -469,8 +469,6 @@ pub const RotateOpts = struct {
     stride_dimension: ?i32 = null,
 };
 
-pub const DynamicRotateOpts = mosaic_tpu.DynamicRotateOpts;
-
 pub const LoadGatherOpts = struct {
     mask: ?Value = null,
 };
@@ -487,8 +485,6 @@ pub const CompressStoreOpts = struct {
     add: bool = false,
 };
 
-pub const AnnotateOpts = mosaic_tpu.AnnotateOpts;
-
 pub const ScanCountResult = struct {
     /// Running duplicate occurrence counts (`i32` vector, matching `values` shape).
     counts: Value,
@@ -497,8 +493,6 @@ pub const ScanCountResult = struct {
 };
 
 pub const CastOpts = struct {
-    /// Forwarded to `tpu.fptosi` / `tpu.fptoui` / etc.
-    rounding: ?RoundingMode = null,
     /// If true, perform a same-bitwidth `tpu.bitcast` instead of a numeric cast.
     bitcast: bool = false,
 };
@@ -1450,37 +1444,55 @@ pub const Builder = struct {
         return self.emit(mosaic_tpu.fptoui(self.ctx, src.inner, self.swapElem(src, dt), self.loc()));
     }
 
-    /// Numeric cast with auto-dispatch. Routes through `arith.*` ops for the
-    /// common float / int conversions (which don't carry a rounding-mode
-    /// attribute). The `tpu.*` cast variants (`tpuTruncf`, `tpuFptosi`, …)
-    /// are exposed separately for callers that need rounding-mode control —
-    /// pass `opts.rounding` to opt in.
+    /// Numeric cast with auto-dispatch through `arith.*` ops, as Pallas emits
+    /// them. Mosaic's canonicalizer turns them into `tpu.*` casts and picks
+    /// their rounding mode.
     pub fn cast(self: *Builder, src: Value, dt: DType) Value {
         return self.castOpts(src, dt, .{});
     }
     pub fn castOpts(self: *Builder, src: Value, dt: DType, opts: CastOpts) Value {
         if (opts.bitcast) return self.bitCast(src, dt);
+
         const cur_elem = src.elemType();
         const tgt_elem = dt.toMlir(self.ctx);
         if (cur_elem.eql(tgt_elem)) return src;
+
         const cur_dtype = self.mlirElemToDType(cur_elem);
         const cur_is_float = src.isFloatElem();
         const tgt_is_float = isFloatDtype(dt);
+        const cur_bw = dtypeBitwidth(cur_dtype);
+        const tgt_bw = dtypeBitwidth(dt);
+
+        if (dt == .i1) {
+            // Python's `bool(x)`: `x != 0`, compared in a 32-bit type as Pallas
+            // does. `one`, like `Value.ne`: older TPU compilers reject `une` and
+            // lower `one` to the same unordered compare (Pallas's
+            // `_cmp_lowering_rule`), so NaN is true.
+            const x = if (cur_bw < 32) self.castOpts(src, if (cur_is_float) .f32 else .i32, .{}) else src;
+            const l, const r = self.coerce(x, 0);
+            return if (cur_is_float) self.cmpf(.one, l, r) else self.cmpi(.ne, l, r);
+        }
+
         if (cur_is_float and tgt_is_float) {
-            const cur_bw = dtypeBitwidth(cur_dtype);
-            const tgt_bw = dtypeBitwidth(dt);
             if (tgt_bw > cur_bw) return self.arithExtf(src, dt);
+            // `extf`/`truncf` need a width change and Pallas never emits `convertf`:
+            // go through f32, which holds both types exactly, so it rounds once.
+            if (tgt_bw == cur_bw) return self.arithTruncf(self.arithExtf(src, .f32), dt);
             return self.arithTruncf(src, dt);
         }
+
         if (cur_is_float and !tgt_is_float) return self.arithFptosi(src, dt);
         if (!cur_is_float and tgt_is_float) {
             if (cur_dtype == .i1) return self.arithUitofp(src, dt);
             return self.arithSitofp(src, dt);
         }
-        const cur_bw = dtypeBitwidth(cur_dtype);
-        const tgt_bw = dtypeBitwidth(dt);
-        if (tgt_bw > cur_bw) return self.extsi(src, dt);
+
+        if (tgt_bw > cur_bw) {
+            if (cur_dtype == .i1) return self.extui(src, dt);
+            return self.extsi(src, dt);
+        }
         if (tgt_bw < cur_bw) return self.trunci(src, dt);
+
         return self.arithBitcast(src, dt);
     }
 

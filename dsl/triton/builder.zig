@@ -1330,46 +1330,57 @@ pub const Builder = struct {
     }
 
     /// Numeric cast with options. Dispatch:
-    ///   - fp↔fp with fp8: tt.fp_to_fp, with rounding only on downcasts.
-    ///   - other fp↔fp narrow: truncf, except custom rounding → tt.fp_to_fp.
-    ///   - other fp↔fp wide: extf.
-    ///   - i1→fp: uitofp. int↔int: extsi/trunci/bitcast by width.
+    ///   - fp → wider fp: extf, or tt.fp_to_fp from fp8.
+    ///   - fp → narrower fp: truncf, or tt.fp_to_fp to fp8 or with rtz rounding.
+    ///   - f16 ↔ bf16: tt.fp_to_fp. fp8 ↔ fp8: tt.fp_to_fp through f16.
+    ///   - fp → int: fptosi. int → fp: sitofp. int ↔ int: extsi/trunci by width.
+    ///   - i1 is unsigned: uitofp/extui.
+    ///   - → i1: x != 0 (cmpi ne / cmpf une); fp8 compares in f16.
     pub fn castOpts(self: *Builder, src: Value, dtype: DType, opts: CastOpts) Value {
         if (opts.bitcast) return self.bitCast(src, dtype);
         const cur_elem = src.elemType();
-        const tgt_elem = dtype.toMlir(self.ctx);
-        if (cur_elem.eql(tgt_elem)) return src;
+        if (cur_elem.eql(dtype.toMlir(self.ctx))) return src;
+
         const cur_dtype = self.mlirElemToDType(cur_elem);
-        const cur_is_float = src.isFloatElem();
+        const cur_bw = dtypeBitwidth(cur_dtype);
+        const tgt_bw = dtypeBitwidth(dtype);
+        const cur_is_float = isFloatDtype(cur_dtype);
         const tgt_is_float = isFloatDtype(dtype);
-        if (cur_is_float and tgt_is_float) {
-            const cur_bw = dtypeBitwidth(cur_dtype);
-            const tgt_bw = dtypeBitwidth(dtype);
-            const fp8_involved = (cur_dtype == .f8e4m3fn or cur_dtype == .f8e4m3fnuz or cur_dtype == .f8e5m2 or
-                dtype == .f8e4m3fn or dtype == .f8e4m3fnuz or dtype == .f8e5m2);
-            if (fp8_involved) {
-                return self.fpToFpOpts(src, dtype, .{
-                    .rounding = if (tgt_bw < cur_bw) opts.fp_downcast_rounding orelse .rtne else null,
-                });
-            }
-            if (tgt_bw > cur_bw) return self.extf(src, dtype);
-            const custom_rounding = opts.fp_downcast_rounding != null and opts.fp_downcast_rounding.? != .rtne;
-            if (custom_rounding) {
-                return self.fpToFpOpts(src, dtype, .{ .rounding = opts.fp_downcast_rounding orelse .rtne });
-            }
-            return self.truncf(src, dtype);
+
+        if (dtype == .i1) {
+            // Python's `bool(x)`: `x != 0`, unordered so NaN is true, as
+            // Triton's Python casts it. LLVM has no fp8 type, so fp8 compares
+            // in f16, which holds it exactly.
+            const x = if (cur_is_float and cur_bw == 8) self.fpToFpOpts(src, .f16, .{}) else src;
+            const l, const r = self.broadcast(x, 0);
+            return if (cur_is_float) self.cmpf(.une, l, r) else self.cmpi(.ne, l, r);
         }
+
+        if (cur_is_float and tgt_is_float) {
+            const rounding = opts.fp_downcast_rounding orelse .rtne;
+
+            if (cur_bw == 8 and tgt_bw == 8) {
+                // Triton's NVIDIA backend has no fp8 -> fp8 conversion: go through
+                // f16, which holds every fp8 value exactly, so it rounds once.
+                return self.fpToFpOpts(self.fpToFpOpts(src, .f16, .{}), dtype, .{ .rounding = rounding });
+            }
+
+            if (tgt_bw > cur_bw) return if (cur_bw == 8) self.fpToFpOpts(src, dtype, .{}) else self.extf(src, dtype);
+            if (tgt_bw < cur_bw and tgt_bw != 8 and rounding == .rtne) return self.truncf(src, dtype);
+            return self.fpToFpOpts(src, dtype, .{ .rounding = rounding });
+        }
+
         if (cur_is_float and !tgt_is_float) return self.fptosi(src, dtype);
         if (!cur_is_float and tgt_is_float) {
             if (cur_dtype == .i1) return self.uitofp(src, dtype);
             return self.sitofp(src, dtype);
         }
-        const cur_bw = dtypeBitwidth(cur_dtype);
-        const tgt_bw = dtypeBitwidth(dtype);
+
         if (tgt_bw > cur_bw) {
             if (cur_dtype == .i1) return self.extui(src, dtype);
             return self.extsi(src, dtype);
         }
+
         if (tgt_bw < cur_bw) return self.trunci(src, dtype);
         return self.arithBitcast(src, dtype);
     }
