@@ -748,10 +748,10 @@ pub const MemoryWriter = union(enum) {
     }
 
     /// `skip` bytes that no local device holds, then `len` bytes to stream into `interface()`.
-    const Run = struct { skip: usize, len: usize };
+    pub const Run = struct { skip: usize, len: usize };
 
     /// The next run, in global row-major order, or null once no local bytes are left.
-    fn nextRun(self: *MemoryWriter) std.Io.Writer.Error!?Run {
+    pub fn nextRun(self: *MemoryWriter) std.Io.Writer.Error!?Run {
         return switch (self.*) {
             .direct => self.direct.nextRun(),
             .buffered => |*buffered| buffered.nextRun(),
