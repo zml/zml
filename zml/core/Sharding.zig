@@ -733,8 +733,7 @@ pub const PhysicalMesh = struct {
     target: Target,
     root: PhysicalNode,
     axis_traversal: AxisTraversal,
-    /// The leaves in canonical order. Internal to the sharding logic: outside of it,
-    /// `Platform.global_devices` holds the devices in this order.
+    /// Same order as `Platform.global_devices`
     _devices: []Device,
 
     /// Build a PhysicalMesh from a tree:
@@ -1274,8 +1273,7 @@ pub const PhysicalMesh = struct {
             allocator.free(partitions);
         }
 
-        // `.network` is one axis over identical partitions, as JAX's hybrid
-        // meshes require: axis sizes come from the first one.
+        // `.network` is one axis over identical partitions, as JAX's hybrid meshes require
         const partition_size = sorted.len / partition_count;
         var start: usize = 0;
         for (partitions) |*partition| {
@@ -1697,9 +1695,6 @@ pub const Mesh = struct {
         return mesh.physical._devices;
     }
 
-    /// Whether the mesh's devices belong to more than one process, as JAX's
-    /// `Mesh.is_multi_process`: no process can then read or write every shard
-    /// of a buffer over it.
     pub fn isMultiProcess(mesh: *const Mesh) bool {
         const devices = mesh.devicesInCanonicalOrder();
         for (devices[1..]) |device| {

@@ -1636,9 +1636,6 @@ pub fn channelHandleAttr(
     ).ptr);
 }
 
-/// The first process of each group in `replica_groups` sends `operand` to the
-/// other processes of its group. With a `channel_handle`, the groups hold
-/// partition ids.
 pub fn collectiveBroadcast(
     ctx: *mlir.Context,
     operand: *const mlir.Value,

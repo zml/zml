@@ -103,7 +103,6 @@ pub const Exe = struct {
         buffers: []const [*]*pjrt.Buffer,
         raw_buffers: []const *pjrt.Buffer,
 
-        /// Number of buffer lists: one per local device PJRT executes on.
         pjrt_device_count: usize,
 
         pub fn init(allocator: std.mem.Allocator, buffers_per_device: usize, pjrt_device_count: usize) !FlatBuffers {
@@ -253,7 +252,6 @@ pub const Exe = struct {
             var context: LocalContext = .{ .self = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(context_: *LocalContext, buffer: *Buffer) void {
-                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
                     var shards: Buffer.Shards = .empty;
                     for (context_.self.shard_index_to_pjrt_index) |pjrt_idx| {
                         shards.appendAssumeCapacity(context_.self.flat_buffers.buffers[pjrt_idx][context_.current_index]);
@@ -273,7 +271,6 @@ pub const Exe = struct {
             var context: LocalContext = .{ .results = self, .current_index = 0 };
             meta.visit(struct {
                 fn cb(ctx: *LocalContext, buffer: *Buffer) void {
-                    // PJRT lists outputs per executing device; Buffers hold them in local shard order.
                     var shards: Buffer.Shards = .empty;
                     for (ctx.results.shard_index_to_pjrt_index) |pjrt_idx| {
                         shards.appendAssumeCapacity(ctx.results.flat_buffers.buffers[pjrt_idx][ctx.current_index]);

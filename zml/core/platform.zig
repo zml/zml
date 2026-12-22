@@ -77,6 +77,7 @@ pub const Memory = struct {
 
     pjrt_memory: *const pjrt.Memory,
     platform: *const Platform,
+    /// Points into `platform.local_devices`.
     addressable_by_devices: []*const LocalDevice,
 
     fn init(allocator: std.mem.Allocator, pjrt_memory: *const pjrt.Memory, platform: *Platform) !Memory {
@@ -122,8 +123,7 @@ pub const Memory = struct {
     }
 };
 
-/// Where a device sits in the hardware, read from its PJRT attributes. The
-/// physical mesh builders read it instead of PJRT.
+/// Hardware device position, from PJRT
 const DeviceTopology = union(Target) {
     cpu: void,
     cuda: struct { partition_index: ?u64, coords: [Sharding.MAX_MESH_RANK]u8 },
@@ -135,8 +135,6 @@ const DeviceTopology = union(Target) {
     furiosa: void,
 };
 
-/// A device of the job, local or remote. `Platform.global_devices` holds them in
-/// canonical `physical_mesh` order.
 pub const GlobalDevice = struct {
     platform: *const Platform,
     pjrt_device: *const pjrt.Device,
@@ -154,7 +152,6 @@ pub const GlobalDevice = struct {
             .metal => .metal,
             .furiosa => .furiosa,
             inline .cuda, .rocm => |target| @unionInit(DeviceTopology, @tagName(target), .{
-                // XLA derives it from `fabric_uuid` (one NVLink fabric) or `boot_id` (one host).
                 .partition_index = if (self.attribute("partition_index")) |value| switch (value) {
                     .int64 => |index| @intCast(index),
                     else => return error.InvalidDeviceTopology,
@@ -217,7 +214,7 @@ pub const GlobalDevice = struct {
     }
 };
 
-/// A device owned by this process (PJRT: addressable), in `Platform.local_devices`.
+/// An addressable device
 pub const LocalDevice = struct {
     /// Points into `Platform.global_devices`.
     global: *const GlobalDevice,
@@ -308,7 +305,7 @@ fn platformDeviceSortId(target: Target, device: GlobalDevice) usize {
     };
 }
 
-/// Asserts in debug that ids are contiguous: each process owns a contiguous id range.
+/// Asserts in debug that ids are contiguous
 fn sortDevicesById(target: Target, devices: []GlobalDevice) void {
     const Context = struct {
         target: Target,
@@ -362,17 +359,14 @@ pub const Platform = struct {
     target: Target,
     pjrt_api: *const pjrt.Api,
     pjrt_client: *pjrt.Client,
-    /// Multi-process platforms: the job's key-value store as PJRT sees it, its
-    /// keys behind `<target>:`. The client points to it.
     pjrt_key_value_store: ?pjrt.KeyValueStore = null,
-    /// A platform with `process_count > 1` was created with `CreateOptions.distributed`.
     process_index: u32 = 0,
     process_count: u32 = 1,
     state: State,
     /// Every device of the job, local or remote, in canonical `physical_mesh` order:
     /// the canonical position of a device is its index here.
     ///
-    /// Terms used across zml for multi-process jobs:
+    /// Terms used across zml for multi-process:
     /// - local device: owned by this process (PJRT: addressable).
     /// - remote device: owned by another process.
     /// - ordinal: a local GPU number (PJRT `local_hardware_id`), only meaningful on its host.
@@ -387,9 +381,7 @@ pub const Platform = struct {
     replicated_mesh: *const zml.Mesh,
     io_impl: IoImpl,
 
-    /// Devices of this process: bounds the shards a `Buffer` holds.
     pub const MAX_NUM_LOCAL_DEVICES: u16 = if (Target.tpu.isEnabled()) 64 else 32;
-    /// Devices of the job, across processes: bounds meshes and collective groups.
     pub const MAX_NUM_GLOBAL_DEVICES: u16 = 64;
 
     pub const IoImpl = enum {
@@ -407,7 +399,7 @@ pub const Platform = struct {
                 // ignores the key-value store and exposes no cross-process collectives.
                 // Metal: the plugin is single-process.
                 .cpu, .metal => return error.UnsupportedDistributedTarget,
-                // Never run across processes: lift once validated on the hardware.
+                // Never tested across processes: lift once validated on the hardware.
                 .neuron, .oneapi, .furiosa => return error.UntestedDistributedTarget,
             }
         }
@@ -448,8 +440,7 @@ pub const Platform = struct {
         const arena = platform.arena.allocator();
         errdefer platform.arena.deinit();
 
-        // As jaxlib does, PJRT's keys start with the target's name: they can't
-        // collide with the job's other keys, or with another plugin's.
+        // Like jaxlib, PJRT's keys start with the target's name
         if (distributed) |d| {
             platform.pjrt_key_value_store = d.key_value_store.*;
             platform.pjrt_key_value_store.?.key_prefix = switch (target) {
@@ -465,9 +456,8 @@ pub const Platform = struct {
         const pjrt_global_devices = pjrt_client.devices(api);
         const pjrt_devices = pjrt_client.addressableDevices(api);
         try validateDeviceCount(target, pjrt_global_devices.len);
+
         if (pjrt_devices.len == 0) return error.MissingDevices;
-        // Every device is used: buffers hold a shard per local device, meshes
-        // and collectives span the global ones, in fixed-size arrays.
         if (pjrt_devices.len > MAX_NUM_LOCAL_DEVICES or pjrt_global_devices.len > MAX_NUM_GLOBAL_DEVICES) {
             log.err("Platform {} has {} devices on this process and {} in all, but ZML supports at most {} and {}", .{ target, pjrt_devices.len, pjrt_global_devices.len, MAX_NUM_LOCAL_DEVICES, MAX_NUM_GLOBAL_DEVICES });
             return error.TooManyDevices;
@@ -486,7 +476,6 @@ pub const Platform = struct {
 
         try platform.initDevices(allocator, options.physical_mesh);
 
-        // `Memory.addressable_by_devices` points into `platform.local_devices`.
         for (memories) |*platform_memory| {
             platform_memory.populateAddressableByDevices();
         }
@@ -506,14 +495,13 @@ pub const Platform = struct {
         return platform;
     }
 
-    /// Sets `physical_mesh`, `global_devices` and `local_devices`. The mesh builders
-    /// order the devices, so their `index` and `local_index` are only set here.
+    /// Sets `physical_mesh`, `global_devices` and `local_devices`. The mesh builders order the devices.
     fn initDevices(platform: *Platform, allocator: std.mem.Allocator, physical_mesh: CreateOptions.PhysicalMesh) !void {
         const arena = platform.arena.allocator();
         const api = platform.pjrt_api;
         const pjrt_devices = platform.pjrt_client.addressableDevices(api);
 
-        // The mesh spans every device in the job, sorted by id; this process holds a subset.
+        // Every device of the job, local or remote. Sorted by id so that all processes build the same mesh.
         const pjrt_global_devices = try allocator.dupe(*const pjrt.Device, platform.pjrt_client.devices(api));
         defer allocator.free(pjrt_global_devices);
         std.mem.sort(*const pjrt.Device, pjrt_global_devices, api, struct {
@@ -550,8 +538,8 @@ pub const Platform = struct {
             },
         };
 
-        // `global_devices` follows the canonical order of the mesh, which must hold exactly these devices.
         if (platform.physical_mesh.countDevices() != unordered_devices.len) return error.InvalidDeviceTopology;
+
         const global_devices = try arena.alloc(GlobalDevice, unordered_devices.len);
         const placed = try allocator.alloc(bool, unordered_devices.len);
         defer allocator.free(placed);
@@ -579,10 +567,6 @@ pub const Platform = struct {
         platform.local_devices = local_devices;
     }
 
-    /// The first target, in this order, that creates a platform. Targets absent
-    /// from this host, and those that can't run across processes when
-    /// `options.distributed` is set, are skipped quietly; any other failure is
-    /// logged, since it is the reason a multi-process job doesn't start.
     pub fn auto(allocator: std.mem.Allocator, io: std.Io, options: CreateOptions) !*Platform {
         const ordered_targets: []const Target = &.{
             .tpu,
@@ -923,7 +907,6 @@ pub const Platform = struct {
         unreachable;
     }
 
-    /// The index in `local_devices` of `pjrt_device`, null when it is remote.
     pub fn localIndexFromPjrtDevice(self: *const Platform, pjrt_device: *const pjrt.Device) ?u16 {
         for (self.local_devices, 0..) |device, local_index| {
             if (device.global.pjrt_device == pjrt_device) return @intCast(local_index);
@@ -960,8 +943,6 @@ pub const Platform = struct {
 };
 
 pub const CreateOptions = struct {
-    /// A multi-process job, e.g. `zml.Distributed.platformOptions()` over XLA's
-    /// coordination service. PJRT exchanges topology through the key-value store.
     pub const Distributed = struct {
         process_index: u32,
         process_count: u32,
@@ -981,10 +962,6 @@ pub const CreateOptions = struct {
     };
 
     physical_mesh: PhysicalMesh = .auto,
-    /// Joins this multi-process job: the platform spans every process's devices.
-    /// CUDA, ROCm and TPU only: XLA's GPU PJRT client runs collectives across
-    /// processes through NCCL/RCCL; libtpu joins slices over DCN when the
-    /// `MEGASCALE_*` environment variables are set.
     distributed: ?Distributed = null,
     cpu: Cpu = .{ .device_count = 4 },
 
@@ -1103,8 +1080,6 @@ pub const CreateOptions = struct {
         }
     };
 
-    /// `distributed` sets `node_id` and `num_nodes`, read by XLA's GPU PJRT
-    /// client (CUDA and ROCm).
     fn toNamedValues(self: CreateOptions, target: Target, out: []pjrt.NamedValue) []pjrt.NamedValue {
         var values = std.ArrayList(pjrt.NamedValue).fromOwnedSlice(out);
         values.shrinkRetainingCapacity(0);

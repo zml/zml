@@ -99,10 +99,7 @@ pub fn allReduceOnAxis(inputs: anytype, comptime func_: anytype, mesh: *const Sh
 }
 
 /// Sends `input` from the first process of each group along `axis` in `mesh` to
-/// the other processes of the group, like `stablehlo.collective_broadcast`. Groups
-/// are formed as in `allReduceOnAxis`, and their first process is the one at
-/// coordinate 0 on `axis`. Use it inside a manual computation; the input of the
-/// other processes is ignored. An axis of size one returns `input` unchanged.
+/// the other processes of the group, like `stablehlo.collective_broadcast`.
 ///
 /// Only XLA:GPU implements `collective_broadcast`. Elsewhere, like JAX's
 /// `broadcast_one_to_all` and torch_tpu's `ProcessGroupTpu::broadcast`, the other
@@ -132,9 +129,15 @@ pub fn collectiveBroadcastOnAxis(input: Tensor, mesh: *const Sharding.Mesh, axis
     return Tensor._result(input.shape(), op.result(0));
 }
 
-/// Writes the process groups along `axis` in `mesh` to `groups`: processes with
-/// the same coordinates on every other axis, ordered by their coordinate on
-/// `axis`, separate replicas of the mesh in separate groups. Returns the group size.
+/// Writes to `groups` the devices that differ only by their coordinate on `axis`,
+/// one group after the other. For this mesh:
+///
+///              experts=0  1  2  3
+///     data=0           0  1  2  3
+///     data=1           4  5  6  7
+///
+///     .experts (4) => { 0,1,2,3, 4,5,6,7 }   # each row is a group
+///     .data (2)    => {0,4, 1,5, 2,6, 3,7}   # each column is a group
 fn groupsAlongAxis(mesh: *const Sharding.Mesh, axis: anytype, groups: *[Platform.MAX_NUM_GLOBAL_DEVICES]i64) usize {
     const logical_axis = mesh.resolveLogicalAxis(Shape.toTag(axis)) orelse @panic("Unknown logical mesh axis");
     const size = mesh.grid.axis_sizes[logical_axis];

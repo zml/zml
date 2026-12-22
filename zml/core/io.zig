@@ -501,7 +501,6 @@ pub const Loader = struct {
         memory: Memory.Kind,
         opts: LoadOpts,
     ) !void {
-        // The source is copied as stored, byte for byte.
         stdx.debug.assert(source.byteSize() == shape.byteSize(), "Tensor {s} {f} has {d} bytes, but its target {f} needs {d}", .{ source.name, source.shape, source.byteSize(), shape, shape.byteSize() });
 
         var reader = try source.reader(io, &.{}, .{});
@@ -526,12 +525,9 @@ pub const Loader = struct {
         if (node) |*n| writer.setProgress(n);
         defer writer.setProgress(null);
 
-        // The loader drives the reads: in multi-process jobs, ranges owned only
-        // by remote devices are skipped instead of streamed into the writer.
-        // Ranges of 1 MiB or more are discarded from the reader (a seek for
-        // files). Smaller ones are read and dropped: seeking over the small gaps
-        // of tensors sharded on an inner dimension breaks the kernel readahead,
-        // which turns every following read into a small synchronous one.
+        // The loader drives the reads: in multi-process, ranges owned only
+        // by remote devices can be skipped instead of streamed into the writer.
+        // Ranges of 1 MiB or more are discarded from the reader, smaller ones are read and dropped
         const gap_limit = 1 << 20;
         var scratch: []u8 = &.{};
         defer self.allocator.free(scratch);

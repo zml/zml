@@ -27,7 +27,7 @@ test {
 /// Buffer is a multi-dimension array, whose memory is allocated on an accelerator.
 ///
 /// A Buffer only holds the shards of local devices: shard `i` lives on
-/// `platform.local_devices[i]`. In single-process jobs this is every device.
+/// `platform.local_devices[i]`. In single-process this is every device.
 ///
 /// * contains a handle that the ZML runtime can use to convert into a physical address, but there is no guarantee this address is visible from the CPU.
 /// * loading weights from disk directly to the `device zml.aio.loadBuffers`
@@ -138,8 +138,7 @@ pub const Buffer = struct {
     }
 
     /// Copies the content of the given buffer from host memory to the accelerator memory.
-    /// `data_` is the whole tensor; in multi-process jobs only the regions of local
-    /// devices are read.
+    /// `data_` is the whole tensor; in multi-process, only the regions of local devices are read.
     pub fn from(
         io: std.Io,
         platform: *const Platform,
@@ -293,9 +292,8 @@ pub const Buffer = struct {
         return res;
     }
 
-    /// Copies the shards held by this process into their regions of `slice`, a host view
-    /// of the whole tensor. In multi-process jobs, regions held only by other processes
-    /// are left untouched.
+    /// Copies the shards held by this process into their regions of `slice`.
+    /// In multi-process, regions held only by other processes are left untouched.
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
         stdx.debug.assert(self._global_shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._global_shape, slice.shape });
 
@@ -305,15 +303,12 @@ pub const Buffer = struct {
         const size_bytes = local_shape.byteSize();
         if (size_bytes == 0) return;
 
-        // Start every copy before awaiting any, so they overlap. The copies in
-        // flight write into `slice`: await them even when starting another fails.
         var events: stdx.BoundedArray(*pjrt.Event, Platform.MAX_NUM_LOCAL_DEVICES) = .empty;
         defer for (events.constSlice()) |event| event.deinit(api);
         errdefer for (events.constSlice()) |event| event.await(api, io) catch |err| {
             log.warn("Copy to host failed while returning an earlier error: {}", .{err});
         };
 
-        // Replicated shards share a destination: copy each one once.
         var destinations: stdx.BoundedArray([*]u8, Platform.MAX_NUM_LOCAL_DEVICES) = .empty;
         for (self._platform.local_devices, 0..) |*device, shard_index| {
             const sub_slice = placement.shardSlice(device.global.index, slice);
@@ -368,9 +363,8 @@ pub const Buffer = struct {
         return placement.localShape(self._global_shape).byteSize() * self._shards.len;
     }
 
-    /// `shard_index` is a local shard index (see `numShards`), not a device id.
-    pub fn opaqueDevicePtr(self: Buffer, shard_index: usize) *anyopaque {
-        return self._shards.get(shard_index).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
+    pub fn opaqueDevicePtr(self: Buffer, local_shard_index: usize) *anyopaque {
+        return self._shards.get(local_shard_index).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
     }
 
     /// Creates a view of the given buffer

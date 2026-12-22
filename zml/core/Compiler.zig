@@ -936,9 +936,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
 
     const platform = compiler.platform;
     const main_mesh = compiler.meshes[0];
-    // Mesh replicas are part of the SPMD device set, not XLA program replicas:
-    // every device of the job is a partition, i.e. its share of the SPMD program;
-    // unrelated to the device partitions `PhysicalMesh.auto` joins with `.network`.
+    // Mesh replicas are part of the SPMD device set, not XLA program replicas.
     const num_global_devices = main_mesh.numDevices();
     std.debug.assert(num_global_devices == platform.global_devices.len);
     const num_partitions: i32 = @intCast(num_global_devices);

@@ -13,13 +13,9 @@ pub const Error = error{
 
 /// Thread-safe key-value store used while creating distributed PJRT clients.
 ///
-/// The store and `user_arg` must outlive the PJRT client. Values returned by
-/// `get` and `try_get` must use the provided allocator. PJRT takes ownership
-/// of successful results.
+/// The store and `user_arg` must outlive the PJRT client.
 pub const KeyValueStore = struct {
-    /// Prepended to every key PJRT reads or writes, as jaxlib does with
-    /// `<platform name>:`: the store's other users and the clients of other
-    /// plugins can't collide with the keys XLA picks (`global_topology/...`).
+    /// Prepended to every key PJRT reads or writes
     key_prefix: []const u8 = "",
     user_arg: *anyopaque,
     get: *const fn (user_arg: *anyopaque, allocator: std.mem.Allocator, key: []const u8, timeout_ms: c_int) Error![]u8,
@@ -46,7 +42,6 @@ fn callbackError(
     );
 }
 
-/// PJRT's `key` behind `store.key_prefix`, owned by the caller (C allocator).
 fn storeKey(store: *const KeyValueStore, args: anytype) Error![]u8 {
     return std.mem.concat(std.heap.c_allocator, u8, &.{ store.key_prefix, args.*.key[0..args.*.key_size] }) catch error.OutOfMemory;
 }
