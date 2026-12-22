@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const autodiff = @import("autodiff.zig");
 pub const Buffer = @import("buffer.zig").Buffer;
 pub const Compiler = @import("Compiler.zig");
 pub const dtype = @import("dtype.zig");
