@@ -2065,7 +2065,7 @@ pub const Tensor = struct {
         const a = self.axis(axis_);
         return ops.reduce(.{self}, .{Tensor.constant(self.dtype().zero())}, &.{a}, struct {
             pub fn acc(args: ops.ReduceArgs) struct { Tensor } {
-                return .{args.right.add(args.left.convert(args.right.dtype()))};
+                return .{args.left.add(args.right.convert(args.left.dtype()))};
             }
         }.acc, .{})[0];
     }
