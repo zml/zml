@@ -19,7 +19,8 @@ fn initContext() !*mlir.Context {
     shardy.registerDialect(registry);
     enzyme.registerDialect(registry);
     enzyme.registerStablehloExtensions(registry);
-    enzyme.registerStablehloPasses();
+    mlir.registerPasses("Transforms");
+    enzyme.registerPasses();
 
     const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
     ctx.loadAllAvailableDialects();
@@ -32,7 +33,11 @@ fn runAndVerify(ctx: *mlir.Context, source: []const u8, check_vhlo: bool) ![]u8 
 
     const pm = mlir.PassManager.init(ctx);
     defer pm.deinit();
-    try enzyme.addStablehloGradientPipeline(pm.asOpPassManager());
+    const opm = pm.asOpPassManager();
+    try opm.addPipeline("canonicalize");
+    try enzyme.addStablehloGradientPipeline(opm);
+    try opm.addPipeline("canonicalize");
+    try opm.addPipeline("cse");
     try pm.runOnOp(module.operation());
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);

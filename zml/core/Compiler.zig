@@ -62,7 +62,8 @@ fn mlirRegistry(io: std.Io) *mlir.DialectRegistry {
     defer mlir_global_init_mutex.unlock(io);
 
     if (mlir_global_registry == null) {
-        enzyme.registerStablehloPasses();
+        mlir.registerPasses("Transforms");
+        enzyme.registerPasses();
 
         const mlir_registry = mlir.DialectRegistry.init() catch unreachable;
         func.registerDialect(mlir_registry);
@@ -178,13 +179,12 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, platform: *const Platform,
     const pass_manager = mlir.PassManager.init(mlir_ctx);
     {
         var opm = pass_manager.asOpPassManager();
+        for ([_][]const u8{ "canonicalize", "cse", "canonicalize" }) |pass| {
+            opm.addPipeline(pass) catch unreachable;
+        }
+        // Differentiate the cleaned-up primal, then clean up the generated adjoint.
         enzyme.addStablehloGradientPipeline(opm) catch unreachable;
-        const passes: []const []const u8 = &.{
-            "canonicalize",
-            "cse",
-            "canonicalize",
-        };
-        for (passes) |pass| {
+        for ([_][]const u8{ "canonicalize", "cse" }) |pass| {
             opm.addPipeline(pass) catch unreachable;
         }
     }
