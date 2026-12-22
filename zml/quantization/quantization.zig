@@ -345,24 +345,6 @@ pub const Quantizer = struct {
     /// Second scale, optional. Defaults to null.
     global_scale: ?Scaling = null,
 
-    /// How a derived scale is rounded
-    pub const Rounding = enum {
-        /// No extra rounding
-        none,
-        /// Smallest power of two at least the raw scale (RCEIL: MXFP8, MXFP4, FP8 block32, NVFP4 row scale).
-        ceil_pow2,
-        /// Largest power of two at most the raw scale (OCP MX spec FLOOR).
-        floor_pow2,
-
-        fn apply(self: Rounding, raw_scale: Tensor) Tensor {
-            return switch (self) {
-                .none => raw_scale,
-                .ceil_pow2 => ceilPowerOfTwo(raw_scale),
-                .floor_pow2 => floorPowerOfTwo(raw_scale),
-            };
-        }
-    };
-
     /// How a quantization scale is obtained and optionally rounded.
     pub const Scaling = struct {
         strategy: Strategy,
@@ -376,6 +358,24 @@ pub const Quantizer = struct {
             /// Whichever of amax/6 and amax/4 reconstructs each E2M1 block with lower
             /// absolute error; ties keep amax/6 (Four-Over-Six).
             four_over_six,
+        };
+
+        /// How a derived scale is rounded
+        pub const Rounding = enum {
+            /// No extra rounding
+            none,
+            /// Smallest power of two at least the raw scale (RCEIL: MXFP8, MXFP4, FP8 block32, NVFP4 row scale).
+            ceil_pow2,
+            /// Largest power of two at most the raw scale (OCP MX spec FLOOR).
+            floor_pow2,
+
+            fn apply(self: Rounding, raw_scale: Tensor) Tensor {
+                return switch (self) {
+                    .none => raw_scale,
+                    .ceil_pow2 => ceilPowerOfTwo(raw_scale),
+                    .floor_pow2 => floorPowerOfTwo(raw_scale),
+                };
+            }
         };
 
         pub fn isDynamic(self: Scaling) bool {
@@ -502,7 +502,7 @@ pub const Quantizer = struct {
         };
     }
 
-    fn deriveScale(x: Tensor, axis: anytype, target_max: f32, scale_dtype: ?DataType, rounding: Rounding) Tensor {
+    fn deriveScale(x: Tensor, axis: anytype, target_max: f32, scale_dtype: ?DataType, rounding: Scaling.Rounding) Tensor {
         const dt = scale_dtype orelse .f32;
         const max_s = dtypeScaleMax(dt);
         const cap: f32 = switch (rounding) {
@@ -979,7 +979,7 @@ test "Quantizer.quantize lowers supported configs" {
     const platform = zml.testing.env();
     const ScalingSpec = struct {
         strategy: std.meta.Tag(Quantizer.Scaling.Strategy),
-        rounding: Quantizer.Rounding = .none,
+        rounding: Quantizer.Scaling.Rounding = .none,
     };
     const Case = struct {
         scheme: Quantization.Scheme,
