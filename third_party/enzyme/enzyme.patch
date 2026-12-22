@@ -1,0 +1,177 @@
+diff --git a/Enzyme/MLIR/Analysis/DataFlowActivityAnalysis.cpp b/Enzyme/MLIR/Analysis/DataFlowActivityAnalysis.cpp
+--- a/Enzyme/MLIR/Analysis/DataFlowActivityAnalysis.cpp
++++ b/Enzyme/MLIR/Analysis/DataFlowActivityAnalysis.cpp
+@@ -36,7 +36,6 @@
+ // TODO: Don't depend on specific dialects
+ #include "mlir/Dialect/Affine/IR/AffineOps.h"
+ #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+-#include "mlir/Dialect/Linalg/IR/Linalg.h"
+ #include "mlir/Dialect/MemRef/IR/MemRef.h"
+ 
+ #include "mlir/Analysis/AliasAnalysis/LocalAliasAnalysis.h"
+@@ -459,19 +458,6 @@
+               propagateIfChanged(
+                   valueState,
+                   valueState->join(enzyme::ValueActivity::getActiveVal()));
+-            }
+-          }
+-
+-          if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+-            // propagate from input to block argument
+-            for (OpOperand *inputOperand : linalgOp.getDpsInputOperands()) {
+-              if (inputOperand->get() == value) {
+-                auto *valueState = getOrCreate<enzyme::ForwardValueActivity>(
+-                    linalgOp.getMatchingBlockArgument(inputOperand));
+-                propagateIfChanged(
+-                    valueState,
+-                    valueState->join(enzyme::ValueActivity::getActiveVal()));
+-              }
+             }
+           }
+         }
+@@ -503,25 +489,6 @@
+             });
+           }
+         });
+-      } else if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+-        // linalg.yield stores to the corresponding value.
+-        for (OpOperand &dpsInit : linalgOp.getDpsInitsMutable()) {
+-          if (dpsInit.get() == value) {
+-            int64_t resultIndex =
+-                dpsInit.getOperandNumber() - linalgOp.getNumDpsInputs();
+-            Value yieldOperand =
+-                linalgOp.getBlock()->getTerminator()->getOperand(resultIndex);
+-            auto *valueState = getOrCreateFor<enzyme::ForwardValueActivity>(
+-                getProgramPointAfter(op), yieldOperand);
+-            if (valueState->getValue().isActiveVal()) {
+-              auto *ptrAliasClass = getOrCreateFor<AliasClassLattice>(
+-                  getProgramPointAfter(op), value);
+-              forEachAliasedAlloc(ptrAliasClass, [&](DistinctAttr alloc) {
+-                result |= after->setActiveIn(alloc);
+-              });
+-            }
+-          }
+-        }
+       }
+     }
+   }
+@@ -669,23 +636,6 @@
+           forEachAliasedAlloc(srcAliasClass, [&](DistinctAttr srcAlloc) {
+             result |= before->setActiveOut(srcAlloc);
+           });
+-        } else if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+-          if (after.activeDataFlowsOut(alloc)) {
+-            for (OpOperand &dpsInit : linalgOp.getDpsInitsMutable()) {
+-              if (dpsInit.get() == value) {
+-                int64_t resultIndex =
+-                    dpsInit.getOperandNumber() - linalgOp.getNumDpsInputs();
+-                Value yieldOperand =
+-                    linalgOp.getBlock()->getTerminator()->getOperand(
+-                        resultIndex);
+-                auto *valueState =
+-                    getOrCreate<enzyme::BackwardValueActivity>(yieldOperand);
+-                propagateIfChanged(
+-                    valueState,
+-                    valueState->meet(enzyme::ValueActivity::getActiveVal()));
+-              }
+-            }
+-          }
+         }
+       });
+     }
+diff --git a/Enzyme/MLIR/Passes/Passes.h b/Enzyme/MLIR/Passes/Passes.h
+--- a/Enzyme/MLIR/Passes/Passes.h
++++ b/Enzyme/MLIR/Passes/Passes.h
+@@ -16,7 +16,6 @@
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Complex/IR/Complex.h"
+ #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+-#include "mlir/Dialect/Linalg/IR/Linalg.h"
+ #include "mlir/Dialect/MemRef/IR/MemRef.h"
+ #include "mlir/Dialect/Tensor/IR/Tensor.h"
+ #include "mlir/Interfaces/LoopLikeInterface.h"
+diff --git a/Enzyme/MLIR/Passes/Utils.h b/Enzyme/MLIR/Passes/Utils.h
+--- a/Enzyme/MLIR/Passes/Utils.h
++++ b/Enzyme/MLIR/Passes/Utils.h
+@@ -8,16 +8,8 @@
+ #pragma once
+ 
+ #include "Dialect/Ops.h"
+-#include "mlir/Dialect/Linalg/IR/Linalg.h"
+ namespace mlir {
+ namespace enzyme {
+-
+-class Utils {
+-public:
+-  static mlir::linalg::GenericOp adjointToGeneric(enzyme::GenericAdjointOp &op,
+-                                                  OpBuilder &builder,
+-                                                  Location loc);
+-};
+ 
+ bool blockCmp(mlir::Block *a, mlir::Block *b);
+ 
+diff --git a/Enzyme/MLIR/Passes/Utils.cpp b/Enzyme/MLIR/Passes/Utils.cpp
+--- a/Enzyme/MLIR/Passes/Utils.cpp
++++ b/Enzyme/MLIR/Passes/Utils.cpp
+@@ -11,27 +11,6 @@
+ 
+ using namespace mlir;
+ using namespace mlir::enzyme;
+-
+-linalg::GenericOp Utils::adjointToGeneric(enzyme::GenericAdjointOp &op,
+-                                          OpBuilder &builder, Location loc) {
+-  auto inputs = op.getInputs();
+-  auto outputs = op.getOutputs();
+-  auto resultTensors = op.getResultTensors();
+-  auto indexingMaps = op.getIndexingMapsAttr();
+-  auto iteratorTypes = op.getIteratorTypesAttr();
+-
+-  auto genericOp = mlir::linalg::GenericOp::create(
+-      builder, loc, TypeRange(resultTensors), ValueRange(inputs),
+-      ValueRange(outputs), ArrayAttr(indexingMaps), ArrayAttr(iteratorTypes),
+-      StringAttr(), StringAttr());
+-
+-  auto &body = genericOp.getRegion();
+-  body.takeBody(op.getRegion());
+-
+-  op.erase();
+-
+-  return genericOp;
+-}
+ 
+ bool mlir::enzyme::opCmp(Operation *a, Operation *b) {
+   if (a == b)
+diff --git a/Enzyme/MLIR/Passes/Passes.td b/Enzyme/MLIR/Passes/Passes.td
+--- a/Enzyme/MLIR/Passes/Passes.td
++++ b/Enzyme/MLIR/Passes/Passes.td
+@@ -21,8 +21,7 @@
+     "enzyme::EnzymeDialect",
+     "memref::MemRefDialect",
+     "math::MathDialect",
+-    "mlir::LLVM::LLVMDialect",
+-    "mlir::enzyme::llvm_ext::LLVMExtDialect"
++    "mlir::LLVM::LLVMDialect"
+   ];
+   let options = [
+     Option<
+diff --git a/Enzyme/MLIR/Passes/EnzymeMLIRPass.cpp b/Enzyme/MLIR/Passes/EnzymeMLIRPass.cpp
+--- a/Enzyme/MLIR/Passes/EnzymeMLIRPass.cpp
++++ b/Enzyme/MLIR/Passes/EnzymeMLIRPass.cpp
+@@ -15,7 +15,6 @@
+ #include "PassDetails.h"
+ #include "Passes/Passes.h"
+ 
+-#include "Dialect/LLVMExt/LLVMExt.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+ #include "mlir/Dialect/Math/IR/Math.h"
+@@ -60,8 +59,7 @@
+     registry.insert<mlir::arith::ArithDialect, mlir::complex::ComplexDialect,
+                     mlir::cf::ControlFlowDialect, mlir::tensor::TensorDialect,
+                     mlir::memref::MemRefDialect, mlir::math::MathDialect,
+-                    mlir::enzyme::EnzymeDialect, mlir::LLVM::LLVMDialect,
+-                    mlir::enzyme::llvm_ext::LLVMExtDialect>();
++                    mlir::enzyme::EnzymeDialect, mlir::LLVM::LLVMDialect>();
+   }
+ 
+   static std::vector<DIFFE_TYPE> mode_from_fn(FunctionOpInterface fn,

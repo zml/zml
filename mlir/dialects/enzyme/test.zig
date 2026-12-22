@@ -6,8 +6,98 @@ const mlir = @import("mlir");
 const shardy = @import("mlir/dialects/shardy");
 const stablehlo = @import("mlir/dialects/stablehlo");
 
+const operation_names: []const []const u8 = &.{
+    "enzyme.autodiff",
+};
+
+fn expectPrints(expected: []const u8, value: anytype) !void {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{value});
+    try std.testing.expectEqualStrings(expected, w.buffered());
+}
+
 test {
+    @setEvalBranchQuota(100_000);
     std.testing.refAllDecls(enzyme);
+    inline for (comptime std.meta.declarations(enzyme)) |decl| {
+        const T = @field(enzyme, decl);
+        if (@TypeOf(T) == type and @typeInfo(T) == .@"opaque") std.testing.refAllDecls(T);
+    }
+}
+
+test "enzyme activity attribute round-trips through the C API" {
+    const ctx = try mlir.Context.init(.{});
+    defer ctx.deinit();
+
+    inline for (@typeInfo(enzyme.Activity).@"enum".field_names) |name| {
+        const value: enzyme.Activity = @field(enzyme.Activity, name);
+        const attr = try enzyme.ActivityAttr.get(ctx, .{ .value = value });
+        try std.testing.expectEqual(value, attr.value());
+        try std.testing.expect(attr.attribute().isA(enzyme.ActivityAttr) != null);
+        try expectPrints("#enzyme.activity<" ++ name ++ ">", attr);
+        const parsed = try mlir.Attribute.parse(ctx, "#enzyme.activity<" ++ name ++ ">");
+        try std.testing.expect(attr.attribute().eql(parsed));
+    }
+}
+
+test "every bound operation is registered" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    enzyme.registerDialect(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    for (operation_names) |name| try std.testing.expect(ctx.isRegisteredOperation(name));
+    try std.testing.expect(!ctx.allowUnregisteredDialects());
+}
+
+test "autodiff builder" {
+    const ctx = try initContext();
+    defer ctx.deinit();
+    const loc = mlir.Location.unknown(ctx);
+
+    const module = try mlir.Module.parse(ctx,
+        \\func.func private @sq(%x: tensor<4xf32>) -> tensor<4xf32> {
+        \\  %m = stablehlo.multiply %x, %x : tensor<4xf32>
+        \\  return %m : tensor<4xf32>
+        \\}
+    );
+    defer module.deinit();
+
+    const ty = try mlir.Type.parse(ctx, "tensor<4xf32>");
+    const block = mlir.Block.init(&.{ ty, ty }, &.{ loc, loc });
+    const ad = enzyme.autodiff(
+        ctx,
+        &.{ block.argument(0), block.argument(1) },
+        &.{ty},
+        "sq",
+        &.{enzyme.activityAttr(ctx, .enzyme_active)},
+        &.{enzyme.activityAttr(ctx, .enzyme_activenoneed)},
+        .{},
+        loc,
+    ).appendTo(block);
+    _ = func.returns(ctx, &.{ad.result(0)}, loc).appendTo(block);
+    _ = func.func(ctx, .{
+        .name = "dsq",
+        .block = block,
+        .location = loc,
+        .verify = false,
+    }).appendTo(module.body());
+
+    const pm = mlir.PassManager.init(ctx);
+    defer pm.deinit();
+    const opm = pm.asOpPassManager();
+    try enzyme.addStablehloGradientPipeline(opm);
+    try opm.addPipeline("canonicalize");
+    try opm.addPipeline("cse");
+    try pm.runOnOp(module.operation());
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.print("{f}", .{module.operation()});
+    try std.testing.expect(std.mem.find(u8, out.written(), "enzyme.") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "stablehlo.add") != null);
 }
 
 fn initContext() !*mlir.Context {

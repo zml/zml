@@ -73,14 +73,14 @@ pub fn grad(comptime func_: anytype, args: std.meta.ArgsTuple(@TypeOf(func_))) @
 
     const activity = compiler.alloc(*const mlir.Attribute, inputs.len);
     for (activity, 0..) |*a, i| {
-        a.* = enzyme.activityAttr(mlir_ctx, if (i < num_active) .active else .@"const");
+        a.* = enzyme.activityAttr(mlir_ctx, if (i < num_active) .enzyme_active else .enzyme_const);
     }
-    const ret_activity = [_]*const mlir.Attribute{enzyme.activityAttr(mlir_ctx, .activenoneed)};
+    const ret_activity = [_]*const mlir.Attribute{enzyme.activityAttr(mlir_ctx, .enzyme_activenoneed)};
 
     const result_types = compiler.alloc(*const mlir.Type, num_active);
     for (inputs[0..num_active], result_types) |t, *ty| ty.* = mlirx.Type.rankedTensor(mlir_ctx, t.shape());
 
-    const op = enzyme.autodiff(mlir_ctx, fn_name, operands, result_types, activity, &ret_activity, compiler.location)
+    const op = enzyme.autodiff(mlir_ctx, operands, result_types, fn_name, activity, &ret_activity, .{}, compiler.location)
         .appendTo(compiler.currentScope().block);
 
     // Rebuild `args[0]` with the gradients in place of its tensors.

@@ -55,98 +55,18 @@ gentbl_cc_library(
     deps = ["@llvm-project//mlir:PassBaseTdFiles"],
 )
 
-td_library(
-    name = "EnzymeXLADialectTdFiles",
-    srcs = [
-        "src/enzyme_ad/jax/Dialect/Dialect.td",
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrs.td",
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAOps.td",
-    ],
-    includes = ["src/enzyme_ad/jax"],
-    deps = [
-        "@enzyme//:EnzymeDialectTdFiles",
-        "@enzyme//:OffsetViewInterfaceTdFiles",
-        "@llvm-project//mlir:ControlFlowInterfacesTdFiles",
-        "@llvm-project//mlir:FunctionInterfacesTdFiles",
-        "@llvm-project//mlir:InferTypeOpInterface",
-        "@llvm-project//mlir:LoopLikeInterfaceTdFiles",
-        "@llvm-project//mlir:MemorySlotInterfacesTdFiles",
-        "@llvm-project//mlir:OpBaseTdFiles",
-        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
-        "@llvm-project//mlir:ViewLikeInterfaceTdFiles",
-    ],
-)
-
-gentbl_cc_library(
-    name = "EnzymeXLAAttrsIncGen",
-    tbl_outs = {
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrEnums.h.inc": [
-            "--gen-enum-decls",
-            "--attrdefs-dialect=enzymexla",
-        ],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrEnums.cpp.inc": [
-            "--gen-enum-defs",
-            "--attrdefs-dialect=enzymexla",
-        ],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrDefs.h.inc": [
-            "--gen-attrdef-decls",
-            "--attrdefs-dialect=enzymexla",
-        ],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrDefs.cpp.inc": [
-            "--gen-attrdef-defs",
-            "--attrdefs-dialect=enzymexla",
-        ],
-    },
-    tblgen = "@llvm-project//mlir:mlir-tblgen",
-    td_file = "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrs.td",
-    deps = [":EnzymeXLADialectTdFiles"],
-)
-
-gentbl_cc_library(
-    name = "EnzymeXLAOpsIncGen",
-    tbl_outs = {
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAOps.h.inc": ["-gen-op-decls"],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLAOps.cpp.inc": ["-gen-op-defs"],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLADialect.h.inc": [
-            "-gen-dialect-decls",
-            "-dialect=enzymexla",
-        ],
-        "src/enzyme_ad/jax/Dialect/EnzymeXLADialect.cpp.inc": [
-            "-gen-dialect-defs",
-            "-dialect=enzymexla",
-        ],
-    },
-    tblgen = "@llvm-project//mlir:mlir-tblgen",
-    td_file = "src/enzyme_ad/jax/Dialect/EnzymeXLAOps.td",
-    deps = [
-        ":EnzymeXLAAttrsIncGen",
-        ":EnzymeXLADialectTdFiles",
-        "@enzyme//:EnzymeDialectTdFiles",
-        "@llvm-project//mlir:GPUOpsTdFiles",
-        "@stablehlo//:stablehlo_ops_td_files",
-    ],
-)
-
 cc_library(
     name = "StableHLOAD",
     srcs = [
-        "src/enzyme_ad/jax/Dialect/Dialect.cpp",
-        "src/enzyme_ad/jax/Dialect/Ops.cpp",
-        "src/enzyme_ad/jax/Dialect/Utils.cpp",
         "src/enzyme_ad/jax/Implementations/CHLOAutoDiffOpInterfaceImpl.cpp",
         "src/enzyme_ad/jax/Implementations/SdyAutoDiffOpInterfaceImpl.cpp",
         "src/enzyme_ad/jax/Implementations/StableHLOAutoDiffOpInterfaceImpl.cpp",
         "src/enzyme_ad/jax/Implementations/WhileLoopInfo.cpp",
         "src/enzyme_ad/jax/Passes/ArithRaising.cpp",
         "src/enzyme_ad/jax/Passes/EnzymeBatchToStableHLOPass.cpp",
-        "src/enzyme_ad/jax/Passes/LowerEnzymeJacobian.cpp",
         "src/enzyme_ad/jax/Utils.cpp",
     ],
     hdrs = [
-        "src/enzyme_ad/jax/Dialect/Canonicalizers.h",
-        "src/enzyme_ad/jax/Dialect/Dialect.h",
-        "src/enzyme_ad/jax/Dialect/Ops.h",
-        "src/enzyme_ad/jax/Dialect/Utils.h",
         "src/enzyme_ad/jax/Implementations/SHLOGenericBatchOpInterface.h",
         "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h",
         "src/enzyme_ad/jax/Implementations/XLADerivatives.h",
@@ -155,8 +75,6 @@ cc_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
-        ":EnzymeXLAAttrsIncGen",
-        ":EnzymeXLAOpsIncGen",
         ":EnzymeXLAPassesIncGen",
         ":chlo-derivatives",
         ":stablehlo-derivatives",
@@ -166,35 +84,25 @@ cc_library(
         "@llvm-project//mlir:AffineDialect",
         "@llvm-project//mlir:Analysis",
         "@llvm-project//mlir:ArithDialect",
-        "@llvm-project//mlir:ArithUtils",
         "@llvm-project//mlir:BytecodeOpInterface",
         "@llvm-project//mlir:CallOpInterfaces",
         "@llvm-project//mlir:ComplexDialect",
-        "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:DataLayoutInterfaces",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FunctionInterfaces",
-        "@llvm-project//mlir:GPUDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:InferTypeOpInterface",
-        "@llvm-project//mlir:InliningUtils",
         "@llvm-project//mlir:LLVMCommonConversion",
-        "@llvm-project//mlir:LLVMDialect",
         "@llvm-project//mlir:MathDialect",
-        "@llvm-project//mlir:MemRefDialect",
         "@llvm-project//mlir:MemorySlotInterfaces",
-        "@llvm-project//mlir:OpenMPDialect",
         "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@llvm-project//mlir:ViewLikeInterface",
         "@shardy//shardy/dialect/sdy/ir:dialect",
         "@stablehlo//:base",
         "@stablehlo//:chlo_ops",
         "@stablehlo//:stablehlo_ops",
-        "@xla//xla/mlir_hlo",
     ],
 )
