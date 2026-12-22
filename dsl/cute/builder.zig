@@ -5,16 +5,23 @@ const cf = @import("mlir/dialects/cf");
 const common = @import("dsl/common/builder");
 const cuda = @import("mlir/dialects/cuda");
 const cute_ir = @import("mlir/dialects/cute_ir");
+pub const MemorySpace = cute_ir.MemorySpace;
 const cute_nvgpu = @import("mlir/dialects/cute_nvgpu");
 const func = @import("mlir/dialects/func");
 const gpu = @import("mlir/dialects/gpu");
 const llvm = @import("mlir/dialects/llvm");
 const math = @import("mlir/dialects/math");
-const nvvm = @import("mlir/dialects/nvvm");
-const scf = @import("mlir/dialects/scf");
-const vector = @import("mlir/dialects/vector");
 const mlir = @import("mlir");
+const nvvm = @import("mlir/dialects/nvvm");
+pub const MBarrierScope = nvvm.MBarrierScope;
+const scf = @import("mlir/dialects/scf");
 const stdx = @import("stdx");
+const vector = @import("mlir/dialects/vector");
+
+const dtypes = @import("dtype.zig");
+pub const DType = dtypes.DType;
+const isFloatDtype = dtypes.isFloatDtype;
+const dtypeBitwidth = dtypes.dtypeBitwidth;
 
 /// `CUtensorMapDataType`.
 pub const TensorMapDataType = enum(u32) {
@@ -59,11 +66,6 @@ pub const TensorMapSpec = struct {
     oob_fill: TensorMapOobFill = .none,
 };
 
-const dtypes = @import("dtype.zig");
-pub const DType = dtypes.DType;
-const isFloatDtype = dtypes.isFloatDtype;
-const dtypeBitwidth = dtypes.dtypeBitwidth;
-
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Builder);
@@ -84,8 +86,6 @@ pub const FinishError = error{InvalidMlir} || std.mem.Allocator.Error || std.Io.
 
 pub const MAX_RANK = 8;
 pub const Dims = stdx.BoundedArray(i64, MAX_RANK);
-
-pub const MemorySpace = cute_ir.MemorySpace;
 
 /// A CuTe algebra expression assembled from Zig values. Kernel authors use
 /// `Builder.expr`, `Builder.basis`, and `Builder.layoutSpec`; the DSL builds
@@ -336,23 +336,38 @@ pub const Value = struct {
         return k.emit(math.tanh(k.ctx, self.inner, k.loc()));
     }
 
-    /// Python `x.to(T)`: int <-> int is signed, int <-> float goes through
-    /// `sitofp`/`fptosi`, same-width floats through `convertf`.
+    /// Python `x.to(T)`: int <-> int is signed and int <-> float goes through
+    /// `sitofp`/`fptosi`, except that `i1` is unsigned (`extui`/`uitofp`), so
+    /// true becomes 1, and a cast to `i1` is `x != 0`. Same-width floats go
+    /// through `convertf`.
     pub fn to(self: Value, dt: DType) Value {
-        const k = self.kern();
         const src = self.dtype();
         if (src == dt) return self;
+
+        const k = self.kern();
         const ty = dt.toMlir(k.ctx);
         const src_f = isFloatDtype(src);
         const dst_f = isFloatDtype(dt);
         const sw = dtypeBitwidth(src);
         const dw = dtypeBitwidth(dt);
+        if (dt == .i1) {
+            // Python's `bool(x)`: `x != 0`, unordered so NaN is true. Floats
+            // narrower than 16 bits compare in f32: f8e8m0fnu has no zero, and
+            // f32 holds them all exactly.
+            const x = if (src_f and sw < 16) self.to(.f32) else self;
+            const zero = k.constant(x.dtype(), 0);
+            return k.emit(if (src_f) arith.cmpf(k.ctx, .une, x.inner, zero.inner, k.loc()) else arith.cmpi(k.ctx, .ne, x.inner, zero.inner, k.loc()));
+        }
         if (src_f and dst_f) {
             if (sw == dw) return k.emit(arith.convertf(k.ctx, self.inner, ty, .{}, k.loc()));
             return k.emit(if (dw > sw) arith.extf(k.ctx, self.inner, ty, k.loc()) else arith.truncf(k.ctx, self.inner, ty, k.loc()));
         }
+
         if (src_f) return k.emit(arith.fptosi(k.ctx, self.inner, ty, k.loc()));
-        if (dst_f) return k.emit(arith.sitofp(k.ctx, self.inner, ty, k.loc()));
+        if (dst_f) {
+            if (src == .i1) return k.emit(arith.uitofp(k.ctx, self.inner, ty, k.loc()));
+            return k.emit(arith.sitofp(k.ctx, self.inner, ty, k.loc()));
+        }
         if (sw == dw) return self;
         if (src == .i1) return k.emit(arith.extui(k.ctx, self.inner, ty, k.loc()));
         return k.emit(if (dw > sw) arith.extsi(k.ctx, self.inner, ty, k.loc()) else arith.trunci(k.ctx, self.inner, ty, k.loc()));
@@ -536,7 +551,6 @@ pub const CtaGroup = enum(u8) {
         };
     }
 };
-pub const MBarrierScope = nvvm.MBarrierScope;
 pub const OperandMajorMode = enum(u1) { k = 0, mn = 1 };
 
 /// Number of CTAs cooperating on one instruction, as in CuTe's CtaGroup.value.

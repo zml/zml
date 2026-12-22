@@ -345,7 +345,7 @@ default; `.olt` / `.oge` / ... for floats.
 | **i1**      | **float**        | **`arith.uitofp`** (i1 is unsigned bool; sign-extending `1` would land at `-1.0`) |
 | float       | int              | `arith.fptosi`                |
 | float       | wider float      | fp8 involved → `tt.fp_to_fp` (no rounding); otherwise `arith.extf` |
-| float       | same-width float | `f16 ↔ bf16` → `tt.fp_to_fp` (rounding defaults to `rtne`); fp8 → `tt.fp_to_fp` (no rounding) |
+| float       | same-width float | `f16 ↔ bf16` → `tt.fp_to_fp` (rounding defaults to `rtne`); distinct fp8 types → via `f16`, rounding on the second conversion |
 | float       | narrower float   | fp8 involved or custom rounding → `tt.fp_to_fp`; otherwise `arith.truncf` |
 | same type   | same type        | no-op (returns `self`)        |
 
