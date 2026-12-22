@@ -1,0 +1,330 @@
+load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+licenses(["notice"])
+
+package(
+    default_applicable_licenses = [],
+    default_visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "enzyme-tblgen-hdrs",
+    hdrs = glob(["tools/enzyme-tblgen/*.h"]),
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TableGen",
+        "@llvm-project//llvm:config",
+    ],
+)
+
+cc_binary(
+    name = "enzyme-tblgen",
+    srcs = glob(["tools/enzyme-tblgen/*.cpp"]),
+    deps = [
+        ":enzyme-tblgen-hdrs",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TableGen",
+        "@llvm-project//llvm:config",
+    ],
+)
+
+td_library(
+    name = "EnzymeDialectTdFiles",
+    srcs = [
+        "Enzyme/MLIR/Dialect/Dialect.td",
+        "Enzyme/MLIR/Dialect/EnzymeEnums.td",
+    ],
+    includes = ["."],
+    deps = [
+        "@llvm-project//mlir:ArithOpsTdFiles",
+        "@llvm-project//mlir:ControlFlowInterfacesTdFiles",
+        "@llvm-project//mlir:FunctionInterfacesTdFiles",
+        "@llvm-project//mlir:LoopLikeInterfaceTdFiles",
+        "@llvm-project//mlir:MemorySlotInterfacesTdFiles",
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
+        "@llvm-project//mlir:ViewLikeInterfaceTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "EnzymeOpsIncGen",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Dialect/EnzymeOps.h.inc": ["-gen-op-decls"],
+        "Enzyme/MLIR/Dialect/EnzymeOps.cpp.inc": ["-gen-op-defs"],
+        "Enzyme/MLIR/Dialect/EnzymeOpsDialect.h.inc": [
+            "-gen-dialect-decls",
+            "-dialect=enzyme",
+        ],
+        "Enzyme/MLIR/Dialect/EnzymeOpsDialect.cpp.inc": [
+            "-gen-dialect-defs",
+            "-dialect=enzyme",
+        ],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Dialect/EnzymeOps.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeTypesIncGen",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Dialect/EnzymeOpsTypes.h.inc": ["-gen-typedef-decls"],
+        "Enzyme/MLIR/Dialect/EnzymeOpsTypes.cpp.inc": ["-gen-typedef-defs"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Dialect/EnzymeOps.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeEnumsIncGen",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Dialect/EnzymeEnums.h.inc": ["-gen-enum-decls"],
+        "Enzyme/MLIR/Dialect/EnzymeEnums.cpp.inc": ["-gen-enum-defs"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Dialect/EnzymeEnums.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeAttributeInterfacesIncGen",
+    tbl_outs = {
+        "Enzyme/MLIR/Dialect/EnzymeAttributeInterfaces.h.inc": ["-gen-attr-interface-decls"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Dialect/EnzymeOps.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeAttributesIncGen",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Dialect/EnzymeAttributes.h.inc": [
+            "-gen-attrdef-decls",
+            "-attrdefs-dialect=enzyme",
+        ],
+        "Enzyme/MLIR/Dialect/EnzymeAttributes.cpp.inc": [
+            "-gen-attrdef-defs",
+            "-attrdefs-dialect=enzyme",
+        ],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Dialect/EnzymeOps.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymePassesIncGen",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Passes/Passes.h.inc": [
+            "-gen-pass-decls",
+            "-name=Enzyme",
+        ],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Passes/Passes.td",
+    deps = ["@llvm-project//mlir:PassBaseTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeTypeInterfacesIncGen",
+    strip_include_prefix = "Enzyme",
+    tbl_outs = {
+        "Enzyme/MLIR/Interfaces/AutoDiffTypeInterface.h.inc": ["--gen-type-interface-decls"],
+        "Enzyme/MLIR/Interfaces/AutoDiffTypeInterface.cpp.inc": ["--gen-type-interface-defs"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Interfaces/AutoDiffTypeInterface.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "EnzymeOpInterfacesIncGen",
+    strip_include_prefix = "Enzyme",
+    tbl_outs = {
+        "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.h.inc": ["--gen-op-interface-decls"],
+        "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.cpp.inc": ["--gen-op-interface-defs"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.td",
+    deps = [":EnzymeDialectTdFiles"],
+)
+
+td_library(
+    name = "OffsetViewInterfaceTdFiles",
+    srcs = ["Enzyme/MLIR/Interfaces/OffsetViewInterface.td"],
+    includes = ["."],
+    deps = ["@llvm-project//mlir:ViewLikeInterfaceTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "OffsetViewInterfaceIncGen",
+    strip_include_prefix = "Enzyme",
+    tbl_outs = {
+        "Enzyme/MLIR/Interfaces/OffsetViewInterface.h.inc": ["--gen-op-interface-decls"],
+        "Enzyme/MLIR/Interfaces/OffsetViewInterface.cpp.inc": ["--gen-op-interface-defs"],
+    },
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Enzyme/MLIR/Interfaces/OffsetViewInterface.td",
+    deps = [":OffsetViewInterfaceTdFiles"],
+)
+
+td_library(
+    name = "ImplementationsCommonTdFiles",
+    srcs = ["Enzyme/MLIR/Implementations/Common.td"],
+)
+
+gentbl_cc_library(
+    name = "arith-derivatives",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Implementations/ArithDerivatives.inc": ["-gen-mlir-derivatives"],
+    },
+    tblgen = ":enzyme-tblgen",
+    td_file = "Enzyme/MLIR/Implementations/ArithDerivatives.td",
+    deps = [":ImplementationsCommonTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "complex-derivatives",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Implementations/ComplexDerivatives.inc": ["-gen-mlir-derivatives"],
+    },
+    tblgen = ":enzyme-tblgen",
+    td_file = "Enzyme/MLIR/Implementations/ComplexDerivatives.td",
+    deps = [":ImplementationsCommonTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "enzyme-derivatives",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Implementations/EnzymeDerivatives.inc": ["-gen-mlir-derivatives"],
+    },
+    tblgen = ":enzyme-tblgen",
+    td_file = "Enzyme/MLIR/Implementations/EnzymeDerivatives.td",
+    deps = [":ImplementationsCommonTdFiles"],
+)
+
+gentbl_cc_library(
+    name = "func-derivatives",
+    strip_include_prefix = "Enzyme/MLIR",
+    tbl_outs = {
+        "Enzyme/MLIR/Implementations/FuncDerivatives.inc": ["-gen-mlir-derivatives"],
+    },
+    tblgen = ":enzyme-tblgen",
+    td_file = "Enzyme/MLIR/Implementations/FuncDerivatives.td",
+    deps = [":ImplementationsCommonTdFiles"],
+)
+
+cc_library(
+    name = "EnzymeMLIR",
+    srcs = [
+        "Enzyme/MLIR/Analysis/ActivityAnalysis.cpp",
+        "Enzyme/MLIR/Analysis/ActivityAnnotations.cpp",
+        "Enzyme/MLIR/Analysis/DataFlowActivityAnalysis.cpp",
+        "Enzyme/MLIR/Analysis/DataFlowAliasAnalysis.cpp",
+        "Enzyme/MLIR/Analysis/DataFlowLattice.cpp",
+        "Enzyme/MLIR/Dialect/Dialect.cpp",
+        "Enzyme/MLIR/Dialect/Ops.cpp",
+        "Enzyme/MLIR/Implementations/ArithAutoDiffOpInterfaceImpl.cpp",
+        "Enzyme/MLIR/Implementations/BuiltinAutoDiffTypeInterfaceImpl.cpp",
+        "Enzyme/MLIR/Implementations/ComplexAutoDiffOpInterfaceImpl.cpp",
+        "Enzyme/MLIR/Implementations/CoreDialectsAutoDiffImplementations.cpp",
+        "Enzyme/MLIR/Implementations/EnzymeAutoDiffOpInterfaceImpl.cpp",
+        "Enzyme/MLIR/Implementations/FuncAutoDiffOpInterfaceImpl.cpp",
+        "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.cpp",
+        "Enzyme/MLIR/Interfaces/AutoDiffTypeInterface.cpp",
+        "Enzyme/MLIR/Interfaces/CloneFunction.cpp",
+        "Enzyme/MLIR/Interfaces/EnzymeLogic.cpp",
+        "Enzyme/MLIR/Interfaces/EnzymeLogicReverse.cpp",
+        "Enzyme/MLIR/Interfaces/GradientUtils.cpp",
+        "Enzyme/MLIR/Interfaces/GradientUtilsReverse.cpp",
+        "Enzyme/MLIR/Interfaces/MTypeResults.cpp",
+        "Enzyme/MLIR/Interfaces/OffsetViewInterface.cpp",
+        "Enzyme/MLIR/Interfaces/Utils.cpp",
+        "Enzyme/MLIR/Passes/EnzymeBatchPass.cpp",
+        "Enzyme/MLIR/Passes/EnzymeMLIRPass.cpp",
+        "Enzyme/MLIR/Passes/RemovalUtils.cpp",
+        "Enzyme/MLIR/Passes/RemoveUnusedEnzymeOps.cpp",
+        "Enzyme/MLIR/Passes/SimplifyMath.cpp",
+        "Enzyme/MLIR/Passes/Utils.cpp",
+    ],
+    hdrs = glob([
+        "Enzyme/MLIR/Analysis/*.h",
+        "Enzyme/MLIR/Dialect/*.h",
+        "Enzyme/MLIR/Implementations/*.h",
+        "Enzyme/MLIR/Interfaces/*.h",
+        "Enzyme/MLIR/Passes/*.h",
+        "Enzyme/EnzymeCallMarkers.h",
+        "Enzyme/PassUtils.h",
+        "Enzyme/ScopedPtrSet.h",
+        "Enzyme/Utils.h",
+        "Enzyme/TypeAnalysis/*.h",
+    ]),
+    includes = [
+        "Enzyme",
+        "Enzyme/MLIR",
+    ],
+    deps = [
+        ":EnzymeAttributeInterfacesIncGen",
+        ":EnzymeAttributesIncGen",
+        ":EnzymeEnumsIncGen",
+        ":EnzymeOpInterfacesIncGen",
+        ":EnzymeOpsIncGen",
+        ":EnzymePassesIncGen",
+        ":EnzymeTypeInterfacesIncGen",
+        ":EnzymeTypesIncGen",
+        ":OffsetViewInterfaceIncGen",
+        ":arith-derivatives",
+        ":complex-derivatives",
+        ":enzyme-derivatives",
+        ":func-derivatives",
+        "@llvm-project//llvm:Analysis",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Demangle",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:config",
+        "@llvm-project//mlir:AffineDialect",
+        "@llvm-project//mlir:Analysis",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:BytecodeOpInterface",
+        "@llvm-project//mlir:CallOpInterfaces",
+        "@llvm-project//mlir:CastInterfaces",
+        "@llvm-project//mlir:ComplexDialect",
+        "@llvm-project//mlir:ControlFlowDialect",
+        "@llvm-project//mlir:ControlFlowInterfaces",
+        "@llvm-project//mlir:DataLayoutInterfaces",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:FunctionInterfaces",
+        "@llvm-project//mlir:GPUDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:InliningUtils",
+        "@llvm-project//mlir:LLVMCommonConversion",
+        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:LoopLikeInterface",
+        "@llvm-project//mlir:MathDialect",
+        "@llvm-project//mlir:MemRefDialect",
+        "@llvm-project//mlir:MemorySlotInterfaces",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Rewrite",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:SideEffectInterfaces",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TensorDialect",
+        "@llvm-project//mlir:TransformUtils",
+        "@llvm-project//mlir:Transforms",
+        "@llvm-project//mlir:ViewLikeInterface",
+    ],
+)

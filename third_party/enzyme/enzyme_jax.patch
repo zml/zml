@@ -1,0 +1,590 @@
+diff --git a/src/enzyme_ad/jax/Passes/Passes.td b/src/enzyme_ad/jax/Passes/Passes.td
+--- a/src/enzyme_ad/jax/Passes/Passes.td
++++ b/src/enzyme_ad/jax/Passes/Passes.td
+@@ -97,10 +97,9 @@
+ }
+ 
+ def ArithRaisingPass : Pass<"arith-raise"> {
+-  let summary = "Raise Arith to mhlo";
++  let summary = "Raise Arith to stablehlo";
+   let dependentDialects = [
+     "arith::ArithDialect",
+-    "mhlo::MhloDialect",
+     "stablehlo::StablehloDialect",
+     "chlo::ChloDialect",
+     "enzyme::EnzymeDialect"
+diff --git a/src/enzyme_ad/jax/Passes/ArithRaising.cpp b/src/enzyme_ad/jax/Passes/ArithRaising.cpp
+--- a/src/enzyme_ad/jax/Passes/ArithRaising.cpp
++++ b/src/enzyme_ad/jax/Passes/ArithRaising.cpp
+@@ -20,10 +20,8 @@
+ #include "mlir/IR/PatternMatch.h"
+ #include "mlir/Interfaces/FunctionInterfaces.h"
+ #include "mlir/Transforms/WalkPatternRewriteDriver.h"
+-#include "src/enzyme_ad/jax/Dialect/Ops.h"
+ #include "src/enzyme_ad/jax/Passes/Passes.h"
+ #include "src/enzyme_ad/jax/Utils.h"
+-#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
+ 
+ #include "stablehlo/dialect/ChloOps.h"
+ #include "stablehlo/dialect/StablehloOps.h"
+@@ -50,48 +48,33 @@
+                                       stablehlo::ComparisonType::FLOAT);
+ }
+ 
+-template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
++template <typename SrcOp, typename StableHLOOp>
+ struct RaiseBinary : public OpRewritePattern<SrcOp> {
+-  RaiseBinary(bool useStablehlo, MLIRContext *context,
+-              PatternBenefit benefit = 1)
+-      : OpRewritePattern<SrcOp>(context, benefit), useStablehlo(useStablehlo) {}
++  using OpRewritePattern<SrcOp>::OpRewritePattern;
+ 
+   LogicalResult matchAndRewrite(SrcOp op,
+                                 PatternRewriter &rewriter) const override {
+     if (!isa<RankedTensorType>(op->getResult(0).getType()))
+       return failure();
+ 
+-    if (useStablehlo)
+-      rewriter.replaceOpWithNewOp<StableHLOOp>(op, op->getOperand(0),
+-                                               op->getOperand(1));
+-    else
+-      rewriter.replaceOpWithNewOp<MHLOOp>(op, op->getOperand(0),
+-                                          op->getOperand(1));
+-    return success();
+-  }
+-
+-  bool useStablehlo;
+-};
+-
+-template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
++    rewriter.replaceOpWithNewOp<StableHLOOp>(op, op->getOperand(0),
++                                             op->getOperand(1));
++    return success();
++  }
++};
++
++template <typename SrcOp, typename StableHLOOp>
+ struct RaiseUnary : public OpRewritePattern<SrcOp> {
+-  RaiseUnary(bool useStablehlo, MLIRContext *context,
+-             PatternBenefit benefit = 1)
+-      : OpRewritePattern<SrcOp>(context, benefit), useStablehlo(useStablehlo) {}
++  using OpRewritePattern<SrcOp>::OpRewritePattern;
+ 
+   LogicalResult matchAndRewrite(SrcOp op,
+                                 PatternRewriter &rewriter) const override {
+     if (!isa<RankedTensorType>(op.getType()))
+       return failure();
+ 
+-    if (useStablehlo)
+-      rewriter.replaceOpWithNewOp<StableHLOOp>(op, op->getOperand(0));
+-    else
+-      rewriter.replaceOpWithNewOp<MHLOOp>(op, op->getOperand(0));
+-    return success();
+-  }
+-
+-  bool useStablehlo;
++    rewriter.replaceOpWithNewOp<StableHLOOp>(op, op->getOperand(0));
++    return success();
++  }
+ };
+ 
+ // Cast-like arith ops whose raised form is just a stablehlo.convert to the
+@@ -571,14 +554,10 @@
+ };
+ 
+ struct RaiseBroadcast : public OpRewritePattern<enzyme::BroadcastOp> {
+-  RaiseBroadcast(bool useStablehlo, MLIRContext *context,
+-                 PatternBenefit benefit = 1)
+-      : OpRewritePattern<enzyme::BroadcastOp>(context, benefit),
+-        useStablehlo(useStablehlo) {}
++  using OpRewritePattern<enzyme::BroadcastOp>::OpRewritePattern;
+ 
+   LogicalResult matchAndRewrite(enzyme::BroadcastOp broadcastOp,
+                                 PatternRewriter &rewriter) const override {
+-    assert(useStablehlo);
+     SmallVector<int64_t> broadcastDims;
+     auto shape = cast<TensorType>(broadcastOp.getInput().getType()).getShape();
+     broadcastDims.reserve(shape.size());
+@@ -592,8 +571,6 @@
+         rewriter.getDenseI64ArrayAttr(broadcastDims));
+     return success();
+   }
+-
+-  bool useStablehlo;
+ };
+ 
+ struct RaiseSelect : public OpRewritePattern<arith::SelectOp> {
+@@ -685,9 +662,7 @@
+ };
+ 
+ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
+-  RaiseCmpF(bool useStablehlo, MLIRContext *context, PatternBenefit benefit = 1)
+-      : OpRewritePattern<arith::CmpFOp>(context, benefit),
+-        useStablehlo(useStablehlo) {}
++  using OpRewritePattern<arith::CmpFOp>::OpRewritePattern;
+ 
+   LogicalResult matchAndRewrite(arith::CmpFOp cmpOp,
+                                 PatternRewriter &rewriter) const override {
+@@ -695,7 +670,7 @@
+       return failure();
+ 
+     // TODO: check fast math flags?
+-    if (useStablehlo) {
++    {
+       stablehlo::ComparisonDirection direction;
+       switch (cmpOp.getPredicate()) {
+       case arith::CmpFPredicate::UEQ:
+@@ -739,37 +714,9 @@
+       rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
+           cmpOp, cmpOp->getOperand(0), cmpOp->getOperand(1), direction,
+           stablehlo::ComparisonType::FLOAT);
+-    } else {
+-      mhlo::ComparisonDirection direction;
+-      switch (cmpOp.getPredicate()) {
+-      case arith::CmpFPredicate::OEQ:
+-        direction = mhlo::ComparisonDirection::EQ;
+-        break;
+-      case arith::CmpFPredicate::OGT:
+-        direction = mhlo::ComparisonDirection::GT;
+-        break;
+-      case arith::CmpFPredicate::OGE:
+-        direction = mhlo::ComparisonDirection::GE;
+-        break;
+-      case arith::CmpFPredicate::OLT:
+-        direction = mhlo::ComparisonDirection::LT;
+-        break;
+-      case arith::CmpFPredicate::OLE:
+-        direction = mhlo::ComparisonDirection::LE;
+-        break;
+-      case arith::CmpFPredicate::ONE:
+-        direction = mhlo::ComparisonDirection::NE;
+-        break;
+-      default:
+-        return failure();
+-      }
+-      rewriter.replaceOpWithNewOp<mhlo::CompareOp>(
+-          cmpOp, cmpOp->getOperand(0), cmpOp->getOperand(1), direction);
+-    }
+-    return success();
+-  }
+-
+-  bool useStablehlo;
++    }
++    return success();
++  }
+ };
+ 
+ struct ArithRaisingPass
+@@ -780,92 +727,83 @@
+     RewritePatternSet patterns(&getContext());
+     auto *context = patterns.getContext();
+ 
+-    // Ops with both a stablehlo and an mhlo raising.
++    assert(use_stablehlo && "MHLO raising has been stripped");
+     // clang-format off
+     patterns.add<
+-        RaiseBinary<arith::AddFOp,     stablehlo::AddOp,       mhlo::AddOp>,
+-        RaiseBinary<arith::AddIOp,     stablehlo::AddOp,       mhlo::AddOp>,
+-        RaiseBinary<arith::SubFOp,     stablehlo::SubtractOp,  mhlo::SubtractOp>,
+-        RaiseBinary<arith::SubIOp,     stablehlo::SubtractOp,  mhlo::SubtractOp>,
+-        RaiseBinary<arith::MulFOp,     stablehlo::MulOp,       mhlo::MulOp>,
+-        RaiseBinary<arith::MulIOp,     stablehlo::MulOp,       mhlo::MulOp>,
+-        RaiseBinary<arith::DivFOp,     stablehlo::DivOp,       mhlo::DivOp>,
+-        RaiseBinary<arith::DivSIOp,    stablehlo::DivOp,       mhlo::DivOp>,
+-        RaiseBinary<arith::DivUIOp,    stablehlo::DivOp,       mhlo::DivOp>,
+-        RaiseBinary<arith::MaximumFOp, stablehlo::MaxOp,       mhlo::MaxOp>,
+-        RaiseBinary<arith::MaxSIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
+-        RaiseBinary<arith::MaxUIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
+-        RaiseBinary<arith::MinimumFOp, stablehlo::MinOp,       mhlo::MinOp>,
+-        RaiseBinary<arith::MinSIOp,    stablehlo::MinOp,       mhlo::MinOp>,
+-        RaiseBinary<arith::MinUIOp,    stablehlo::MinOp,       mhlo::MinOp>,
+-        RaiseBinary<complex::AddOp,    stablehlo::AddOp,       mhlo::AddOp>,
+-        RaiseBinary<arith::AndIOp,     stablehlo::AndOp,       mhlo::AndOp>,
+-        RaiseBinary<arith::OrIOp,      stablehlo::OrOp,        mhlo::OrOp>,
+-        RaiseBinary<arith::XOrIOp,     stablehlo::XorOp,       mhlo::XorOp>,
+-        RaiseBinary<math::PowFOp,      stablehlo::PowOp,       mhlo::PowOp>,
+-        RaiseBinary<arith::RemFOp,     stablehlo::RemOp,       mhlo::RemOp>,
+-        RaiseBinary<arith::RemSIOp,    stablehlo::RemOp,       mhlo::RemOp>,
+-        RaiseBinary<arith::RemUIOp,    stablehlo::RemOp,       mhlo::RemOp>,
+-        RaiseBinary<arith::ShLIOp,     stablehlo::ShiftLeftOp, mhlo::ShiftLeftOp>,
+-        RaiseBinary<arith::ShRSIOp,    stablehlo::ShiftRightArithmeticOp, mhlo::ShiftRightArithmeticOp>,
+-        RaiseBinary<arith::ShRUIOp,    stablehlo::ShiftRightLogicalOp, mhlo::ShiftRightLogicalOp>,
+-        RaiseBinary<math::Atan2Op,     stablehlo::Atan2Op,     mhlo::Atan2Op>,
+-
+-        RaiseUnary<math::AcosOp,        chlo::AcosOp,          chlo::AcosOp>,
+-        RaiseUnary<math::AcoshOp,       chlo::AcoshOp,         chlo::AcoshOp>,
+-        RaiseUnary<math::AsinOp,        chlo::AsinOp,          chlo::AsinOp>,
+-        RaiseUnary<math::AsinhOp,       chlo::AsinhOp,         chlo::AsinhOp>,
+-        RaiseUnary<math::AtanOp,        chlo::AtanOp,          chlo::AtanOp>,
+-        RaiseUnary<math::AtanhOp,       chlo::AtanhOp,         chlo::AtanhOp>,
+-        RaiseUnary<math::SinOp,         stablehlo::SineOp,     mhlo::SineOp>,
+-        RaiseUnary<math::SinhOp,        chlo::SinhOp,          chlo::SinhOp>,
+-        RaiseUnary<math::CosOp,         stablehlo::CosineOp,   mhlo::CosineOp>,
+-        RaiseUnary<math::CoshOp,        chlo::CoshOp,          chlo::CoshOp>,
+-        RaiseUnary<math::LogOp,         stablehlo::LogOp,      mhlo::LogOp>,
+-        RaiseUnary<math::Log1pOp,       stablehlo::Log1pOp,    stablehlo::Log1pOp>,
+-        RaiseUnary<math::ExpOp,         stablehlo::ExpOp,      mhlo::ExpOp>,
+-        RaiseUnary<math::ExpM1Op,       stablehlo::Expm1Op,    stablehlo::Expm1Op>,
+-        RaiseUnary<math::Log2Op,        stablehlo::Log2Op,     mhlo::Log2Op>,
+-        RaiseUnary<math::Exp2Op,        stablehlo::Exp2Op,     mhlo::Exp2Op>,
+-        RaiseUnary<math::TanOp,         stablehlo::TanOp,      mhlo::TanOp>,
+-        RaiseUnary<math::TanhOp,        stablehlo::TanhOp,     stablehlo::TanhOp>,
+-        RaiseUnary<math::SqrtOp,        stablehlo::SqrtOp,     mhlo::SqrtOp>,
+-        RaiseUnary<math::RsqrtOp,       stablehlo::RsqrtOp,    mhlo::RsqrtOp>,
+-        RaiseUnary<math::CbrtOp,        stablehlo::CbrtOp,     mhlo::CbrtOp>,
+-        RaiseUnary<math::CountLeadingZerosOp, stablehlo::ClzOp, mhlo::ClzOp>,
+-        RaiseUnary<math::CtPopOp,       stablehlo::PopulationCountOp, mhlo::PopulationCountOp>,
+-        RaiseUnary<math::AbsFOp,        stablehlo::AbsOp,      mhlo::AbsOp>,
+-        RaiseUnary<math::AbsIOp,        stablehlo::AbsOp,      mhlo::AbsOp>,
+-        RaiseUnary<math::IsFiniteOp,    stablehlo::IsFiniteOp, mhlo::IsFiniteOp>,
+-        RaiseUnary<math::IsInfOp,       chlo::IsInfOp,         chlo::IsInfOp>,
+-        RaiseUnary<math::CeilOp,        stablehlo::CeilOp,     mhlo::CeilOp>,
+-        RaiseUnary<math::FloorOp,       stablehlo::FloorOp,    mhlo::FloorOp>,
+-        RaiseUnary<math::RoundEvenOp,   stablehlo::RoundNearestEvenOp, mhlo::RoundNearestEvenOp>,
+-        RaiseUnary<math::RoundOp,       stablehlo::RoundOp,    mhlo::RoundOp>,
+-        RaiseUnary<math::ErfOp,         chlo::ErfOp,           chlo::ErfOp>,
+-        RaiseUnary<math::ErfcOp,        chlo::ErfcOp,          chlo::ErfcOp>,
+-        RaiseUnary<arith::NegFOp,       stablehlo::NegOp,      mhlo::NegOp>,
+-        RaiseUnary<enzymexla::LGammaOp, chlo::LgammaOp,        chlo::LgammaOp>,
+-
+-        RaiseCmpF,
+-        RaiseBroadcast>(use_stablehlo, context);
++        RaiseBinary<arith::AddFOp,     stablehlo::AddOp>,
++        RaiseBinary<arith::AddIOp,     stablehlo::AddOp>,
++        RaiseBinary<arith::SubFOp,     stablehlo::SubtractOp>,
++        RaiseBinary<arith::SubIOp,     stablehlo::SubtractOp>,
++        RaiseBinary<arith::MulFOp,     stablehlo::MulOp>,
++        RaiseBinary<arith::MulIOp,     stablehlo::MulOp>,
++        RaiseBinary<arith::DivFOp,     stablehlo::DivOp>,
++        RaiseBinary<arith::DivSIOp,    stablehlo::DivOp>,
++        RaiseBinary<arith::DivUIOp,    stablehlo::DivOp>,
++        RaiseBinary<arith::MaximumFOp, stablehlo::MaxOp>,
++        RaiseBinary<arith::MaxSIOp,    stablehlo::MaxOp>,
++        RaiseBinary<arith::MaxUIOp,    stablehlo::MaxOp>,
++        RaiseBinary<arith::MinimumFOp, stablehlo::MinOp>,
++        RaiseBinary<arith::MinSIOp,    stablehlo::MinOp>,
++        RaiseBinary<arith::MinUIOp,    stablehlo::MinOp>,
++        RaiseBinary<complex::AddOp,    stablehlo::AddOp>,
++        RaiseBinary<arith::AndIOp,     stablehlo::AndOp>,
++        RaiseBinary<arith::OrIOp,      stablehlo::OrOp>,
++        RaiseBinary<arith::XOrIOp,     stablehlo::XorOp>,
++        RaiseBinary<math::PowFOp,      stablehlo::PowOp>,
++        RaiseBinary<arith::RemFOp,     stablehlo::RemOp>,
++        RaiseBinary<arith::RemSIOp,    stablehlo::RemOp>,
++        RaiseBinary<arith::RemUIOp,    stablehlo::RemOp>,
++        RaiseBinary<arith::ShLIOp,     stablehlo::ShiftLeftOp>,
++        RaiseBinary<arith::ShRSIOp,    stablehlo::ShiftRightArithmeticOp>,
++        RaiseBinary<arith::ShRUIOp,    stablehlo::ShiftRightLogicalOp>,
++        RaiseBinary<math::Atan2Op,     stablehlo::Atan2Op>,
++
++        RaiseUnary<math::AcosOp,        chlo::AcosOp>,
++        RaiseUnary<math::AcoshOp,       chlo::AcoshOp>,
++        RaiseUnary<math::AsinOp,        chlo::AsinOp>,
++        RaiseUnary<math::AsinhOp,       chlo::AsinhOp>,
++        RaiseUnary<math::AtanOp,        chlo::AtanOp>,
++        RaiseUnary<math::AtanhOp,       chlo::AtanhOp>,
++        RaiseUnary<math::SinOp,         stablehlo::SineOp>,
++        RaiseUnary<math::SinhOp,        chlo::SinhOp>,
++        RaiseUnary<math::CosOp,         stablehlo::CosineOp>,
++        RaiseUnary<math::CoshOp,        chlo::CoshOp>,
++        RaiseUnary<math::LogOp,         stablehlo::LogOp>,
++        RaiseUnary<math::Log1pOp,       stablehlo::Log1pOp>,
++        RaiseUnary<math::ExpOp,         stablehlo::ExpOp>,
++        RaiseUnary<math::ExpM1Op,       stablehlo::Expm1Op>,
++        RaiseUnary<math::Log2Op,        stablehlo::Log2Op>,
++        RaiseUnary<math::Exp2Op,        stablehlo::Exp2Op>,
++        RaiseUnary<math::TanOp,         stablehlo::TanOp>,
++        RaiseUnary<math::TanhOp,        stablehlo::TanhOp>,
++        RaiseUnary<math::SqrtOp,        stablehlo::SqrtOp>,
++        RaiseUnary<math::RsqrtOp,       stablehlo::RsqrtOp>,
++        RaiseUnary<math::CbrtOp,        stablehlo::CbrtOp>,
++        RaiseUnary<math::CountLeadingZerosOp, stablehlo::ClzOp>,
++        RaiseUnary<math::CtPopOp,       stablehlo::PopulationCountOp>,
++        RaiseUnary<math::AbsFOp,        stablehlo::AbsOp>,
++        RaiseUnary<math::AbsIOp,        stablehlo::AbsOp>,
++        RaiseUnary<math::IsFiniteOp,    stablehlo::IsFiniteOp>,
++        RaiseUnary<math::IsInfOp,       chlo::IsInfOp>,
++        RaiseUnary<math::CeilOp,        stablehlo::CeilOp>,
++        RaiseUnary<math::FloorOp,       stablehlo::FloorOp>,
++        RaiseUnary<math::RoundEvenOp,   stablehlo::RoundNearestEvenOp>,
++        RaiseUnary<math::RoundOp,       stablehlo::RoundOp>,
++        RaiseUnary<math::ErfOp,         chlo::ErfOp>,
++        RaiseUnary<math::ErfcOp,        chlo::ErfcOp>,
++        RaiseUnary<arith::NegFOp,       stablehlo::NegOp>,
++
++        RaiseCmpF, RaiseBroadcast, RaiseConj,
++        RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
++        RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
++        RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
++        RaiseToConvert<arith::TruncIOp>, RaiseFma,
++        RaiseCopySign, RaiseTruncOp,
++        RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN,
++        RaiseConstant, RaiseFPToSI, RaiseFPToUI, RaiseSIToFP,
++        RaiseUIToFP, RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
+     // clang-format on
+ 
+-    // Ops always raised to chlo, regardless of the option.
+-    patterns.add<RaiseConj>(context);
+-
+-    // Ops that only have a stablehlo raising.
+-    if (use_stablehlo)
+-      patterns
+-          .add<RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
+-               RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
+-               RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
+-               RaiseToConvert<arith::TruncIOp>, RaiseFma,
+-               RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
+-               RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN,
+-               RaiseConstant, RaiseFPToSI, RaiseFPToUI, RaiseSIToFP,
+-               RaiseUIToFP, RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
+-
+     walkAndApplyPatterns(getOperation(), std::move(patterns));
+   }
+ };
+diff --git a/src/enzyme_ad/jax/Implementations/StableHLOAutoDiffOpInterfaceImpl.cpp b/src/enzyme_ad/jax/Implementations/StableHLOAutoDiffOpInterfaceImpl.cpp
+--- a/src/enzyme_ad/jax/Implementations/StableHLOAutoDiffOpInterfaceImpl.cpp
++++ b/src/enzyme_ad/jax/Implementations/StableHLOAutoDiffOpInterfaceImpl.cpp
+@@ -29,7 +29,6 @@
+ #include "mlir/Support/LogicalResult.h"
+ #include "mlir/Transforms/RegionUtils.h"
+ 
+-#include "Dialect/Ops.h"
+ #include "mlir/IR/TypeSupport.h"
+ #include "mlir/IR/TypeUtilities.h"
+ 
+diff --git a/src/enzyme_ad/jax/Implementations/CHLOAutoDiffOpInterfaceImpl.cpp b/src/enzyme_ad/jax/Implementations/CHLOAutoDiffOpInterfaceImpl.cpp
+--- a/src/enzyme_ad/jax/Implementations/CHLOAutoDiffOpInterfaceImpl.cpp
++++ b/src/enzyme_ad/jax/Implementations/CHLOAutoDiffOpInterfaceImpl.cpp
+@@ -18,7 +18,6 @@
+ #include "mlir/IR/DialectRegistry.h"
+ #include "mlir/Support/LogicalResult.h"
+ 
+-#include "Dialect/Ops.h"
+ #include "mlir/IR/TypeSupport.h"
+ 
+ #include "src/enzyme_ad/jax/Implementations/SHLOGenericBatchOpInterface.h"
+diff --git a/src/enzyme_ad/jax/Utils.h b/src/enzyme_ad/jax/Utils.h
+--- a/src/enzyme_ad/jax/Utils.h
++++ b/src/enzyme_ad/jax/Utils.h
+@@ -29,7 +29,6 @@
+ 
+ #include "shardy/dialect/sdy/ir/utils.h"
+ 
+-#include "src/enzyme_ad/jax/Dialect/Ops.h"
+ #ifdef __clang__
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-braces"
+@@ -84,8 +83,6 @@
+ homogeneousLeaves(Type type, const DataLayout &dataLayout,
+                   SmallVectorImpl<SmallVector<int64_t>> &paths);
+ 
+-void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
+-                                     PatternRewriter &rewriter);
+ 
+ inline constexpr StringLiteral kSpmdInternalOpPrefix = "_SPMDInternalOp_";
+ inline constexpr StringLiteral kSpmdInternalOpMultiRotate =
+@@ -121,10 +118,6 @@
+ /// window operation whose operand should not be redirected through another
+ /// MultiRotate's neutral result.
+ inline bool isHaloExchangeOp(Operation *op) {
+-  if (isa<enzymexla::RotateOp, enzymexla::MultiRotateOp,
+-          enzymexla::MultiSliceOp, enzymexla::MultiPadOp, enzymexla::WrapOp,
+-          enzymexla::ExtendOp>(op))
+-    return true;
+   if (auto call = dyn_cast<stablehlo::CustomCallOp>(op))
+     return call.getCallTargetName().starts_with(kSpmdInternalOpPrefix);
+   return false;
+@@ -802,6 +795,7 @@
+ bool canApplySymmetricPattern(mlir::Operation *op, PatternRewriter &rewriter);
+ bool canApplySymmetricPattern(mlir::Value val, PatternRewriter &rewriter);
+ 
++#if 0
+ template <typename Child> class GuaranteedResultAnalysisBase {
+ protected:
+   llvm::DenseMap<mlir::Value, bool> valueCache;
+@@ -1297,6 +1291,8 @@
+   return runAnalysisOnOperation<PurelyImagResultAnalysis>(analysis, op,
+                                                           rewriter);
+ }
++
++#endif
+ 
+ bool anyOperandIsConstant(mlir::Operation *op);
+ bool allOperandsAreConstant(mlir::Operation *op);
+@@ -1382,12 +1378,6 @@
+ mlir::RankedTensorType removeBatchedDims(mlir::RankedTensorType Ty,
+                                          llvm::ArrayRef<int64_t> dims);
+ 
+-enzymexla::LapackTranspose
+-transposeLapackTranspose(enzymexla::LapackTranspose trans, bool canBeComplex);
+-
+-enzymexla::LapackUplo transposeLapackUplo(enzymexla::LapackUplo uplo);
+-
+-enzymexla::LapackUplo standardizeUplo(enzymexla::LapackUplo uplo);
+ 
+ using InputValidatorFn = std::function<bool(mlir::Value)>;
+ 
+@@ -1811,8 +1801,6 @@
+                                                ArrayRef<int64_t> batchSizes,
+                                                bool operandIsBatched = true);
+ 
+-Value copyTriangularPart(OpBuilder &builder, Value input,
+-                         enzymexla::LapackUplo uplo);
+ 
+ bool OpIsReshapeLike(stablehlo::BroadcastInDimOp op);
+ bool OpIsReshapeLike(stablehlo::TransposeOp op);
+@@ -1828,8 +1816,6 @@
+ bool canMergeSlicesAlongAxis(int dimension, stablehlo::SliceOp slice,
+                              stablehlo::SliceOp otherSlice);
+ 
+-stablehlo::ConcatenateOp lowerWrap(enzymexla::WrapOp wrap,
+-                                   PatternRewriter &rewriter, bool replace);
+ 
+ LogicalResult concatSliceSimplify(PatternRewriter &rewriter,
+                                   SmallVectorImpl<Value> &operands, int64_t dim,
+diff --git a/src/enzyme_ad/jax/Utils.cpp b/src/enzyme_ad/jax/Utils.cpp
+--- a/src/enzyme_ad/jax/Utils.cpp
++++ b/src/enzyme_ad/jax/Utils.cpp
+@@ -9,24 +9,16 @@
+ #include "Utils.h"
+ 
+ #include "Interfaces/AutoDiffTypeInterface.h"
+-#include "src/enzyme_ad/jax/Dialect/Ops.h"
+ #include <functional>
+ 
+ #include "mlir/Analysis/FlatLinearValueConstraints.h"
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+-#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
+ #include "mlir/IR/AffineExpr.h"
+ #include "mlir/IR/Builders.h"
+ #include "mlir/IR/OpImplementation.h"
+ #include "mlir/Interfaces/SideEffectInterfaces.h"
+ 
+-#include "mlir/Dialect/Affine/IR/AffineOps.h"
+-#include "mlir/Dialect/Arith/Utils/Utils.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+-#include "mlir/Dialect/MemRef/IR/MemRef.h"
+-#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+-#include "mlir/Dialect/SCF/IR/SCF.h"
+ #include "mlir/IR/Dominance.h"
+ #include "mlir/IR/IRMapping.h"
+ #include "mlir/IR/IntegerSet.h"
+@@ -59,6 +51,7 @@
+ namespace mlir {
+ namespace enzyme {
+ 
++#if 0
+ Block *getAllocaBlock(Operation *op) {
+   Operation *currentOp = op;
+   while (Operation *parentOp = currentOp->getParentOp()) {
+@@ -1493,6 +1486,7 @@
+   });
+ }
+ 
++#endif
+ namespace {
+ 
+ // Helper to get a "one" value for APFloat/APInt
+@@ -2348,6 +2342,7 @@
+   return result;
+ }
+ 
++#if 0
+ namespace {
+ 
+ struct PaddingResult {
+@@ -2742,10 +2737,12 @@
+   });
+ }
+ 
++#endif
+ } // namespace enzyme
+ 
+ namespace stablehlo {
+ 
++#if 0
+ // Templated helper (default returns nullptr).
+ template <typename OpTy>
+ Value getIdentityValueForOp(OpBuilder &builder, Location loc, Type elemType) {
+@@ -2868,6 +2865,7 @@
+              stablehlo::AndOp>(op);
+ }
+ 
++#endif
+ stablehlo::GatherDimensionNumbersAttr
+ getGatherDims(mlir::MLIRContext *ctx,
+               stablehlo::ScatterDimensionNumbersAttr scatterDimNumbers) {
+@@ -2963,6 +2961,7 @@
+   return sliceSizes;
+ }
+ 
++#if 0
+ stablehlo::ComparisonDirection
+ reversedComparisonDirection(stablehlo::ComparisonDirection direction) {
+   switch (direction) {
+@@ -3055,6 +3054,7 @@
+   return true;
+ }
+ 
++#endif
+ Value reshapeAxisInto(OpBuilder &builder, Value input,
+                       ArrayRef<int64_t> &batchSizes, int64_t dim) {
+   auto inputType = cast<ShapedType>(input.getType());
+@@ -3142,6 +3142,7 @@
+   return false;
+ }
+ 
++#if 0
+ bool isAssociativeOp(Operation *op) {
+   return isa<stablehlo::AddOp, stablehlo::MulOp, stablehlo::MinOp,
+              stablehlo::MaxOp, stablehlo::AndOp, stablehlo::OrOp,
+@@ -3198,6 +3199,7 @@
+   }
+ }
+ 
++#endif
+ Value getScalarValue(Value val, OpBuilder &builder) {
+   return getScalarValue(val.getDefiningOp(), builder);
+ }
+@@ -3240,6 +3242,7 @@
+   return nullptr;
+ }
+ 
++#if 0
+ bool isScalarValue(Value val) { return isScalarValue(val.getDefiningOp()); }
+ 
+ bool isScalarValue(Operation *op) {
+@@ -4154,6 +4157,7 @@
+       input, broadcastDimensions);
+ }
+ 
++#endif
+ Value ReshapeOpCreate(OpBuilder &builder, Location loc, Value input,
+                       ArrayRef<int64_t> shape,
+                       std::optional<sdy::TensorShardingPerValueAttr> sharding) {
+@@ -4339,6 +4343,7 @@
+   return dsOp.getResult();
+ }
+ 
++#if 0
+ Type GetDotGeneralResultType(Value lhs, Value rhs, Type resElemType,
+                              stablehlo::DotDimensionNumbersAttr dotDims) {
+   auto lhsType = cast<RankedTensorType>(lhs.getType());
+@@ -4815,9 +4820,11 @@
+   func::ReturnOp::create(builder, retOp->getLoc(), returnValues);
+ }
+ 
++#endif
+ } // namespace stablehlo
+ 
+ } // namespace mlir
++#if 0
+ 
+ // The scalar an LLVM aggregate is made of, and the path to each of its
+ // leaves in memory order, when every leaf is that one scalar and the layout
+@@ -5686,3 +5693,4 @@
+ 
+   return current;
+ }
++#endif

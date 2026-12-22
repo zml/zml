@@ -9,7 +9,8 @@ def repo():
         remote = "https://github.com/EnzymeAD/Enzyme.git",
         commit = ENZYME_COMMIT,
         strip_prefix = "enzyme",
-        patches = [Label("//third_party/enzyme:drop-hedron.patch")],
+        build_file = Label("//third_party/enzyme:enzyme.bazel"),
+        patches = [Label("//third_party/enzyme:enzyme.patch")],
         patch_args = ["-p1"],
     )
 
@@ -18,10 +19,9 @@ def repo():
         remote = "https://github.com/EnzymeAD/Enzyme-JAX.git",
         commit = ENZYME_JAX_COMMIT,
         build_file = Label("//third_party/enzyme:enzyme_jax.bazel"),
+        patches = [Label("//third_party/enzyme:enzyme_jax.patch")],
+        patch_args = ["-p1"],
         sparse_checkout_patterns = [
-            "src/enzyme_ad/jax/Dialect/*.cpp",
-            "src/enzyme_ad/jax/Dialect/*.h",
-            "src/enzyme_ad/jax/Dialect/*.td",
             "src/enzyme_ad/jax/Implementations/CHLO*",
             "src/enzyme_ad/jax/Implementations/HLODerivatives.td",
             "src/enzyme_ad/jax/Implementations/SHLOGenericBatchOpInterface.h",
@@ -31,7 +31,6 @@ def repo():
             "src/enzyme_ad/jax/Implementations/XLADerivatives.h",
             "src/enzyme_ad/jax/Passes/ArithRaising.cpp",
             "src/enzyme_ad/jax/Passes/EnzymeBatchToStableHLOPass.cpp",
-            "src/enzyme_ad/jax/Passes/LowerEnzymeJacobian.cpp",
             "src/enzyme_ad/jax/Passes/Passes.h",
             "src/enzyme_ad/jax/Passes/Passes.td",
             "src/enzyme_ad/jax/Utils.cpp",
