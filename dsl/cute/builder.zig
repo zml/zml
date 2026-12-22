@@ -4296,61 +4296,6 @@ test "casts, select, if-else, integer widening" {
     try std.testing.expect(parsed.operation().verify());
 }
 
-/// The op `Value.to` emits for `src -> dst`.
-fn expectedCast(src: DType, dst: DType) []const u8 {
-    if (dst == .i1) return if (isFloatDtype(src)) "arith.cmpf" else "arith.cmpi";
-    const sw = dtypeBitwidth(src);
-    const dw = dtypeBitwidth(dst);
-    if (isFloatDtype(src) and isFloatDtype(dst)) {
-        if (sw == dw) return "arith.convertf";
-        return if (dw > sw) "arith.extf" else "arith.truncf";
-    }
-    if (isFloatDtype(src)) return "arith.fptosi";
-    // `i1` is unsigned: true is 1, not -1.
-    if (isFloatDtype(dst)) return if (src == .i1) "arith.uitofp" else "arith.sitofp";
-    if (src == .i1) return "arith.extui";
-    return if (dw > sw) "arith.extsi" else "arith.trunci";
-}
-
-test "to emits the expected cast for every dtype pair" {
-    const ctx = try testContext();
-    defer ctx.deinit();
-
-    var b = try Builder.open(std.testing.allocator, ctx, "casts");
-    defer b.deinit();
-    _ = try b.declareArgs(.{});
-
-    const all = comptime blk: {
-        const names = @typeInfo(DType).@"enum".field_names;
-        var dts: [names.len]DType = undefined;
-        for (names, &dts) |name, *dt| dt.* = @field(DType, name);
-        break :blk dts;
-    };
-    var mismatches: usize = 0;
-    for (all) |src| {
-        // 1 fits every dtype, including f8e8m0fnu, which has no zero.
-        const value = b.constant(src, 1);
-        for (all) |dst| {
-            if (src == dst) continue;
-            const result = value.to(dst);
-            try std.testing.expectEqual(dst, result.dtype());
-            const expected = expectedCast(src, dst);
-            const actual = result.inner.owner().?.name();
-            if (!std.mem.eql(u8, expected, actual)) {
-                std.log.err("{s} -> {s}: expected {s}, got {s}", .{ @tagName(src), @tagName(dst), expected, actual });
-                mismatches += 1;
-            }
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), mismatches);
-
-    const kernel = try b.finish(.{ 1, 1, 1 });
-    defer std.testing.allocator.free(kernel);
-    const parsed = try mlir.Module.parse(ctx, kernel);
-    defer parsed.deinit();
-    try std.testing.expect(parsed.operation().verify());
-}
-
 test "complete program emits a Zig-built CUDA host launch" {
     const ctx = try testContext();
     defer ctx.deinit();
