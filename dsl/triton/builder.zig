@@ -1330,46 +1330,47 @@ pub const Builder = struct {
     }
 
     /// Numeric cast with options. Dispatch:
-    ///   - fp↔fp with fp8: tt.fp_to_fp, with rounding only on downcasts.
-    ///   - other fp↔fp narrow: truncf, except custom rounding → tt.fp_to_fp.
-    ///   - other fp↔fp wide: extf.
-    ///   - i1→fp: uitofp. int↔int: extsi/trunci/bitcast by width.
+    ///   - fp → wider fp: extf, or tt.fp_to_fp from fp8.
+    ///   - fp → narrower fp: truncf, or tt.fp_to_fp to fp8 or with rtz rounding.
+    ///   - f16 ↔ bf16: tt.fp_to_fp. fp8 ↔ fp8: tt.fp_to_fp through f16.
+    ///   - fp → int: fptosi. int → fp: sitofp. int ↔ int: extsi/trunci by width.
+    ///   - i1 is unsigned: uitofp/extui.
     pub fn castOpts(self: *Builder, src: Value, dtype: DType, opts: CastOpts) Value {
         if (opts.bitcast) return self.bitCast(src, dtype);
         const cur_elem = src.elemType();
-        const tgt_elem = dtype.toMlir(self.ctx);
-        if (cur_elem.eql(tgt_elem)) return src;
+        if (cur_elem.eql(dtype.toMlir(self.ctx))) return src;
+
         const cur_dtype = self.mlirElemToDType(cur_elem);
-        const cur_is_float = src.isFloatElem();
+        const cur_bw = dtypeBitwidth(cur_dtype);
+        const tgt_bw = dtypeBitwidth(dtype);
+        const cur_is_float = isFloatDtype(cur_dtype);
         const tgt_is_float = isFloatDtype(dtype);
+
         if (cur_is_float and tgt_is_float) {
-            const cur_bw = dtypeBitwidth(cur_dtype);
-            const tgt_bw = dtypeBitwidth(dtype);
-            const fp8_involved = (cur_dtype == .f8e4m3fn or cur_dtype == .f8e4m3fnuz or cur_dtype == .f8e5m2 or
-                dtype == .f8e4m3fn or dtype == .f8e4m3fnuz or dtype == .f8e5m2);
-            if (fp8_involved) {
-                return self.fpToFpOpts(src, dtype, .{
-                    .rounding = if (tgt_bw < cur_bw) opts.fp_downcast_rounding orelse .rtne else null,
-                });
+            const rounding = opts.fp_downcast_rounding orelse .rtne;
+
+            if (cur_bw == 8 and tgt_bw == 8) {
+                // Triton's NVIDIA backend has no fp8 -> fp8 conversion: go through
+                // f16, which holds every fp8 value exactly, so it rounds once.
+                return self.fpToFpOpts(self.fpToFpOpts(src, .f16, .{}), dtype, .{ .rounding = rounding });
             }
-            if (tgt_bw > cur_bw) return self.extf(src, dtype);
-            const custom_rounding = opts.fp_downcast_rounding != null and opts.fp_downcast_rounding.? != .rtne;
-            if (custom_rounding) {
-                return self.fpToFpOpts(src, dtype, .{ .rounding = opts.fp_downcast_rounding orelse .rtne });
-            }
-            return self.truncf(src, dtype);
+
+            if (tgt_bw > cur_bw) return if (cur_bw == 8) self.fpToFpOpts(src, dtype, .{}) else self.extf(src, dtype);
+            if (tgt_bw < cur_bw and tgt_bw != 8 and rounding == .rtne) return self.truncf(src, dtype);
+            return self.fpToFpOpts(src, dtype, .{ .rounding = rounding });
         }
+
         if (cur_is_float and !tgt_is_float) return self.fptosi(src, dtype);
         if (!cur_is_float and tgt_is_float) {
             if (cur_dtype == .i1) return self.uitofp(src, dtype);
             return self.sitofp(src, dtype);
         }
-        const cur_bw = dtypeBitwidth(cur_dtype);
-        const tgt_bw = dtypeBitwidth(dtype);
+
         if (tgt_bw > cur_bw) {
             if (cur_dtype == .i1) return self.extui(src, dtype);
             return self.extsi(src, dtype);
         }
+
         if (tgt_bw < cur_bw) return self.trunci(src, dtype);
         return self.arithBitcast(src, dtype);
     }
@@ -2223,6 +2224,76 @@ test "loads can expand pointer tensors while stores preserve their shape" {
     const expanded = b.loadOpts(narrow, .{ .mask = wide_mask, .other = row });
     try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, expanded.shape().constSlice());
     b.storeOpts(narrow, scalar, .{ .mask = enabled });
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+}
+
+/// The ops `Value.to` emits for `src -> dst`, oldest first. The 8-bit floats
+/// are the fp8 formats; fp8 <-> fp8 goes through a wider float, as Triton's
+/// NVIDIA backend has no direct conversion. Null for casts to `i1`: they
+/// truncate today, where Python's `bool(x)` tests `x != 0`.
+fn expectedCast(src: DType, dst: DType) ?[]const u8 {
+    if (dst == .i1) return null;
+    const sw = dtypeBitwidth(src);
+    const dw = dtypeBitwidth(dst);
+    if (isFloatDtype(src) and isFloatDtype(dst)) {
+        if (sw == 8 and dw == 8) return "tt.fp_to_fp tt.fp_to_fp";
+        if (sw == 8 or dw == 8 or sw == dw) return "tt.fp_to_fp";
+        return if (dw > sw) "arith.extf" else "arith.truncf";
+    }
+    if (isFloatDtype(src)) return "arith.fptosi";
+    // `i1` is unsigned: true is 1, not -1.
+    if (isFloatDtype(dst)) return if (src == .i1) "arith.uitofp" else "arith.sitofp";
+    if (src == .i1) return "arith.extui";
+    return if (dw > sw) "arith.extsi" else "arith.trunci";
+}
+
+/// Writes the names of the ops from `source` to `value`, oldest first and
+/// space-separated.
+fn writeCastOps(w: *std.Io.Writer, source: Value, value: *const mlir.Value) (std.Io.Writer.Error || error{TestUnexpectedCast})!void {
+    if (value.eql(source.inner)) return;
+    const op = value.owner() orelse return error.TestUnexpectedCast;
+    if (op.numOperands() == 0) return error.TestUnexpectedCast;
+    try writeCastOps(w, source, op.operand(0));
+    if (w.buffered().len > 0) try w.writeByte(' ');
+    try w.writeAll(op.name());
+}
+
+test "to emits the expected casts for every dtype pair" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "casts", &.{});
+    defer b.deinit();
+
+    const all = comptime blk: {
+        const names = @typeInfo(DType).@"enum".field_names;
+        var dts: [names.len]DType = undefined;
+        for (names, &dts) |name, *dt| dt.* = @field(DType, name);
+        break :blk dts;
+    };
+    var mismatches: usize = 0;
+    for (all) |src| {
+        const value = b.constant(src, 1);
+        for (all) |dst| {
+            if (src == dst) continue;
+            const result = value.to(dst);
+            try std.testing.expectEqual(dst, b.mlirElemToDType(result.elemType()));
+            const expected = expectedCast(src, dst) orelse continue;
+            var buf: [128]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try writeCastOps(&w, value, result.inner);
+            if (!std.mem.eql(u8, expected, w.buffered())) {
+                std.log.err("{s} -> {s}: expected {s}, got {s}", .{ @tagName(src), @tagName(dst), expected, w.buffered() });
+                mismatches += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);

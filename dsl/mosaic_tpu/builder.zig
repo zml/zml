@@ -25,6 +25,10 @@ pub const DimensionSemantics = mosaic_tpu.DimensionSemantics;
 pub const CoreType = mosaic_tpu.CoreType;
 pub const PipelineMode = mosaic_tpu.PipelineMode;
 pub const RevisitMode = mosaic_tpu.RevisitMode;
+pub const MatmulPushRhsOpts = mosaic_tpu.MatmulPushRhsOpts;
+pub const MatmulAccLhsOpts = mosaic_tpu.MatmulAccLhsOpts;
+pub const DynamicRotateOpts = mosaic_tpu.DynamicRotateOpts;
+pub const AnnotateOpts = mosaic_tpu.AnnotateOpts;
 const scf = @import("mlir/dialects/scf");
 const stdx = @import("stdx");
 const vector = @import("mlir/dialects/vector");
@@ -390,9 +394,6 @@ pub const MatmulOpts = struct {
     dimension_numbers: ?*const mlir.Attribute = null,
 };
 
-pub const MatmulPushRhsOpts = mosaic_tpu.MatmulPushRhsOpts;
-pub const MatmulAccLhsOpts = mosaic_tpu.MatmulAccLhsOpts;
-
 /// Target TensorCore geometry used by `Builder.allocAcc` and pipeline tiling.
 /// Plain value struct so `dsl/mosaic_tpu` stays free of `zml/core` dependencies;
 /// `zml.kernel.mosaic_tpu.targetGeometry` populates it from `ComputeCapability`.
@@ -469,8 +470,6 @@ pub const RotateOpts = struct {
     stride_dimension: ?i32 = null,
 };
 
-pub const DynamicRotateOpts = mosaic_tpu.DynamicRotateOpts;
-
 pub const LoadGatherOpts = struct {
     mask: ?Value = null,
 };
@@ -486,8 +485,6 @@ pub const CompressStoreOpts = struct {
     compress_dim: ?i32 = null,
     add: bool = false,
 };
-
-pub const AnnotateOpts = mosaic_tpu.AnnotateOpts;
 
 pub const ScanCountResult = struct {
     /// Running duplicate occurrence counts (`i32` vector, matching `values` shape).
@@ -1460,27 +1457,37 @@ pub const Builder = struct {
     }
     pub fn castOpts(self: *Builder, src: Value, dt: DType, opts: CastOpts) Value {
         if (opts.bitcast) return self.bitCast(src, dt);
+
         const cur_elem = src.elemType();
         const tgt_elem = dt.toMlir(self.ctx);
         if (cur_elem.eql(tgt_elem)) return src;
+
         const cur_dtype = self.mlirElemToDType(cur_elem);
         const cur_is_float = src.isFloatElem();
         const tgt_is_float = isFloatDtype(dt);
+        const cur_bw = dtypeBitwidth(cur_dtype);
+        const tgt_bw = dtypeBitwidth(dt);
+
         if (cur_is_float and tgt_is_float) {
-            const cur_bw = dtypeBitwidth(cur_dtype);
-            const tgt_bw = dtypeBitwidth(dt);
             if (tgt_bw > cur_bw) return self.arithExtf(src, dt);
+            // `extf`/`truncf` need a width change and Pallas never emits `convertf`:
+            // go through f32, which holds both types exactly, so it rounds once.
+            if (tgt_bw == cur_bw) return self.arithTruncf(self.arithExtf(src, .f32), dt);
             return self.arithTruncf(src, dt);
         }
+
         if (cur_is_float and !tgt_is_float) return self.arithFptosi(src, dt);
         if (!cur_is_float and tgt_is_float) {
             if (cur_dtype == .i1) return self.arithUitofp(src, dt);
             return self.arithSitofp(src, dt);
         }
-        const cur_bw = dtypeBitwidth(cur_dtype);
-        const tgt_bw = dtypeBitwidth(dt);
-        if (tgt_bw > cur_bw) return self.extsi(src, dt);
+
+        if (tgt_bw > cur_bw) {
+            if (cur_dtype == .i1) return self.extui(src, dt);
+            return self.extsi(src, dt);
+        }
         if (tgt_bw < cur_bw) return self.trunci(src, dt);
+
         return self.arithBitcast(src, dt);
     }
 
@@ -2701,6 +2708,91 @@ test "range, sort, mask and memref helpers emit valid IR" {
     _ = b.sort(indices, indices, null, .{});
     _ = b.rangeMask(&.{ b.constIndex(8), b.constIndex(64) }, &.{ 8, 128 });
     _ = b.memRefBitcast(b.eraseMemRefLayout(b.arg(0)), .i32);
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+}
+
+/// The ops `Value.to` emits for `src -> dst`, oldest first. Same-width floats
+/// go through f32: Pallas only ever emits `extf`/`truncf` between floats.
+/// Null for casts to `i1`: they truncate today, where Python's `bool(x)`
+/// tests `x != 0`.
+fn expectedCast(src: DType, dst: DType) ?[]const u8 {
+    if (dst == .i1) return null;
+    const sw = dtypeBitwidth(src);
+    const dw = dtypeBitwidth(dst);
+    if (isFloatDtype(src) and isFloatDtype(dst)) {
+        if (sw == dw) return "arith.extf arith.truncf";
+        return if (dw > sw) "arith.extf" else "arith.truncf";
+    }
+    if (isFloatDtype(src)) return "arith.fptosi";
+    // `i1` is unsigned: true is 1, not -1.
+    if (isFloatDtype(dst)) return if (src == .i1) "arith.uitofp" else "arith.sitofp";
+    if (src == .i1) return "arith.extui";
+    return if (dw > sw) "arith.extsi" else "arith.trunci";
+}
+
+/// Writes the names of the ops from `source` to `value`, oldest first and
+/// space-separated.
+fn writeCastOps(w: *std.Io.Writer, source: Value, value: *const mlir.Value) (std.Io.Writer.Error || error{TestUnexpectedCast})!void {
+    if (value.eql(source.inner)) return;
+    const op = value.owner() orelse return error.TestUnexpectedCast;
+    if (op.numOperands() == 0) return error.TestUnexpectedCast;
+    try writeCastOps(w, source, op.operand(0));
+    if (w.buffered().len > 0) try w.writeByte(' ');
+    try w.writeAll(op.name());
+}
+
+test "to emits the expected casts for every dtype pair" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.init(std.testing.allocator, ctx, "casts", &.{}, &.{});
+    defer b.deinit();
+
+    const all = comptime blk: {
+        const names = @typeInfo(DType).@"enum".field_names;
+        var dts: [names.len]DType = undefined;
+        for (names, &dts) |name, *dt| dt.* = @field(DType, name);
+        break :blk dts;
+    };
+    var mismatches: usize = 0;
+    for (all) |src| {
+        // 1 fits every dtype, including f8e8m0, which has no zero.
+        const value = b.constant(src, 1);
+        for (all) |dst| {
+            if (src == dst) continue;
+            const result = value.to(dst);
+            try std.testing.expectEqual(dst, b.mlirElemToDType(result.elemType()));
+            const expected = expectedCast(src, dst) orelse continue;
+            var buf: [128]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try writeCastOps(&w, value, result.inner);
+            if (!std.mem.eql(u8, expected, w.buffered())) {
+                std.log.err("{s} -> {s}: expected {s}, got {s}", .{ @tagName(src), @tagName(dst), expected, w.buffered() });
+                mismatches += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+
+    const ir = try b.finish(&.{});
+    defer std.testing.allocator.free(ir);
+}
+
+test "coerce zero-extends an i1 operand" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.init(std.testing.allocator, ctx, "coerce", &.{}, &.{});
+    defer b.deinit();
+
+    const pred = b.constant(.i1, 1);
+    const sum = pred.add(b.constant(.i32, 2));
+    try std.testing.expectEqual(DType.i32, b.mlirElemToDType(sum.elemType()));
+    const add = sum.inner.owner().?;
+    try std.testing.expectEqualStrings("arith.addi", add.name());
+    const widened = add.operand(0).owner().?;
+    try std.testing.expectEqualStrings("arith.extui", widened.name());
+    try std.testing.expect(widened.operand(0).eql(pred.inner));
+
     const ir = try b.finish(&.{});
     defer std.testing.allocator.free(ir);
 }
