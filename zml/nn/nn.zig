@@ -1438,6 +1438,7 @@ pub fn resizeBilinear(image: Tensor, resized_axes: anytype, opt: ResizeOpts) Ten
         const ax = image.shape().axis(t);
         const child_opt: ResizeOpts = .{
             .original_len = if (opt.original_len) |o| o.slice(0, .single(ax)) else null,
+            .precision = opt.precision,
         };
         out = resizeLinear1d(out, ax, d, child_opt);
     }
@@ -1505,6 +1506,7 @@ pub fn resizeBicubic(image: Tensor, resized_axes: anytype, opt: ResizeOpts) Tens
         const ax = image.shape().axis(t);
         const child_opt: ResizeOpts = .{
             .original_len = if (opt.original_len) |o| o.slice(0, .single(ax)) else null,
+            .precision = opt.precision,
         };
         out = resizeCubic1d(out, ax, d, child_opt);
     }
@@ -1537,56 +1539,232 @@ test resizeBicubic {
     }
 }
 
+/// Bicubic (Catmull-Rom) interpolation along one axis.
+/// Like `resizeLinear1d`, the taps are gathered in place, so the other axes keep their order.
 pub fn resizeCubic1d(image: Tensor, axis: i8, new_len: u63, opt: ResizeOpts) Tensor {
-    // Extract neighboring pixels from the image.
-    const dtype = opt.precision orelse if (image.dtype().class() == .integer) .f32 else image.dtype();
-    const og_len = opt.original_len orelse Tensor.scalar(image.dim(axis), dtype);
+    const ax = image.axis(axis);
+    const res_shape = image.shape().set(ax, new_len);
 
+    const dtype = opt.precision orelse if (image.dtype().class() == .integer) .f32 else image.dtype();
+    const og_len = opt.original_len orelse Tensor.scalar(image.dim(ax), dtype);
     const ratio = og_len.convert(dtype).scale(stdx.math.divFloat(f32, 1, new_len));
     const scaled = Tensor.arange(.{ .end = new_len }, dtype).mul(ratio);
-    const t = scaled.sub(scaled.floor());
-    const pos = Tensor.stack(&.{
-        Tensor.constant(dtype.one()).broad(t.shape()),
-        t,
-        t.mul(t),
-        t.powByConst(3),
-    }, .last, ._interpolated);
+    const left = scaled.floor();
+    const t = scaled.sub(left);
+    const t2 = t.mul(t);
+    const t3 = t2.mul(t);
 
-    std.debug.assert(pos.dim(0) == new_len);
-    std.debug.assert(pos.dim(1) == 4);
-
-    const neighbors = scaled.floor().addConstant(-1).convert(.i32).maximum(Tensor.scalar(0, .i32));
-
-    const values = image.renameAxis(axis, ._neighbors).gatherSlices(
-        Shape.init(.{ ._neighbors = 4 }, image.dtype()),
-        neighbors.appendAxes(.{.coord}),
-        .{ .indices_are_sorted = true },
-    ).convert(dtype);
-
-    const weights_: [4][4]f32 = .{
-        .{ 0, 1, 0, 0 },
-        .{ -0.5, 0, 0.5, 0 },
-        .{ 1, -2.5, 2, -0.5 },
-        .{ -0.5, 1.5, -1.5, 0.5 },
+    // Weights (Keys, a = -0.5) of the taps at left - 1, left, left + 1 and left + 2.
+    const weights: [4]Tensor = .{
+        t2.sub(t.add(t3).scale(0.5)),
+        t3.scale(1.5).sub(t2.scale(2.5)).addConstant(1),
+        t.scale(0.5).add(t2.scale(2)).sub(t3.scale(1.5)),
+        t3.sub(t2).scale(0.5),
     };
-    const weights = zml.Tensor.constantTensor(Shape.init(.{ 4, 4 }, .f32), std.mem.sliceAsBytes(&weights_)).convert(dtype).withTags(.{ ._interpolated, ._neighbors });
 
-    // actually do the interpolation.
-    // Note: ideally this matmul should be inlined with the gather, but that's currently not the case.
-    // TODO: not being able to use dot here is a bit annoying.
-    var res = values.dotGeneral(weights, &.{.{ values.axis(._neighbors), weights.axis(._neighbors) }}, &.{}, .{});
-    res = pos.dotGeneral(res, &.{.{ pos.axis(._interpolated), res.axis(._interpolated) }}, &.{.{ 0, 0 }}, .{});
+    // Clamping each tap repeats the edge pixels, and keeps the padding out when `original_len` is set.
+    const left_idx = left.convert(.i32);
+    const last_idx = (if (opt.original_len) |o| o.convert(.i32) else Tensor.scalar(image.dim(ax), .i32)).addConstant(-1);
 
-    // the current axis is outputted in first position because it's a batching dim, put it back in place.
-    if (axis != 0) {
-        res = res.swapAxes(0, axis);
+    var res: ?Tensor = null;
+    for (weights, 0..) |w, k| {
+        const offset: i32 = @as(i32, @intCast(k)) - 1;
+        const idx = left_idx.addConstant(offset).maximum(Tensor.scalar(0, .i32)).minimum(last_idx);
+        const tap = ops.gather(image, &.{ax}, &.{idx}, .{ .indices_are_sorted = true }).convert(dtype);
+        const weighted = tap.mul(w.broadcast(res_shape, &.{ax}));
+        res = if (res) |r| r.add(weighted) else weighted;
+    }
+    return res.?.convert(image.dtype()).withTags(image.shape().tags());
+}
+
+const resize_test = struct {
+    const Mode = enum { linear, cubic };
+
+    fn Resize(comptime mode: Mode, comptime resized_axes: anytype, comptime precision: ?DataType, comptime image_dtype: DataType) type {
+        return struct {
+            fn forward(x: Tensor) Tensor {
+                const image = x.convert(image_dtype);
+                const opt: ResizeOpts = .{ .precision = precision };
+                const y = switch (mode) {
+                    .linear => resizeBilinear(image, resized_axes, opt),
+                    .cubic => resizeBicubic(image, resized_axes, opt),
+                };
+                return y.convert(.f32);
+            }
+        };
     }
 
-    // verify the shape
-    const res_shape = image.shape().set(axis, new_len);
-    // log.debug("resizeCubic1d: ({}, {}, {}, {}) -> {}", .{ image, axis, new_len, opt, res });
-    std.debug.assert(std.mem.eql(i64, res_shape.dims(), res.dims()));
-    return res.convert(image.dtype()).withTags(image.shape());
+    /// Small integers, so that the data is exact in bf16 too.
+    fn inputData(allocator: std.mem.Allocator, shape: Shape) ![]f32 {
+        const data = try allocator.alloc(f32, shape.count());
+        var prng: std.Random.DefaultPrng = .init(0);
+        const random = prng.random();
+        for (data) |*v| v.* = @floatFromInt(random.intRangeAtMost(i8, -8, 8));
+        return data;
+    }
+
+    /// Host reference in f32: resizes `src` (row-major `dims`) along `axis`.
+    /// Taps are clamped to `[0, og_len - 1]`, which repeats the edge pixels.
+    fn resize1d(allocator: std.mem.Allocator, mode: Mode, src: []const f32, dims: []const i64, axis: usize, new_len: i64, og_len: i64) ![]f32 {
+        var outer: usize = 1;
+        for (dims[0..axis]) |d| outer *= @intCast(d);
+        var inner: usize = 1;
+        for (dims[axis + 1 ..]) |d| inner *= @intCast(d);
+        const len: usize = @intCast(dims[axis]);
+        const n: usize = @intCast(new_len);
+
+        const out = try allocator.alloc(f32, outer * n * inner);
+        const ratio = @as(f32, @floatFromInt(og_len)) * stdx.math.divFloat(f32, 1, new_len);
+        for (0..n) |i| {
+            const s = @as(f32, @floatFromInt(i)) * ratio;
+            const left = @floor(s);
+            const t = s - left;
+            const l: i64 = @intFromFloat(left);
+            const taps: [4]i64, const weights: [4]f32 = switch (mode) {
+                .linear => .{ .{ l, l + 1, l, l }, .{ (left + 1) - s, t, 0, 0 } },
+                .cubic => .{ .{ l - 1, l, l + 1, l + 2 }, .{
+                    -0.5 * t + t * t - 0.5 * t * t * t,
+                    1 - 2.5 * t * t + 1.5 * t * t * t,
+                    0.5 * t + 2 * t * t - 1.5 * t * t * t,
+                    -0.5 * t * t + 0.5 * t * t * t,
+                } },
+            };
+            for (0..outer) |o| {
+                for (0..inner) |k| {
+                    var acc: f32 = 0;
+                    for (taps, weights) |tap, w| {
+                        const idx: usize = @intCast(std.math.clamp(tap, 0, og_len - 1));
+                        acc += w * src[(o * len + idx) * inner + k];
+                    }
+                    out[(o * n + i) * inner + k] = acc;
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Applies `resize1d` for each resized axis, in the order given.
+    fn reference(allocator: std.mem.Allocator, mode: Mode, x_shape: Shape, x: []const f32, resized_axes: anytype) !struct { Shape, []f32 } {
+        const new_size, const tags_ = Shape.parseStruct(u63, resized_axes);
+        var shape = x_shape;
+        var data = try allocator.dupe(f32, x);
+        for (new_size.constSlice(), tags_.constSlice()) |d, t| {
+            const ax = shape.axis(t);
+            const next = try resize1d(allocator, mode, data, shape.dims(), ax, d, shape.dim(ax));
+            allocator.free(data);
+            data = next;
+            shape = shape.set(ax, d);
+        }
+        return .{ shape, data };
+    }
+
+    fn expectForward(comptime forward: fn (Tensor) Tensor, x_shape: Shape, x: []const f32, expected_shape: Shape, expected: []const f32) !void {
+        const platform = zml.testing.env();
+        var exe = try platform.compileFn(std.testing.allocator, std.testing.io, forward, .{Tensor.fromShape(x_shape)}, .{});
+        defer exe.deinit();
+
+        var x_buffer: zml.Buffer = try .fromBytes(std.testing.io, platform, x_shape, std.mem.sliceAsBytes(x));
+        defer x_buffer.deinit();
+
+        var result = try exe.eval(std.testing.allocator, std.testing.io, .{x_buffer});
+        defer result.deinit();
+
+        const expected_slice: Slice = .init(expected_shape, std.mem.sliceAsBytes(expected));
+        try zml.testing.expectClose(std.testing.io, expected_slice, result, .{ .minimum_close_fraction = 1 });
+    }
+
+    fn expectMatchesReference(comptime mode: Mode, x_shape_: anytype, comptime resized_axes: anytype, comptime precision: ?DataType, comptime image_dtype: DataType) !void {
+        const allocator = std.testing.allocator;
+        const x_shape = Shape.init(x_shape_, .f32);
+        const x = try inputData(allocator, x_shape);
+        defer allocator.free(x);
+
+        const expected_shape, const expected = try reference(allocator, mode, x_shape, x, resized_axes);
+        defer allocator.free(expected);
+
+        try expectForward(Resize(mode, resized_axes, precision, image_dtype).forward, x_shape, x, expected_shape, expected);
+    }
+};
+
+test "resize: precision is forwarded on bf16 images" {
+    // bf16 holds integers exactly only up to 256: past that, the sample positions
+    // are wrong unless the interpolation runs in the requested f32.
+    inline for (.{ resize_test.Mode.linear, resize_test.Mode.cubic }) |mode| {
+        try resize_test.expectMatchesReference(mode, .{ .h = 2, .w = 300 }, .{ .w = 600 }, .f32, .bf16);
+    }
+}
+
+test "resizeBicubic: equal leading dims are not transposed" {
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 4, .h = 4, .w = 5 }, .{ .w = 7 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 3, .c = 3, .h = 3, .w = 4 }, .{ .w = 6 }, null, .f32);
+}
+
+test "resizeCubic1d: original_len keeps the padding out" {
+    const allocator = std.testing.allocator;
+    const valid_shape = Shape.init(.{ .h = 3, .w = 5 }, .f32);
+    const valid = try resize_test.inputData(allocator, valid_shape);
+    defer allocator.free(valid);
+
+    // Only the first 5 columns are valid.
+    var padded: [3 * 8]f32 = @splat(1000);
+    for (0..3) |h| @memcpy(padded[h * 8 ..][0..5], valid[h * 5 ..][0..5]);
+
+    const expected_shape, const expected = try resize_test.reference(allocator, .cubic, valid_shape, valid, .{ .w = 9 });
+    defer allocator.free(expected);
+
+    const Local = struct {
+        fn forward(image: Tensor) Tensor {
+            return resizeCubic1d(image, -1, 9, .{ .original_len = Tensor.scalar(5, .i32) });
+        }
+    };
+    try resize_test.expectForward(Local.forward, Shape.init(.{ .h = 3, .w = 8 }, .f32), &padded, expected_shape, expected);
+}
+
+test "resizeBicubic: same size is the identity" {
+    // Checks against the input itself, not the reference: output[0] must be input[0].
+    const allocator = std.testing.allocator;
+    const x_shape = Shape.init(.{ .b = 4, .h = 5, .w = 6 }, .f32);
+    const x = try resize_test.inputData(allocator, x_shape);
+    defer allocator.free(x);
+
+    inline for (.{ .{ .b = 4 }, .{ .h = 5 }, .{ .w = 6 }, .{ .b = 4, .h = 5, .w = 6 } }) |resized| {
+        try resize_test.expectForward(resize_test.Resize(.cubic, resized, null, .f32).forward, x_shape, x, x_shape, x);
+    }
+}
+
+test "resizeBilinear: rank 3 and 4" {
+    try resize_test.expectMatchesReference(.linear, .{ .b = 2, .h = 6, .w = 8 }, .{ .w = 11 }, null, .f32);
+    try resize_test.expectMatchesReference(.linear, .{ .b = 2, .c = 3, .h = 6, .w = 8 }, .{ .h = 4, .w = 13 }, null, .f32);
+}
+
+test "resizeBicubic: rank 3 and 4 along any axis" {
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 2, .h = 6, .w = 8 }, .{ .w = 11 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 2, .h = 6, .w = 8 }, .{ .h = 9, .w = 5 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 2, .c = 3, .h = 6, .w = 8 }, .{ .h = 4, .w = 13 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .b = 4, .c = 5, .h = 6, .w = 8 }, .{ .b = 7, .c = 3 }, null, .f32);
+}
+
+test "resizeCubic1d: negative axis" {
+    const allocator = std.testing.allocator;
+    const x_shape = Shape.init(.{ .b = 2, .h = 6, .w = 8 }, .f32);
+    const x = try resize_test.inputData(allocator, x_shape);
+    defer allocator.free(x);
+
+    const expected_shape, const expected = try resize_test.reference(allocator, .cubic, x_shape, x, .{ .w = 11 });
+    defer allocator.free(expected);
+
+    const Local = struct {
+        fn forward(image: Tensor) Tensor {
+            return resizeCubic1d(image, -1, 11, .{});
+        }
+    };
+    try resize_test.expectForward(Local.forward, x_shape, x, expected_shape, expected);
+}
+
+test "resizeBicubic: axes shorter than the 4 taps" {
+    try resize_test.expectMatchesReference(.cubic, .{ .w = 1 }, .{ .w = 3 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .w = 2 }, .{ .w = 5 }, null, .f32);
+    try resize_test.expectMatchesReference(.cubic, .{ .h = 3, .w = 9 }, .{ .h = 2, .w = 4 }, null, .f32);
 }
 
 /// Return causal attention masks for the given shape.
