@@ -233,6 +233,22 @@ pub fn checkParts(parts: []const LoadPart, destination_bytes: u64) bool {
     return covered <= destination_bytes;
 }
 
+/// Whether `platform` loads through the direct backend. Transfer-manager
+/// support and host pinning are independent. CPU implements byte-range
+/// transfers from ordinary pages but not DmaMap, so it shares coalescing
+/// and bounded blocks without DMA support. The whole-tensor buffered path
+/// has neither: on one B70, interleaved HF Qwen3.5-4B loads took 10.9 to
+/// 16.3 s direct against about 48 s buffered. Furiosa stages in its
+/// plugin's `.host_pinned` buffers (SDK dma-buf memory, which the SDK
+/// transfers without pinning pages per request). TPU, neuron and metal
+/// stay buffered until their transfer path is checked on hardware.
+pub fn loadsDirect(platform: *const Platform) bool {
+    return switch (platform.target) {
+        .cuda, .rocm, .oneapi, .cpu, .furiosa => true,
+        .tpu, .neuron, .metal => false,
+    };
+}
+
 /// The transfer implementation a load runs on: the buffered backend, which
 /// places each whole tensor with `Buffer.from`.
 pub const Backend = union(enum) {
