@@ -69,6 +69,7 @@ archive_override(
     patches = [
         "//third_party/rules_zig:repair-eh-frame.patch",
         "//third_party/rules_zig:static-cpp-runtime.patch",
+        "//third_party/rules_zig:llvm-0.8.28.patch",
     ],
     strip_prefix = "rules_zig-bd810a6746104a815189f22b33c938002ed11317",
     urls = ["https://github.com/hermeticbuild/rules_zig/archive/bd810a6746104a815189f22b33c938002ed11317.tar.gz"],
