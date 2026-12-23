@@ -236,6 +236,30 @@ pub const Tensor = struct {
         return res;
     }
 
+    /// This tensor partitioned as `layout` is, on `layout`'s mesh, as
+    /// `withPartitioning` does. When `layout` has no mesh: if
+    /// `layout._sharding.isFullyReplicated()` (e.g. `Shape.init(...)`),
+    /// applies replication (emitting `self.replicate()` during compilation, or
+    /// setting `._shape._sharding = .replicated` outside compilation); only an
+    /// open meshless layout (`Sharding.open`, an unconstrained graph result)
+    /// leaves this tensor unchanged.
+    /// `layout` has this tensor's rank, its axes in the same order. A program
+    /// computing a tensor while loading places its result so:
+    /// `withPartitioningOf(output)` (`zml.io.TensorStore.Source.bindProgram`).
+    pub fn withPartitioningOf(self: Tensor, layout: Shape) Tensor {
+        stdx.debug.assert(self.rank() == layout.rank(), "{f}.withPartitioningOf({f}) expects a layout of the same rank", .{ self, layout });
+        if (layout._sharding.mesh) |mesh_| {
+            return self.withPartitioning(mesh_, layout._sharding.partition);
+        }
+        if (layout._sharding.isFullyReplicated()) {
+            if (Compiler.currentOrNull() != null) return self.replicate();
+            var res = self;
+            res._shape = self._shape.withPartitioningOf(layout);
+            return res;
+        }
+        return self;
+    }
+
     /// Emits a graph constraint requiring a complete copy on every device.
     /// Requires active compilation. For a replicated input or buffer description,
     /// use the default sharding from `Tensor.init` or `Shape.init`.
@@ -277,6 +301,57 @@ pub const Tensor = struct {
         const x2_replicated = x.withPartitioning(&mp_dp, .{ .h = .replicated });
         try std.testing.expectEqual(&mp_dp, x2_replicated.shape()._sharding.mesh);
         try std.testing.expectEqual(Sharding.PartitionSpec.replicated, x2_replicated.shape().partition(.h));
+    }
+
+    test withPartitioningOf {
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+
+        // Non-compiling: sharded, open, and replicated layouts.
+        const tp_test: Sharding.Mesh = .initTest(.tp, .{.model});
+        const sharded_layout = Shape.init(.{ .row = 4, .col = 2 }, .u16).withPartitioning(&tp_test, .{ .row = .model });
+        const t = Tensor.init(.{ .a = 4, .b = 2 }, .f32).withPartitioningOf(sharded_layout);
+        try std.testing.expectEqual(&tp_test, t.shape()._sharding.mesh);
+        try std.testing.expectEqual(Sharding.PartitionSpec.sharded(0), t.shape().partition(.a));
+
+        var open_layout = Shape.init(.{ 4, 2 }, .u16);
+        open_layout._sharding = .open;
+        const kept = t.withPartitioningOf(open_layout);
+        try std.testing.expect(kept.shape().eqlWithTagsAndPartitioning(t.shape()));
+
+        const repl_outside = t.withPartitioningOf(Shape.init(.{ 4, 2 }, .u16));
+        try std.testing.expectEqual(null, repl_outside.shape()._sharding.mesh);
+        try std.testing.expect(repl_outside.shape()._sharding.isFullyReplicated());
+
+        // Compiling: replicated meshless layout emits `replicate()`, while
+        // open meshless layout (an unconstrained graph op result) stays a no-op.
+        var devices: @import("testing.zig").Devices = try .init(allocator, io, 2);
+        defer devices.deinit();
+        const tp = try devices.mesh("tp");
+        const sharded_in = Tensor.fromShape(Shape.init(.{ .row = 4, .col = 2 }, .u16).withPartitioning(&tp, .{ .row = .model }));
+
+        const ReplicateFromLayout = struct {
+            fn forward(x: Tensor) Tensor {
+                return x.withPartitioningOf(Shape.init(.{ 4, 2 }, .u16));
+            }
+        };
+        var repl_exe = try Compiler.compile(allocator, io, devices.platform, ReplicateFromLayout.forward, .{sharded_in}, .{ .meshes = &.{&tp} });
+        defer repl_exe.deinit();
+        try std.testing.expect(repl_exe.output_shapes[0]._sharding.isFullyReplicated());
+
+        const KeepOpen = struct {
+            fn forward(x: Tensor) Tensor {
+                // `x.add(x)` has meshless `Sharding.open`; `withPartitioningOf`
+                // on it must stay a no-op and preserve `x`'s sharding.
+                const unconstrained = x.add(x);
+                std.debug.assert(unconstrained.shape()._sharding.mesh == null and !unconstrained.shape()._sharding.isFullyReplicated());
+                return x.withPartitioningOf(unconstrained.shape());
+            }
+        };
+        var open_exe = try Compiler.compile(allocator, io, devices.platform, KeepOpen.forward, .{sharded_in}, .{ .meshes = &.{&tp} });
+        defer open_exe.deinit();
+        try std.testing.expectEqual(&tp, open_exe.output_shapes[0]._sharding.mesh);
+        try std.testing.expectEqual(Sharding.PartitionSpec.sharded(0), open_exe.output_shapes[0].partition(.row));
     }
 
     /// Copy the given tensor to the specified memory, preserving its sharding.

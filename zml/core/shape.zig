@@ -923,6 +923,43 @@ pub const Shape = struct {
         try testing.expectEqualSlices(Sharding.PartitionSpec, &.{ .sharded(0), .open, .sharded(1) }, shape._sharding.toArray()[0..shape.rank()]);
     }
 
+    /// This shape partitioned as `layout` is, on `layout`'s mesh. When
+    /// `layout` has no mesh, applies `.replicated` if `layout._sharding` is
+    /// fully replicated (e.g. `Shape.init(...)`), and leaves `self` unchanged
+    /// only for an open meshless layout (`Sharding.open`).
+    /// `layout` has this shape's rank, its axes in the same order.
+    pub fn withPartitioningOf(self: Shape, layout: Shape) Shape {
+        stdx.debug.assert(self.rank() == layout.rank(), "{f}.withPartitioningOf({f}) expects a layout of the same rank", .{ self, layout });
+        if (layout._sharding.mesh) |mesh| {
+            return self.withPartitioning(mesh, layout._sharding.partition);
+        }
+        if (layout._sharding.isFullyReplicated()) {
+            var res = self;
+            res._sharding = .replicated;
+            return res;
+        }
+        return self;
+    }
+
+    test withPartitioningOf {
+        const layout = Shape.init(.{ .out = 8, .in = 16 }, .f32).withPartitioning(&test_mesh, .{ .out = .feature });
+        const placed = Shape.init(.{ .a = 8, .b = 16 }, .bf16).withPartitioningOf(layout);
+        try testing.expectEqual(&test_mesh, placed._sharding.mesh);
+        try testing.expectEqualSlices(Sharding.PartitionSpec, &.{ .sharded(1), .replicated }, placed._sharding.toArray()[0..placed.rank()]);
+        try testing.expectEqual(DataType.bf16, placed.dtype());
+
+        // An open meshless layout leaves the shape unchanged.
+        var open_layout = Shape.init(.{ 8, 16 }, .f32);
+        open_layout._sharding = .open;
+        try testing.expect(placed.withPartitioningOf(open_layout).eqlWithTagsAndPartitioning(placed));
+
+        // A replicated meshless layout (such as `Shape.init(...)`) applies `.replicated`.
+        const replicated = placed.withPartitioningOf(Shape.init(.{ 8, 16 }, .f32));
+        try testing.expectEqual(null, replicated._sharding.mesh);
+        try testing.expect(replicated._sharding.isFullyReplicated());
+        try testing.expectEqual(DataType.bf16, replicated.dtype());
+    }
+
     pub fn mapPartitioningAxes(self: Shape, mesh: *const Sharding.Mesh, mapping: anytype) Shape {
         const T = @TypeOf(mapping);
         stdx.debug.assertComptime(stdx.meta.isStruct(T), "Mapping must be a struct, e.g., .{ .old_axis = .new_axis }", .{});
