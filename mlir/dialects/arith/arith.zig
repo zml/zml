@@ -44,6 +44,26 @@ pub const CmpFPredicate = enum(i64) {
     true = 15,
 };
 
+/// Arith AtomicRMWKind. Values match mlir::arith::AtomicRMWKind (I64EnumAttr).
+pub const AtomicRMWKind = enum(i64) {
+    addf = 0,
+    addi = 1,
+    andi = 2,
+    assign = 3,
+    maximumf = 4,
+    maxnumf = 5,
+    maxs = 6,
+    maxu = 7,
+    minimumf = 8,
+    minnumf = 9,
+    mins = 10,
+    minu = 11,
+    mulf = 12,
+    muli = 13,
+    ori = 14,
+    xori = 15,
+};
+
 // =============================================================================
 // Flag attributes
 // =============================================================================
