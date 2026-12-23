@@ -11,6 +11,7 @@ const tpu = @import("zml/kernels/paged_attention/mosaic_tpu");
 const stablehlo = @import("zml/kernels/paged_attention/stablehlo");
 pub const tcl = @import("zml/kernels/paged_attention/tcl");
 const triton = @import("zml/kernels/paged_attention/triton");
+const xegpu = @import("zml/kernels/paged_attention/xegpu");
 
 const PagedAttention = @This();
 
@@ -30,12 +31,13 @@ pub const Backend = enum {
     metal,
     stablehlo,
     tcl,
+    xegpu,
 
     pub fn auto(platform: *const zml.Platform) Backend {
         return switch (platform.target) {
             .cuda => if (cute.isAvailable(platform)) .cute else .triton,
             .rocm => .triton,
-            .oneapi => .triton,
+            .oneapi => .xegpu,
             .tpu => .mosaic_tpu,
             .metal => .metal,
             .cpu => .stablehlo,
@@ -55,6 +57,7 @@ pub const Backend = enum {
             },
             .metal => platform.target == .metal,
             .mosaic_tpu => platform.target == .tpu,
+            .xegpu => platform.target == .oneapi,
         };
     }
 };
@@ -66,6 +69,7 @@ pub const Options = union(Backend) {
     metal: metal.Options,
     stablehlo: stablehlo.Options,
     tcl: tcl.paged.Options,
+    xegpu: xegpu.Options,
 
     const Args = struct {
         backend: Backend,
@@ -96,7 +100,7 @@ pub const Options = union(Backend) {
                     .head_dim = args.head_dim,
                 },
             },
-            inline .cute, .triton, .metal, .stablehlo, .tcl => |t| @unionInit(Options, @tagName(t), .{
+            inline .cute, .triton, .metal, .stablehlo, .tcl, .xegpu => |t| @unionInit(Options, @tagName(t), .{
                 .batch_size = args.batch_size,
                 .max_num_pages = args.max_num_pages,
                 .max_seqlen_q = args.max_seqlen_q,
@@ -125,6 +129,7 @@ pub const Parameters = union(Backend) {
     metal: metal.Parameters,
     stablehlo: stablehlo.Parameters,
     tcl: tcl.paged.Parameters,
+    xegpu: xegpu.Parameters,
 
     pub fn init(options_: Options) Parameters {
         return switch (options_) {
@@ -174,7 +179,7 @@ pub const KvCache = union(enum) {
 
         const kv: KvCache = switch (self) {
             .split => |split| switch (backend) {
-                .cute, .triton, .mosaic_tpu, .metal, .stablehlo, .tcl => .{
+                .cute, .triton, .mosaic_tpu, .metal, .stablehlo, .tcl, .xegpu => .{
                     .split = .{
                         .k = split.k.scatterSlices(
                             .{ .page = page_index, .k_chunk = offset },
@@ -243,6 +248,10 @@ const Attention = struct {
                 .split => |split| tcl.paged.pagedAttention(params, args.q, split.k, split.v, args.opts),
                 .dense => std.debug.panic("TCL paged attention takes separate K and V pages", .{}),
             },
+            .xegpu => |xegpu_parameters| switch (args.kv_cache) {
+                .split => |split| xegpu.pagedAttention(xegpu_parameters, args.q, split.k, split.v, args.opts),
+                .dense => std.debug.panic("fused KV pages are only supported with the mosaic_tpu backend", .{}),
+            },
         };
     }
 };
@@ -265,7 +274,7 @@ test "Backend.auto selects mosaic_tpu on TPU" {
     try std.testing.expectEqual(Backend.mosaic_tpu, Backend.auto(&platform));
 }
 
-test "Backend.auto selects triton on oneAPI" {
+test "Backend.auto selects xegpu on oneAPI" {
     const platform: zml.Platform = .{
         .arena = undefined,
         .target = .oneapi,
@@ -280,7 +289,7 @@ test "Backend.auto selects triton on oneAPI" {
         .io_impl = .threaded,
     };
 
-    try std.testing.expectEqual(Backend.triton, Backend.auto(&platform));
+    try std.testing.expectEqual(Backend.xegpu, Backend.auto(&platform));
 }
 
 test pagedAttention {
@@ -393,7 +402,7 @@ test pagedAttention {
     const all_backends = std.enums.values(Backend);
     // stablehlo ignores these options, mosaic_tpu requires a dense
     // KV cache instead of the split cache used by this test.
-    const option_sensitive_backends = [_]Backend{ .triton, .cute, .metal, .tcl };
+    const option_sensitive_backends = [_]Backend{ .triton, .cute, .metal, .tcl, .xegpu };
     const test_cases = [_]struct {
         name: []const u8,
         attention_options: AttentionOptions,
@@ -457,7 +466,7 @@ test pagedAttention {
 
             const parameters_d: zml.Bufferized(Parameters) = switch (parameters) {
                 .triton => triton_parameters_d,
-                inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
+                inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl, .xegpu => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
                     .block_table = triton_parameters_d.triton.block_table,
                     .seq_lens = triton_parameters_d.triton.seq_lens,
                     .query_start_len = triton_parameters_d.triton.query_start_len,

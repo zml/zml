@@ -1,0 +1,36 @@
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
+
+zig_library(
+    name = "xegpu",
+    srcs = [
+        "paged_attn.zig",
+        "paged_decode.zig",
+        "paged_prefill.zig",
+    ],
+    import_name = "zml/kernels/paged_attention/xegpu",
+    main = "xegpu.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//mlir",
+        "//stdx",
+        "//zml/core",
+        "//zml/kernels/paged_attention/options",
+    ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":xegpu"],
+)
+
+zig_test(
+    name = "correctness_test",
+    main = "correctness_test.zig",
+    deps = [
+        ":xegpu",
+        "//zml/core",
+        "//zml/kernels/paged_attention/options",
+        "//zml/kernels/paged_attention/stablehlo",
+    ],
+)
