@@ -52,8 +52,8 @@ pub const Backend = enum {
             .stablehlo => true,
             .tcl => platform.target == .furiosa,
             .triton => switch (platform.target) {
-                .cuda, .rocm, .oneapi => true,
-                .cpu, .tpu, .neuron, .metal, .furiosa => false,
+                .cuda, .rocm => true,
+                .cpu, .tpu, .neuron, .metal, .furiosa, .oneapi => false,
             },
             .metal => platform.target == .metal,
             .mosaic_tpu => platform.target == .tpu,
@@ -290,14 +290,16 @@ test "Backend.auto selects xegpu on oneAPI" {
     };
 
     try std.testing.expectEqual(Backend.xegpu, Backend.auto(&platform));
+    try std.testing.expect(Backend.xegpu.isAvailable(&platform));
+    try std.testing.expect(!Backend.triton.isAvailable(&platform));
 }
 
 test pagedAttention {
     const platform = zml.testing.env();
-    const reference_backend: Backend = if (Backend.triton.isAvailable(platform))
-        .triton
-    else if (Backend.metal.isAvailable(platform))
+    const reference_backend: Backend = if (Backend.xegpu.isAvailable(platform) or Backend.metal.isAvailable(platform))
         .stablehlo
+    else if (Backend.triton.isAvailable(platform))
+        .triton
     else
         return error.SkipZigTest;
     const io = std.testing.io;
@@ -339,8 +341,8 @@ test pagedAttention {
     const rng_kv_cache = try platform.compileFn(allocator, io, zml.Tensor.Rng.normal, .{ tensors.kv_cache.split.k.shape(), .{} }, .{ .meshes = meshes });
     defer rng_kv_cache.deinit();
 
-    const triton_options_args: Options.Args = .{
-        .backend = .triton,
+    const base_options_args: Options.Args = .{
+        .backend = .stablehlo,
         .is_prefill = true,
         .batch_size = batch_size,
         .batch_size_prefill = num_prefill,
@@ -353,7 +355,7 @@ test pagedAttention {
         .head_dim = @intCast(tensors.q.dim(.hd)),
         .max_seqlen_q = 16 * 2,
     };
-    const triton_parameters: Parameters = .init(.fromBackend(triton_options_args));
+    const base_parameters: Parameters = .init(.fromBackend(base_options_args));
     var q = try rng_q.eval(allocator, io, {});
     defer q.deinit();
     var new_k = try rng_k.eval(allocator, io, {});
@@ -392,12 +394,12 @@ test pagedAttention {
     };
 
     const query_start_len: [batch_size + 1]i32 = .{ 0, 32, 33, 34, 35, 36, 37, 38, 38 };
-    var triton_parameters_d: zml.Bufferized(Parameters) = .{ .triton = .{
-        .block_table = try .fromBytes(io, platform, triton_parameters.triton.block_table.shape(), @ptrCast(&block_table)),
-        .seq_lens = try .fromBytes(io, platform, triton_parameters.triton.seq_lens.shape(), @ptrCast(&seq_lens)),
-        .query_start_len = try .fromBytes(io, platform, triton_parameters.triton.query_start_len.shape(), @ptrCast(&query_start_len)),
+    var base_parameters_d: zml.Bufferized(Parameters) = .{ .stablehlo = .{
+        .block_table = try .fromBytes(io, platform, base_parameters.stablehlo.block_table.shape(), @ptrCast(&block_table)),
+        .seq_lens = try .fromBytes(io, platform, base_parameters.stablehlo.seq_lens.shape(), @ptrCast(&seq_lens)),
+        .query_start_len = try .fromBytes(io, platform, base_parameters.stablehlo.query_start_len.shape(), @ptrCast(&query_start_len)),
     } };
-    defer zml.Buffer.deinitAll(Parameters, &triton_parameters_d);
+    defer zml.Buffer.deinitAll(Parameters, &base_parameters_d);
 
     const all_backends = std.enums.values(Backend);
     // stablehlo ignores these options, mosaic_tpu requires a dense
@@ -440,7 +442,7 @@ test pagedAttention {
             }
             std.log.warn("Testing paged_attention {s} with backend {t}", .{ test_case.name, backend });
 
-            var backend_options_args = triton_options_args;
+            var backend_options_args = base_options_args;
             backend_options_args.backend = backend;
             const parameters: Parameters = .init(.fromBackend(backend_options_args));
 
@@ -465,11 +467,11 @@ test pagedAttention {
             defer exe.deinit();
 
             const parameters_d: zml.Bufferized(Parameters) = switch (parameters) {
-                .triton => triton_parameters_d,
-                inline .cute, .metal, .mosaic_tpu, .stablehlo, .tcl, .xegpu => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
-                    .block_table = triton_parameters_d.triton.block_table,
-                    .seq_lens = triton_parameters_d.triton.seq_lens,
-                    .query_start_len = triton_parameters_d.triton.query_start_len,
+                .stablehlo => base_parameters_d,
+                inline .cute, .metal, .mosaic_tpu, .tcl, .triton, .xegpu => |_, t| @unionInit(zml.Bufferized(Parameters), @tagName(t), .{
+                    .block_table = base_parameters_d.stablehlo.block_table,
+                    .seq_lens = base_parameters_d.stablehlo.seq_lens,
+                    .query_start_len = base_parameters_d.stablehlo.query_start_len,
                 }),
             };
 

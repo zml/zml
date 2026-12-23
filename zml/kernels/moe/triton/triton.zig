@@ -23,14 +23,6 @@ pub const kernels = @import("moe.zig");
 
 const log = std.log.scoped(.@"zml/moe/triton");
 
-/// Intel Triton cannot lower the conversion to E4M3FN in the MoE quantizers.
-fn fp8StorageDtype(dtype: DataType) DataType {
-    const fp8_support = zml.Compiler.current().platform.target != .oneapi;
-    if (fp8_support) return dtype;
-    stdx.debug.assert(dtype == .f8e4m3fn, "the byte encoder requires E4M3FN, got {}", .{dtype});
-    return .u8;
-}
-
 fn numStages(config: LaunchConfig) i32 {
     const platform = zml.Compiler.current().platform;
     if (platform.target != .rocm) return config.num_stages;
@@ -205,11 +197,9 @@ pub const GemmOptions = struct {
 };
 
 pub fn gemm(opts: GemmOptions) Tensor {
-    const platform = zml.Compiler.current().platform;
     const nvfp4 = opts.quant_scheme == .nvfp4;
-    const dequantize_to_bf16 = requiresBf16Dot(platform, opts.quant_scheme);
-    const weight = gemmOperand(opts.weight, dequantize_to_bf16);
-    const input = gemmOperand(opts.input, dequantize_to_bf16);
+    const weight = gemmOperand(opts.weight);
+    const input = gemmOperand(opts.input);
     const weight_k = weight.dim(2) * @as(i64, if (opts.quant_scheme == .mxfp4 or nvfp4) 2 else 1);
     const input_k = input.dim(1) * @as(i64, if (nvfp4) 2 else 1);
     stdx.debug.assert(input_k == weight_k, "input width {} must match logical weight K {}", .{ input_k, weight_k });
@@ -247,7 +237,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
     const weight_scale: ?Tensor = if (opts.weight_scale) |scale| blk: {
         const scheme = opts.quant_scheme orelse break :blk scale;
         break :blk switch (scheme) {
-            .mxfp4, .mxfp8, .nvfp4 => gemmScale(scale, dequantize_to_bf16),
+            .mxfp4, .mxfp8, .nvfp4 => gemmScale(scale),
             .fp8_per_channel => scale.reshape(.{ weight.dim(0), weight.dim(1), 1 }),
             .fp8_per_tensor => if (scale.count() == 1) scale else scale.reshape(.{ weight.dim(0), 1, 1 }),
             // Tiled FP8 uses ordinary dot products with FP32 scale arithmetic.
@@ -256,7 +246,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
         };
     } else null;
 
-    const input_scale = if (opts.input_scale) |scale| gemmScale(scale, dequantize_to_bf16) else null;
+    const input_scale = if (opts.input_scale) |scale| gemmScale(scale) else null;
     const stride_asm: i64 = if (input_scale) |scale| (if (scale.rank() == 2) scale.dim(1) else 0) else 0;
     const stride_ask: i64 = if (input_scale) |scale| (if (scale.rank() == 2) 1 else 0) else 0;
     const has_weight_scale_expert_stride = if (weight_scale) |scale|
@@ -284,9 +274,6 @@ pub fn gemm(opts: GemmOptions) Tensor {
         .stride_bbe = if (opts.bias) |bias| (if (bias.rank() == 2 and bias.dim(0) > 1) bias.dim(1) else 0) else 0,
         .stride_bbn = if (opts.bias) |bias| (if (bias.rank() > 0 and bias.dim(-1) > 1) 1 else 0) else 0,
     };
-    // Intel Triton otherwise combines aligned MXFP8 weight loads into
-    // 32-element vectors beyond the SPIR-V translator's limit.
-    const weight_divisibility: u32 = if (platform.target == .oneapi and opts.quant_scheme == .mxfp8) 1 else 16;
     return kernels.FusedMoe.Kernel.call(
         .{
             .a_ptr = input,
@@ -319,7 +306,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
             .cfg = .{
                 .a_dtype = toDType(input.dtype()),
                 .b_dtype = toDType(weight.dtype()),
-                .b_ptr_divisibility = weight_divisibility,
+                .b_ptr_divisibility = 16,
                 .c_dtype = toDType(opts.output_shape.dtype()),
                 .a_scale_dtype = if (input_scale) |scale| toDType(scale.dtype()) else null,
                 .b_scale_dtype = if (weight_scale) |scale| toDType(scale.dtype()) else null,
@@ -333,7 +320,7 @@ pub fn gemm(opts: GemmOptions) Tensor {
                 .naive_block_assignment = opts.routing.naive_block_assignment,
                 .compute_type = .bf16,
                 .quant_scheme = opts.quant_scheme,
-                .dequantize_to_bf16 = dequantize_to_bf16,
+                .dequantize_to_bf16 = false,
                 .dims = dims,
             },
             .grid = .{ @intCast(grid_x), 1, 1 },
@@ -343,19 +330,18 @@ pub fn gemm(opts: GemmOptions) Tensor {
     ).c;
 }
 
-fn gemmOperand(x: Tensor, dequantize_to_bf16: bool) Tensor {
+fn gemmOperand(x: Tensor) Tensor {
     return switch (x.dtype()) {
         // Native FP4 tensors expose logical K. Triton reads two FP4 values per byte.
         .f4e2m1 => x.reshape(x.shape().setDim(-1, @divExact(x.dim(-1), 2)).append(.{ .nibble = 2 })).bitCast(.u8),
-        .f8e4m3fn => if (dequantize_to_bf16) x.bitCast(.u8) else x,
         else => x,
     };
 }
 
-fn gemmScale(scale: Tensor, dequantize_to_bf16: bool) Tensor {
+fn gemmScale(scale: Tensor) Tensor {
     // Both dot implementations read E8M0 scales as exponent bytes.
     if (scale.dtype() == .f8e8m0) return scale.bitCast(.u8);
-    return gemmOperand(scale, dequantize_to_bf16);
+    return gemmOperand(scale);
 }
 
 pub const Routing = struct {
@@ -481,8 +467,7 @@ fn alignBlockSize(topk_ids: Tensor, num_experts: i64, block_size_m: i64) struct 
                 },
                 .grid = .{ @intCast(sort_grid_x), 1, 1 },
                 .num_stages = 1,
-                // The packaged Intel Triton compiler fails to compile this sort with four warps.
-                .num_warps = if (zml.Compiler.current().platform.target == .oneapi) 1 else 4,
+                .num_warps = 4,
                 .output_operand_aliases = .{
                     .sorted_token_ids = .sorted_token_ids_ptr,
                     .cumsum = .cumsum_ptr,
@@ -577,7 +562,7 @@ fn quantizeNvfp4Rows(x: Tensor, strategy: quantization.Nvfp4QuantizationStrategy
     const input = x.withTags(.{ .token, .in });
     const rows = input.dim(.token);
     const width = if (prologue.activation != null) @divExact(input.dim(.in), 2) else input.dim(.in);
-    const scale_dtype = fp8StorageDtype(.f8e4m3fn);
+    const scale_dtype: DataType = .f8e4m3fn;
     const quantized = kernels.QuantizeNvfp4Rows.Kernel.call(
         .{ .x = input, .weights = prologue.weights orelse Tensor.scalar(1.0, .f32) },
         .{
@@ -621,8 +606,7 @@ fn quantizeFp8Input(x: Tensor, scheme: Quantization.Scheme, output_dtype: DataTy
     stdx.debug.assert(@mod(x.dim(1), group_size) == 0, "activation width must be divisible by group size {d}, got {d}", .{ group_size, x.dim(1) });
 
     const groups_per_row = @divExact(x.dim(1), group_size);
-    const storage_dtype = if (scheme == .mxfp8) fp8StorageDtype(output_dtype) else output_dtype;
-    const quantized = Shape.init(.{ .token = x.dim(0), .feature = x.dim(1) }, storage_dtype);
+    const quantized = Shape.init(.{ .token = x.dim(0), .feature = x.dim(1) }, output_dtype);
     const scales = Shape.init(.{ .token = x.dim(0), .group = groups_per_row }, scale_dtype);
 
     const outs = kernels.PerTokenGroupQuantFp8.Kernel.call(
@@ -693,7 +677,7 @@ test "FP8 routed GEMM with bias matches dequantized weights" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const platform = zml.testing.env();
-    if (platform.target != .cuda and platform.target != .oneapi) return error.SkipZigTest;
+    if (platform.target != .cuda) return error.SkipZigTest;
 
     const Local = struct {
         const Outputs = struct { actual: Tensor, expected: Tensor };
@@ -756,7 +740,6 @@ test "FP8 routed GEMM with bias matches dequantized weights" {
     };
 
     for ([_]Quantization.Scheme{ .mxfp8, .fp8_per_tensor, .fp8_per_channel, .fp8_block128 }) |scheme| {
-        if (platform.target == .oneapi and scheme != .mxfp8) continue;
         for ([_]bool{ false, true }) |quantize_input| {
             for ([_]i64{ 1, 17 }) |tokens| {
                 const n: i64 = if (scheme == .fp8_block128) 256 else 48;
@@ -976,7 +959,7 @@ test "fused experts support BF16 and MXFP4 layouts, bias, and routing weights" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const platform = zml.testing.env();
-    if (platform.target != .cuda and platform.target != .oneapi) return error.SkipZigTest;
+    if (platform.target != .cuda) return error.SkipZigTest;
     const Local = struct {
         fn forward(x: Tensor, layout: ProjectionLayout, placement: RoutingWeightPlacement, storage_dtype: DataType) Tensor {
             const fp4 = storage_dtype != .bf16;
@@ -1101,23 +1084,8 @@ const launch_configs = [_]struct { tokens: i64, config: LaunchConfig }{
     .{ .tokens = 4096, .config = .{ .block_size_m = 128, .block_size_n = 256, .block_size_k = 64, .group_size_m = 16, .num_warps = 8, .num_stages = 4 } },
 };
 
-/// Use ordinary BF16 dots for block-scaled MoE on oneAPI.
-fn requiresBf16Dot(platform: *const zml.Platform, scheme: ?Quantization.Scheme) bool {
-    return platform.target == .oneapi and (scheme == .nvfp4 or scheme == .mxfp4 or scheme == .mxfp8);
-}
-
 /// The launch configuration of a projection's GEMM.
 fn launchConfig(platform: *const zml.Platform, scheme: ?Quantization.Scheme, num_tokens: i64) LaunchConfig {
-    if (requiresBf16Dot(platform, scheme)) {
-        return .{
-            .block_size_m = 16,
-            .block_size_n = 32,
-            .block_size_k = 64,
-            .group_size_m = 1,
-            .num_warps = 4,
-            .num_stages = 1,
-        };
-    }
     var config = launchConfigForTokens(num_tokens);
     switch (scheme orelse return config) {
         // Each K tile spans one scale block.
@@ -1166,10 +1134,9 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
     return cc.major == 10;
 }
 
-/// NVFP4 uses a BF16 dot on oneAPI, native block-scaled MMA on SM120,
+/// NVFP4 uses native block-scaled MMA on SM120,
 /// and Triton's decomposition of that MMA on SM89, SM10x and ROCm.
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
-    if (requiresBf16Dot(platform, .nvfp4)) return true;
     return switch (platform.target) {
         .rocm => true,
         .cuda => {

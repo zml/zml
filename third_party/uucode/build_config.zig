@@ -11,6 +11,8 @@ pub const tables: []const config.Table = &.{
             "grapheme_break",
             "general_category",
             "is_emoji_presentation",
+            "uppercase_mapping",
+            "is_alphabetic",
         },
     },
 };

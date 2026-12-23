@@ -3,9 +3,11 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 zig_library(
     name = "xegpu",
     srcs = [
+        "common.zig",
         "paged_attn.zig",
         "paged_decode.zig",
         "paged_prefill.zig",
+        "paged_sparse.zig",
     ],
     import_name = "zml/kernels/paged_attention/xegpu",
     main = "xegpu.zig",

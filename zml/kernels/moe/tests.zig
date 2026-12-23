@@ -115,6 +115,7 @@ fn forward(input: Tensor, c: Case) Outputs {
     const input_quantization: @FieldType(reference.Options, "input_quantization") = switch (c.backend) {
         // Metal quantizes activations only when asked, rounding the intermediate activation to BF16 first.
         .metal => if (c.quantize_input) (if (c.scheme == .mxfp4) .mxfp8_bf16 else .automatic) else .none,
+        .xegpu => if (c.quantize_input) .automatic else .none,
         .cute => if (c.scheme == .nvfp4) .automatic else .mxfp8_bf16,
         .triton => if (specialized_mxfp4) .mxfp8 else .automatic,
         else => .automatic,
@@ -522,7 +523,7 @@ test "per-route RMS norm" {
         break :b mesh;
     };
 
-    for ([_]zml.moe.Backend{ .stablehlo, .triton }) |backend| {
+    for ([_]zml.moe.Backend{ .stablehlo, .triton, .xegpu }) |backend| {
         // Formats that run the general Triton GEMMs.
         try pipeline.run(std.testing.io, std.testing.allocator, backend, .{
             .formats = &.{ .{}, .{ .scheme = .mxfp8 } },
@@ -1010,6 +1011,128 @@ test "Mosaic TPU square projections use standard Linear weight layout" {
         .shapes = &.{
             .{ .width = 256, .intermediate = 128, .tokens = 17, .topk = 2 },
             .{ .width = 256, .intermediate = 256, .tokens = 17, .topk = 2 },
+        },
+    }, .{});
+}
+
+test "XeGPU compatibility matrix" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+
+    // Full dtype & quantization sweep across decode (T=1) and prefill (T=17, 34) with
+    // unrouted -1 slots, biases, both placements, and all activations.
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{
+            .{},
+            .{ .activation_dtype = .f16 },
+            .{ .activation_dtype = .f32 },
+            .{ .scheme = .fp8_per_tensor },
+            .{ .scheme = .fp8_per_channel },
+            .{ .scheme = .fp8_block128 },
+            .{ .scheme = .fp8_block128, .bf16_scales = true },
+            .{ .scheme = .fp8_block32 },
+            .{ .scheme = .fp8_block32, .bf16_scales = true },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .nvfp4 },
+            .{ .scheme = .nvfp4, .non_unit_scales = true },
+        },
+        .activations = &(all_activations ++ [_]Activation{ .{ .relu2 = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } }),
+        .placements = &.{ .before_down, .after_down },
+        .biases = &.{ false, true },
+        .shapes = &.{
+            .{},
+            .{ .tokens = 17, .topk = 2, .unrouted = true },
+            .{ .tokens = 34, .topk = 3 },
+        },
+    }, .{});
+
+    // Quantized activation emulation and larger prefill BM=32 with unrouted slots.
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{
+            .{ .scheme = .fp8_block128 },
+            .{ .scheme = .fp8_block32 },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .nvfp4 },
+        },
+        .activations = &.{
+            .{ .swiglu = .{} },
+            .{ .capped_swiglu = .{ .gate_cap = 0.5, .up_cap = 0.25 } },
+            .geglu_tanh,
+            .{ .relu2 = .{ .clamp = 16.0 } },
+        },
+        .quantize_inputs = &.{ false, true },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 4, .topk = 2, .unrouted = true },
+            .{ .tokens = 64, .topk = 4, .unrouted = true },
+        },
+    }, .{});
+
+    // Large-magnitude inputs (asserts output max_abs > 10, so exclude capped_swiglu whose
+    // cap keeps outputs < 1, and use tokens=2 decode for FP8 where token 0's gated output
+    // is ~8.5 while token 1 exceeds 12.5).
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .nvfp4 },
+        },
+        .activations = &.{
+            .{ .swiglu = .{} },
+            .geglu_tanh,
+            .{ .relu2 = .{ .clamp = 16.0 } },
+        },
+        .quantize_inputs = &.{ false, true },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .large_inputs = true },
+            .{ .tokens = 35, .topk = 4, .large_inputs = true },
+        },
+    }, .{});
+
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{
+            .{ .scheme = .fp8_block128 },
+            .{ .scheme = .fp8_block32 },
+            .{ .scheme = .mxfp8 },
+        },
+        .activations = &.{
+            .{ .swiglu = .{} },
+            .geglu_tanh,
+            .{ .relu2 = .{ .clamp = 16.0 } },
+        },
+        .quantize_inputs = &.{ false, true },
+        .placements = &.{ .before_down, .after_down },
+        .shapes = &.{
+            .{ .tokens = 2, .topk = 4, .large_inputs = true },
+            .{ .tokens = 35, .topk = 4, .large_inputs = true },
+        },
+    }, .{});
+
+    // Narrow / non-64B-pitch and non-16-aligned widths across decode and prefill.
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{
+            .{},
+            .{ .activation_dtype = .f16 },
+            .{ .scheme = .fp8_block32 },
+            .{ .scheme = .mxfp8 },
+            .{ .scheme = .mxfp4 },
+            .{ .scheme = .nvfp4 },
+        },
+        .activations = &.{ .{ .swiglu = .{} }, .{ .relu2 = .{ .clamp = 0.5 } } },
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 160, .intermediate = 128 },
+            .{ .tokens = 17, .topk = 2, .width = 160, .intermediate = 128, .unrouted = true },
+        },
+    }, .{});
+
+    try pipeline.run(std.testing.io, std.testing.allocator, .xegpu, .{
+        .formats = &.{ .{}, .{ .activation_dtype = .f16 }, .{ .activation_dtype = .f32 } },
+        .activations = &.{.{ .swiglu = .{} }},
+        .shapes = &.{
+            .{ .tokens = 1, .topk = 4, .width = 132, .intermediate = 68 },
+            .{ .tokens = 17, .topk = 2, .width = 132, .intermediate = 68 },
         },
     }, .{});
 }

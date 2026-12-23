@@ -17,6 +17,7 @@ zig_library(
         "//zml/kernels/moe/stablehlo",
         "//zml/kernels/moe/tcl",
         "//zml/kernels/moe/triton",
+        "//zml/kernels/moe/xegpu",
         "//zml/meta",
         "//zml/nn",
         "//zml/quantization",

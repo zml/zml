@@ -21,21 +21,24 @@
 
 const std = @import("std");
 
+const mlir = @import("mlir");
 const zml = @import("zml/core");
 const xe = zml.kernel.xegpu;
+
+const common = @import("common.zig");
 
 const Builder = xe.Builder;
 const DType = xe.DType;
 const FinishError = xe.FinishError;
 const Value = xe.Value;
 
-const log2e: f32 = std.math.log2e;
-const neg_large: f32 = -3.4028234e+38;
-const sink_valid_threshold: f32 = -1.0e37;
-const tile_k: i64 = 16;
+const log2e = common.log2e;
+const neg_large = common.neg_large;
+const tile_k = common.tile_k;
 
 pub const Config = struct {
     dtype: DType,
+    kv_dtype: DType,
     total_q_tokens: i64,
     num_heads: i64,
     num_kv_heads: i64,
@@ -54,54 +57,6 @@ pub const Config = struct {
     heads_per_wg: i64 = 1,
 };
 
-fn warpSum16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        x = x.add(x.shuffleXor(off, 16));
-    }
-    return x;
-}
-
-fn warpMax16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        const other = x.shuffleXor(off, 16);
-        x = x.gt(other).select(x, other);
-    }
-    return x;
-}
-
-fn fmax(a: Value, b_val: Value) Value {
-    return a.gt(b_val).select(a, b_val);
-}
-
-fn clampI32(v: Value, lo: anytype, hi: anytype) Value {
-    return v.max(lo).min(hi);
-}
-
-/// Branchless binary search over `query_start_len[0..num_seqs]` for the largest
-/// sequence index `s` with `query_start_len[s] <= q_idx`.
-/// Assumes `0 <= q_idx < query_start_len[num_seqs]`.
-fn findSeqId(b: *Builder, query_start_len: Value, q_idx_i32: Value, num_seqs: i64) Value {
-    if (num_seqs <= 1) return b.constant(.i32, 0);
-    const iters: i64 = @intCast(std.math.log2_int_ceil(u64, @intCast(num_seqs)));
-    var loop = b.openFor(0, iters, 1, .{
-        b.constant(.i32, 0),
-        b.constant(.i32, num_seqs - 1),
-    });
-    {
-        const lo = loop.carried[0];
-        const hi = loop.carried[1];
-        const mid = lo.add(hi).add(1).shrS(1);
-        const start_mid = b.memrefLoad(query_start_len, .{mid});
-        const go_right = start_mid.le(q_idx_i32);
-        const next_lo = go_right.select(mid, lo);
-        const next_hi = go_right.select(hi, mid.sub(1));
-        loop.yield(.{ next_lo, next_hi });
-    }
-    return loop.results[0];
-}
-
 const KvSpan = struct {
     seq_id: Value,
     q_pos: Value,
@@ -117,7 +72,7 @@ fn computeKvSpan(
     q_idx_i32: Value,
     cfg: Config,
 ) KvSpan {
-    const seq_id = findSeqId(b, query_start_len, q_idx_i32, cfg.num_seqs);
+    const seq_id = common.findSeqId(b, query_start_len, q_idx_i32, cfg.num_seqs);
     const q_start = b.memrefLoad(query_start_len, .{seq_id});
     const q_end = b.memrefLoad(query_start_len, .{seq_id.add(1)});
     const q_len = q_end.sub(q_start);
@@ -140,49 +95,6 @@ fn computeKvSpan(
         .kv_hi = kv_hi,
         .has_keys = has_keys,
     };
-}
-
-/// Computes the final output multiplier `alpha / l_final` incorporating an
-/// optional sink logit (safe for `-inf` disabled sinks and empty rows).
-fn finalizeScale(
-    b: *Builder,
-    m: Value,
-    l: Value,
-    sinks: Value,
-    q_idx: Value,
-    h_safe: Value,
-    has_sinks: bool,
-) Value {
-    const zero_f = b.constant(.f32, 0.0);
-    const one_f = b.constant(.f32, 1.0);
-    if (!has_sinks) {
-        return l.gt(zero_f).select(one_f.div(l), zero_f);
-    }
-    const s = b.memrefLoad(sinks, .{ q_idx, h_safe }).mul(log2e);
-    const s_valid = s.gt(b.constant(.f32, sink_valid_threshold));
-    const m_final = s_valid.select(fmax(m, s), m);
-    const alpha_f = m.sub(m_final).exp2();
-    const s_diff = s_valid.select(s.sub(m_final), b.constant(.f32, -1000.0));
-    const sink_w = s_valid.select(s_diff.exp2(), zero_f);
-    const l_final = l.mul(alpha_f).add(sink_w);
-    return l.gt(zero_f).bitAnd(l_final.gt(zero_f)).select(alpha_f.div(l_final), zero_f);
-}
-
-fn loadRelBiasLog2(
-    b: *Builder,
-    rel_bias: Value,
-    q_idx: Value,
-    h_safe: Value,
-    distance: Value,
-    valid: Value,
-    bias_extent: i64,
-) Value {
-    const zero = b.constant(.i32, 0);
-    const extent_v = b.constant(.i32, bias_extent);
-    const in_bias = valid.bitAnd(distance.ge(zero)).bitAnd(distance.lt(extent_v));
-    const safe_dist = clampI32(distance, zero, b.constant(.i32, bias_extent - 1));
-    const raw = b.memrefLoad(rel_bias, .{ q_idx, h_safe, safe_dist }).to(.f32);
-    return in_bias.select(raw.mul(log2e), b.constant(.f32, 0.0));
 }
 
 // =============================================================================
@@ -283,13 +195,17 @@ pub const PagedAttnSg16 = struct {
                             var partial = zero_f;
                             for (0..d_per_lane) |i| {
                                 const d_idx = lane.add(@as(i64, @intCast(i * 16)));
-                                const k_val = b.memrefLoad(a.k_cache, .{ phys_page, k_off, hkv, d_idx }).to(.f32);
+                                const raw_k = b.memrefLoad(a.k_cache, .{ phys_page, k_off, hkv, d_idx });
+                                const k_val = if (common.isFp8(cfg.kv_dtype))
+                                    common.decodeFp8ByteToF32(b, raw_k, cfg.kv_dtype)
+                                else
+                                    raw_k.to(.f32);
                                 partial = partial.add(q_regs[i].mul(k_val));
                             }
-                            var score = warpSum16(partial);
+                            var score = common.warpSum16(partial);
                             if (cfg.bias_extent > 0) {
                                 const dist = span.q_pos.sub(page_base.add(k_off.fromIndex(.i32)));
-                                score = score.add(loadRelBiasLog2(
+                                score = score.add(common.loadRelBiasLog2(
                                     b,
                                     a.rel_bias,
                                     q_idx,
@@ -310,16 +226,16 @@ pub const PagedAttnSg16 = struct {
                         const l_old = tile_loop.carried[1];
                         const acc_old = tile_loop.carried[2];
 
-                        const m_tile = warpMax16(my_score);
+                        const m_tile = common.warpMax16(my_score);
                         const is_first = l_old.eq(zero_f);
-                        const m_new = is_first.select(m_tile, fmax(m_old, m_tile));
+                        const m_new = is_first.select(m_tile, common.fmax(m_old, m_tile));
                         const m_diff = is_first.select(zero_f, m_old.sub(m_new));
                         const alpha = is_first.select(zero_f, m_diff.exp2());
 
                         const lane_valid = lane_i32.lt(tile_len_i32);
                         const s_diff = lane_valid.select(my_score.sub(m_new), b.constant(.f32, -1000.0));
                         const p_lane = lane_valid.select(s_diff.exp2(), zero_f);
-                        const l_tile = warpSum16(p_lane);
+                        const l_tile = common.warpSum16(p_lane);
                         const l_new = l_old.mul(alpha).add(l_tile);
 
                         const acc_scaled = acc_old.mul(alpha);
@@ -333,7 +249,11 @@ pub const PagedAttnSg16 = struct {
                             var acc_cur = v_loop.carried[0];
                             for (0..d_per_lane) |i| {
                                 const d_idx = lane.add(@as(i64, @intCast(i * 16)));
-                                const v_val = b.memrefLoad(a.v_cache, .{ phys_page, k_off, hkv, d_idx }).to(.f32);
+                                const raw_v = b.memrefLoad(a.v_cache, .{ phys_page, k_off, hkv, d_idx });
+                                const v_val = if (common.isFp8(cfg.kv_dtype))
+                                    common.decodeFp8ByteToF32(b, raw_v, cfg.kv_dtype)
+                                else
+                                    raw_v.to(.f32);
                                 const prev = acc_cur.extract(&.{@as(i64, @intCast(i))});
                                 acc_cur = acc_cur.insert(&.{@as(i64, @intCast(i))}, prev.add(p_k.mul(v_val)));
                             }
@@ -349,7 +269,7 @@ pub const PagedAttnSg16 = struct {
                 const m_final = page_loop.results[0];
                 const l_final = page_loop.results[1];
                 const acc_final = page_loop.results[2];
-                const out_scale = finalizeScale(b, m_final, l_final, a.sinks, q_idx, h, cfg.has_sinks);
+                const out_scale = common.finalizeScale(b, m_final, l_final, a.sinks, q_idx, h, cfg.has_sinks);
                 for (0..d_per_lane) |i| {
                     const d_idx = lane.add(@as(i64, @intCast(i * 16)));
                     const out_val = acc_final.extract(&.{@as(i64, @intCast(i))}).mul(out_scale).to(cfg.dtype);
@@ -530,7 +450,11 @@ pub const PagedAttnDpas = struct {
                             const k_off = tile_loop.iv.add(load_k.iv);
                             inline for (0..d_blocks) |db| {
                                 const d_idx = lane.add(@as(i64, db * 16));
-                                const k_val = b.memrefLoad(a.k_cache, .{ phys_page, k_off, hkv, d_idx });
+                                const raw_k = b.memrefLoad(a.k_cache, .{ phys_page, k_off, hkv, d_idx });
+                                const k_val = if (common.isFp8(cfg.kv_dtype))
+                                    common.decodeFp8ByteToDType(b, raw_k, cfg.kv_dtype, cfg.dtype)
+                                else
+                                    raw_k;
                                 b.memrefStore(k_val, slm_k, .{ load_k.iv, d_idx });
                             }
                             load_k.close();
@@ -570,7 +494,7 @@ pub const PagedAttnDpas = struct {
                                 const hg = hg_base.add(@as(i64, r));
                                 const h_safe = hkv.mul(group).add(hg).min(max_head_idx);
                                 const dist = span.q_pos.sub(page_base.add(t_off_i32).add(lane_i32));
-                                score = score.add(loadRelBiasLog2(
+                                score = score.add(common.loadRelBiasLog2(
                                     b,
                                     a.rel_bias,
                                     q_idx,
@@ -581,17 +505,17 @@ pub const PagedAttnDpas = struct {
                                 ));
                             }
                             const masked_score = lane_valid.select(score, neg_large_v);
-                            const m_tile = warpMax16(masked_score);
+                            const m_tile = common.warpMax16(masked_score);
                             const m_old = m_old_vec.extract(&.{@as(i64, r)});
                             const l_old = l_old_vec.extract(&.{@as(i64, r)});
                             const is_first = l_old.eq(zero_f);
-                            const m_new = is_first.select(m_tile, fmax(m_old, m_tile));
+                            const m_new = is_first.select(m_tile, common.fmax(m_old, m_tile));
                             const m_diff = is_first.select(zero_f, m_old.sub(m_new));
                             const alpha = is_first.select(zero_f, m_diff.exp2());
 
                             const s_diff = lane_valid.select(score.sub(m_new), b.constant(.f32, -1000.0));
                             const p_f32 = lane_valid.select(s_diff.exp2(), zero_f);
-                            const l_tile = warpSum16(p_f32);
+                            const l_tile = common.warpSum16(p_f32);
                             const l_new = l_old.mul(alpha).add(l_tile);
 
                             m_next_vec = m_next_vec.insert(&.{@as(i64, r)}, m_new);
@@ -614,7 +538,11 @@ pub const PagedAttnDpas = struct {
                             inline for (0..tile_k) |kk| {
                                 const k_valid = b.constant(.i32, kk).lt(tile_len_i32);
                                 const safe_off = t_off_i32.add(@as(i32, kk)).min(last_valid_off);
-                                const v_elem = b.memrefLoad(a.v_cache, .{ phys_page, safe_off, hkv, d_idx });
+                                const raw_v = b.memrefLoad(a.v_cache, .{ phys_page, safe_off, hkv, d_idx });
+                                const v_elem = if (common.isFp8(cfg.kv_dtype))
+                                    common.decodeFp8ByteToDType(b, raw_v, cfg.kv_dtype, cfg.dtype)
+                                else
+                                    raw_v;
                                 v_frag = v_frag.insert(&.{@as(i64, kk)}, k_valid.select(v_elem, zero_dt));
                             }
                             next_state[2 + db] = b.dpas(p_frag, v_frag, o_scaled, .{});
@@ -635,7 +563,7 @@ pub const PagedAttnDpas = struct {
                         const h = hkv.mul(group).add(hg);
                         const m_r = m_final_vec.extract(&.{@as(i64, r)});
                         const l_r = l_final_vec.extract(&.{@as(i64, r)});
-                        const out_scale = finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
+                        const out_scale = common.finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
                         inline for (0..d_blocks) |db| {
                             const o_r = page_loop.results[2 + db].extract(&.{@as(i64, r)});
                             b.memrefStore(o_r.mul(out_scale).to(cfg.dtype), a.out, .{ q_idx, h, lane.add(@as(i64, db * 16)) });
@@ -659,3 +587,91 @@ pub const PagedAttnDpas = struct {
         }
     }
 };
+
+// =============================================================================
+// CPU / MLIR verification tests (zero GPU)
+// =============================================================================
+
+fn verifyMlirIr(ir: [:0]const u8) !void {
+    const ctx = try xe.newContext();
+    defer ctx.deinit();
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+test "PagedAttnDpas and PagedAttnSg16 emit verified MLIR for FP8 KV caches" {
+    const allocator = std.testing.allocator;
+
+    // PagedAttnDpas: bf16 + f8e4m3fn, f16 + f8e5m2 (non-16 page_size=12 fallback).
+    inline for (.{ .{ zml.DataType.bf16, DType.f8e4m3fn }, .{ zml.DataType.f16, DType.f8e5m2 } }) |pair| {
+        const q_zml_dt = pair[0];
+        const kv_xe_dt = pair[1];
+        const cfg: Config = .{
+            .dtype = xe.from(q_zml_dt),
+            .kv_dtype = kv_xe_dt,
+            .total_q_tokens = 4,
+            .num_heads = 16,
+            .num_kv_heads = 2,
+            .head_dim = 64,
+            .page_size = 12,
+            .num_seqs = 2,
+            .max_blocks = 8,
+            .causal = true,
+            .sliding_window = -1,
+            .scale = 0.125,
+            .has_sinks = true,
+            .bias_extent = 0,
+        };
+        const shapes = [_]zml.Shape{
+            .init(.{ 4, 16, 64 }, q_zml_dt),
+            .init(.{ 16, 12, 2, 64 }, .u8),
+            .init(.{ 16, 12, 2, 64 }, .u8),
+            .init(.{ 2, 8 }, .i32),
+            .init(.{2}, .i32),
+            .init(.{3}, .i32),
+            .init(.{ 4, 16 }, .f32),
+            .init(.{ 1, 1, 1 }, .f32),
+            .init(.{ 4, 16, 64 }, q_zml_dt),
+        };
+        const ir = try PagedAttnDpas.Kernel.emit(allocator, cfg, &shapes);
+        defer allocator.free(ir);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "xegpu.dpas") != null);
+        try verifyMlirIr(ir);
+    }
+
+    // PagedAttnSg16: f32 query with f8e4m3fn and f8e5m2 KV caches.
+    inline for (.{ DType.f8e4m3fn, DType.f8e5m2 }) |kv_xe_dt| {
+        const cfg: Config = .{
+            .dtype = .f32,
+            .kv_dtype = kv_xe_dt,
+            .total_q_tokens = 4,
+            .num_heads = 8,
+            .num_kv_heads = 2,
+            .head_dim = 128,
+            .page_size = 16,
+            .num_seqs = 2,
+            .max_blocks = 8,
+            .causal = true,
+            .sliding_window = 32,
+            .scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .has_sinks = true,
+            .bias_extent = 16,
+            .heads_per_wg = PagedAttnSg16.headsPerWg(4),
+        };
+        const shapes = [_]zml.Shape{
+            .init(.{ 4, 8, 128 }, .f32),
+            .init(.{ 16, 16, 2, 128 }, .u8),
+            .init(.{ 16, 16, 2, 128 }, .u8),
+            .init(.{ 2, 8 }, .i32),
+            .init(.{2}, .i32),
+            .init(.{3}, .i32),
+            .init(.{ 4, 8 }, .f32),
+            .init(.{ 4, 8, 16 }, .f32),
+            .init(.{ 4, 8, 128 }, .f32),
+        };
+        const ir = try PagedAttnSg16.Kernel.emit(allocator, cfg, &shapes);
+        defer allocator.free(ir);
+        try verifyMlirIr(ir);
+    }
+}

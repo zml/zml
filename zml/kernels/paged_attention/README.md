@@ -178,7 +178,8 @@ become 2–4, 3–5, and 0–2.
 See each backend's README for execution details, supported options, and current
 limitations:
 
-- [Triton](triton/README.md) — CUDA, ROCm, and oneAPI.
+- [Triton](triton/README.md) — CUDA and ROCm.
+- [XeGPU](xegpu/README.md) — Intel oneAPI.
 - [Mosaic TPU](mosaic_tpu/README.md) — TPU.
 - [Metal](metal/README.md) — Metal.
 - [StableHLO](stablehlo/README.md) — CPU and Furiosa fallback.

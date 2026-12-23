@@ -31,21 +31,23 @@ const mlir = @import("mlir");
 const zml = @import("zml/core");
 const xe = zml.kernel.xegpu;
 
+const common = @import("common.zig");
+
 const Builder = xe.Builder;
 const DType = xe.DType;
 const FinishError = xe.FinishError;
 const Value = xe.Value;
 
-const log2e: f32 = std.math.log2e;
-const neg_large: f32 = -3.4028234e+38;
-const sink_valid_threshold: f32 = -1.0e37;
-const tile_k: i64 = 16;
+const log2e = common.log2e;
+const neg_large = common.neg_large;
+const tile_k = common.tile_k;
 pub const rows_per_tile: i64 = 8;
 /// Xe2 LSC 2D block-load surface height is 24-bit.
 const max_surface_rows: i64 = 1 << 24;
 
 pub const DecodeConfig = struct {
     dtype: DType,
+    kv_dtype: DType,
     total_q_tokens: i64,
     num_heads: i64,
     num_kv_heads: i64,
@@ -84,12 +86,14 @@ pub const SplitPlan = struct {
     n_d_sgs: i64,
 };
 
-pub fn isEligible(dtype: DType, num_kv_heads: i64, head_dim: i64, page_size: i64, kv_rows: i64) bool {
+pub fn isEligible(dtype: DType, kv_dtype: DType, num_kv_heads: i64, head_dim: i64, page_size: i64, kv_rows: i64) bool {
     if (dtype != .bf16 and dtype != .f16) return false;
+    if (kv_dtype != dtype and !common.isFp8(kv_dtype)) return false;
     if (page_size < 16 or @rem(page_size, 16) != 0) return false;
     if (head_dim < 16 or @rem(head_dim, 16) != 0) return false;
     if (kv_rows <= 0 or kv_rows >= max_surface_rows) return false;
-    const row_bytes = num_kv_heads * head_dim * 2;
+    const kv_elem_bytes: i64 = if (common.isFp8(kv_dtype)) 1 else 2;
+    const row_bytes = num_kv_heads * head_dim * kv_elem_bytes;
     if (row_bytes < 64 or @rem(row_bytes, 16) != 0) return false;
     if (head_dim <= 128) return true;
     return @rem(head_dim, 128) == 0 and head_dim <= 1024;
@@ -100,8 +104,9 @@ pub fn dSubgroups(head_dim: i64) i64 {
     return @divExact(head_dim, 128);
 }
 
-/// Chooses `(grid_splits, n_k_sgs, n_d_sgs)` to saturate B70's 32 Xe2 cores / 256 XVEs
-/// while minimizing global Split-K reduction overhead.
+/// Chooses `(grid_splits, n_k_sgs, n_d_sgs)` to saturate the device's Xe2 cores
+/// (`core_count`, falling back to 32 Xe cores if <= 0) while minimizing global
+/// Split-K reduction overhead.
 pub fn chooseSplitPlan(
     total_q_tokens: i64,
     num_kv_heads: i64,
@@ -109,22 +114,25 @@ pub fn chooseSplitPlan(
     head_dim: i64,
     max_blocks: i64,
     page_size: i64,
+    core_count: i64,
 ) SplitPlan {
+    const xe_cores = common.normalizeXeCores(core_count);
     const hg_tiles = @divTrunc(group + rows_per_tile - 1, rows_per_tile);
     const n_d_sgs = dSubgroups(head_dim);
     const max_tiles = max_blocks * @divExact(page_size, tile_k);
     const base_wgs = total_q_tokens * num_kv_heads * hg_tiles;
+    const target_wgs_base = xe_cores * 4;
+    const target_sgs = xe_cores * 32;
 
     // For wide heads (hd=256, 512), n_d_sgs is already 2 or 4 subgroups/WG.
     // Use grid-level Split-K (no WG-internal K-split needed to keep barrier logic minimal).
     if (n_d_sgs > 1) {
         if (max_tiles <= 4) return .{ .grid_splits = 1, .n_k_sgs = 1, .n_d_sgs = n_d_sgs };
         const base_sgs = base_wgs * n_d_sgs;
-        const target_sgs: i64 = 1024;
         if (base_sgs >= target_sgs) return .{ .grid_splits = 1, .n_k_sgs = 1, .n_d_sgs = n_d_sgs };
         const desired = @divTrunc(target_sgs + base_sgs - 1, base_sgs);
         const max_useful = @max(1, @divTrunc(max_tiles, 2));
-        const cap: i64 = 64;
+        const cap: i64 = @min(128, @max(32, xe_cores * 2));
         const s = @min(@min(desired, max_useful), cap);
         var p: i64 = 1;
         while (p < s and p * 2 <= cap and p * 2 <= max_tiles) p *= 2;
@@ -135,76 +143,32 @@ pub fn chooseSplitPlan(
     // so every WG has 4-8 subgroups (optimal Xe2 occupancy) and reduces in SLM.
     if (max_tiles <= 4) return .{ .grid_splits = 1, .n_k_sgs = 1, .n_d_sgs = 1 };
 
-    // For short sequences (<= 32 tiles = 512 tokens) with >= 8 base WGs, a single kernel
+    // For short sequences (<= 32 tiles = 512 tokens) with enough base WGs, a single kernel
     // with 8 WG-internal KV subgroups avoids the 2nd reduce kernel launch overhead.
-    if (max_tiles <= 32 and base_wgs >= 8) {
+    const min_short_wgs = @max(4, @divTrunc(xe_cores, 4));
+    if (max_tiles <= 32 and base_wgs >= min_short_wgs) {
         const k_sgs: i64 = if (max_tiles >= 16) 8 else 4;
         return .{ .grid_splits = 1, .n_k_sgs = k_sgs, .n_d_sgs = 1 };
     }
 
-    // Aim for >= 128 WGs across B70's 32 Xe2 cores (>= 4 WGs/Xe-core) and >= 1024 SGs total.
+    // Aim for >= 4 WGs/Xe-core and >= 32 SGs/Xe-core across all active Xe cores.
     const n_k_sgs: i64 = if (max_tiles >= 16)
-        (if (base_wgs >= 128) @as(i64, 8) else @as(i64, 4))
+        (if (base_wgs >= target_wgs_base) @as(i64, 8) else @as(i64, 4))
     else
         @as(i64, 2);
 
-    // Ensure enough WGs to fill all 32 Xe2 cores (target >= 128 WGs, or >= 1024 total SGs).
-    const target_wgs: i64 = @max(128, @divTrunc(1024 + n_k_sgs - 1, n_k_sgs));
+    const target_wgs: i64 = @max(target_wgs_base, @divTrunc(target_sgs + n_k_sgs - 1, n_k_sgs));
     if (base_wgs >= target_wgs) {
         return .{ .grid_splits = 1, .n_k_sgs = n_k_sgs, .n_d_sgs = 1 };
     }
     const desired_grid = @divTrunc(target_wgs + base_wgs - 1, base_wgs);
     const max_useful_grid = @max(1, @divTrunc(max_tiles, n_k_sgs * 2));
-    const cap_grid: i64 = if (base_wgs <= 4) 32 else 16;
+    const max_cap: i64 = @min(64, @max(16, xe_cores));
+    const cap_grid: i64 = if (base_wgs <= 4) max_cap else @divTrunc(max_cap, 2);
     const gs = @min(@min(desired_grid, max_useful_grid), cap_grid);
     var p: i64 = 1;
     while (p < gs and p * 2 <= cap_grid and p * 2 * n_k_sgs <= max_tiles) p *= 2;
     return .{ .grid_splits = p, .n_k_sgs = n_k_sgs, .n_d_sgs = 1 };
-}
-
-fn warpSum16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        x = x.add(x.shuffleXor(off, 16));
-    }
-    return x;
-}
-
-fn warpMax16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        const other = x.shuffleXor(off, 16);
-        x = x.gt(other).select(x, other);
-    }
-    return x;
-}
-
-fn fmax(a: Value, b_val: Value) Value {
-    return a.gt(b_val).select(a, b_val);
-}
-
-fn clampI32(v: Value, lo: anytype, hi: anytype) Value {
-    return v.max(lo).min(hi);
-}
-
-fn findSeqId(b: *Builder, query_start_len: Value, q_idx_i32: Value, num_seqs: i64) Value {
-    if (num_seqs <= 1) return b.constant(.i32, 0);
-    const iters: i64 = @intCast(std.math.log2_int_ceil(u64, @intCast(num_seqs)));
-    var loop = b.openFor(0, iters, 1, .{
-        b.constant(.i32, 0),
-        b.constant(.i32, num_seqs - 1),
-    });
-    {
-        const lo = loop.carried[0];
-        const hi = loop.carried[1];
-        const mid = lo.add(hi).add(1).shrS(1);
-        const start_mid = b.memrefLoad(query_start_len, .{mid});
-        const go_right = start_mid.le(q_idx_i32);
-        const next_lo = go_right.select(mid, lo);
-        const next_hi = go_right.select(hi, mid.sub(1));
-        loop.yield(.{ next_lo, next_hi });
-    }
-    return loop.results[0];
 }
 
 const KvSpan = struct {
@@ -222,7 +186,7 @@ fn computeKvSpan(
     q_idx_i32: Value,
     cfg: DecodeConfig,
 ) KvSpan {
-    const seq_id = findSeqId(b, query_start_len, q_idx_i32, cfg.num_seqs);
+    const seq_id = common.findSeqId(b, query_start_len, q_idx_i32, cfg.num_seqs);
     const q_start = b.memrefLoad(query_start_len, .{seq_id});
     const q_end = b.memrefLoad(query_start_len, .{seq_id.add(1)});
     const q_len = q_end.sub(q_start);
@@ -247,73 +211,82 @@ fn computeKvSpan(
     };
 }
 
-fn loadRelBiasLog2(
-    b: *Builder,
-    rel_bias: Value,
-    q_idx: Value,
-    h_safe: Value,
-    distance: Value,
-    valid: Value,
-    bias_extent: i64,
-) Value {
-    const zero = b.constant(.i32, 0);
-    const extent_v = b.constant(.i32, bias_extent);
-    const in_bias = valid.bitAnd(distance.ge(zero)).bitAnd(distance.lt(extent_v));
-    const safe_dist = clampI32(distance, zero, b.constant(.i32, bias_extent - 1));
-    const raw = b.memrefLoad(rel_bias, .{ q_idx, h_safe, safe_dist }).to(.f32);
-    return in_bias.select(raw.mul(log2e), b.constant(.f32, 0.0));
+fn loadVTile(b: *Builder, v_src: Value, lane: Value, row: Value, col: Value, cfg: DecodeConfig) Value {
+    if (common.isFp8(cfg.kv_dtype)) {
+        // Xe2 IGC lacks the 8-bit 16x16 VNNI-packed 2D block load intrinsic
+        // (`__internal_intel_sub_group_2d_block_read_transform_8b_16r16x1c_cache_controls`).
+        // Load 16 FP8 rows per lane coalesced along D (`col + lane`), pack 4 bytes/dword,
+        // and unpack directly to `vector<16 x dtype>` in DPAS B order.
+        const col_l = col.add(lane);
+        const sh8 = b.constant(.i32, 8);
+        const sh16 = b.constant(.i32, 16);
+        const sh24 = b.constant(.i32, 24);
+        var w4 = b.splat(&.{4}, .i32, 0);
+        inline for (0..4) |w| {
+            const b0 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 0)), col_l }).toUnsigned(.i32);
+            const b1 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 1)), col_l }).toUnsigned(.i32);
+            const b2 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 2)), col_l }).toUnsigned(.i32);
+            const b3 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 3)), col_l }).toUnsigned(.i32);
+            const word = b0.bitOr(b1.shl(sh8)).bitOr(b2.shl(sh16)).bitOr(b3.shl(sh24));
+            w4 = w4.insert(&.{@as(i64, w)}, word);
+        }
+        return common.unpack4Fp8DwordsTo16(b, w4, cfg.kv_dtype, cfg.dtype);
+    }
+    return v_src.load(.{ row, col }, .{
+        .packed_ = true,
+        .l1_hint = .cached,
+        .l2_hint = .cached,
+    });
 }
 
-fn finalizeScale(
+fn accumQkTile(
+    comptime d_blocks: usize,
     b: *Builder,
-    m: Value,
-    l: Value,
-    sinks: Value,
-    q_idx: Value,
-    h_safe: Value,
-    has_sinks: bool,
+    cfg: DecodeConfig,
+    q_frags: [d_blocks]Value,
+    k_src: Value,
+    lane: Value,
+    row: Value,
+    col_k_base: Value,
 ) Value {
-    const zero_f = b.constant(.f32, 0.0);
-    const one_f = b.constant(.f32, 1.0);
-    if (!has_sinks) {
-        return l.gt(zero_f).select(one_f.div(l), zero_f);
+    var s_acc = b.splat(&.{rows_per_tile}, .f32, 0.0);
+    if (common.isFp8(cfg.kv_dtype)) {
+        if (d_blocks % 2 == 0) {
+            comptime var db: usize = 0;
+            inline while (db < d_blocks) : (db += 2) {
+                const k_w8 = k_src.load(.{ row, col_k_base.add(@as(i64, db * 4)) }, .{
+                    .transpose = &.{ 1, 0 },
+                    .l1_hint = .cached,
+                    .l2_hint = .cached,
+                });
+                const halves = common.split8To4(b, k_w8);
+                s_acc = b.dpas(q_frags[db], common.unpack4Fp8DwordsTo16(b, halves[0], cfg.kv_dtype, cfg.dtype), s_acc, .{});
+                s_acc = b.dpas(q_frags[db + 1], common.unpack4Fp8DwordsTo16(b, halves[1], cfg.kv_dtype, cfg.dtype), s_acc, .{});
+            }
+        } else {
+            // Xe2 IGC lacks the 16x4xi32 transpose 2D block load intrinsic.
+            // Lane `l` owns key `row + l` and loads 4 packed FP8 dwords along D.
+            const k_row = row.add(lane);
+            inline for (0..d_blocks) |db| {
+                var k_w4 = b.splat(&.{4}, .i32, 0);
+                inline for (0..4) |w| {
+                    const dw = b.memrefLoad(k_src, .{ k_row, col_k_base.add(@as(i64, db * 4 + w)) });
+                    k_w4 = k_w4.insert(&.{@as(i64, w)}, dw);
+                }
+                s_acc = b.dpas(q_frags[db], common.unpack4Fp8DwordsTo16(b, k_w4, cfg.kv_dtype, cfg.dtype), s_acc, .{});
+            }
+        }
+    } else {
+        inline for (0..d_blocks) |db| {
+            const k_i32_vec = k_src.load(.{ row, col_k_base.add(@as(i64, db * 8)) }, .{
+                .transpose = &.{ 1, 0 },
+                .l1_hint = .cached,
+                .l2_hint = .cached,
+            });
+            s_acc = b.dpas(q_frags[db], k_i32_vec.bitCast(cfg.dtype), s_acc, .{});
+        }
     }
-    const s = b.memrefLoad(sinks, .{ q_idx, h_safe }).mul(log2e);
-    const s_valid = s.gt(b.constant(.f32, sink_valid_threshold));
-    const m_final = s_valid.select(fmax(m, s), m);
-    const alpha_f = m.sub(m_final).exp2();
-    const s_diff = s_valid.select(s.sub(m_final), b.constant(.f32, -1000.0));
-    const sink_w = s_valid.select(s_diff.exp2(), zero_f);
-    const l_final = l.mul(alpha_f).add(sink_w);
-    return l.gt(zero_f).bitAnd(l_final.gt(zero_f)).select(alpha_f.div(l_final), zero_f);
-}
-
-fn computeTileRow(
-    b: *Builder,
-    block_table: Value,
-    seq_id: Value,
-    tile_idx: Value,
-    page_size: i64,
-) Value {
-    const tiles_per_page = @divExact(page_size, tile_k);
-    if (tiles_per_page == 1) {
-        const phys_page = b.memrefLoad(block_table, .{ seq_id, tile_idx }).toIndex();
-        return phys_page.mul(page_size);
-    }
-    const tpp_u: u64 = @intCast(tiles_per_page);
-    if (std.math.isPowerOfTwo(tpp_u)) {
-        const shift: i32 = @intCast(std.math.log2_int(u64, tpp_u));
-        const mask: i32 = @intCast(tiles_per_page - 1);
-        const t_i32 = tile_idx.fromIndex(.i32);
-        const log_page = t_i32.shrU(b.constant(.i32, shift)).toIndex();
-        const in_page_tile = t_i32.bitAnd(b.constant(.i32, mask)).toIndex();
-        const phys_page = b.memrefLoad(block_table, .{ seq_id, log_page }).toIndex();
-        return phys_page.mul(page_size).add(in_page_tile.mul(tile_k));
-    }
-    const log_page = tile_idx.divUnsigned(tiles_per_page);
-    const in_page_tile = tile_idx.remUnsigned(tiles_per_page);
-    const phys_page = b.memrefLoad(block_table, .{ seq_id, log_page }).toIndex();
-    return phys_page.mul(page_size).add(in_page_tile.mul(tile_k));
+    return s_acc;
 }
 
 /// Processes one general (possibly partial boundary) 16-key tile and returns updated state.
@@ -347,17 +320,9 @@ fn processSingleTile(
     const neg_large_v = b.constant(.f32, neg_large);
     const scale_log2e_v = b.splat(&.{rows_per_tile}, .f32, cfg.scale * log2e);
 
-    const row = computeTileRow(b, block_table, span.seq_id, t_idx, cfg.page_size);
+    const row = common.computeTileRow(b, block_table, span.seq_id, t_idx, cfg.page_size);
 
-    var s_acc = b.splat(&.{rows_per_tile}, .f32, 0.0);
-    inline for (0..d_blocks) |db| {
-        const k_i32_vec = td_k.load(.{ row, col_k_base.add(@as(i64, db * 8)) }, .{
-            .transpose = &.{ 1, 0 },
-            .l1_hint = .cached,
-            .l2_hint = .cached,
-        });
-        s_acc = b.dpas(q_frags[db], k_i32_vec.bitCast(cfg.dtype), s_acc, .{});
-    }
+    var s_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row, col_k_base);
 
     if (cfg.n_d_sgs > 1) {
         for (0..active_rows) |r| {
@@ -396,20 +361,20 @@ fn processSingleTile(
             const hg = hg_base.add(@as(i64, @intCast(r)));
             const h_safe = hkv.mul(group).add(hg).min(max_head_idx);
             const dist = span.q_pos.sub(k_pos_lane);
-            score = score.add(loadRelBiasLog2(b, rel_bias, q_idx, h_safe, dist, lane_valid, cfg.bias_extent));
+            score = score.add(common.loadRelBiasLog2(b, rel_bias, q_idx, h_safe, dist, lane_valid, cfg.bias_extent));
         }
         const masked_score = lane_valid.select(score, neg_large_v);
-        const m_tile = warpMax16(masked_score);
+        const m_tile = common.warpMax16(masked_score);
         const m_old = m_old_vec.extract(&.{@as(i64, @intCast(r))});
         const l_old = l_old_vec.extract(&.{@as(i64, @intCast(r))});
         const is_first = l_old.eq(zero_f);
-        const m_new = is_first.select(m_tile, fmax(m_old, m_tile));
+        const m_new = is_first.select(m_tile, common.fmax(m_old, m_tile));
         const m_diff = is_first.select(zero_f, m_old.sub(m_new));
         const alpha = is_first.select(zero_f, m_diff.exp2());
 
         const s_diff = lane_valid.select(score.sub(m_new), b.constant(.f32, -1000.0));
         const p_f32 = lane_valid.select(s_diff.exp2(), zero_f);
-        const l_tile = warpSum16(p_f32);
+        const l_tile = common.warpSum16(p_f32);
         const l_new = l_old.mul(alpha).add(l_tile);
 
         m_next_vec = m_next_vec.insert(&.{@as(i64, @intCast(r))}, m_new);
@@ -423,11 +388,7 @@ fn processSingleTile(
     next_state[1] = l_next_vec;
     inline for (0..d_blocks) |db| {
         const o_scaled = state[2 + db].mul(alpha_vec);
-        const v_raw = td_v.load(.{ row, col_v_base.add(@as(i64, db * 16)) }, .{
-            .packed_ = true,
-            .l1_hint = .cached,
-            .l2_hint = .cached,
-        });
+        const v_raw = loadVTile(b, td_v, lane, row, col_v_base.add(@as(i64, db * 16)), cfg);
         var v_masked = v_raw;
         inline for (0..tile_k) |kk| {
             const kp = tile_k_start.add(b.constant(.i32, @as(i32, @intCast(kk))));
@@ -472,24 +433,17 @@ fn processInteriorPair(
     const scale_log2e_v = b.splat(&.{rows_per_tile}, .f32, cfg.scale * log2e);
 
     const tiles_per_page = @divExact(cfg.page_size, tile_k);
-    const row0 = computeTileRow(b, block_table, span.seq_id, t_idx, cfg.page_size);
+    const row0 = common.computeTileRow(b, block_table, span.seq_id, t_idx, cfg.page_size);
     // When t_step == 1 and tiles_per_page is even (>= 2), caller aligns int_start to even so
     // t_idx and t_idx + 1 are guaranteed to lie in the same physical page.
     const row1 = if (t_step == 1 and tiles_per_page >= 2 and @rem(tiles_per_page, 2) == 0)
         row0.add(tile_k)
     else
-        computeTileRow(b, block_table, span.seq_id, t_idx.add(t_step), cfg.page_size);
+        common.computeTileRow(b, block_table, span.seq_id, t_idx.add(t_step), cfg.page_size);
 
     // 1. Compute S0 = Q @ K0^T and S1 = Q @ K1^T.
-    var s0_acc = b.splat(&.{rows_per_tile}, .f32, 0.0);
-    var s1_acc = b.splat(&.{rows_per_tile}, .f32, 0.0);
-    inline for (0..d_blocks) |db| {
-        const col_k = col_k_base.add(@as(i64, db * 8));
-        const k0_vec = td_k.load(.{ row0, col_k }, .{ .transpose = &.{ 1, 0 }, .l1_hint = .cached, .l2_hint = .cached });
-        const k1_vec = td_k.load(.{ row1, col_k }, .{ .transpose = &.{ 1, 0 }, .l1_hint = .cached, .l2_hint = .cached });
-        s0_acc = b.dpas(q_frags[db], k0_vec.bitCast(cfg.dtype), s0_acc, .{});
-        s1_acc = b.dpas(q_frags[db], k1_vec.bitCast(cfg.dtype), s1_acc, .{});
-    }
+    var s0_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row0, col_k_base);
+    var s1_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row1, col_k_base);
 
     if (cfg.n_d_sgs > 1) {
         for (0..active_rows) |r| {
@@ -537,20 +491,20 @@ fn processInteriorPair(
             const hg = hg_base.add(@as(i64, @intCast(r)));
             const h_safe = hkv.mul(group).add(hg).min(max_head_idx);
             const true_v = b.constant(.i1, true);
-            sc0 = sc0.add(loadRelBiasLog2(b, rel_bias, q_idx, h_safe, span.q_pos.sub(k0_pos), true_v, cfg.bias_extent));
-            sc1 = sc1.add(loadRelBiasLog2(b, rel_bias, q_idx, h_safe, span.q_pos.sub(k1_pos), true_v, cfg.bias_extent));
+            sc0 = sc0.add(common.loadRelBiasLog2(b, rel_bias, q_idx, h_safe, span.q_pos.sub(k0_pos), true_v, cfg.bias_extent));
+            sc1 = sc1.add(common.loadRelBiasLog2(b, rel_bias, q_idx, h_safe, span.q_pos.sub(k1_pos), true_v, cfg.bias_extent));
         }
-        const m_pair = warpMax16(fmax(sc0, sc1));
+        const m_pair = common.warpMax16(common.fmax(sc0, sc1));
         const m_old = m_old_vec.extract(&.{@as(i64, @intCast(r))});
         const l_old = l_old_vec.extract(&.{@as(i64, @intCast(r))});
         const is_first = l_old.eq(zero_f);
-        const m_new = is_first.select(m_pair, fmax(m_old, m_pair));
+        const m_new = is_first.select(m_pair, common.fmax(m_old, m_pair));
         const m_diff = is_first.select(zero_f, m_old.sub(m_new));
         const alpha = is_first.select(zero_f, m_diff.exp2());
 
         const p0_f32 = sc0.sub(m_new).exp2();
         const p1_f32 = sc1.sub(m_new).exp2();
-        const l_pair = warpSum16(p0_f32.add(p1_f32));
+        const l_pair = common.warpSum16(p0_f32.add(p1_f32));
         const l_new = l_old.mul(alpha).add(l_pair);
 
         m_next_vec = m_next_vec.insert(&.{@as(i64, @intCast(r))}, m_new);
@@ -567,8 +521,8 @@ fn processInteriorPair(
     inline for (0..d_blocks) |db| {
         const col_v = col_v_base.add(@as(i64, db * 16));
         const o_scaled = state[2 + db].mul(alpha_vec);
-        const v0_frag = td_v.load(.{ row0, col_v }, .{ .packed_ = true, .l1_hint = .cached, .l2_hint = .cached });
-        const v1_frag = td_v.load(.{ row1, col_v }, .{ .packed_ = true, .l1_hint = .cached, .l2_hint = .cached });
+        const v0_frag = loadVTile(b, td_v, lane, row0, col_v, cfg);
+        const v1_frag = loadVTile(b, td_v, lane, row1, col_v, cfg);
         const o_mid = b.dpas(p0_frag, v0_frag, o_scaled, .{});
         next_state[2 + db] = b.dpas(p1_frag, v1_frag, o_mid, .{});
     }
@@ -647,7 +601,8 @@ fn runDecodeImpl(
     std.debug.assert(n_d_sgs == 1 or n_k_sgs == 1);
 
     const d_per_sg: i64 = @intCast(d_blocks * 16);
-    const d_per_sg_i32: i64 = @intCast(d_blocks * 8);
+    const fp8_kv = common.isFp8(cfg.kv_dtype);
+    const d_per_sg_i32: i64 = if (fp8_kv) @intCast(d_blocks * 4) else @intCast(d_blocks * 8);
 
     const a = if (is_split_k) PagedDecodeSplitK.Kernel.args(b) else PagedDecodeDirect.Kernel.args(b);
 
@@ -746,9 +701,16 @@ fn runDecodeImpl(
                 q_frags[db] = qf;
             }
 
-            const td_k = a.k_i32.ndDesc(&.{ tile_k, 8 }, .{});
-            const td_v = a.v_2d.ndDesc(&.{ tile_k, 16 }, .{});
-            const col_k_base = hkv.mul(@divExact(cfg.head_dim, 2)).add(if (n_d_sgs > 1) d_sg.mul(d_per_sg_i32) else b.index(0));
+            const td_k = if (fp8_kv and d_blocks % 2 != 0)
+                a.k_i32
+            else
+                a.k_i32.ndDesc(&.{ tile_k, 8 }, .{});
+            const td_v = if (fp8_kv)
+                a.v_2d
+            else
+                a.v_2d.ndDesc(&.{ tile_k, 16 }, .{});
+            const k_head_words = if (fp8_kv) @divExact(cfg.head_dim, 4) else @divExact(cfg.head_dim, 2);
+            const col_k_base = hkv.mul(k_head_words).add(if (n_d_sgs > 1) d_sg.mul(d_per_sg_i32) else b.index(0));
             const col_v_base = hkv.mul(cfg.head_dim).add(d_sg_base);
 
             var init_state: [N_STATE]Value = undefined;
@@ -931,7 +893,7 @@ fn runDecodeImpl(
                             const l_k = b.memrefLoad(slm_l, .{ ks, r_idx });
                             const m_k = b.memrefLoad(slm_m, .{ ks, r_idx });
                             const valid_k = l_k.gt(zero_f);
-                            m_max = valid_k.select(fmax(m_max, m_k), m_max);
+                            m_max = valid_k.select(common.fmax(m_max, m_k), m_max);
                             any_nz = any_nz.bitOr(valid_k);
                         }
 
@@ -964,7 +926,7 @@ fn runDecodeImpl(
                                 l0.close();
                             }
                         } else {
-                            const out_scale = finalizeScale(b, m_max, l_acc, a.sinks, q_idx, h, cfg.has_sinks);
+                            const out_scale = common.finalizeScale(b, m_max, l_acc, a.sinks, q_idx, h, cfg.has_sinks);
                             inline for (0..d_blocks) |db| {
                                 b.memrefStore(o_acc[db].mul(out_scale).to(cfg.dtype), a.out, .{ q_idx, h, lane.add(@as(i64, db * 16)) });
                             }
@@ -1032,7 +994,7 @@ fn runDecodeImpl(
                     var row_if = b.openIf(hg.lt(group_idx));
                     {
                         const h = hkv.mul(group).add(hg);
-                        const out_scale = finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
+                        const out_scale = common.finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
                         inline for (0..d_blocks) |db| {
                             const o_r = work_if.results[2 + db].extract(&.{@as(i64, @intCast(r))});
                             b.memrefStore(o_r.mul(out_scale).to(cfg.dtype), a.out, .{ q_idx, h, d_sg_base.add(lane).add(@as(i64, db * 16)) });
@@ -1041,7 +1003,7 @@ fn runDecodeImpl(
                     }
                 } else {
                     const h = hkv.mul(group).add(hg);
-                    const out_scale = finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
+                    const out_scale = common.finalizeScale(b, m_r, l_r, a.sinks, q_idx, h, cfg.has_sinks);
                     inline for (0..d_blocks) |db| {
                         const o_r = work_if.results[2 + db].extract(&.{@as(i64, @intCast(r))});
                         b.memrefStore(o_r.mul(out_scale).to(cfg.dtype), a.out, .{ q_idx, h, d_sg_base.add(lane).add(@as(i64, db * 16)) });
@@ -1169,9 +1131,9 @@ pub const PagedDecodeReduce = struct {
                 const l_s = b.memrefLoad(a.segm_l, .{ q_idx, h, s_safe });
                 const m_s = b.memrefLoad(a.segm_m, .{ q_idx, h, s_safe });
                 const valid_s = in_bounds.bitAnd(l_s.gt(zero_f));
-                const m_chunk = warpMax16(valid_s.select(m_s, neg_large_v));
-                const any_chunk = warpMax16(valid_s.select(one_f, zero_f)).gt(zero_f);
-                m_global = any_chunk.select(fmax(m_global, m_chunk), m_global);
+                const m_chunk = common.warpMax16(valid_s.select(m_s, neg_large_v));
+                const any_chunk = common.warpMax16(valid_s.select(one_f, zero_f)).gt(zero_f);
+                m_global = any_chunk.select(common.fmax(m_global, m_chunk), m_global);
                 any_valid = any_valid.bitOr(any_chunk);
             }
 
@@ -1181,8 +1143,8 @@ pub const PagedDecodeReduce = struct {
                 var l_init = zero_f;
                 if (cfg.has_sinks) {
                     const s = b.memrefLoad(a.sinks, .{ q_idx, h }).mul(log2e);
-                    const s_valid = s.gt(b.constant(.f32, sink_valid_threshold));
-                    m_final = s_valid.select(fmax(m_global, s), m_global);
+                    const s_valid = s.gt(b.constant(.f32, common.sink_valid_threshold));
+                    m_final = s_valid.select(common.fmax(m_global, s), m_global);
                     const s_diff = s_valid.select(s.sub(m_final), b.constant(.f32, -1000.0));
                     l_init = s_valid.select(s_diff.exp2(), zero_f);
                 }
@@ -1243,3 +1205,136 @@ pub const PagedDecodeReduce = struct {
         }
     }
 };
+
+// =============================================================================
+// CPU / MLIR verification tests (zero GPU)
+// =============================================================================
+
+fn verifyMlirIr(ir: [:0]const u8) !void {
+    const ctx = try xe.newContext();
+    defer ctx.deinit();
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+test "chooseSplitPlan scales dynamically across 16, 20, 32, and 64 Xe cores" {
+    // Small-batch long decode (B=1, hkv=2, group=8, hd=128, 8192 tokens = 512 tiles).
+    const p16 = chooseSplitPlan(1, 2, 8, 128, 512, 16, 16);
+    const p20 = chooseSplitPlan(1, 2, 8, 128, 512, 16, 20);
+    const p32 = chooseSplitPlan(1, 2, 8, 128, 512, 16, 32);
+    const p64 = chooseSplitPlan(1, 2, 8, 128, 512, 16, 64);
+    const p0 = chooseSplitPlan(1, 2, 8, 128, 512, 16, 0);
+    const p256_xve = chooseSplitPlan(1, 2, 8, 128, 512, 16, 256);
+
+    try std.testing.expectEqual(@as(i64, 16), p16.grid_splits);
+    try std.testing.expectEqual(@as(i64, 16), p20.grid_splits);
+    try std.testing.expectEqual(@as(i64, 32), p32.grid_splits);
+    try std.testing.expectEqual(@as(i64, 64), p64.grid_splits);
+    try std.testing.expectEqual(p32, p0);
+    try std.testing.expectEqual(p32, p256_xve);
+
+    // Medium batch (base_wgs = 16, 512 tiles): splits scale smoothly with core count.
+    const m16 = chooseSplitPlan(8, 2, 8, 128, 512, 16, 16);
+    const m32 = chooseSplitPlan(8, 2, 8, 128, 512, 16, 32);
+    const m64 = chooseSplitPlan(8, 2, 8, 128, 512, 16, 64);
+    try std.testing.expect(m16.grid_splits <= m32.grid_splits and m32.grid_splits <= m64.grid_splits);
+    try std.testing.expect(m64.grid_splits > m16.grid_splits);
+
+    // Wide head (hd=256, n_d_sgs=2): splits scale across 16, 20, 32, 64 cores.
+    const w16 = chooseSplitPlan(1, 2, 8, 256, 256, 16, 16);
+    const w20 = chooseSplitPlan(1, 2, 8, 256, 256, 16, 20);
+    const w32 = chooseSplitPlan(1, 2, 8, 256, 256, 16, 32);
+    const w64 = chooseSplitPlan(1, 2, 8, 256, 256, 16, 64);
+    try std.testing.expectEqual(@as(i64, 2), w32.n_d_sgs);
+    try std.testing.expect(w16.grid_splits <= w20.grid_splits and w20.grid_splits <= w32.grid_splits and w32.grid_splits <= w64.grid_splits);
+    try std.testing.expect(w64.grid_splits > w16.grid_splits);
+}
+
+test "PagedDecodeDirect and PagedDecodeSplitK emit verified MLIR for FP8 KV caches" {
+    const allocator = std.testing.allocator;
+
+    // 1. Even d_blocks (hd=128) with f8e4m3fn + bf16 and f8e5m2 + f16.
+    inline for (.{ .{ zml.DataType.bf16, DType.f8e4m3fn }, .{ zml.DataType.f16, DType.f8e5m2 } }) |pair| {
+        const q_zml_dt = pair[0];
+        const kv_xe_dt = pair[1];
+        const cfg: DecodeConfig = .{
+            .dtype = xe.from(q_zml_dt),
+            .kv_dtype = kv_xe_dt,
+            .total_q_tokens = 4,
+            .num_heads = 16,
+            .num_kv_heads = 2,
+            .head_dim = 128,
+            .page_size = 16,
+            .num_seqs = 4,
+            .max_blocks = 32,
+            .causal = true,
+            .sliding_window = -1,
+            .scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .has_sinks = true,
+            .bias_extent = 0,
+            .grid_splits = 1,
+            .n_k_sgs = 4,
+            .n_d_sgs = 1,
+        };
+        const shapes = [_]zml.Shape{
+            .init(.{ 4, 16, 128 }, q_zml_dt),
+            .init(.{ 1024, 64 }, .i32),
+            .init(.{ 1024, 256 }, .u8),
+            .init(.{ 4, 32 }, .i32),
+            .init(.{4}, .i32),
+            .init(.{5}, .i32),
+            .init(.{ 4, 16 }, .f32),
+            .init(.{ 1, 1, 1 }, .f32),
+            .init(.{ 4, 16, 128 }, q_zml_dt),
+        };
+        const ir = try PagedDecodeDirect.Kernel.emit(allocator, cfg, &shapes);
+        defer allocator.free(ir);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "xegpu.dpas") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tensor_desc<16x16xi8>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "packed") == null);
+        try verifyMlirIr(ir);
+    }
+
+    // 2. Odd d_blocks (hd=48, 3 d_blocks -> coalesced memref loads) + Split-K with f8e4m3fn KV.
+    {
+        const cfg: DecodeConfig = .{
+            .dtype = .bf16,
+            .kv_dtype = .f8e4m3fn,
+            .total_q_tokens = 2,
+            .num_heads = 8,
+            .num_kv_heads = 2,
+            .head_dim = 48,
+            .page_size = 16,
+            .num_seqs = 2,
+            .max_blocks = 64,
+            .causal = true,
+            .sliding_window = -1,
+            .scale = 1.0 / @sqrt(@as(f32, 48.0)),
+            .has_sinks = false,
+            .bias_extent = 0,
+            .grid_splits = 8,
+            .n_k_sgs = 4,
+            .n_d_sgs = 1,
+        };
+        const shapes = [_]zml.Shape{
+            .init(.{ 2, 8, 48 }, .bf16),
+            .init(.{ 1024, 24 }, .i32),
+            .init(.{ 1024, 96 }, .u8),
+            .init(.{ 2, 64 }, .i32),
+            .init(.{2}, .i32),
+            .init(.{3}, .i32),
+            .init(.{ 1, 1, 1 }, .f32),
+            .init(.{ 2, 8, 8, 48 }, .f32),
+            .init(.{ 2, 8, 8 }, .f32),
+            .init(.{ 2, 8, 8 }, .f32),
+        };
+        const ir = try PagedDecodeSplitK.Kernel.emit(allocator, cfg, &shapes);
+        defer allocator.free(ir);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "xegpu.dpas") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tensor_desc<16x4xi32>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tensor_desc<16x16xi8>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "packed") == null);
+        try verifyMlirIr(ir);
+    }
+}

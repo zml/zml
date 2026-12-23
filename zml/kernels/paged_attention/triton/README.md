@@ -1,6 +1,6 @@
 # Triton paged attention
 
-This backend is automatically selected for CUDA, ROCm, and oneAPI. See the
+This backend is automatically selected for CUDA and ROCm. See the
 [parent README](../README.md) for the attention equation, packed sequence
 metadata, and page addressing contract.
 
@@ -14,8 +14,7 @@ matching sequence metadata.
 For standard masks, the wrapper chooses between a 2D kernel and a 3D split-key
 kernel followed by segment reduction. Prefill uses the 2D path; all-decode
 batches select a path based on batch size and KV head count. Explicit indices
-use the dedicated sparse path described below. oneAPI forces split-key execution for
-all-decode batches and has a specialized path for standard masks. Segment
+use the dedicated sparse path described below. Segment
 reduction combines softmax maxima, exponential sums, and weighted values to
 preserve one normalization over the key range.
 

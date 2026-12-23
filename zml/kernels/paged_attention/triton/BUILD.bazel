@@ -5,7 +5,6 @@ zig_library(
     srcs = [
         "sparse_unified_attention.zig",
         "unified_attention.zig",
-        "unified_attention_oneapi.zig",
     ],
     import_name = "zml/kernels/paged_attention/triton",
     main = "triton.zig",

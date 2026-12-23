@@ -22,6 +22,7 @@ pub const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightP
 pub const stablehlo = @import("zml/kernels/moe/stablehlo");
 pub const tcl = @import("zml/kernels/moe/tcl");
 pub const triton = @import("zml/kernels/moe/triton");
+pub const xegpu = @import("zml/kernels/moe/xegpu");
 
 const log = std.log.scoped(.@"zml/moe");
 
@@ -37,6 +38,7 @@ pub const Backend = enum {
     mosaic_tpu,
     metal,
     tcl,
+    xegpu,
 
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
@@ -65,9 +67,10 @@ pub const Backend = enum {
                 };
             },
             .oneapi => b: {
-                const s = scheme orelse break :b .triton;
+                const s = scheme orelse break :b if (dtype == .bf16 or dtype == .f16 or dtype == .f32) .xegpu else error.UnsupportedQuantization;
                 break :b switch (s) {
-                    .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .triton,
+                    .fp8_block128, .fp8_per_tensor, .fp8_per_channel, .fp8_block32, .mxfp8 => if (dtype == .f8e4m3fn or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
+                    .mxfp4, .nvfp4 => if (dtype == .f4e2m1 or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
                 };
             },
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
@@ -98,12 +101,13 @@ pub const Backend = enum {
                 else => false,
             },
             .triton => switch (platform.target) {
-                .cuda, .rocm, .oneapi => true,
+                .cuda, .rocm => true,
                 else => false,
             },
             .mosaic_tpu => platform.target == .tpu,
             .metal => platform.target == .metal,
             .tcl => platform.target == .furiosa,
+            .xegpu => platform.target == .oneapi,
         };
     }
 
@@ -116,7 +120,7 @@ pub const Backend = enum {
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
             } else error.UnsupportedQuantization,
-            .mosaic_tpu, .metal, .tcl => .{ .gate_up = .concatenated, .packing = .plain },
+            .mosaic_tpu, .metal, .tcl, .xegpu => .{ .gate_up = .concatenated, .packing = .plain },
             .triton, .fly => if (scheme == .mxfp4) .{ .gate_up = .row_interleaved_1, .packing = .plain } else .{ .gate_up = .concatenated, .packing = .plain },
         };
     }
@@ -245,6 +249,7 @@ pub fn forwardMoe(
                 .mosaic_tpu => mosaic_tpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
+                .xegpu => xegpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
             return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
@@ -299,4 +304,32 @@ pub fn forwardMoe(
         },
         .out_specs = partitioning.out_specs,
     });
+}
+
+test "Backend.xegpu contract" {
+    var cpu_platform: zml.Platform = undefined;
+    cpu_platform.target = .cpu;
+    var oneapi_platform: zml.Platform = undefined;
+    oneapi_platform.target = .oneapi;
+
+    try std.testing.expect(!Backend.xegpu.isAvailable(&cpu_platform));
+    try std.testing.expect(Backend.xegpu.isAvailable(&oneapi_platform));
+    try std.testing.expect(!Backend.triton.isAvailable(&oneapi_platform));
+
+    const plain_concat: ExpertsLayout = .{ .gate_up = .concatenated, .packing = .plain };
+    try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(null));
+    inline for (std.enums.values(Quantization.Scheme)) |scheme| {
+        try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(scheme));
+    }
+
+    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .bf16));
+    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f16));
+    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f32));
+    for ([_]Quantization.Scheme{ .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32, .mxfp8 }) |scheme| {
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f8e4m3fn));
+    }
+    for ([_]Quantization.Scheme{ .mxfp4, .nvfp4 }) |scheme| {
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f4e2m1));
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .u8));
+    }
 }

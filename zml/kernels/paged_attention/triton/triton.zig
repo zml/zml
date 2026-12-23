@@ -6,18 +6,11 @@ const zml = @import("zml/core");
 const triton = zml.kernel.triton;
 
 const kernels = @import("unified_attention.zig");
-const kernels_oneapi = @import("unified_attention_oneapi.zig");
 const kernels_sparse = @import("sparse_unified_attention.zig");
 
 const log = std.log.scoped(.@"zml/attention/triton");
 
-fn isOneapiTarget() bool {
-    return zml.Compiler.current().platform.target == .oneapi;
-}
-
 fn use2dKernel(all_decode: bool, batch_size: usize, num_kv_heads: usize) bool {
-    // Intel decode spills the 2D whole-sequence kernel; force the 3D split-K path.
-    if (all_decode and isOneapiTarget()) return false;
     // prefill uses 2D; decode uses 3D until the batch is large enough to
     // provide at least 128 2D launch programs across KV heads.
     if (all_decode) {
@@ -60,48 +53,7 @@ fn isCudaComputeCapability(expected: zml.platform.cuda.ComputeCapability) bool {
 /// Triton codegen bug is not diagnosed; this only keeps us out of it.
 const max_query_tile_elements: usize = 16 * 1024;
 
-const PrefillTile = struct {
-    query_rows: usize,
-    kv_rows: usize,
-};
-
-fn fitOneapiPrefillTile(args: struct {
-    preferred: PrefillTile,
-    min_query_rows: usize,
-    head_bytes: usize,
-    shared_bytes: usize,
-}) ?PrefillTile {
-    // The single-stage kernel stages Q [M, H], K [H, N] and V [N, H]
-    // in shared local memory. H is the padded head width. With M = N = 64
-    // and 512-wide BF16 heads, (M + 2 * N) * H * 2 is 192 KiB, above
-    // the B70's 128 KiB limit. Keep the query tile while a 16-key tile
-    // fits, then reduce both dimensions as needed to fit the device.
-    const shared_rows = args.shared_bytes / args.head_bytes;
-    const min_kv_rows: usize = @min(args.preferred.kv_rows, 16);
-    const query_rows = @min(args.preferred.query_rows, std.math.floorPowerOfTwo(usize, shared_rows -| 2 * min_kv_rows));
-    if (query_rows < args.min_query_rows) return null;
-    const kv_rows = @min(args.preferred.kv_rows, std.math.floorPowerOfTwo(usize, (shared_rows - query_rows) / 2));
-    return .{ .query_rows = query_rows, .kv_rows = kv_rows };
-}
-
-test "OneAPI prefill tiles fit B70 shared memory for wide heads" {
-    for ([_]struct { head_dim: usize, query_rows: usize, expected: PrefillTile }{
-        .{ .head_dim = 256, .query_rows = 64, .expected = .{ .query_rows = 64, .kv_rows = 64 } },
-        .{ .head_dim = 512, .query_rows = 64, .expected = .{ .query_rows = 64, .kv_rows = 32 } },
-        .{ .head_dim = 512, .query_rows = 16, .expected = .{ .query_rows = 16, .kv_rows = 32 } },
-        .{ .head_dim = 1024, .query_rows = 64, .expected = .{ .query_rows = 32, .kv_rows = 16 } },
-        .{ .head_dim = 1024, .query_rows = 16, .expected = .{ .query_rows = 16, .kv_rows = 16 } },
-    }) |case| {
-        try std.testing.expectEqual(@as(?PrefillTile, case.expected), fitOneapiPrefillTile(.{
-            .preferred = .{ .query_rows = case.query_rows, .kv_rows = 64 },
-            .min_query_rows = 8,
-            .head_bytes = case.head_dim * zml.DataType.bf16.sizeOf(),
-            .shared_bytes = 128 * 1024,
-        }));
-    }
-}
-
-fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Config2D {
+fn select2dConfig(options: paged.PagedAttentionOptions) Config2D {
     const max_num_stages_2d: usize = if (options.head_dim <= 128) 4 else 2;
     const long_prefill = options.max_seqlen_q >= 256;
 
@@ -129,27 +81,6 @@ fn select2dConfig(options: paged.PagedAttentionOptions, element_bytes: usize) Co
         }
         num_stages_2d = 1;
         num_warps = 4;
-    }
-    const platform = zml.Compiler.current().platform;
-    if (platform.target == .oneapi) {
-        if (long_prefill and options.head_dim >= 256) {
-            tile_size = 64;
-            num_warps = 32;
-        }
-        var shared_bytes: usize = std.math.maxInt(usize);
-        for (platform.devices) |device| {
-            const limit = device.pjrt_desc.attribute(platform.pjrt_api, "shared_memory_per_block_optin") orelse
-                stdx.debug.panic("OneAPI device did not report its shared local memory limit", .{});
-            shared_bytes = @min(shared_bytes, @as(usize, @intCast(limit.int64)));
-        }
-        const tile = fitOneapiPrefillTile(.{
-            .preferred = .{ .query_rows = block_m, .kv_rows = tile_size },
-            .min_query_rows = options.numQueriesPerKv(),
-            .head_bytes = std.math.ceilPowerOfTwoAssert(usize, options.head_dim) * element_bytes,
-            .shared_bytes = shared_bytes,
-        }) orelse stdx.debug.panic("OneAPI prefill tiles for head width {d} exceed the {d}-byte shared local memory limit", .{ options.head_dim, shared_bytes });
-        block_m = tile.query_rows;
-        tile_size = tile.kv_rows;
     }
     block_q = block_m / options.numQueriesPerKv();
     const total_q_blocks = options.num_tokens / block_q + options.batch_size;
@@ -188,18 +119,15 @@ pub const Config3D = struct {
 
 fn select3dConfig(options: paged.PagedAttentionOptions) Config3D {
     var reduce_num_warps: usize = 2;
-    // Intel decode needs more warps to spread the work and avoid register spill.
-    const attn_warps: usize = if (options.all_decode and isOneapiTarget()) 8 else 2;
+    const attn_warps: usize = 2;
     const tile_size = options.block_size;
 
     //const MAX_SEGMENTS: usize = @min(128, std.math.divCeil(usize, max_seqlen_k, tile_size));
     var num_segments = std.math.divCeil(usize, options.target_num_prgms, options.num_2d_prgms) catch unreachable;
     num_segments = std.math.ceilPowerOfTwoAssert(usize, num_segments);
     num_segments = @min(num_segments, 128);
-    if (options.all_decode and !isOneapiTarget()) {
-        // Keep the number of segments small to then limit reduce cost
-        // Didn't change the computation of Intel decode at the momment
-        // Need to be tested
+    if (options.all_decode) {
+        // Keep the number of segments small to then limit reduce cost.
         num_segments = @min(num_segments, 16);
     }
     const min_segments: usize = if (tile_size <= 16) 16 else 8;
@@ -337,12 +265,7 @@ pub const paged = struct {
         const num_heads: usize = @intCast(q.dim(.hkv) * q.dim(.hg));
         const num_kv_heads: usize = @intCast(k_cache.dim(.hkv));
         const num_queries_per_kv: usize = num_heads / num_kv_heads;
-        // Intel decode: pack exactly one GQA group per tile (block_q == 1) so the
-        // single decode query token doesn't carry masked-out fp32 acc lanes.
-        // oneAPI decode keeps one GQA group per tile, padded to a power of two so tt.make_range emits legal Triton IR.
-        const block_m: usize = if (!parameters.options_.is_prefill and isOneapiTarget())
-            std.math.ceilPowerOfTwoAssert(usize, num_queries_per_kv)
-        else if (num_queries_per_kv <= 16) 16 else std.math.ceilPowerOfTwoAssert(usize, num_queries_per_kv);
+        const block_m: usize = if (num_queries_per_kv <= 16) 16 else std.math.ceilPowerOfTwoAssert(usize, num_queries_per_kv);
         const block_q: usize = block_m / num_queries_per_kv;
         const num_tokens: usize = @intCast(q.dim(.b));
         const num_seqs: usize = @intCast(parameters.block_table.dim(.b));
@@ -386,8 +309,6 @@ pub const paged = struct {
         );
         const output = if (use_2d_kernel)
             pagedAttention2d(parameters, q, k_cache, v_cache, opts, paged_attention_opts)
-        else if (isOneapiTarget())
-            pagedAttention3dOneapi(parameters, q, k_cache, v_cache, opts, paged_attention_opts)
         else
             pagedAttention3d(parameters, q, k_cache, v_cache, opts, paged_attention_opts);
 
@@ -483,7 +404,7 @@ pub const paged = struct {
             1,
         };
 
-        const warps: i32 = if (all_decode and isOneapiTarget()) 8 else 4;
+        const warps: i32 = 4;
 
         const output = kernels_sparse.KernelSparseAttention2dPtr.Kernel.call(inputs, .{
             .output = q.shape(),
@@ -601,9 +522,7 @@ pub const paged = struct {
     }
 
     pub fn pagedAttention2d(parameters: Parameters, q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, opts: AttentionOptions, paged_attention_opts: PagedAttentionOptions) zml.Tensor {
-        // FP8 cache tiles can be dequantized to the query dtype before the dot.
-        const element_bytes = @max(q.dtype().sizeOf(), k_cache.dtype().sizeOf(), v_cache.dtype().sizeOf());
-        const config = select2dConfig(paged_attention_opts, element_bytes);
+        const config = select2dConfig(paged_attention_opts);
         const k_strides = k_cache.shape().computeElementStrides().constSlice();
         const v_strides = v_cache.shape().computeElementStrides().constSlice();
 
@@ -805,143 +724,6 @@ pub const paged = struct {
                     @intCast(paged_attention_opts.num_heads),
                     1,
                 },
-                .num_stages = @intCast(config.reduce.num_stages),
-                .num_warps = @intCast(config.reduce.num_warps),
-            },
-        );
-
-        return output.output;
-    }
-
-    /// oneAPI/Intel specialization of pagedAttention3d: routes the attention pass to
-    /// the SIMD16-tuned kernel (compile-time KV strides, cached loads, same-page fast
-    /// path) while reusing the shared segment-reduce kernel. See unified_attention_oneapi.zig.
-    pub fn pagedAttention3dOneapi(parameters: Parameters, q: zml.Tensor, k_cache: zml.Tensor, v_cache: zml.Tensor, opts: AttentionOptions, paged_attention_opts: PagedAttentionOptions) zml.Tensor {
-        const config = select3dConfig(paged_attention_opts);
-
-        const head_size_padded: i64 = @intCast(std.math.ceilPowerOfTwoAssert(usize, paged_attention_opts.head_dim));
-
-        const k_strides = k_cache.shape().computeElementStrides().constSlice();
-        const v_strides = v_cache.shape().computeElementStrides().constSlice();
-
-        const attn_kernel_config: kernels_oneapi.KernelUnifiedAttention3dPtr.Config = .{
-            .q_dtype = triton.from(q.dtype()),
-            .kv_dtype = triton.from(k_cache.dtype()),
-            .num_query_heads = @intCast(paged_attention_opts.num_heads),
-            .num_queries_per_kv = @intCast(paged_attention_opts.numQueriesPerKv()),
-            .block_size = @intCast(paged_attention_opts.block_size),
-            .tile_size = @intCast(config.attention.tile_size),
-            .head_size = @intCast(paged_attention_opts.head_dim),
-            .head_size_padded = head_size_padded,
-            .use_alibi_slopes = false,
-            .use_qq_bias = false,
-            .use_softcap = false,
-            .use_sinks = (opts.sink != null),
-            .per_token_sinks = if (opts.sink) |sink| sink.rank() == 2 else false,
-            .rel_bias_extent = if (opts.rel_bias) |bias| bias.dim(.distance) else 0,
-            .rel_bias_dtype = if (opts.rel_bias) |bias| triton.from(bias.dtype()) else .f32,
-            .sliding_window = @intCast(paged_attention_opts.sliding_window),
-            .is_causal = opts.mask.isCausal(),
-            .block_q = @intCast(config.attention.block_q),
-            .block_m = @intCast(config.attention.block_m),
-            .num_segments_per_seq = @intCast(config.attention.num_segments_per_seq),
-            .all_decode = paged_attention_opts.all_decode,
-            .stride_k_cache_0 = k_strides[k_cache.axis(.page)],
-            .stride_k_cache_1 = k_strides[k_cache.axis(.k_chunk)],
-            .stride_k_cache_2 = k_strides[k_cache.axis(.hkv)],
-            .stride_v_cache_0 = v_strides[v_cache.axis(.page)],
-            .stride_v_cache_1 = v_strides[v_cache.axis(.k_chunk)],
-            .stride_v_cache_2 = v_strides[v_cache.axis(.hkv)],
-            // Intel: keep KV loads cached (.none); the streaming .cg hint lowers to
-            // fully-uncached here and defeats the L2 prefetcher.
-            .kv_cache_modifier = .none,
-        };
-        log.debug("pagedAttention3dOneapi attention config: {any}", .{attn_kernel_config});
-
-        const reduce_kernel_config: kernels.ReduceSegmentsPtr.Config = .{
-            .o_dtype = triton.from(q.dtype()),
-            .num_query_heads = @intCast(paged_attention_opts.num_heads),
-            .tile_size = @intCast(config.reduce.tile_size),
-            .head_size = @intCast(paged_attention_opts.head_dim),
-            .head_size_padded = head_size_padded,
-            .block_q = @intCast(config.reduce.block_q),
-            .num_segments_per_seq = @intCast(config.reduce.num_segments_per_seq),
-            .use_fp8 = false,
-        };
-        log.debug("pagedAttention3d reduce config: {any}", .{reduce_kernel_config});
-
-        const dummy: zml.Tensor = .scalar(0, .i8);
-        const block_table_strides = parameters.block_table.shape().computeElementStrides().constSlice();
-
-        const q_shape = q.shape().mergeAxes(.{ .h = .{ .hkv, .hg } });
-        const q_strides = q_shape.computeElementStrides().constSlice();
-
-        const scale: f32 = paged_attention_opts.scale orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(q.dim(.hd)))));
-        const num_seqs = parameters.block_table.dim(0);
-
-        const attn_grid: [3]i32 = .{ @intCast(config.attention.total_q_blocks), @intCast(paged_attention_opts.num_kv_heads), @intCast(config.attention.num_segments_per_seq) };
-
-        const sink = if (opts.sink) |sink| (if (sink.rank() == 2) sink.transpose(.{ .b, .h }) else sink).convert(.f32) else dummy;
-        const rel_bias = if (opts.rel_bias) |bias| bias.transpose(.{ .b, .h, .distance }) else dummy;
-
-        const attn_output = kernels_oneapi.KernelUnifiedAttention3dPtr.Kernel.call(
-            .{
-                .query_ptr = q,
-                .key_cache_ptr = k_cache,
-                .value_cache_ptr = v_cache,
-                .sink_ptr = sink,
-                .block_tables_ptr = parameters.block_table,
-                .seq_lens_ptr = parameters.seq_lens,
-                .alibi_slopes_ptr = dummy,
-                .qq_bias_ptr = dummy,
-                .rel_bias_ptr = rel_bias,
-                .scale_ptr = .scalar(scale, .f32),
-                .k_scale_ptr = dummy,
-                .v_scale_ptr = dummy,
-                .softcap_ptr = dummy,
-                .block_table_stride_ptr = .scalar(block_table_strides[0], .i64),
-                .query_stride_0_ptr = .scalar(q_strides[0], .i64),
-                .query_stride_1_ptr = .scalar(q_strides[1], .i64),
-                .qq_bias_stride_0_ptr = dummy,
-                .stride_k_cache_0_ptr = .scalar(k_strides[k_cache.axis(.page)], .i64),
-                .stride_k_cache_1_ptr = .scalar(k_strides[k_cache.axis(.k_chunk)], .i64),
-                .stride_k_cache_2_ptr = .scalar(k_strides[k_cache.axis(.hkv)], .i64),
-                .stride_v_cache_0_ptr = .scalar(v_strides[v_cache.axis(.page)], .i64),
-                .stride_v_cache_1_ptr = .scalar(v_strides[v_cache.axis(.k_chunk)], .i64),
-                .stride_v_cache_2_ptr = .scalar(v_strides[v_cache.axis(.hkv)], .i64),
-                .query_start_len_ptr = parameters.query_start_len,
-                .num_seqs_ptr = .scalar(num_seqs, .i32),
-            },
-            .{
-                .segm_output = zml.Shape.init(.{ paged_attention_opts.num_tokens, paged_attention_opts.num_heads, config.attention.num_segments_per_seq, std.math.ceilPowerOfTwoAssert(usize, paged_attention_opts.head_dim) }, .f32),
-                .segm_max = zml.Shape.init(.{ paged_attention_opts.num_tokens, paged_attention_opts.num_heads, config.attention.num_segments_per_seq }, .f32),
-                .segm_expsum = zml.Shape.init(.{ paged_attention_opts.num_tokens, paged_attention_opts.num_heads, config.attention.num_segments_per_seq }, .f32),
-            },
-            .{
-                .cfg = attn_kernel_config,
-                .grid = attn_grid,
-                .num_stages = @intCast(config.attention.num_stages),
-                .num_warps = @intCast(config.attention.num_warps),
-            },
-        );
-
-        const output = kernels.ReduceSegmentsPtr.Kernel.call(
-            .{
-                .segm_output_ptr = attn_output.segm_output,
-                .segm_max_ptr = attn_output.segm_max,
-                .segm_expsum_ptr = attn_output.segm_expsum,
-                .seq_lens_ptr = parameters.seq_lens,
-                .num_seqs_ptr = .scalar(num_seqs, .i32),
-                .out_scale_inv_ptr = dummy,
-                .output_stride_0_ptr = .scalar(q_strides[0], .i64),
-                .output_stride_1_ptr = .scalar(q_strides[1], .i64),
-                .block_table_stride_ptr = .scalar(block_table_strides[0], .i64),
-                .query_start_len_ptr = parameters.query_start_len,
-            },
-            .{ .output = q.shape() },
-            .{
-                .cfg = reduce_kernel_config,
-                .grid = .{ @intCast(paged_attention_opts.num_tokens), @intCast(paged_attention_opts.num_heads), 1 },
                 .num_stages = @intCast(config.reduce.num_stages),
                 .num_warps = @intCast(config.reduce.num_warps),
             },

@@ -28,21 +28,23 @@ const mlir = @import("mlir");
 const zml = @import("zml/core");
 const xe = zml.kernel.xegpu;
 
+const common = @import("common.zig");
+
 const Builder = xe.Builder;
 const DType = xe.DType;
 const FinishError = xe.FinishError;
 const Value = xe.Value;
 
-const log2e: f32 = std.math.log2e;
-const neg_large: f32 = -3.4028234e+38;
-const sink_valid_threshold: f32 = -1.0e37;
-const tile_k: i64 = 16;
+const log2e = common.log2e;
+const neg_large = common.neg_large;
+const tile_k = common.tile_k;
 const dpas_m: i64 = 8;
 /// Xe2 LSC 2D block-load surface height is 24-bit.
 const max_surface_rows: i64 = 1 << 24;
 
 pub const PrefillConfig = struct {
     dtype: DType,
+    kv_dtype: DType,
     total_q_tokens: i64,
     num_heads: i64,
     num_kv_heads: i64,
@@ -76,6 +78,7 @@ pub fn dSubgroups(head_dim: i64) i64 {
 
 pub fn isEligible(
     dtype: DType,
+    kv_dtype: DType,
     num_heads: i64,
     num_kv_heads: i64,
     head_dim: i64,
@@ -83,10 +86,12 @@ pub fn isEligible(
     kv_rows: i64,
 ) bool {
     if (dtype != .bf16 and dtype != .f16) return false;
+    if (kv_dtype != dtype and !common.isFp8(kv_dtype)) return false;
     if (page_size < 16 or @rem(page_size, 16) != 0) return false;
     if (head_dim < 16 or @rem(head_dim, 16) != 0) return false;
     if (kv_rows <= 0 or kv_rows >= max_surface_rows) return false;
-    const row_bytes = num_kv_heads * head_dim * 2;
+    const kv_elem_bytes: i64 = if (common.isFp8(kv_dtype)) 1 else 2;
+    const row_bytes = num_kv_heads * head_dim * kv_elem_bytes;
     if (row_bytes < 64 or @rem(row_bytes, 16) != 0) return false;
     const group = @divExact(num_heads, num_kv_heads);
     if (head_dim <= 128) return group <= 128;
@@ -129,31 +134,6 @@ pub fn choosePlan(
     };
 }
 
-fn warpSum16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        x = x.add(x.shuffleXor(off, 16));
-    }
-    return x;
-}
-
-fn warpMax16(v: Value) Value {
-    var x = v;
-    inline for (.{ 8, 4, 2, 1 }) |off| {
-        const other = x.shuffleXor(off, 16);
-        x = x.gt(other).select(x, other);
-    }
-    return x;
-}
-
-fn fmax(a: Value, b_val: Value) Value {
-    return a.gt(b_val).select(a, b_val);
-}
-
-fn clampI32(v: Value, lo: anytype, hi: anytype) Value {
-    return v.max(lo).min(hi);
-}
-
 fn findSeqIdForBlock(b: *Builder, query_start_len: Value, q_block_id_i32: Value, num_seqs: i64, block_q: i64) Value {
     if (num_seqs <= 1) return b.constant(.i32, 0);
     const iters: i64 = @intCast(std.math.log2_int_ceil(u64, @intCast(num_seqs)));
@@ -175,73 +155,82 @@ fn findSeqIdForBlock(b: *Builder, query_start_len: Value, q_block_id_i32: Value,
     return loop.results[0];
 }
 
-fn computeTileRow(
-    b: *Builder,
-    block_table: Value,
-    seq_id: Value,
-    tile_idx: Value,
-    page_size: i64,
-) Value {
-    const tiles_per_page = @divExact(page_size, tile_k);
-    if (tiles_per_page == 1) {
-        const phys_page = b.memrefLoad(block_table, .{ seq_id, tile_idx }).toIndex();
-        return phys_page.mul(page_size);
+fn loadVTile(b: *Builder, v_src: Value, lane: Value, row: Value, col: Value, cfg: PrefillConfig) Value {
+    if (common.isFp8(cfg.kv_dtype)) {
+        // Xe2 IGC lacks the 8-bit 16x16 VNNI-packed 2D block load intrinsic
+        // (`__internal_intel_sub_group_2d_block_read_transform_8b_16r16x1c_cache_controls`).
+        // Load 16 FP8 rows per lane coalesced along D (`col + lane`), pack 4 bytes/dword,
+        // and unpack directly to `vector<16 x dtype>` in DPAS B order.
+        const col_l = col.add(lane);
+        const sh8 = b.constant(.i32, 8);
+        const sh16 = b.constant(.i32, 16);
+        const sh24 = b.constant(.i32, 24);
+        var w4 = b.splat(&.{4}, .i32, 0);
+        inline for (0..4) |w| {
+            const b0 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 0)), col_l }).toUnsigned(.i32);
+            const b1 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 1)), col_l }).toUnsigned(.i32);
+            const b2 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 2)), col_l }).toUnsigned(.i32);
+            const b3 = b.memrefLoad(v_src, .{ row.add(@as(i64, w * 4 + 3)), col_l }).toUnsigned(.i32);
+            const word = b0.bitOr(b1.shl(sh8)).bitOr(b2.shl(sh16)).bitOr(b3.shl(sh24));
+            w4 = w4.insert(&.{@as(i64, w)}, word);
+        }
+        return common.unpack4Fp8DwordsTo16(b, w4, cfg.kv_dtype, cfg.dtype);
     }
-    const tpp_u: u64 = @intCast(tiles_per_page);
-    if (std.math.isPowerOfTwo(tpp_u)) {
-        const shift: i32 = @intCast(std.math.log2_int(u64, tpp_u));
-        const mask: i32 = @intCast(tiles_per_page - 1);
-        const t_i32 = tile_idx.fromIndex(.i32);
-        const log_page = t_i32.shrU(b.constant(.i32, shift)).toIndex();
-        const in_page_tile = t_i32.bitAnd(b.constant(.i32, mask)).toIndex();
-        const phys_page = b.memrefLoad(block_table, .{ seq_id, log_page }).toIndex();
-        return phys_page.mul(page_size).add(in_page_tile.mul(tile_k));
-    }
-    const log_page = tile_idx.divUnsigned(tiles_per_page);
-    const in_page_tile = tile_idx.remUnsigned(tiles_per_page);
-    const phys_page = b.memrefLoad(block_table, .{ seq_id, log_page }).toIndex();
-    return phys_page.mul(page_size).add(in_page_tile.mul(tile_k));
+    return v_src.load(.{ row, col }, .{
+        .packed_ = true,
+        .l1_hint = .cached,
+        .l2_hint = .cached,
+    });
 }
 
-fn loadRelBiasLog2(
+fn accumQkTile(
+    comptime d_blocks: usize,
     b: *Builder,
-    rel_bias: Value,
-    q_idx: Value,
-    h_safe: Value,
-    distance: Value,
-    valid: Value,
-    bias_extent: i64,
+    cfg: PrefillConfig,
+    q_frags: [d_blocks]Value,
+    k_src: Value,
+    lane: Value,
+    row: Value,
+    col_k_base: Value,
 ) Value {
-    const zero = b.constant(.i32, 0);
-    const extent_v = b.constant(.i32, bias_extent);
-    const in_bias = valid.bitAnd(distance.ge(zero)).bitAnd(distance.lt(extent_v));
-    const safe_dist = clampI32(distance, zero, b.constant(.i32, bias_extent - 1));
-    const raw = b.memrefLoad(rel_bias, .{ q_idx, h_safe, safe_dist }).to(.f32);
-    return in_bias.select(raw.mul(log2e), b.constant(.f32, 0.0));
-}
-
-fn finalizeScale(
-    b: *Builder,
-    m: Value,
-    l: Value,
-    sinks: Value,
-    q_idx: Value,
-    h_safe: Value,
-    has_sinks: bool,
-) Value {
-    const zero_f = b.constant(.f32, 0.0);
-    const one_f = b.constant(.f32, 1.0);
-    if (!has_sinks) {
-        return l.gt(zero_f).select(one_f.div(l), zero_f);
+    var s_acc = b.splat(&.{dpas_m}, .f32, 0.0);
+    if (common.isFp8(cfg.kv_dtype)) {
+        if (d_blocks % 2 == 0) {
+            comptime var db: usize = 0;
+            inline while (db < d_blocks) : (db += 2) {
+                const k_w8 = k_src.load(.{ row, col_k_base.add(@as(i64, db * 4)) }, .{
+                    .transpose = &.{ 1, 0 },
+                    .l1_hint = .cached,
+                    .l2_hint = .cached,
+                });
+                const halves = common.split8To4(b, k_w8);
+                s_acc = b.dpas(q_frags[db], common.unpack4Fp8DwordsTo16(b, halves[0], cfg.kv_dtype, cfg.dtype), s_acc, .{});
+                s_acc = b.dpas(q_frags[db + 1], common.unpack4Fp8DwordsTo16(b, halves[1], cfg.kv_dtype, cfg.dtype), s_acc, .{});
+            }
+        } else {
+            // Xe2 IGC lacks the 16x4xi32 transpose 2D block load intrinsic.
+            // Lane `l` owns key `row + l` and loads 4 packed FP8 dwords along D.
+            const k_row = row.add(lane);
+            inline for (0..d_blocks) |db| {
+                var k_w4 = b.splat(&.{4}, .i32, 0);
+                inline for (0..4) |w| {
+                    const dw = b.memrefLoad(k_src, .{ k_row, col_k_base.add(@as(i64, db * 4 + w)) });
+                    k_w4 = k_w4.insert(&.{@as(i64, w)}, dw);
+                }
+                s_acc = b.dpas(q_frags[db], common.unpack4Fp8DwordsTo16(b, k_w4, cfg.kv_dtype, cfg.dtype), s_acc, .{});
+            }
+        }
+    } else {
+        inline for (0..d_blocks) |db| {
+            const k_vec = k_src.load(.{ row, col_k_base.add(@as(i64, db * 8)) }, .{
+                .transpose = &.{ 1, 0 },
+                .l1_hint = .cached,
+                .l2_hint = .cached,
+            });
+            s_acc = b.dpas(q_frags[db], k_vec.bitCast(cfg.dtype), s_acc, .{});
+        }
     }
-    const s = b.memrefLoad(sinks, .{ q_idx, h_safe }).mul(log2e);
-    const s_valid = s.gt(b.constant(.f32, sink_valid_threshold));
-    const m_final = s_valid.select(fmax(m, s), m);
-    const alpha_f = m.sub(m_final).exp2();
-    const s_diff = s_valid.select(s.sub(m_final), b.constant(.f32, -1000.0));
-    const sink_w = s_valid.select(s_diff.exp2(), zero_f);
-    const l_final = l.mul(alpha_f).add(sink_w);
-    return l.gt(zero_f).bitAnd(l_final.gt(zero_f)).select(alpha_f.div(l_final), zero_f);
+    return s_acc;
 }
 
 const RowMeta = struct {
@@ -281,17 +270,9 @@ fn processMaskedTile(
     const neg_large_v = b.constant(.f32, neg_large);
     const scale_log2e_v = b.splat(&.{dpas_m}, .f32, cfg.scale * log2e);
 
-    const row = computeTileRow(b, block_table, seq_id, t_idx, cfg.page_size);
+    const row = common.computeTileRow(b, block_table, seq_id, t_idx, cfg.page_size);
 
-    var s_acc = b.splat(&.{dpas_m}, .f32, 0.0);
-    inline for (0..d_blocks) |db| {
-        const k_vec = td_k.load(.{ row, col_k_base.add(@as(i64, db * 8)) }, .{
-            .transpose = &.{ 1, 0 },
-            .l1_hint = .cached,
-            .l2_hint = .cached,
-        });
-        s_acc = b.dpas(q_frags[db], k_vec.bitCast(cfg.dtype), s_acc, .{});
-    }
+    var s_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row, col_k_base);
 
     if (cfg.n_d_sgs > 1) {
         inline for (0..dpas_m) |r| {
@@ -330,20 +311,20 @@ fn processMaskedTile(
         var score = s_scaled.extract(&.{@as(i64, r)});
         if (cfg.bias_extent > 0) {
             const dist = rows.q_pos[r].sub(k_pos_lane);
-            score = score.add(loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], dist, lane_valid, cfg.bias_extent));
+            score = score.add(common.loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], dist, lane_valid, cfg.bias_extent));
         }
         const masked_score = lane_valid.select(score, neg_large_v);
-        const m_tile = warpMax16(masked_score);
+        const m_tile = common.warpMax16(masked_score);
         const m_old = m_old_vec.extract(&.{@as(i64, r)});
         const l_old = l_old_vec.extract(&.{@as(i64, r)});
         const is_first = l_old.eq(zero_f);
-        const m_new = is_first.select(m_tile, fmax(m_old, m_tile));
+        const m_new = is_first.select(m_tile, common.fmax(m_old, m_tile));
         const m_diff = is_first.select(zero_f, m_old.sub(m_new));
         const alpha = is_first.select(zero_f, m_diff.exp2());
 
         const s_diff = lane_valid.select(score.sub(m_new), b.constant(.f32, -1000.0));
         const p_f32 = lane_valid.select(s_diff.exp2(), zero_f);
-        const l_tile = warpSum16(p_f32);
+        const l_tile = common.warpSum16(p_f32);
         const l_new = l_old.mul(alpha).add(l_tile);
 
         m_next_vec = m_next_vec.insert(&.{@as(i64, r)}, m_new);
@@ -361,11 +342,7 @@ fn processMaskedTile(
         var full_o: [d_blocks]Value = undefined;
         inline for (0..d_blocks) |db| {
             const o_scaled = state[2 + db].mul(alpha_vec);
-            const v_frag = td_v.load(.{ row, col_v_base.add(@as(i64, db * 16)) }, .{
-                .packed_ = true,
-                .l1_hint = .cached,
-                .l2_hint = .cached,
-            });
+            const v_frag = loadVTile(b, td_v, lane, row, col_v_base.add(@as(i64, db * 16)), cfg);
             full_o[db] = b.dpas(p_frag, v_frag, o_scaled, .{});
         }
         pv_if.yieldThen(full_o);
@@ -374,11 +351,7 @@ fn processMaskedTile(
         var part_o: [d_blocks]Value = undefined;
         inline for (0..d_blocks) |db| {
             const o_scaled = state[2 + db].mul(alpha_vec);
-            const v_raw = td_v.load(.{ row, col_v_base.add(@as(i64, db * 16)) }, .{
-                .packed_ = true,
-                .l1_hint = .cached,
-                .l2_hint = .cached,
-            });
+            const v_raw = loadVTile(b, td_v, lane, row, col_v_base.add(@as(i64, db * 16)), cfg);
             var v_masked = v_raw;
             inline for (0..tile_k) |kk| {
                 const kp = tile_k_start.add(b.constant(.i32, @as(i32, @intCast(kk))));
@@ -426,21 +399,14 @@ fn processInteriorPair(
     const scale_log2e_v = b.splat(&.{dpas_m}, .f32, cfg.scale * log2e);
 
     const tiles_per_page = @divExact(cfg.page_size, tile_k);
-    const row0 = computeTileRow(b, block_table, seq_id, t_idx, cfg.page_size);
+    const row0 = common.computeTileRow(b, block_table, seq_id, t_idx, cfg.page_size);
     const row1 = if (tiles_per_page >= 2 and @rem(tiles_per_page, 2) == 0)
         row0.add(tile_k)
     else
-        computeTileRow(b, block_table, seq_id, t_idx.add(1), cfg.page_size);
+        common.computeTileRow(b, block_table, seq_id, t_idx.add(1), cfg.page_size);
 
-    var s0_acc = b.splat(&.{dpas_m}, .f32, 0.0);
-    var s1_acc = b.splat(&.{dpas_m}, .f32, 0.0);
-    inline for (0..d_blocks) |db| {
-        const col_k = col_k_base.add(@as(i64, db * 8));
-        const k0_vec = td_k.load(.{ row0, col_k }, .{ .transpose = &.{ 1, 0 }, .l1_hint = .cached, .l2_hint = .cached });
-        const k1_vec = td_k.load(.{ row1, col_k }, .{ .transpose = &.{ 1, 0 }, .l1_hint = .cached, .l2_hint = .cached });
-        s0_acc = b.dpas(q_frags[db], k0_vec.bitCast(cfg.dtype), s0_acc, .{});
-        s1_acc = b.dpas(q_frags[db], k1_vec.bitCast(cfg.dtype), s1_acc, .{});
-    }
+    var s0_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row0, col_k_base);
+    var s1_acc = accumQkTile(d_blocks, b, cfg, q_frags, td_k, lane, row1, col_k_base);
 
     if (cfg.n_d_sgs > 1) {
         inline for (0..dpas_m) |r| {
@@ -484,20 +450,20 @@ fn processInteriorPair(
         var sc0 = s0_scaled.extract(&.{@as(i64, r)});
         var sc1 = s1_scaled.extract(&.{@as(i64, r)});
         if (cfg.bias_extent > 0) {
-            sc0 = sc0.add(loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], rows.q_pos[r].sub(k0_pos), rows.row_valid[r], cfg.bias_extent));
-            sc1 = sc1.add(loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], rows.q_pos[r].sub(k1_pos), rows.row_valid[r], cfg.bias_extent));
+            sc0 = sc0.add(common.loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], rows.q_pos[r].sub(k0_pos), rows.row_valid[r], cfg.bias_extent));
+            sc1 = sc1.add(common.loadRelBiasLog2(b, rel_bias, rows.q_idx_safe[r], rows.h_safe[r], rows.q_pos[r].sub(k1_pos), rows.row_valid[r], cfg.bias_extent));
         }
-        const m_pair = warpMax16(fmax(sc0, sc1));
+        const m_pair = common.warpMax16(common.fmax(sc0, sc1));
         const m_old = m_old_vec.extract(&.{@as(i64, r)});
         const l_old = l_old_vec.extract(&.{@as(i64, r)});
         const is_first = l_old.eq(zero_f);
-        const m_new = is_first.select(m_pair, fmax(m_old, m_pair));
+        const m_new = is_first.select(m_pair, common.fmax(m_old, m_pair));
         const m_diff = is_first.select(zero_f, m_old.sub(m_new));
         const alpha = is_first.select(zero_f, m_diff.exp2());
 
         const p0_f32 = sc0.sub(m_new).exp2();
         const p1_f32 = sc1.sub(m_new).exp2();
-        const l_pair = warpSum16(p0_f32.add(p1_f32));
+        const l_pair = common.warpSum16(p0_f32.add(p1_f32));
         const l_new = l_old.mul(alpha).add(l_pair);
 
         m_next_vec = m_next_vec.insert(&.{@as(i64, r)}, m_new);
@@ -513,8 +479,8 @@ fn processInteriorPair(
     inline for (0..d_blocks) |db| {
         const col_v = col_v_base.add(@as(i64, db * 16));
         const o_scaled = state[2 + db].mul(alpha_vec);
-        const v0_frag = td_v.load(.{ row0, col_v }, .{ .packed_ = true, .l1_hint = .cached, .l2_hint = .cached });
-        const v1_frag = td_v.load(.{ row1, col_v }, .{ .packed_ = true, .l1_hint = .cached, .l2_hint = .cached });
+        const v0_frag = loadVTile(b, td_v, lane, row0, col_v, cfg);
+        const v1_frag = loadVTile(b, td_v, lane, row1, col_v, cfg);
         const o_mid = b.dpas(p0_frag, v0_frag, o_scaled, .{});
         next_state[2 + db] = b.dpas(p1_frag, v1_frag, o_mid, .{});
     }
@@ -552,7 +518,8 @@ pub const PagedPrefillDpas = struct {
         const active_m_in_wg = block_q * group;
         const n_d_sgs = cfg.n_d_sgs;
         const d_per_sg: i64 = @intCast(d_blocks * 16);
-        const d_per_sg_i32: i64 = @intCast(d_blocks * 8);
+        const fp8_kv = common.isFp8(cfg.kv_dtype);
+        const d_per_sg_i32: i64 = if (fp8_kv) @intCast(d_blocks * 4) else @intCast(d_blocks * 8);
 
         const a = Kernel.args(b);
 
@@ -620,8 +587,8 @@ pub const PagedPrefillDpas = struct {
                     else
                         zero_i32;
 
-                    rows.q_idx_safe[r] = clampI32(q_idx_r, zero_i32, max_q_idx).toIndex();
-                    rows.h_safe[r] = clampI32(hkv_head_base.add(hg_r), zero_i32, max_h_idx).toIndex();
+                    rows.q_idx_safe[r] = common.clampI32(q_idx_r, zero_i32, max_q_idx).toIndex();
+                    rows.h_safe[r] = common.clampI32(hkv_head_base.add(hg_r), zero_i32, max_h_idx).toIndex();
                     rows.row_valid[r] = row_valid;
                     rows.q_pos[r] = q_pos_r;
                     rows.kv_lo[r] = kv_lo_r;
@@ -653,9 +620,16 @@ pub const PagedPrefillDpas = struct {
                         q_frags[db] = qf;
                     }
 
-                    const td_k = a.k_i32.ndDesc(&.{ tile_k, 8 }, .{});
-                    const td_v = a.v_2d.ndDesc(&.{ tile_k, 16 }, .{});
-                    const col_k_base = hkv.mul(@divExact(cfg.head_dim, 2)).add(if (n_d_sgs > 1) d_sg.mul(d_per_sg_i32) else b.index(0));
+                    const td_k = if (fp8_kv and d_blocks % 2 != 0)
+                        a.k_i32
+                    else
+                        a.k_i32.ndDesc(&.{ tile_k, 8 }, .{});
+                    const td_v = if (fp8_kv)
+                        a.v_2d
+                    else
+                        a.v_2d.ndDesc(&.{ tile_k, 16 }, .{});
+                    const k_head_words = if (fp8_kv) @divExact(cfg.head_dim, 4) else @divExact(cfg.head_dim, 2);
+                    const col_k_base = hkv.mul(k_head_words).add(if (n_d_sgs > 1) d_sg.mul(d_per_sg_i32) else b.index(0));
                     const col_v_base = hkv.mul(cfg.head_dim).add(d_sg_base);
 
                     const N_STATE = 2 + d_blocks;
@@ -784,7 +758,7 @@ pub const PagedPrefillDpas = struct {
                         {
                             const m_r = m_final_vec.extract(&.{@as(i64, r)});
                             const l_r = l_final_vec.extract(&.{@as(i64, r)});
-                            const out_scale = finalizeScale(b, m_r, l_r, a.sinks, rows.q_idx_safe[r], rows.h_safe[r], cfg.has_sinks);
+                            const out_scale = common.finalizeScale(b, m_r, l_r, a.sinks, rows.q_idx_safe[r], rows.h_safe[r], cfg.has_sinks);
                             inline for (0..d_blocks) |db| {
                                 const o_r = tail_loop.results[2 + db].extract(&.{@as(i64, r)});
                                 b.memrefStore(
@@ -848,3 +822,63 @@ pub const PagedPrefillDpas = struct {
         }
     }
 };
+
+// =============================================================================
+// CPU / MLIR verification tests (zero GPU)
+// =============================================================================
+
+fn verifyMlirIr(ir: [:0]const u8) !void {
+    const ctx = try xe.newContext();
+    defer ctx.deinit();
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+test "PagedPrefillDpas emits verified MLIR for FP8 KV caches" {
+    const allocator = std.testing.allocator;
+    inline for (.{ .{ zml.DataType.bf16, DType.f8e4m3fn, 128 }, .{ zml.DataType.f16, DType.f8e5m2, 256 }, .{ zml.DataType.bf16, DType.f8e4m3fn, 48 } }) |tc| {
+        const q_zml_dt = tc[0];
+        const kv_xe_dt = tc[1];
+        const hd: i64 = tc[2];
+        const plan = choosePlan(128, 2, 16, 2, hd, 64);
+        const cfg: PrefillConfig = .{
+            .dtype = xe.from(q_zml_dt),
+            .kv_dtype = kv_xe_dt,
+            .total_q_tokens = 128,
+            .num_heads = 16,
+            .num_kv_heads = 2,
+            .head_dim = hd,
+            .page_size = 16,
+            .num_seqs = 2,
+            .max_blocks = 16,
+            .causal = true,
+            .sliding_window = -1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+            .has_sinks = true,
+            .bias_extent = 0,
+            .n_m_sgs = plan.n_m_sgs,
+            .n_d_sgs = plan.n_d_sgs,
+            .grid_q_blocks = plan.grid_q_blocks,
+        };
+        const kv_cols = 2 * hd;
+        const shapes = [_]zml.Shape{
+            .init(.{ 128, 16, hd }, q_zml_dt),
+            .init(.{ 512, @divExact(kv_cols, 4) }, .i32),
+            .init(.{ 512, kv_cols }, .u8),
+            .init(.{ 2, 16 }, .i32),
+            .init(.{2}, .i32),
+            .init(.{3}, .i32),
+            .init(.{ 128, 16 }, .f32),
+            .init(.{ 1, 1, 1 }, .f32),
+            .init(.{ 128, 16, hd }, q_zml_dt),
+        };
+        const ir = try PagedPrefillDpas.Kernel.emit(allocator, cfg, &shapes);
+        defer allocator.free(ir);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "xegpu.dpas") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tensor_desc<16x16xi8>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tensor_desc<16x4xi32>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "packed") == null);
+        try verifyMlirIr(ir);
+    }
+}
