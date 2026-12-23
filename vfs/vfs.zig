@@ -2,8 +2,8 @@
 //! URI is served by the inner io; a URI such as
 //! `hf://org/model/model.safetensors` or `s3://bucket/key` by the backend
 //! registered for its scheme (`registerBackend`, or the four of `Remotes`).
-//! Readers take `io()` and need not know which they read; one that must (to
-//! size its reads) asks `fromIo`.
+//! Readers take `io()` and need not know which they read; one that must (for
+//! read sizes and direct I/O) asks `fromIo`.
 //!
 //! The VFS, and every backend registered on it, must outlive each file
 //! opened through it.
@@ -11,7 +11,8 @@
 //! A remote path is read-only: creating or deleting a file or a directory
 //! there, or opening a file for writing, is logged at err and fails with
 //! `ReadOnlyFileSystem`. A local file fails as the inner io does (a denied
-//! one is `AccessDenied` there).
+//! one is `AccessDenied` there); it may be read past the page cache
+//! (`useDirectIo`).
 const std = @import("std");
 
 const stdx = @import("stdx");
@@ -21,9 +22,15 @@ pub const HF = @import("hf.zig").HF;
 pub const HTTP = @import("http.zig").HTTP;
 pub const S3 = @import("s3.zig").S3;
 const base_module = @import("base.zig");
+const direct_io = @import("direct_io.zig");
 pub const Backend = base_module.Backend;
 pub const ReadHints = base_module.ReadHints;
 const VFSBase = base_module.VFSBase;
+/// See `useDirectIo`.
+pub const DirectIo = direct_io.Policy;
+/// What every read of a direct file must meet in offset, buffers and total
+/// (`useDirectIo`); 0 on a system without direct I/O, where no file is.
+pub const direct_io_alignment: usize = if (direct_io.supported) direct_io.alignment else 0;
 
 const log = std.log.scoped(.@"zml/vfs");
 /// For the refusals of writes to a remote path, which tests trigger on
@@ -43,6 +50,8 @@ const Handle = struct {
     scheme: ?[]const u8 = null,
     read_hints: ReadHints = .local,
     flags: std.Io.File.Flags = .{ .nonblocking = false },
+    /// A local file's read mode (`useDirectIo`).
+    direct: direct_io.Mode = .{},
 
     fn innerFile(self: *const Handle) std.Io.File {
         return .{ .handle = @intCast(self.handle), .flags = self.flags };
@@ -242,8 +251,8 @@ pub fn readHints(self: *VFS, path: []const u8) !ReadHints {
     return (try self.lookupDir(.cwd(), path)).read_hints;
 }
 
-/// Whether `path` resolves to the inner `Io`'s files; an unregistered scheme
-/// does not. Opens nothing.
+/// Whether `path` resolves to a local file, the only kind `useDirectIo` can
+/// read directly; an unregistered scheme is not. Opens nothing.
 pub fn isLocal(self: *VFS, path: []const u8) bool {
     const resolved = self.lookupDir(.cwd(), path) catch return false;
     return resolved.scheme == null;
@@ -274,6 +283,31 @@ fn getFileHandle(self: *VFS, file: std.Io.File) *Handle {
     defer self.mutex.unlock(self.base.inner);
 
     return self.handles.at(@intCast(file.handle));
+}
+
+/// Direct reads for a local file under `policy`: sets the flag on a
+/// read-only descriptor of a regular file at least one alignment unit long
+/// (and, under `auto`, mostly out of the page cache) and returns true, after
+/// which every read of the file must meet `direct_io_alignment` in offset,
+/// buffers and total. False leaves the file buffered: another backend's
+/// file, `off`, a cached file under `auto`, a filesystem that refuses the
+/// flag, or a file whose direct read the kernel already rejected. The first
+/// call under `on` or `auto` decides for the handle's life
+/// (`direct_io.Mode`); the caller must ask before it reads. The mechanism
+/// lives in the VFS because it owns the descriptor; one descriptor suffices
+/// because a reader reads a file in one mode.
+pub fn useDirectIo(self: *VFS, file: std.Io.File, policy: DirectIo) bool {
+    const handle = self.getFileHandle(file);
+    if (handle.scheme != null) return false;
+    return handle.direct.decide(self.base.inner, handle.innerFile(), policy);
+}
+
+/// A local file as the inner `Io` may read it, off direct reads
+/// (`direct_io.Mode.leave`).
+fn innerReadable(self: *VFS, handle: *Handle) std.Io.File {
+    const file = handle.innerFile();
+    handle.direct.leave(self.base.inner, file);
+    return file;
 }
 
 fn getDirHandle(self: *VFS, dir: std.Io.Dir) *Handle {
@@ -378,7 +412,7 @@ fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable
         .file_read_streaming => |o| {
             const handle = self.getFileHandle(o.file);
             return handle.backend.vtable.operate(handle.backend.userdata, .{ .file_read_streaming = .{
-                .file = handle.innerFile(),
+                .file = self.innerReadable(handle),
                 .data = o.data,
             } });
         },
@@ -624,7 +658,7 @@ fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []co
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
     reader.io = src_handle.backend;
-    reader.file = src_handle.innerFile();
+    reader.file = self.innerReadable(src_handle);
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
@@ -645,7 +679,7 @@ fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []c
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
     reader.io = src_handle.backend;
-    reader.file = src_handle.innerFile();
+    reader.file = self.innerReadable(src_handle);
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
@@ -657,6 +691,7 @@ fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []c
 fn fileReadPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
+    if (try handle.direct.read(self.base.inner, handle.innerFile(), data, offset)) |bytes| return bytes;
     return handle.backend.vtable.fileReadPositional(handle.backend.userdata, handle.innerFile(), data, offset);
 }
 
@@ -725,6 +760,7 @@ test "Remotes registers every remote scheme with its read hints" {
     };
     for (cases) |case| {
         try std.testing.expectEqual(case.hints, try filesystem.readHints(case.path));
+        // Only a local file can be read directly; nothing is opened to ask.
         try std.testing.expectEqual(case.local, filesystem.isLocal(case.path));
         if (case.local) continue;
         // A remote real path carries its scheme once, resolved without a request.
@@ -756,10 +792,141 @@ test "VFS serves bare paths and file:// URIs from the inner Io" {
         defer opened.close(vfs_io);
         const handle = filesystem.getFileHandle(opened);
         try std.testing.expectEqual(@as(?[]const u8, null), handle.scheme);
+        // A file this small is never direct.
+        try std.testing.expect(!filesystem.useDirectIo(opened, .on));
         var contents: [15]u8 = undefined;
         try std.testing.expectEqual(contents.len, try opened.readPositionalAll(vfs_io, &contents, 0));
         try std.testing.expectEqualStrings("bare path bytes", &contents);
     }
+}
+
+test "VFS reads the same bytes under every direct I/O policy" {
+    const testing_io = std.testing.io;
+    const alignment = 4096;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var contents: [3 * alignment + 100]u8 = undefined;
+    for (&contents, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = blk: {
+        const created = try tmp.dir.createFile(testing_io, "data.bin", .{ .read = true });
+        defer created.close(testing_io);
+        try created.writePositionalAll(testing_io, &contents, 0);
+        break :blk path_buffer[0..try created.realPath(testing_io, &path_buffer)];
+    };
+
+    var filesystem = try VFS.init(std.testing.allocator, testing_io);
+    defer filesystem.deinit();
+    const vfs_io = filesystem.io();
+    const buffer = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(alignment), 2 * alignment);
+    defer std.testing.allocator.free(buffer);
+    const plain: []u8 = buffer;
+    for ([_]DirectIo{ .on, .auto, .off }) |policy| {
+        const file = try std.Io.Dir.openFile(.cwd(), vfs_io, path, .{ .mode = .read_only });
+        defer file.close(vfs_io);
+        // Direct when the policy and the filesystem allow it, buffered
+        // otherwise: (`off`), or under `auto` a file just written and thus
+        // cached. The bytes are the same either way.
+        const direct = filesystem.useDirectIo(file, policy);
+        if (policy != .on) try std.testing.expect(!direct);
+        // The decision stands; `off` neither asks nor changes it.
+        try std.testing.expect(!filesystem.useDirectIo(file, .off));
+        try std.testing.expectEqual(direct, filesystem.useDirectIo(file, policy));
+
+        // Aligned offset, buffer and length.
+        @memset(buffer, 0);
+        try std.testing.expectEqual(buffer.len, try file.readPositionalAll(vfs_io, buffer, alignment));
+        try std.testing.expectEqualSlices(u8, contents[alignment..][0..buffer.len], buffer);
+
+        // One aligned call that runs past the end of the file is cut there.
+        @memset(buffer, 0);
+        const past_end = try file.readPositional(vfs_io, &.{plain}, 2 * alignment);
+        try std.testing.expectEqual(contents.len - 2 * alignment, past_end);
+        try std.testing.expectEqualSlices(u8, contents[2 * alignment ..], buffer[0..past_end]);
+        try std.testing.expectEqual(direct, filesystem.useDirectIo(file, policy));
+
+        // A streaming read takes the file off direct reads for good. (A
+        // misaligned positional read of a direct file does too, with an
+        // error logged, which the test runner would count; a filesystem
+        // such as tmpfs may serve it instead, so it is not exercised here.)
+        var head: [8]u8 = undefined;
+        const head_slice: []u8 = &head;
+        try std.testing.expectEqual(head.len, try file.readStreaming(vfs_io, &.{head_slice}));
+        try std.testing.expectEqualSlices(u8, contents[0..head.len], &head);
+        try std.testing.expect(!filesystem.useDirectIo(file, policy));
+
+        // Buffered from now on: unaligned reads and the end of the file.
+        var tail: [50]u8 = undefined;
+        try std.testing.expectEqual(tail.len, try file.readPositionalAll(vfs_io, &tail, alignment + 3));
+        try std.testing.expectEqualSlices(u8, contents[alignment + 3 ..][0..tail.len], &tail);
+        try std.testing.expectEqual(@as(usize, 0), try file.readPositional(vfs_io, &.{plain}, contents.len));
+    }
+
+    // A descriptor opened for writing is never direct: the flag would
+    // constrain its writes too.
+    const writable = try std.Io.Dir.openFile(.cwd(), vfs_io, path, .{ .mode = .read_write });
+    defer writable.close(vfs_io);
+    try std.testing.expect(!filesystem.useDirectIo(writable, .on));
+    const writable_handle = filesystem.getFileHandle(writable);
+    if (comptime direct_io.supported) try std.testing.expectEqual(std.os.linux.E.BADF, direct_io.enable(writable_handle.innerFile().handle));
+}
+
+test "auto keeps reading a cold file direct after probing it" {
+    if (comptime !direct_io.supported) return error.SkipZigTest;
+    const testing_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One 2 MiB window per sample (`direct_io.residency_samples`): many
+    // pages each, on 64 KiB-page kernels too.
+    const window = 2 << 20;
+    const contents = try std.testing.allocator.alloc(u8, direct_io.residency_samples * window);
+    defer std.testing.allocator.free(contents);
+    @memset(contents, 0x5a);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = blk: {
+        const created = try tmp.dir.createFile(testing_io, "cold.bin", .{ .read = true });
+        defer created.close(testing_io);
+        try created.writePositionalAll(testing_io, contents, 0);
+        try created.sync(testing_io);
+        _ = std.os.linux.fadvise(created.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        break :blk path_buffer[0..try created.realPath(testing_io, &path_buffer)];
+    };
+
+    // The testing io, but the probes draw shifts a quarter window apart,
+    // 512 KiB from each other's samples. At random shifts a probe may sample
+    // the pages an earlier one's misses read, and find the file cached
+    // (`direct_io.cachedFraction`): about once in window / page pairs of probes.
+    const Shifts = struct {
+        var drawn: u64 = 0;
+
+        fn random(_: ?*anyopaque, buffer: []u8) void {
+            std.mem.writeInt(u64, buffer[0..8], window / 8 + drawn * window / 4, .native);
+            drawn += 1;
+        }
+    };
+    Shifts.drawn = 0;
+    var vtable = testing_io.vtable.*;
+    vtable.random = Shifts.random;
+    const shifting_io: std.Io = .{ .userdata = testing_io.userdata, .vtable = &vtable };
+
+    var filesystem = try VFS.init(std.testing.allocator, shifting_io);
+    defer filesystem.deinit();
+    const vfs_io = filesystem.io();
+    for (0..2) |open| {
+        const file = try std.Io.Dir.openFile(.cwd(), vfs_io, path, .{ .mode = .read_only });
+        defer file.close(vfs_io);
+        const direct = filesystem.useDirectIo(file, .auto);
+        // A filesystem that kept the file cached (tmpfs) or refused direct
+        // reads says nothing here.
+        if (open == 0 and !direct) return error.SkipZigTest;
+        // The first probe's misses queued reads of the pages it sampled;
+        // once they landed, sampling the same pages would find the file
+        // cached.
+        if (open == 0) try testing_io.sleep(.fromMilliseconds(250), .awake);
+        try std.testing.expect(direct);
+    }
+    // Each probe drew a shift of its own.
+    try std.testing.expectEqual(@as(u64, 2), Shifts.drawn);
 }
 
 test "standard streams resolve to their own descriptors" {
