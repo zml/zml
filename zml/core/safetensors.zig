@@ -14,413 +14,6 @@ const BYTES_HEADER = 8;
 /// official Hugging Face `safetensors` crate's `MAX_HEADER_SIZE`.
 pub const max_header_size: u64 = 100_000_000;
 
-// TODO: consider promoting this to the top level struct
-// TODO: Feels like we are missing a mapping file -> tensors that would be helfpful for loading weights
-/// Maps tensor names to their shape and positions in different sub files.
-pub const TensorRegistry = struct {
-    arena: std.heap.ArenaAllocator,
-
-    tensors: std.StringArrayHashMapUnmanaged(Tensor),
-
-    pub fn init(allocator: std.mem.Allocator) TensorRegistry {
-        return .{
-            .arena = std.heap.ArenaAllocator.init(allocator),
-            .tensors = .{},
-        };
-    }
-
-    pub fn deinit(self: *TensorRegistry) void {
-        self.arena.deinit();
-    }
-
-    pub fn fromRepo(allocator: std.mem.Allocator, io: std.Io, repo: std.Io.Dir) !TensorRegistry {
-        const file_type, const file = try resolveModelEntrypoint(io, repo);
-        defer file.close(io);
-
-        var registry: TensorRegistry = .init(allocator);
-        errdefer registry.deinit();
-
-        switch (file_type) {
-            .safetensors => try registry.parseSafetensors(io, allocator, file),
-            .index => try registry.parseIndexJson(io, allocator, repo, file),
-            .full_index => try registry.parseFullIndexJson(io, allocator, repo, file),
-            .unknown => return error.InvalidPath,
-        }
-        return registry;
-    }
-
-    pub fn fromPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !TensorRegistry {
-        const file_type: FileType = .resolve(path);
-        switch (file_type) {
-            .safetensors => {
-                // open directly
-                var registry: TensorRegistry = .init(allocator);
-                errdefer registry.deinit();
-
-                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
-                defer file.close(io);
-
-                try registry.parseSafetensors(io, allocator, file);
-                return registry;
-            },
-            .full_index,
-            .index,
-            => {
-                // resolve repo as parent folder then open
-                const repo_path = std.fs.path.dirname(path) orelse return ModelPathResolutionError.InvalidPath;
-                const repo = std.Io.Dir.openDir(.cwd(), io, repo_path, .{}) catch |e| {
-                    return switch (e) {
-                        error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                        else => ModelPathResolutionError.InvalidPath,
-                    };
-                };
-                defer repo.close(io);
-
-                const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
-                defer file.close(io);
-
-                var registry: TensorRegistry = .init(allocator);
-                errdefer registry.deinit();
-
-                try switch (file_type) {
-                    .index => registry.parseIndexJson(io, allocator, repo, file),
-                    .full_index => registry.parseFullIndexJson(io, allocator, repo, file),
-                    .safetensors, .unknown => unreachable,
-                };
-                return registry;
-            },
-            .unknown => {
-                // the path is possibly a folder, let's try that
-                const repo = std.Io.Dir.openDir(.cwd(), io, path, .{}) catch |e| {
-                    return switch (e) {
-                        error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                        else => ModelPathResolutionError.InvalidPath,
-                    };
-                };
-                defer repo.close(io);
-
-                return try fromRepo(allocator, io, repo);
-            },
-        }
-    }
-
-    /// Registers `tensor`, its name and URI copied; a name already here is
-    /// `DuplicateTensor`, logged.
-    pub fn registerTensor(self: *TensorRegistry, tensor: Tensor) !void {
-        const allocator = self.arena.allocator();
-
-        const owned_name = try allocator.dupe(u8, tensor.name);
-        errdefer allocator.free(owned_name);
-        const owned_uri = try allocator.dupe(u8, tensor.file_uri);
-        errdefer allocator.free(owned_uri);
-
-        const owned_tensor: Tensor = .{
-            .name = owned_name,
-            .file_uri = owned_uri,
-            .shape = tensor.shape,
-            .offset = tensor.offset,
-        };
-        try self.tensors.ensureUnusedCapacity(allocator, 1);
-        try self.putTensor(owned_tensor);
-    }
-
-    /// Adds `tensor`, whose name and URI the registry owns, in capacity
-    /// reserved for it: the tensors of one file share its URI. A name
-    /// already here is `DuplicateTensor`, logged.
-    fn putTensor(self: *TensorRegistry, tensor: Tensor) error{DuplicateTensor}!void {
-        const entry = self.tensors.getOrPutAssumeCapacity(tensor.name);
-        if (entry.found_existing) {
-            log.warn("Tensor {s} of {s} is already registered from {s}", .{ tensor.name, tensor.file_uri, entry.value_ptr.file_uri });
-            return error.DuplicateTensor;
-        }
-        entry.value_ptr.* = tensor;
-    }
-
-    pub fn reader(
-        self: *TensorRegistry,
-        io: std.Io,
-        tensor_name: []const u8,
-        buffer: []u8,
-    ) !TensorReader {
-        const tensor = self.tensors.get(tensor_name) orelse {
-            log.err("Tensor {s} not found in registry", .{tensor_name});
-            return error.TensorNotFound;
-        };
-
-        return try .init(io, tensor, buffer, .{});
-    }
-
-    pub fn totalBytes(self: *TensorRegistry) u64 {
-        var total: u64 = 0;
-
-        var it = self.tensors.iterator();
-        while (it.next()) |entry| {
-            total += entry.value_ptr.byteSize();
-        }
-
-        return total;
-    }
-
-    /// Parse a given .safetensors file and create entries for each tensor.
-    /// A header that is not an object of tensors, each with a `dtype`, a
-    /// `shape` and `data_offsets` spanning exactly its bytes within the
-    /// file, or whose header exceeds `max_header_size`, is
-    /// `InvalidSafetensorsHeader`, and a name already registered
-    /// `DuplicateTensor`, both logged.
-    pub fn parseSafetensors(
-        self: *TensorRegistry,
-        io: std.Io,
-        scratch_allocator: std.mem.Allocator,
-        file: std.Io.File,
-    ) !void {
-        var tmp_state = std.heap.ArenaAllocator.init(scratch_allocator);
-        defer tmp_state.deinit();
-        const tmp_arena = tmp_state.allocator();
-
-        var file_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const file_uri = file_uri_buf[0..try file.realPath(io, &file_uri_buf)];
-
-        const header_buf = try tmp_arena.alloc(u8, 64 * 1024);
-        var file_reader: std.Io.File.Reader = file.reader(io, header_buf);
-
-        // `File.Reader` returns `ReadFailed` with its cause in `err`, which a
-        // failed seek leaves unset.
-        const json_header_length: u64 = file_reader.interface.takeInt(u64, .little) catch |err| switch (err) {
-            error.EndOfStream => {
-                log.warn("Invalid safetensors header in {s}: shorter than its {d}-byte header length", .{ file_uri, BYTES_HEADER });
-                return error.InvalidSafetensorsHeader;
-            },
-            error.ReadFailed => return file_reader.err orelse err,
-        };
-        if (json_header_length > max_header_size) {
-            log.warn("Invalid safetensors header in {s}: {d} bytes of header exceeds limit of {d}", .{ file_uri, json_header_length, max_header_size });
-            return error.InvalidSafetensorsHeader;
-        }
-        // The header and every tensor's data must lie inside the file.
-        const file_length = try file.length(io);
-        if (json_header_length > file_length -| BYTES_HEADER) {
-            log.warn("Invalid safetensors header in {s}: {d} bytes of header in a file of {d}", .{ file_uri, json_header_length, file_length });
-            return error.InvalidSafetensorsHeader;
-        }
-        const data_start_offset = BYTES_HEADER + json_header_length;
-        const json_data = try tmp_arena.alloc(u8, @intCast(json_header_length));
-
-        file_reader.interface.readSliceAll(json_data) catch |err| switch (err) {
-            error.ReadFailed => return file_reader.err orelse err,
-            error.EndOfStream => {
-                log.warn("Invalid safetensors header in {s}: the file ends in its {d}-byte header", .{ file_uri, json_header_length });
-                return error.InvalidSafetensorsHeader;
-            },
-        };
-        const headers = std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), tmp_arena, json_data, .{
-            .duplicate_field_behavior = .@"error",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            else => {
-                log.warn("Invalid safetensors header in {s}: not a JSON object ({t})", .{ file_uri, err });
-                return error.InvalidSafetensorsHeader;
-            },
-        };
-        const data_len = file_length - data_start_offset;
-
-        const self_arena = self.arena.allocator();
-        const owned_file_name = try self_arena.dupe(u8, file_uri);
-
-        try self.tensors.ensureUnusedCapacity(self_arena, headers.map.count());
-        for (headers.map.keys(), headers.map.values()) |key, value| {
-            // Free-form strings, which nothing reads.
-            if (std.mem.eql(u8, key, "__metadata__")) continue;
-
-            const entry = std.json.parseFromValueLeaky(HeaderEntry, tmp_arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                else => {
-                    log.warn("Invalid safetensors header in {s}: tensor {s} needs a string dtype, an integer shape and two unsigned data_offsets ({t})", .{ owned_file_name, key, err });
-                    return error.InvalidSafetensorsHeader;
-                },
-            };
-            const owned_name = try self_arena.dupe(u8, key);
-            const tensor = try entry.tensor(.{
-                .source = owned_file_name,
-                .file_uri = owned_file_name,
-                .name = owned_name,
-                .data_start = data_start_offset,
-                .data_bytes = data_len,
-            });
-            try self.putTensor(tensor);
-        }
-    }
-
-    /// Parse a `.safetensors.index.json` and the safetensors files its
-    /// `weight_map` names, each once. An index without a `weight_map` from
-    /// tensor names to safe relative shard filenames is
-    /// `InvalidSafetensorsHeader`, logged.
-    pub fn parseIndexJson(
-        self: *TensorRegistry,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        repo: std.Io.Dir,
-        index_json_file: std.Io.File,
-    ) !void {
-        var tmp_state: std.heap.ArenaAllocator = .init(gpa);
-        defer tmp_state.deinit();
-        const tmp = tmp_state.allocator();
-
-        var index_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const index_uri = index_uri_buf[0..try index_json_file.realPath(io, &index_uri_buf)];
-
-        const file_reader_buf = try tmp.alloc(u8, 64 * 1024);
-        var file_reader: std.Io.File.Reader = index_json_file.reader(io, file_reader_buf);
-        var json_reader: std.json.Reader = .init(tmp, &file_reader.interface);
-        // `.alloc_always` copies every string out of `file_reader`'s buffer,
-        // which the next refill overwrites.
-        const Index = struct { weight_map: std.json.ArrayHashMap([]const u8) };
-        const index = std.json.parseFromTokenSourceLeaky(Index, tmp, &json_reader, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            error.ReadFailed => return file_reader.err orelse err,
-            else => {
-                log.warn("Invalid safetensors index {s}: needs a weight_map from tensor names to file names ({t})", .{ index_uri, err });
-                return error.InvalidSafetensorsHeader;
-            },
-        };
-
-        var safetensors_files: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (index.weight_map.map.values()) |file_name| {
-            validateShardFilename(file_name) catch {
-                log.warn("Invalid safetensors index {s}: unsafe shard filename {s}", .{ index_uri, file_name });
-                return error.InvalidSafetensorsHeader;
-            };
-            try safetensors_files.put(tmp, file_name, {});
-        }
-        for (safetensors_files.keys()) |file_name| {
-            const file = try repo.openFile(io, file_name, .{});
-            defer file.close(io);
-            try self.parseSafetensors(io, tmp, file);
-        }
-    }
-
-    /// Parse a `.safetensors.full_index.json`, which `saveAsFullIndexJson`
-    /// writes: each tensor's header entry and the file of `repo` holding it,
-    /// so no safetensors header is read. An index that is not a `weight_map`
-    /// of such entries with safe relative filenames, each spanning exactly its
-    /// tensor's bytes, is `InvalidSafetensorsHeader`, and a name already
-    /// registered `DuplicateTensor`, both logged; the files are not opened.
-    pub fn parseFullIndexJson(
-        self: *TensorRegistry,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        repo: std.Io.Dir,
-        index_json_file: std.Io.File,
-    ) !void {
-        var tmp_state: std.heap.ArenaAllocator = .init(gpa);
-        defer tmp_state.deinit();
-        const tmp = tmp_state.allocator();
-
-        const self_arena = self.arena.allocator();
-
-        var repo_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const repo_name = repo_uri_buf[0..try repo.realPath(io, &repo_uri_buf)];
-        var index_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const index_uri = index_uri_buf[0..try index_json_file.realPath(io, &index_uri_buf)];
-
-        const file_reader_buf = try tmp.alloc(u8, 64 * 1024);
-        var file_reader = index_json_file.reader(io, file_reader_buf);
-        var json_reader: std.json.Reader = .init(tmp, &file_reader.interface);
-        // `.alloc_always` copies every string out of `file_reader`'s buffer
-        // (`parseIndexJson`).
-        const FullIndex = struct { weight_map: std.json.ArrayHashMap(FullIndexEntry) };
-        const index = std.json.parseFromTokenSourceLeaky(FullIndex, tmp, &json_reader, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            error.ReadFailed => return file_reader.err orelse err,
-            else => {
-                log.warn("Invalid safetensors full index {s}: needs a weight_map from tensor names to a filename, a dtype, a shape and two data_offsets ({t})", .{ index_uri, err });
-                return error.InvalidSafetensorsHeader;
-            },
-        };
-
-        var file_uris: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-        try self.tensors.ensureUnusedCapacity(self_arena, index.weight_map.map.count());
-        for (index.weight_map.map.keys(), index.weight_map.map.values()) |key, entry| {
-            validateShardFilename(entry.filename) catch {
-                log.warn("Invalid safetensors full index {s}: unsafe shard filename {s}", .{ index_uri, entry.filename });
-                return error.InvalidSafetensorsHeader;
-            };
-            const file_uri_entry = try file_uris.getOrPut(tmp, entry.filename);
-            if (!file_uri_entry.found_existing) {
-                file_uri_entry.value_ptr.* = try std.fs.path.join(self_arena, &.{ repo_name, entry.filename });
-            }
-            const tensor_name = try self_arena.dupe(u8, key);
-            const header: HeaderEntry = .{ .dtype = entry.dtype, .shape = entry.shape, .data_offsets = entry.data_offsets };
-            const tensor = try header.tensor(.{
-                .source = index_uri,
-                .file_uri = file_uri_entry.value_ptr.*,
-                .name = tensor_name,
-                .data_start = 0,
-                .data_bytes = null,
-            });
-            try self.putTensor(tensor);
-        }
-    }
-
-    pub fn saveAsFullIndexJson(
-        self: *const TensorRegistry,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        repo: std.Io.Dir,
-        out: *std.Io.Writer,
-    ) !void {
-        var repo_uri_buf = try gpa.alloc(u8, std.fs.max_path_bytes);
-        defer gpa.free(repo_uri_buf);
-        const repo_name = repo_uri_buf[0..try repo.realPath(io, repo_uri_buf)];
-        var total_size: u64 = 0;
-        for (self.tensors.values()) |value| total_size += value.byteSize();
-
-        try out.print(
-            \\{{
-            \\"metadata": {{"num_tensors":{d},"total_size":{d}}},
-            \\"weight_map": {{
-            \\
-        , .{ self.tensors.count(), total_size });
-
-        const n = self.tensors.count();
-        for (0.., self.tensors.keys(), self.tensors.values()) |i, key, value| {
-            std.debug.assert(std.mem.startsWith(u8, value.file_uri, repo_name));
-            const local_name = value.file_uri[repo_name.len + 1 ..];
-            const end_offset = value.offset + value.byteSize();
-            const safetensors_dtype: []const u8 = dt: {
-                for (safetensors_dtype_to_zml_dtype.keys(), safetensors_dtype_to_zml_dtype.values()) |st_dt, zml_dt| {
-                    if (zml_dt == value.shape._dtype) break :dt st_dt;
-                }
-                // Note: we could bitcast to u8,
-                // but reaching this panic implies the user didn't loaded this TensorRegistry
-                // from a safetensors file, and manually created the dict.
-                // In which case, they know what they are doing,
-                // and can easily insert the bitcast themselves.
-                std.debug.panic("Safetensors doesn't support data type {}", .{value.shape._dtype});
-            };
-            const comma = if (i + 1 == n) "" else ",";
-            try out.print(
-                \\  "{s}": {{"filename":"{s}","shape":{f},"data_offsets":[{d},{d}],"dtype":"{s}"}}{s}
-                \\
-            , .{ key, local_name, std.json.fmt(value.shape.dims(), .{ .whitespace = .minified }), value.offset, end_offset, safetensors_dtype, comma });
-        }
-
-        try out.writeAll(
-            \\}
-            \\}
-            \\
-        );
-        try out.flush();
-    }
-};
-
 pub const TensorReader = struct {
     tensor: Tensor,
     file: std.Io.File,
@@ -581,6 +174,11 @@ pub const TensorReader = struct {
     }
 };
 
+/// A checkpoint tensor: its name, its shape, and where its bytes are, at
+/// `offset` of the file `file_uri` names. The URI is what the io that read
+/// the header resolved, a VFS URI under a VFS, so read the tensor through
+/// an io that resolves it alike. A registry's entries own nothing; the
+/// registry owns their strings.
 pub const Tensor = struct {
     file_uri: []const u8,
     name: []const u8,
@@ -661,20 +259,573 @@ pub const Tensor = struct {
     }
 };
 
+/// The tensors of one or more checkpoints by name, read from their
+/// safetensors headers or full index; no tensor data is read. It owns
+/// every name and URI.
+pub const TensorRegistry = struct {
+    arena: std.heap.ArenaAllocator,
+
+    tensors: std.StringArrayHashMapUnmanaged(Tensor),
+
+    _consumed: bool = false,
+
+    /// An empty registry.
+    pub fn init(allocator: std.mem.Allocator) TensorRegistry {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .tensors = .{},
+        };
+    }
+
+    /// The checkpoint in `repo`, read from its entrypoint
+    /// (`resolveModelEntrypoint`): a full index, an index and the files it
+    /// lists, or a safetensors file. `repo` stays the caller's to close.
+    pub fn fromRepo(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        repo: std.Io.Dir,
+    ) !TensorRegistry {
+        const entrypoint, const kind = resolveModelEntrypoint(io, repo) catch |err|
+            return entrypointFailure(io, repo, err);
+        defer entrypoint.close(io);
+
+        var registry: TensorRegistry = .init(allocator);
+        errdefer registry.deinit();
+        try addCheckpoint(io, &registry, repo, entrypoint, kind, "");
+        return registry;
+    }
+
+    /// The checkpoint at `path`, read through `io`: a `.safetensors` file,
+    /// a `.safetensors.index.json` and the files it lists, a
+    /// `.safetensors.full_index.json`, or a directory, read as `fromRepo`
+    /// reads it. A relative path is from the cwd; under a VFS, `path` may be
+    /// a remote URI. A missing path or entrypoint is `FileNotFound`, a
+    /// denied directory or entrypoint `PermissionDenied`; a file opened by
+    /// name, the one given or one an index lists, fails as `io`'s open does
+    /// (a denied local file is `AccessDenied`). Non-canceled open failures
+    /// are logged at `warn`. A malformed header or unsafe shard filename is
+    /// `InvalidSafetensorsHeader`, and a repeated tensor name
+    /// `DuplicateTensor`, both logged.
+    pub fn fromPath(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) !TensorRegistry {
+        const repo_path, const file_kind = locateCheckpoint(path);
+        var repo = resolveModelRepo(io, repo_path) catch |err| {
+            if (err == error.FileNotFound or err == error.PermissionDenied) {
+                log.warn("Cannot open model directory {s}: {t}", .{ repo_path, err });
+            }
+            return err;
+        };
+        defer repo.close(io);
+        const kind = file_kind orelse return fromRepo(allocator, io, repo);
+
+        // `repo` is the file's directory: the file opens by its base name.
+        const entrypoint = repo.openFile(io, std.fs.path.basename(path), .{ .mode = .read_only }) catch |err| {
+            if (err != error.Canceled) {
+                log.warn("Cannot open checkpoint file {s}: {t}", .{ path, err });
+            }
+            return err;
+        };
+        defer entrypoint.close(io);
+
+        var registry: TensorRegistry = .init(allocator);
+        errdefer registry.deinit();
+        try addCheckpoint(io, &registry, repo, entrypoint, kind, "");
+        return registry;
+    }
+
+    /// Adds every tensor of the checkpoint in `repo`, read as `fromRepo`
+    /// reads it, under `name` and a dot: `View.withPrefix(name)` reaches
+    /// them. `name` must be non-empty and must not end with `'.'`.
+    ///
+    /// Unlike `addFile`, `addRepo` enforces exclusive checkpoint ownership of
+    /// its prefix: adding under a `name` that any tensor already here is
+    /// named under fails with `error.DuplicateTensor`, logged, before
+    /// anything is read. `repo` stays the caller's to close.
+    pub fn addRepo(self: *TensorRegistry, io: std.Io, repo: std.Io.Dir, name: []const u8) !void {
+        self.assertNotConsumed("addRepo");
+        validatePrefixName(name) catch std.debug.panic(
+            "TensorRegistry.addRepo prefix name must be non-empty and not end with '.', got \"{s}\"",
+            .{name},
+        );
+        const prefix = try std.mem.concat(self.arena.child_allocator, u8, &.{ name, "." });
+        defer self.arena.child_allocator.free(prefix);
+        // A checkpoint added beside another owns its prefix: no tensor already
+        // here may be named under it.
+        for (self.tensors.keys()) |key| {
+            if (std.mem.startsWith(u8, key, prefix)) {
+                log.warn("Cannot add a checkpoint under {s}: tensor {s} is already named under it", .{ name, key });
+                return error.DuplicateTensor;
+            }
+        }
+        const entrypoint, const kind = resolveModelEntrypoint(io, repo) catch |err|
+            return entrypointFailure(io, repo, err);
+        defer entrypoint.close(io);
+        try addCheckpoint(io, self, repo, entrypoint, kind, prefix);
+    }
+
+    /// Adds the tensors of a single `.safetensors` `file` to the registry.
+    /// When `name` is `null`, tensors are registered under their header keys;
+    /// otherwise `name` must be non-empty (and must not end with `'.'`) and
+    /// each tensor is registered under `name ++ "." ++ key`.
+    ///
+    /// Unlike `addRepo`, `addFile` permits registering multiple disjoint
+    /// files under the same `name` prefix; duplicate tensor names are still
+    /// rejected per tensor with `error.DuplicateTensor`. `file` stays the
+    /// caller's to close.
+    pub fn addFile(self: *TensorRegistry, io: std.Io, file: std.Io.File, name: ?[]const u8) !void {
+        self.assertNotConsumed("addFile");
+        if (name) |prefix_name| {
+            validatePrefixName(prefix_name) catch std.debug.panic(
+                "TensorRegistry.addFile prefix name must be non-empty and not end with '.', got \"{s}\"",
+                .{prefix_name},
+            );
+            const prefix = try std.mem.concat(self.arena.child_allocator, u8, &.{ prefix_name, "." });
+            defer self.arena.child_allocator.free(prefix);
+            return parseSafetensors(io, self, file, prefix);
+        }
+        return parseSafetensors(io, self, file, "");
+    }
+
+    /// Whether ownership of this registry has been moved via `take`.
+    pub fn isConsumed(self: *const TensorRegistry) bool {
+        return self._consumed;
+    }
+
+    fn checkNotConsumed(self: *const TensorRegistry) error{AlreadyConsumed}!void {
+        if (self._consumed) return error.AlreadyConsumed;
+    }
+
+    fn assertNotConsumed(self: *const TensorRegistry, comptime method: []const u8) void {
+        self.checkNotConsumed() catch std.debug.panic(
+            "TensorRegistry.{s} called after ownership was moved by take()",
+            .{method},
+        );
+    }
+
+    /// Moves ownership of this registry's arena and tensor map to the caller.
+    /// The returned registry owns the allocations (`_consumed == false`), and
+    /// `self` is left in a consumed empty state whose `deinit` is a safe
+    /// no-op. Calling `take` again or using `self` afterwards panics in all
+    /// build modes.
+    pub fn take(self: *TensorRegistry) TensorRegistry {
+        self.assertNotConsumed("take");
+        const moved = self.*;
+        self.* = .{
+            .arena = .init(moved.arena.child_allocator),
+            .tensors = .empty,
+            ._consumed = true,
+        };
+        return moved;
+    }
+
+    /// Frees every entry, its name and URI. Safe to call as a no-op after
+    /// ownership has been moved via `take`.
+    pub fn deinit(self: *TensorRegistry) void {
+        if (self._consumed) return;
+        self.arena.deinit();
+    }
+
+    /// Registers `tensor`, its name and URI copied; a name already here is
+    /// `DuplicateTensor`, logged.
+    pub fn registerTensor(self: *TensorRegistry, tensor: Tensor) !void {
+        self.assertNotConsumed("registerTensor");
+        const allocator = self.arena.allocator();
+
+        const owned_name = try allocator.dupe(u8, tensor.name);
+        errdefer allocator.free(owned_name);
+        const owned_uri = try allocator.dupe(u8, tensor.file_uri);
+        errdefer allocator.free(owned_uri);
+
+        const owned_tensor: Tensor = .{
+            .name = owned_name,
+            .file_uri = owned_uri,
+            .shape = tensor.shape,
+            .offset = tensor.offset,
+        };
+        try self.tensors.ensureUnusedCapacity(allocator, 1);
+        try self.putTensor(owned_tensor);
+    }
+
+    /// Adds `tensor`, whose name and URI the registry owns, in capacity
+    /// reserved for it: the tensors of one file share its URI. A name
+    /// already here is `DuplicateTensor`, logged.
+    fn putTensor(self: *TensorRegistry, tensor: Tensor) error{DuplicateTensor}!void {
+        const entry = self.tensors.getOrPutAssumeCapacity(tensor.name);
+        if (entry.found_existing) {
+            log.warn("Tensor {s} of {s} is already registered from {s}", .{ tensor.name, tensor.file_uri, entry.value_ptr.file_uri });
+            return error.DuplicateTensor;
+        }
+        entry.value_ptr.* = tensor;
+    }
+
+    pub fn reader(
+        self: *TensorRegistry,
+        io: std.Io,
+        tensor_name: []const u8,
+        buffer: []u8,
+    ) !TensorReader {
+        self.assertNotConsumed("reader");
+        const tensor = self.tensors.get(tensor_name) orelse {
+            log.err("Tensor {s} not found in registry", .{tensor_name});
+            return error.TensorNotFound;
+        };
+
+        return try .init(io, tensor, buffer, .{});
+    }
+
+    pub fn totalBytes(self: *TensorRegistry) u64 {
+        self.assertNotConsumed("totalBytes");
+        var total: u64 = 0;
+
+        var it = self.tensors.iterator();
+        while (it.next()) |entry| {
+            total += entry.value_ptr.byteSize();
+        }
+
+        return total;
+    }
+
+    pub fn saveAsFullIndexJson(
+        self: *const TensorRegistry,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        repo: std.Io.Dir,
+        out: *std.Io.Writer,
+    ) !void {
+        self.assertNotConsumed("saveAsFullIndexJson");
+        var repo_uri_buf = try gpa.alloc(u8, std.fs.max_path_bytes);
+        defer gpa.free(repo_uri_buf);
+        const repo_name = repo_uri_buf[0..try repo.realPath(io, repo_uri_buf)];
+        var total_size: u64 = 0;
+        for (self.tensors.values()) |value| total_size += value.byteSize();
+
+        try out.print(
+            \\{{
+            \\"metadata": {{"num_tensors":{d},"total_size":{d}}},
+            \\"weight_map": {{
+            \\
+        , .{ self.tensors.count(), total_size });
+
+        const n = self.tensors.count();
+        for (0.., self.tensors.keys(), self.tensors.values()) |i, key, value| {
+            std.debug.assert(std.mem.startsWith(u8, value.file_uri, repo_name));
+            const local_name = value.file_uri[repo_name.len + 1 ..];
+            const end_offset = value.offset + value.byteSize();
+            const safetensors_dtype: []const u8 = dt: {
+                for (safetensors_dtype_to_zml_dtype.keys(), safetensors_dtype_to_zml_dtype.values()) |st_dt, zml_dt| {
+                    if (zml_dt == value.shape._dtype) break :dt st_dt;
+                }
+                // Note: we could bitcast to u8,
+                // but reaching this panic implies the user didn't loaded this TensorRegistry
+                // from a safetensors file, and manually created the dict.
+                // In which case, they know what they are doing,
+                // and can easily insert the bitcast themselves.
+                std.debug.panic("Safetensors doesn't support data type {}", .{value.shape._dtype});
+            };
+            const comma = if (i + 1 == n) "" else ",";
+            try out.print(
+                \\  "{s}": {{"filename":"{s}","shape":{f},"data_offsets":[{d},{d}],"dtype":"{s}"}}{s}
+                \\
+            , .{ key, local_name, std.json.fmt(value.shape.dims(), .{ .whitespace = .minified }), value.offset, end_offset, safetensors_dtype, comma });
+        }
+
+        try out.writeAll(
+            \\}
+            \\}
+            \\
+        );
+        try out.flush();
+    }
+};
+
+/// What a checkpoint's entrypoint is: a full index of its tensors' header
+/// entries, an index of the safetensors files holding its tensors, or the
+/// one file holding them.
+const EntrypointKind = enum { full_index, index, safetensors };
+
+/// Where the checkpoint at `path` is (`TensorRegistry.fromPath`): its
+/// directory, and the kind of the file `path` names there, or null when
+/// `path` names the directory itself.
+fn locateCheckpoint(path: []const u8) struct { []const u8, ?EntrypointKind } {
+    const kind: ?EntrypointKind = if (std.mem.endsWith(u8, path, ".safetensors.full_index.json"))
+        .full_index
+    else if (std.mem.endsWith(u8, path, ".safetensors.index.json"))
+        .index
+    else if (std.mem.endsWith(u8, path, ".safetensors"))
+        .safetensors
+    else
+        null;
+    return .{ if (kind == null) path else std.fs.path.dirname(path) orelse ".", kind };
+}
+
+/// Adds the tensors of the checkpoint whose entrypoint is open in `repo` to
+/// `registry` under `prefix`. An index's files are read from `repo`.
+fn addCheckpoint(
+    io: std.Io,
+    registry: *TensorRegistry,
+    repo: std.Io.Dir,
+    entrypoint: std.Io.File,
+    kind: EntrypointKind,
+    prefix: []const u8,
+) !void {
+    switch (kind) {
+        .safetensors => return parseSafetensors(io, registry, entrypoint, prefix),
+        .full_index => return parseFullIndex(io, registry, repo, entrypoint, prefix),
+        .index => {
+            var arena = std.heap.ArenaAllocator.init(registry.arena.child_allocator);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+
+            var index_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const index_uri = index_uri_buf[0..try entrypoint.realPath(io, &index_uri_buf)];
+
+            var index_reader = entrypoint.reader(io, try scratch.alloc(u8, 64 * 1024));
+            const file_names = indexFiles(scratch, &index_reader.interface) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.ReadFailed => return index_reader.err orelse err,
+                error.InvalidShardFilename => {
+                    log.warn("Invalid safetensors index {s}: contains an unsafe shard filename", .{index_uri});
+                    return error.InvalidSafetensorsHeader;
+                },
+                else => {
+                    log.warn("Invalid safetensors index {s}: needs a weight_map from tensor names to file names ({t})", .{ index_uri, err });
+                    return error.InvalidSafetensorsHeader;
+                },
+            };
+            for (file_names) |file_name| {
+                const file = repo.openFile(io, file_name, .{}) catch |err| {
+                    // Only the index knows the name; the VFS reports a missing
+                    // object unlogged.
+                    if (err != error.Canceled) log.warn("Cannot open {s}, listed by {s}: {t}", .{
+                        file_name, index_uri, err,
+                    });
+                    return err;
+                };
+                defer file.close(io);
+                try parseSafetensors(io, registry, file, prefix);
+            }
+        },
+    }
+}
+
+/// The files a safetensors index maps tensors to, each once, in the order
+/// its `weight_map` first names them, allocated in `arena`. Rejects unsafe
+/// shard filenames with `error.InvalidShardFilename`; an index without a
+/// `weight_map` from tensor names to file names fails with the JSON parser's
+/// error, unlogged.
+fn indexFiles(arena: std.mem.Allocator, index: *std.Io.Reader) ![]const []const u8 {
+    var json_reader: std.json.Reader = .init(arena, index);
+    const Index = struct { weight_map: std.json.ArrayHashMap([]const u8) };
+    const parsed = try std.json.parseFromTokenSourceLeaky(Index, arena, &json_reader, .{
+        .ignore_unknown_fields = true,
+        // Copies every string out of `index`'s buffer, which the next refill
+        // overwrites.
+        .allocate = .alloc_always,
+        // A tensor named twice is refused, as in a header.
+        .duplicate_field_behavior = .@"error",
+    });
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (parsed.weight_map.map.values()) |file_name| {
+        try validateShardFilename(file_name);
+        try files.put(arena, file_name, {});
+    }
+    return files.keys();
+}
+
+/// The `weight_map` of a full index, from tensor names to their entries,
+/// allocated in `arena`. Rejects unsafe shard filenames with
+/// `error.InvalidShardFilename`; an index without one fails with the JSON
+/// parser's error, unlogged.
+fn fullIndexEntries(arena: std.mem.Allocator, index: *std.Io.Reader) !std.StringArrayHashMapUnmanaged(FullIndexEntry) {
+    var json_reader: std.json.Reader = .init(arena, index);
+    const FullIndex = struct { weight_map: std.json.ArrayHashMap(FullIndexEntry) };
+    const parsed = try std.json.parseFromTokenSourceLeaky(FullIndex, arena, &json_reader, .{
+        .ignore_unknown_fields = true,
+        // Copies every string out of `index`'s buffer (`indexFiles`).
+        .allocate = .alloc_always,
+        // A tensor named twice is refused, as in a header.
+        .duplicate_field_behavior = .@"error",
+    });
+    for (parsed.weight_map.map.values()) |entry| {
+        try validateShardFilename(entry.filename);
+    }
+    return parsed.weight_map.map;
+}
+
+/// Adds the tensors of the safetensors `file` to `registry`, each named
+/// `prefix` followed by its key in the header. A header that is not an
+/// object of tensors, each with a `dtype`, a `shape` and `data_offsets`
+/// spanning exactly its bytes within the file, or whose header exceeds
+/// `max_header_size`, is `InvalidSafetensorsHeader`, and a name already
+/// registered `DuplicateTensor`, both logged.
+fn parseSafetensors(
+    io: std.Io,
+    registry: *TensorRegistry,
+    file: std.Io.File,
+    prefix: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(registry.arena.child_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    var file_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const raw_file_uri = file_uri_buf[0..try file.realPath(io, &file_uri_buf)];
+
+    var reader = file.reader(io, try scratch.alloc(u8, 64 * 1024));
+
+    // `File.Reader` returns `ReadFailed` with its cause in `err`, which a
+    // failed seek leaves unset.
+    const json_header_length: u64 = reader.interface.takeInt(u64, .little) catch |err| switch (err) {
+        error.EndOfStream => {
+            log.warn("Invalid safetensors header in {s}: shorter than its {d}-byte header length", .{ raw_file_uri, BYTES_HEADER });
+            return error.InvalidSafetensorsHeader;
+        },
+        error.ReadFailed => return reader.err orelse err,
+    };
+    if (json_header_length > max_header_size) {
+        log.warn("Invalid safetensors header in {s}: {d} bytes of header exceeds limit of {d}", .{ raw_file_uri, json_header_length, max_header_size });
+        return error.InvalidSafetensorsHeader;
+    }
+    // The header and every tensor's data must lie inside the file.
+    const file_length = try file.length(io);
+    if (json_header_length > file_length -| BYTES_HEADER) {
+        log.warn("Invalid safetensors header in {s}: {d} bytes of header in a file of {d}", .{ raw_file_uri, json_header_length, file_length });
+        return error.InvalidSafetensorsHeader;
+    }
+    const data_start_offset = BYTES_HEADER + json_header_length;
+    const json_data = try scratch.alloc(u8, @intCast(json_header_length));
+
+    reader.interface.readSliceAll(json_data) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse err,
+        // The file shrank, or its length and its stream disagree.
+        error.EndOfStream => {
+            log.warn("Invalid safetensors header in {s}: the file ends in its {d}-byte header", .{
+                raw_file_uri, json_header_length,
+            });
+            return error.InvalidSafetensorsHeader;
+        },
+    };
+
+    const Header = std.json.ArrayHashMap(std.json.Value);
+    const headers = std.json.parseFromSliceLeaky(Header, scratch, json_data, .{
+        // A name twice in one header is refused, as across files.
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => {
+            log.warn("Invalid safetensors header in {s}: not a JSON object ({t})", .{ raw_file_uri, err });
+            return error.InvalidSafetensorsHeader;
+        },
+    };
+    const data_len = file_length - data_start_offset;
+
+    const owned = registry.arena.allocator();
+    // The tensors of the file share its URI.
+    const file_uri = try owned.dupe(u8, raw_file_uri);
+
+    try registry.tensors.ensureUnusedCapacity(owned, headers.map.count());
+    for (headers.map.keys(), headers.map.values()) |key, value| {
+        // Free-form strings, which nothing reads.
+        if (std.mem.eql(u8, key, "__metadata__")) continue;
+
+        const entry = std.json.parseFromValueLeaky(HeaderEntry, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => {
+                log.warn("Invalid safetensors header in {s}: tensor {s} needs a string dtype, an integer shape and two unsigned data_offsets ({t})", .{ file_uri, key, err });
+                return error.InvalidSafetensorsHeader;
+            },
+        };
+        const name = try std.mem.concat(owned, u8, &.{ prefix, key });
+        try registry.putTensor(try entry.tensor(.{
+            .source = file_uri,
+            .file_uri = file_uri,
+            .name = name,
+            .data_start = data_start_offset,
+            .data_bytes = data_len,
+        }));
+    }
+}
+
+/// Adds the tensors a full index lists (`.safetensors.full_index.json`,
+/// which `TensorRegistry.saveAsFullIndexJson` writes) to `registry`, each
+/// named `prefix` followed by its key and read from its file of `repo`, so
+/// no safetensors header is read. An index that is not a `weight_map` of
+/// header entries with safe relative `filename`s, each spanning exactly its
+/// tensor's bytes, is `InvalidSafetensorsHeader`, and a name already
+/// registered `DuplicateTensor`, both logged; the files are not opened.
+fn parseFullIndex(
+    io: std.Io,
+    registry: *TensorRegistry,
+    repo: std.Io.Dir,
+    index: std.Io.File,
+    prefix: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(registry.arena.child_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const owned = registry.arena.allocator();
+
+    var repo_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const repo_uri = repo_uri_buf[0..try repo.realPath(io, &repo_uri_buf)];
+    var index_uri_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const index_uri = index_uri_buf[0..try index.realPath(io, &index_uri_buf)];
+
+    var index_reader = index.reader(io, try scratch.alloc(u8, 64 * 1024));
+    const entries = fullIndexEntries(scratch, &index_reader.interface) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.ReadFailed => return index_reader.err orelse err,
+        error.InvalidShardFilename => {
+            log.warn("Invalid safetensors full index {s}: contains an unsafe shard filename", .{index_uri});
+            return error.InvalidSafetensorsHeader;
+        },
+        else => {
+            log.warn("Invalid safetensors full index {s}: needs a weight_map from tensor names to a filename, a dtype, a shape and two data_offsets ({t})", .{ index_uri, err });
+            return error.InvalidSafetensorsHeader;
+        },
+    };
+
+    // The tensors of a file share its URI.
+    var file_uris: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    try registry.tensors.ensureUnusedCapacity(owned, entries.count());
+    for (entries.keys(), entries.values()) |key, entry| {
+        const file_uri = try file_uris.getOrPut(scratch, entry.filename);
+        if (!file_uri.found_existing) file_uri.value_ptr.* = try std.fs.path.join(owned, &.{ repo_uri, entry.filename });
+        const name = try std.mem.concat(owned, u8, &.{ prefix, key });
+        const header: HeaderEntry = .{ .dtype = entry.dtype, .shape = entry.shape, .data_offsets = entry.data_offsets };
+        try registry.putTensor(try header.tensor(.{
+            .source = index_uri,
+            .file_uri = file_uri.value_ptr.*,
+            .name = name,
+            .data_start = 0,
+            .data_bytes = null,
+        }));
+    }
+}
+
+/// Validates a prefix name passed to `addRepo` or `addFile`: must be
+/// non-empty and must not end with `'.'`, preventing corrupted names such as
+/// `".weight"` or `"drafter..weight"`.
+fn validatePrefixName(name: []const u8) error{InvalidPrefixName}!void {
+    if (name.len == 0 or name[name.len - 1] == '.') return error.InvalidPrefixName;
+}
+
 /// Refuses a shard filename from an index that is empty, contains NUL or `\`,
 /// is absolute, escapes its directory with a `..` component, or carries a
 /// `://` URI scheme (which a VFS would dispatch outside the checkpoint repo).
-fn validateShardFilename(name: []const u8) error{InvalidSafetensorsHeader}!void {
+fn validateShardFilename(name: []const u8) error{InvalidShardFilename}!void {
     if (name.len == 0 or name[0] == '/' or
         std.mem.indexOfScalar(u8, name, 0) != null or
         std.mem.indexOfScalar(u8, name, '\\') != null or
         std.mem.indexOf(u8, name, "://") != null)
     {
-        return error.InvalidSafetensorsHeader;
+        return error.InvalidShardFilename;
     }
     var components = std.mem.splitScalar(u8, name, '/');
     while (components.next()) |component| {
-        if (std.mem.eql(u8, component, "..")) return error.InvalidSafetensorsHeader;
+        if (std.mem.eql(u8, component, "..")) return error.InvalidShardFilename;
     }
 }
 
@@ -830,10 +981,18 @@ test "validateShardFilename rejects traversal, absolute paths, schemes, NUL, and
         "https://example.com/model.safetensors",
         "://relative",
     };
-    for (invalid) |name| try std.testing.expectError(error.InvalidSafetensorsHeader, validateShardFilename(name));
+    for (invalid) |name| try std.testing.expectError(error.InvalidShardFilename, validateShardFilename(name));
 }
 
-test "parseSafetensors rejects a malformed header, oversized header, bad offsets, or duplicate name" {
+test "validatePrefixName rejects empty and trailing-dot prefixes" {
+    try validatePrefixName("drafter");
+    try validatePrefixName("model.aux");
+    try std.testing.expectError(error.InvalidPrefixName, validatePrefixName(""));
+    try std.testing.expectError(error.InvalidPrefixName, validatePrefixName("."));
+    try std.testing.expectError(error.InvalidPrefixName, validatePrefixName("drafter."));
+}
+
+test "addFile rejects a malformed header, oversized header, bad offsets, or duplicate name" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -876,19 +1035,165 @@ test "parseSafetensors rejects a malformed header, oversized header, bad offsets
 
         var registry: TensorRegistry = .init(allocator);
         defer registry.deinit();
-        const result = registry.parseSafetensors(io, allocator, file);
+        const result = registry.addFile(io, file, null);
         if (case.valid) {
             try result;
             try std.testing.expectEqual(@as(u64, BYTES_HEADER + header.len), registry.tensors.get("x").?.offset);
             // A name already registered, as one repeated across a checkpoint's shards.
-            try std.testing.expectError(error.DuplicateTensor, registry.parseSafetensors(io, allocator, file));
+            try std.testing.expectError(error.DuplicateTensor, registry.addFile(io, file, null));
         } else {
             try std.testing.expectError(error.InvalidSafetensorsHeader, result);
         }
     }
 }
 
-test "parsing refuses a short file, malformed index, or unsafe shard filename" {
+test "addFile registers root and prefixed shards and allows disjoint shards under one prefix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "root.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 1, 2, 3, 4 } },
+    });
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "aux_a.safetensors", &.{
+        .{ .name = "a", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 5, 6, 7, 8 } },
+    });
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "aux_b.safetensors", &.{
+        .{ .name = "b", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 9, 10, 11, 12 } },
+    });
+
+    const f_root = try tmp.dir.openFile(io, "root.safetensors", .{});
+    defer f_root.close(io);
+    const f_a = try tmp.dir.openFile(io, "aux_a.safetensors", .{});
+    defer f_a.close(io);
+    const f_b = try tmp.dir.openFile(io, "aux_b.safetensors", .{});
+    defer f_b.close(io);
+
+    var registry: TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try registry.addFile(io, f_root, null);
+    try registry.addFile(io, f_a, "aux");
+    try registry.addFile(io, f_b, "aux");
+    try std.testing.expectError(error.DuplicateTensor, registry.addFile(io, f_a, "aux"));
+
+    try std.testing.expectEqual(@as(usize, 3), registry.tensors.count());
+    const expected = [_]struct { name: []const u8, bytes: [4]u8 }{
+        .{ .name = "w", .bytes = .{ 1, 2, 3, 4 } },
+        .{ .name = "aux.a", .bytes = .{ 5, 6, 7, 8 } },
+        .{ .name = "aux.b", .bytes = .{ 9, 10, 11, 12 } },
+    };
+    for (expected) |case| {
+        const tensor = registry.tensors.get(case.name).?;
+        var bytes: [4]u8 = undefined;
+        try tensor.read(io, &bytes);
+        try std.testing.expectEqualSlices(u8, &case.bytes, &bytes);
+    }
+}
+
+test "TensorRegistry.take transfers ownership and marks source consumed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "model.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 1, 2, 3, 4 } },
+    });
+    const file = try tmp.dir.openFile(io, "model.safetensors", .{});
+    defer file.close(io);
+
+    var registry: TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try registry.addFile(io, file, null);
+    try std.testing.expect(!registry.isConsumed());
+    try registry.checkNotConsumed();
+
+    var taken = registry.take();
+    defer taken.deinit();
+
+    // Source registry is marked consumed and emptied; calling deinit is a safe no-op.
+    try std.testing.expect(registry.isConsumed());
+    try std.testing.expectEqual(@as(usize, 0), registry.tensors.count());
+    try std.testing.expectError(error.AlreadyConsumed, registry.checkNotConsumed());
+    registry.deinit();
+
+    // Moved registry still owns the arena and tensor entries.
+    try std.testing.expect(!taken.isConsumed());
+    try taken.checkNotConsumed();
+    try std.testing.expectEqual(@as(usize, 1), taken.tensors.count());
+    var bytes: [4]u8 = undefined;
+    try taken.tensors.get("w").?.read(io, &bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &bytes);
+}
+
+test "addRepo adds a second checkpoint under a prefix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The target is one file, the drafter an index over one shard; both name
+    // their tensor `w`.
+    const target = try tmp.dir.createDirPathOpen(io, "target", .{});
+    defer target.close(io);
+    try testing.writeSafetensorsFile(allocator, io, target, "model.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 1, 2, 3, 4 } },
+    });
+    const drafter = try tmp.dir.createDirPathOpen(io, "drafter", .{});
+    defer drafter.close(io);
+    try testing.writeSafetensorsFile(allocator, io, drafter, "shard.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 5, 6, 7, 8 } },
+    });
+    try drafter.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"shard.safetensors\"}}" });
+
+    var registry: TensorRegistry = try .fromRepo(allocator, io, target);
+    defer registry.deinit();
+    try registry.addRepo(io, drafter, "drafter");
+    try std.testing.expectError(error.DuplicateTensor, registry.addRepo(io, drafter, "drafter"));
+
+    try std.testing.expectEqual(@as(usize, 2), registry.tensors.count());
+    const cases = [_]struct { name: []const u8, bytes: [4]u8 }{
+        .{ .name = "w", .bytes = .{ 1, 2, 3, 4 } },
+        .{ .name = "drafter.w", .bytes = .{ 5, 6, 7, 8 } },
+    };
+    for (cases) |case| {
+        const tensor = registry.tensors.get(case.name).?;
+        try std.testing.expectEqualStrings(case.name, tensor.name);
+        var bytes: [4]u8 = undefined;
+        try tensor.read(io, &bytes);
+        try std.testing.expectEqualSlices(u8, &case.bytes, &bytes);
+    }
+}
+
+test "fromPath opens a file, an index or a directory by a path relative to the cwd" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.writeSafetensorsFile(allocator, io, tmp.dir, "layer.safetensors", &.{
+        .{ .name = "w", .dtype = "U8", .dims = &.{4}, .bytes = &.{ 1, 2, 3, 4 } },
+    });
+    for ([_][]const u8{ "layer.safetensors.index.json", "model.safetensors.index.json" }) |index| {
+        try tmp.dir.writeFile(io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"layer.safetensors\"}}" });
+    }
+
+    for ([_][]const u8{ "layer.safetensors", "layer.safetensors.index.json", "." }) |name| {
+        // `tmpDir` is `.zig-cache/tmp/<sub_path>` under the cwd.
+        var path_buffer: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+        var registry: TensorRegistry = try .fromPath(allocator, io, path);
+        defer registry.deinit();
+        var bytes: [4]u8 = undefined;
+        try registry.tensors.get("w").?.read(io, &bytes);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &bytes);
+    }
+
+    var missing_buf: [128]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buf, ".zig-cache/tmp/{s}/missing.safetensors", .{&tmp.sub_path});
+    try std.testing.expectError(error.FileNotFound, TensorRegistry.fromPath(allocator, io, missing));
+}
+
+test "fromPath refuses a short file, malformed index, or unsafe shard filename" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -910,17 +1215,10 @@ test "parsing refuses a short file, malformed index, or unsafe shard filename" {
     for (files) |file| {
         const name, const data = file;
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
-        const model = try tmp.dir.openFile(io, name, .{});
-        defer model.close(io);
-        var registry: TensorRegistry = .init(allocator);
-        defer registry.deinit();
-        const result = if (std.mem.endsWith(u8, name, ".full_index.json"))
-            registry.parseFullIndexJson(io, allocator, tmp.dir, model)
-        else if (std.mem.endsWith(u8, name, ".index.json"))
-            registry.parseIndexJson(io, allocator, tmp.dir, model)
-        else
-            registry.parseSafetensors(io, allocator, model);
-        try std.testing.expectError(error.InvalidSafetensorsHeader, result);
+        // `tmpDir` is `.zig-cache/tmp/<sub_path>` under the cwd.
+        var path_buffer: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+        try std.testing.expectError(error.InvalidSafetensorsHeader, TensorRegistry.fromPath(allocator, io, path));
     }
 }
 
@@ -993,76 +1291,152 @@ test "a full index reads back the tensors saveAsFullIndexJson writes" {
     }
 }
 
-pub const FileType = enum {
-    full_index,
-    index,
-    safetensors,
-    unknown,
-
-    pub fn resolve(path: []const u8) FileType {
-        if (std.mem.endsWith(u8, path, ".safetensors.index.json")) {
-            return .index;
-        } else if (std.mem.endsWith(u8, path, ".safetensors.full_index.json")) {
-            return .full_index;
-        } else if (std.mem.endsWith(u8, path, ".safetensors")) {
-            return .safetensors;
-        } else {
-            return .unknown;
-        }
-    }
-};
-
 pub const ModelPathResolutionError = error{
     FileNotFound,
+    PermissionDenied,
     InvalidPath,
-} || std.mem.Allocator.Error;
+    Canceled,
+};
 
-pub fn resolveModelRepo(io: std.Io, path: []const u8) ModelPathResolutionError!std.Io.Dir {
-    switch (FileType.resolve(path)) {
-        .full_index, .index, .safetensors => {
-            // The path is a file, let's open it's folder
-            const dir_path = std.fs.path.dirname(path) orelse return ModelPathResolutionError.InvalidPath;
-
-            const dir = std.Io.Dir.openDir(.cwd(), io, dir_path, .{}) catch |e| {
-                return switch (e) {
-                    error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                    else => ModelPathResolutionError.InvalidPath,
-                };
-            };
-
-            return dir;
+/// Opens the model directory at `path`, relative to the cwd. A path that is
+/// not a directory, such as a file's, is `InvalidPath`, logged.
+pub fn resolveModelRepo(
+    io: std.Io,
+    path: []const u8,
+) ModelPathResolutionError!std.Io.Dir {
+    return std.Io.Dir.openDir(.cwd(), io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        error.Canceled => error.Canceled,
+        else => {
+            log.warn("{s} is not a model directory: {t}", .{ path, err });
+            return error.InvalidPath;
         },
-        .unknown => {
-            // The path is probably a directory, let's try to open it as such
-            const dir = std.Io.Dir.openDir(.cwd(), io, path, .{}) catch |e| {
-                return switch (e) {
-                    error.FileNotFound => ModelPathResolutionError.FileNotFound,
-                    else => ModelPathResolutionError.InvalidPath,
-                };
-            };
-            return dir;
-        },
-    }
+    };
 }
 
-pub fn resolveModelEntrypoint(io: std.Io, repo: std.Io.Dir) ModelPathResolutionError!struct { FileType, std.Io.File } {
-    const default_entrypoints: []const struct { FileType, []const u8 } = &.{
-        .{ .full_index, "model.safetensors.full_index.json" },
-        .{ .full_index, "consolidated.safetensors.full_index.json" },
-        .{ .index, "model.safetensors.index.json" },
-        .{ .index, "consolidated.safetensors.index.json" },
-        .{ .safetensors, "model.safetensors" },
-        .{ .safetensors, "consolidated.safetensors" },
+test "resolveModelRepo refuses a file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+
+    // `tmpDir` is `.zig-cache/tmp/<sub_path>` under the cwd.
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/model.safetensors", .{&tmp.sub_path});
+    try std.testing.expectError(error.InvalidPath, resolveModelRepo(io, path));
+}
+
+/// The entrypoint of the model directory `repo`, open, with its kind: the
+/// first that opens of `model.safetensors.full_index.json`,
+/// `consolidated.safetensors.full_index.json`, `model.safetensors.index.json`,
+/// `consolidated.safetensors.index.json`, `model.safetensors` and
+/// `consolidated.safetensors`. A missing or denied name moves on to the
+/// next; any other failure of a probe is returned as it is, unlogged.
+fn resolveModelEntrypoint(
+    io: std.Io,
+    repo: std.Io.Dir,
+) std.Io.File.OpenError!struct { std.Io.File, EntrypointKind } {
+    // When none opens, a denied probe is what is reported. On S3 it may
+    // mean absent: a bucket that may not be listed answers 403 for a
+    // missing key.
+    var denied = false;
+    const entrypoints = [_]struct { []const u8, EntrypointKind }{
+        .{ "model.safetensors.full_index.json", .full_index },
+        .{ "consolidated.safetensors.full_index.json", .full_index },
+        .{ "model.safetensors.index.json", .index },
+        .{ "consolidated.safetensors.index.json", .index },
+        .{ "model.safetensors", .safetensors },
+        .{ "consolidated.safetensors", .safetensors },
     };
-
-    for (default_entrypoints) |entrypoint| {
-        const file_type, const file_name = entrypoint;
-        const file = repo.openFile(io, file_name, .{ .mode = .read_only }) catch continue;
-
-        return .{ file_type, file };
+    for (entrypoints) |entrypoint| {
+        const name, const kind = entrypoint;
+        if (repo.openFile(io, name, .{ .mode = .read_only })) |file| {
+            return .{ file, kind };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.AccessDenied, error.PermissionDenied => denied = true,
+            // A cancel, or a probe that failed (a remote request out of
+            // retries): read as absent, it would pick another checkpoint
+            // layout, such as Mistral's consolidated names.
+            else => return err,
+        }
     }
+    return if (denied) error.PermissionDenied else error.FileNotFound;
+}
 
-    return error.FileNotFound;
+/// Logs that no entrypoint of `repo` opened, except on cancel, and returns
+/// `err`: `fromRepo` and `addRepo` know the directory, which a VFS does not
+/// log for a missing object.
+fn entrypointFailure(
+    io: std.Io,
+    repo: std.Io.Dir,
+    err: std.Io.File.OpenError,
+) std.Io.File.OpenError {
+    if (err == error.Canceled) return err;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = if (repo.realPath(io, &path_buffer)) |len|
+        path_buffer[0..len]
+    else |path_err| path: {
+        // The log must not consume a cancel.
+        if (path_err == error.Canceled) io.recancel();
+        break :path "a model directory";
+    };
+    log.warn("Cannot open a checkpoint entrypoint in {s}: {t}", .{ path, err });
+    return err;
+}
+
+test "resolveModelEntrypoint falls back past a denied index and reports a denied probe" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const served = try tmp.dir.createDirPathOpen(io, "served", .{});
+    defer served.close(io);
+    try served.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+
+    // The testing io, but a missing file is `PermissionDenied`: S3 answers
+    // 403 for a missing key to a principal without `s3:ListBucket`.
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = struct {
+        fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, sub_path, options) catch |err| switch (err) {
+                error.FileNotFound => error.PermissionDenied,
+                else => err,
+            };
+        }
+    }.dirOpenFile;
+    const unlisted: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    const file, const kind = try resolveModelEntrypoint(unlisted, served);
+    defer file.close(io);
+    try std.testing.expectEqual(.safetensors, kind);
+    // `tmp.dir` holds no entrypoint.
+    try std.testing.expectError(error.PermissionDenied, resolveModelEntrypoint(unlisted, tmp.dir));
+    try std.testing.expectError(error.FileNotFound, resolveModelEntrypoint(io, tmp.dir));
+}
+
+test "resolveModelEntrypoint returns a failed probe rather than try the next name" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors", .data = "" });
+
+    // The testing io, but the index probe fails as a request out of retries would.
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = struct {
+        fn dirOpenFile(
+            userdata: ?*anyopaque,
+            dir: std.Io.Dir,
+            sub_path: []const u8,
+            options: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            const index = "model.safetensors.index.json";
+            if (std.mem.eql(u8, sub_path, index)) return error.SystemResources;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, sub_path, options);
+        }
+    }.dirOpenFile;
+    const failing: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try std.testing.expectError(error.SystemResources, resolveModelEntrypoint(failing, tmp.dir));
 }
 
 const safetensors_dtype_to_zml_dtype = std.StaticStringMap(DataType).initComptime(.{
