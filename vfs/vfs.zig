@@ -14,6 +14,7 @@
 //! one is `AccessDenied` there); it may be read past the page cache
 //! (`useDirectIo`).
 const std = @import("std");
+const builtin = @import("builtin");
 
 const stdx = @import("stdx");
 
@@ -21,6 +22,11 @@ pub const GCS = @import("gcs.zig").GCS;
 pub const HF = @import("hf.zig").HF;
 pub const HTTP = @import("http.zig").HTTP;
 pub const S3 = @import("s3.zig").S3;
+/// A test-only HTTP origin for tests above this layer (mock_server.zig).
+pub const MockServer = if (builtin.is_test)
+    @import("mock_server.zig").MockServer
+else
+    @compileError("vfs.MockServer is for tests");
 const base_module = @import("base.zig");
 const direct_io = @import("direct_io.zig");
 pub const Backend = base_module.Backend;
@@ -1121,4 +1127,5 @@ test {
     _ = HF;
     _ = @import("gcs.zig");
     _ = @import("parallel_read.zig");
+    _ = @import("request.zig");
 }
