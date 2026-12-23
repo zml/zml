@@ -367,6 +367,64 @@ pub fn expectEqualShapes(expected: zml.Shape, actual: zml.Shape) error{TestExpec
     return error.TestExpectedEqual;
 }
 
+pub const TensorBytes = struct {
+    name: []const u8,
+    /// The safetensors dtype name, such as "U16".
+    dtype: []const u8,
+    dims: []const i64,
+    bytes: []const u8,
+};
+
+/// Writes `tensors` as the safetensors file `sub_path` of `dir`, in order.
+pub fn writeSafetensorsFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    tensors: []const TensorBytes,
+) !void {
+    var header: std.Io.Writer.Allocating = .init(allocator);
+    defer header.deinit();
+    const writer = &header.writer;
+    try writer.writeByte('{');
+    var offset: usize = 0;
+    for (tensors, 0..) |tensor, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ tensor.name, tensor.dtype });
+        for (tensor.dims, 0..) |dim, axis| try writer.print("{s}{d}", .{ if (axis != 0) "," else "", dim });
+        try writer.print("],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + tensor.bytes.len });
+        offset += tensor.bytes.len;
+    }
+    try writer.writeByte('}');
+
+    const file = try dir.createFile(io, sub_path, .{});
+    defer file.close(io);
+    var header_len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &header_len, header.written().len, .little);
+    try file.writePositionalAll(io, &header_len, 0);
+    var position: u64 = header_len.len;
+    try file.writePositionalAll(io, header.written(), position);
+    position += header.written().len;
+    for (tensors) |tensor| {
+        try file.writePositionalAll(io, tensor.bytes, position);
+        position += tensor.bytes.len;
+    }
+}
+
+/// Distinct, nonzero bytes for test tensor number `seed`, non-periodic across
+/// offsets so shard, stride, and direct-IO block boundaries stay distinguishable.
+pub fn pattern(bytes: []u8, seed: u8) void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const block: u64 = @intCast(offset / 8);
+        const word: u64 = std.hash.Wyhash.hash(seed, std.mem.asBytes(&block)) | 0x0101010101010101;
+        const chunk = std.mem.asBytes(&word);
+        const n = @min(bytes.len - offset, chunk.len);
+        @memcpy(bytes[offset..][0..n], chunk[0..n]);
+        offset += n;
+    }
+}
+
 fn countWithPrefix(store: zml.io.TensorStore.View, prefix: []const u8) usize {
     var count: usize = 0;
     var it = store.store.registry.tensors.iterator();
