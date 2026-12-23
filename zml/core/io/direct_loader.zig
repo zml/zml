@@ -17,12 +17,13 @@
 //! - `Plan`: one file's jobs (`Plan.Job.Kind`), their transfers, and the
 //!   extents and items of the jobs that land their reads.
 //! - `Planner`: how each file reads (`Reads`), the part order
-//!   (`sortedPartOrder`: by file, then offset), and the cut of one file
-//!   into jobs (`JobCut`): coalescing (`cutRuns`), staging (`placeDma`) and
-//!   zero fill (`appendFillJob`).
+//!   (`sortedPartOrder`: by file, then delivery class, then offset), and
+//!   the cut of one file into jobs (`JobCut`): coalescing (`cutRuns`),
+//!   staging (`placeDma`), gathers (`appendGatherJobs`) and zero fill
+//!   (`appendFillJob`).
 //! - `Scheduler`: the FIFO of published plans.
 //! - `ReadRequest`, then the free functions after it: a claimed job's reads
-//!   (`readSlot`) and landings (`landJob`, `walkItem`).
+//!   (`readSlot`) and landings (`landJob`, `walkItem`, `copyItem`).
 //! - `Dma`: the per-device pumps (`DevicePump`), their byte budget, the
 //!   all-or-nothing `enqueue`, completion (`finishPiece`) and retirement.
 //! - `DestinationState`: the output buffers.
@@ -119,7 +120,8 @@ pub const Loader = struct {
     created_at: std.Io.Timestamp,
     /// Submissions so far; the next batch's sequence number.
     batch_count: usize = 0,
-    /// The block size and the request size, for the whole load.
+    /// The block size, the request size and the gather limit, for the whole
+    /// load.
     plan_config: Planner.Config,
     /// How each file is read: exact, or aligned for direct I/O.
     reads: Planner.Reads,
@@ -233,6 +235,8 @@ pub const Loader = struct {
             .plan_config = .{
                 .block_size = block_size,
                 .request_size = request_size,
+                .gather_limit = backend.requestSize(.{ .read_chunk_size = opts.read_hints.read_chunk_size, .block_size = std.mem.min(usize, opts.dmaBlockSizes()), .alignment = reads.alignment }) orelse
+                    @panic("loader: no request fits a candidate DMA block, which backendOptions refuses"),
             },
             .reads = reads,
         };
@@ -263,11 +267,12 @@ pub const Loader = struct {
     /// as soon as it exists behind every earlier submission, then seals the
     /// batch: work on the first file starts while the rest is planned. The
     /// batch owns its destinations and parts until `awaitBatch` retires it.
-    /// The specs keep the `LoadSpec` contract, which the front end checked,
-    /// and this backend's: device memory and contiguous parts. A planning
-    /// failure fails the loader (a partial submission can never complete):
-    /// the batch is awaited here and the caller sees only the first error.
-    /// A failed loader refuses every submit with its first error.
+    /// The specs keep the `LoadSpec` contract and `stridedRead`'s limit,
+    /// which the front end checked, and this backend's: device memory. A
+    /// planning failure fails the loader (a partial submission can never
+    /// complete): the batch is awaited here and the caller sees only the
+    /// first error. A failed loader refuses every submit with its first
+    /// error.
     pub fn submit(self: *Loader, specs: []const LoadSpec, progress: std.Progress.Node) !*Batch {
         try self.checkOpen();
         const batch = batch: {
@@ -293,6 +298,12 @@ pub const Loader = struct {
         // jobs completes right here.
         batch.releaseUnits(1);
         return batch;
+    }
+
+    /// The source bytes every job of `part` reads whole, against one read
+    /// (`Planner.stridedRead`).
+    pub fn stridedRead(self: *const Loader, part: LoadPart) backend.Backend.StridedRead {
+        return Planner.stridedRead(self.plan_config, self.reads, part);
     }
 
     /// Waits for the batch's last completion unit, retires it and returns
@@ -390,8 +401,8 @@ pub const Loader = struct {
             const destination_parts = parts[next_part..][0..spec.parts.len];
             next_part += spec.parts.len;
             var covered_bytes: u64 = 0;
+            var gathered = false;
             for (spec.parts, destination_parts) |part, *slot| {
-                std.debug.assert(part.lattice.dims.len == 0); // submit
                 slot.* = .{
                     .source = part.source,
                     .source_slot = try self.source_slots.getOrCreate(self.allocator, self.io, part.source.file_uri),
@@ -399,13 +410,18 @@ pub const Loader = struct {
                     .lattice = part.lattice,
                 };
                 covered_bytes += part.lattice.width;
+                gathered = gathered or part.lattice.dims.len != 0;
+                const strided = self.stridedRead(part);
+                std.debug.assert(strided.read <= strided.limit); // backend.Backend.stridedRead
             }
             destination.* = .{
                 .shape = spec.shape,
                 .grid = grid,
                 .output = spec.output,
                 .parts = destination_parts,
-                .unread_bytes = .init(covered_bytes),
+                .gathered = gathered,
+                // A gathered destination's jobs land every byte, zeros too.
+                .unread_bytes = .init(if (gathered) grid.total else covered_bytes),
                 .progress = progress,
             };
         }
@@ -508,13 +524,18 @@ pub const Loader = struct {
         var transfers: usize = 0;
         var dma_submissions: usize = 0;
         var kinds: std.EnumArray(std.meta.Tag(Plan.Job.Kind), usize) = .initFill(0);
+        var gather_jobs: usize = 0;
         for (batch.plans.items) |plan| {
             planning_ns += plan.planning_ns;
             source_bytes += plan.source_bytes;
             jobs += plan.jobs.len;
             transfers += plan.transfers.len;
             dma_submissions += plan.events.len;
-            for (plan.jobs) |job| kinds.getPtr(job.kind).* += 1;
+            for (plan.jobs) |job| {
+                kinds.getPtr(job.kind).* += 1;
+                // A gathered destination's landing jobs land it alone.
+                if (job.kind == .dma_land and plan.transfersOf(job)[0].destination.gathered) gather_jobs += 1;
+            }
         }
         const fill_jobs = kinds.get(.dma_fill);
         const source_jobs = jobs - fill_jobs;
@@ -524,7 +545,7 @@ pub const Loader = struct {
         else
             @as(f64, @floatFromInt(batch.parts.len)) /
                 @as(f64, @floatFromInt(source_jobs));
-        load_log.debug("batch planning: batch={d}, plans={d}, planning_elapsed={d:.3}s, planned_source_bytes={Bi:.2}, planned_source_jobs={d}, fill_jobs={d}, source_items={d}, planned_transfers={d}, planned_dma_submissions={d}, staged_jobs={d}, coalescing_ratio={d:.2}, average_read_size={Bi:.2}", .{
+        load_log.debug("batch planning: batch={d}, plans={d}, planning_elapsed={d:.3}s, planned_source_bytes={Bi:.2}, planned_source_jobs={d}, fill_jobs={d}, source_items={d}, planned_transfers={d}, planned_dma_submissions={d}, staged_jobs={d}, gather_jobs={d}, coalescing_ratio={d:.2}, average_read_size={Bi:.2}", .{
             batch.sequence,
             batch.plans.items.len,
             @as(f64, @floatFromInt(planning_ns)) / std.time.ns_per_s,
@@ -534,7 +555,8 @@ pub const Loader = struct {
             batch.parts.len,
             transfers,
             dma_submissions,
-            kinds.get(.dma_land),
+            kinds.get(.dma_land) - gather_jobs,
+            gather_jobs,
             coalescing_ratio,
             average_read_size,
         });
@@ -658,11 +680,25 @@ const Destination = struct {
     /// covers are written from the loader's zero block, by the fill job of
     /// the plan holding `parts[0]`.
     parts: []Part,
-    /// Bytes not read yet, the parts' widths at first. The read that
-    /// brings it to zero completes the destination's item on `progress`.
+    /// Fed by strided parts: planned whole, by logical ranges, with the
+    /// plan holding `parts[0]` (`Planner.JobCut.appendGatherJobs`), whose
+    /// jobs also write its zero fill.
+    gathered: bool,
+    /// Bytes not read yet: the parts' widths, or for a gathered destination
+    /// its whole placed size (its gather jobs land the zeros too). The read
+    /// that brings it to zero completes the destination's item on
+    /// `progress`.
     unread_bytes: std.atomic.Value(u64),
     progress: std.Progress.Node,
     state: LazyOnce(DestinationState) = .{},
+
+    /// How its parts are planned, a class at a time in this order
+    /// (`Planner.sortedPartOrder`): DMA jobs, or gathered whole.
+    const Delivery = enum { dma, gathered };
+
+    fn delivery(self: *const Destination) Delivery {
+        return if (self.gathered) .gathered else .dma;
+    }
 
     fn ensureState(self: *Destination, allocator: std.mem.Allocator, io: std.Io, platform: *const Platform) StateInitError!*DestinationState {
         return self.state.ensure(io, DestinationState.init, .{ allocator, platform, self });
@@ -711,8 +747,10 @@ const Plan = struct {
     /// A claimable job: its slice of the plan's transfers and what its
     /// worker does for them. Its request slot is its index.
     const Job = struct {
-        /// Where the job's read starts; zero for a fill job, which reads
-        /// nothing and comes after the plan's reads.
+        /// Where the job reads first: its read's start, a landing job's
+        /// first extent's; zero for a job that reads nothing.
+        /// `Planner.preparePlan` sorts the other jobs by it and appends
+        /// the fill job after them.
         file_offset: u64,
         transfer_start: usize,
         transfer_len: usize,
@@ -725,7 +763,8 @@ const Plan = struct {
             dma_read: Read,
             /// Reads its extents, whose items land their bytes in its
             /// blocks: a read of its plan's file grouped by destination
-            /// box (`Planner.JobCut.stage`).
+            /// box (`Planner.JobCut.stage`), or a gathered destination's
+            /// range (`Planner.JobCut.appendGatherJobs`).
             dma_land: Land,
             /// Reads nothing: every transfer goes from the loader's zero
             /// block (`Planner.JobCut.appendFillTransfers`).
@@ -742,11 +781,14 @@ const Plan = struct {
 
         /// A landing job: `len` bytes in its blocks, landed by the
         /// `extent_len` extents of the plan's `extents` from
-        /// `extent_start`, in order.
+        /// `extent_start`, in order. A gathered range no part covers
+        /// has none.
         const Land = struct {
             len: usize,
             extent_start: usize,
             extent_len: usize,
+            /// Its blocks start zeroed: bytes no part covers.
+            zeroed: bool,
         };
 
         /// The blocks of its credit's slot the job reads into or lands
@@ -859,6 +901,10 @@ const Planner = struct {
         /// The longest read, a whole number of blocks
         /// (`backend.requestSize`).
         request_size: usize,
+        /// The one-read limit of a strided part (`stridedRead`, which caps
+        /// it at `request_size`): the request of the smallest block
+        /// calibration may pick, so a refusal does not follow its pick.
+        gather_limit: usize = std.math.maxInt(usize),
         /// Submissions a DMA job must save to be staged (`JobCut.stage`):
         /// one device's in-flight pieces.
         minimum_staging_gain: usize = max_dma_pieces_per_device,
@@ -904,6 +950,13 @@ const Planner = struct {
             slot.alignment = alignment;
             return alignment;
         }
+
+        /// The widest alignment `alignmentOf` can give the file, without
+        /// opening it: 0 for a remote file.
+        fn boundOf(self: Reads, uri: []const u8) usize {
+            const vfs = self.vfs orelse return self.alignment;
+            return if (vfs.isLocal(uri)) self.alignment else 0;
+        }
     };
 
     /// Plans `parts` one file at a time and publishes each plan as soon as
@@ -935,10 +988,13 @@ const Planner = struct {
         }
     }
 
-    /// Plans one file: `order` indexes its `parts` by offset and size
-    /// (`sortedPartOrder`), and `JobCut.cutRuns` cuts them at the file's
-    /// alignment (`Reads.alignmentOf`). The plan goes in `plan_arena`
-    /// (`JobCut.finish`), the cut in `scratch`.
+    /// Plans one file: `order` indexes its `parts` by delivery class, then
+    /// offset and size (`sortedPartOrder`). `JobCut.cutRuns` cuts the DMA
+    /// parts at the file's alignment (`Reads.alignmentOf`),
+    /// `JobCut.appendGatherJobs` each gathered destination with the file of
+    /// its first part; the jobs merge in file order, then
+    /// `JobCut.appendFillJob` appends the zero fill. The plan goes in
+    /// `plan_arena` (`JobCut.finish`), the cut in `scratch`.
     fn preparePlan(
         scratch: std.mem.Allocator,
         plan_arena: *std.heap.ArenaAllocator,
@@ -949,26 +1005,52 @@ const Planner = struct {
     ) !*Plan {
         const source_slot = parts[order[0]].source_slot;
         for (order) |part_index| std.debug.assert(std.mem.eql(u8, parts[part_index].source.file_uri, parts[order[0]].source.file_uri));
+        const dma_end = deliveryEnd(parts, order, 0, .dma);
         const alignment = try reads.alignmentOf(source_slot);
         var cut: JobCut = .{
             .allocator = scratch,
             .parts = parts,
             .source_slot = source_slot,
             .config = config,
+            .reads = reads,
             .alignment = alignment,
             .maximum_job_len = maximumJobLen(config.request_size, alignment),
+            // A gather job's extents may be in files read directly while
+            // this one is not, so its ranges leave room for the widest
+            // alignment.
+            .gather_len = maximumJobLen(config.request_size, reads.alignment),
         };
         defer cut.deinit();
-        // Jobs are claimed in planning order, which is file order. A
-        // byte-fair order across destination devices was measured against
-        // it on the two hosts where the DMA pump is not the ceiling and made
-        // no difference.
-        try cut.cutRuns(order);
+        try cut.cutRuns(order[0..dma_end]);
+        for (order[dma_end..]) |part_index| {
+            const part = &parts[part_index];
+            std.debug.assert(part.destination.gathered);
+            if (part == &part.destination.parts[0]) try cut.appendGatherJobs(part.destination);
+        }
+        // Jobs are claimed in planning order, which is file order (a
+        // gather job by its first read). A byte-fair order across
+        // destination devices was measured against it on the two hosts
+        // where the DMA pump is not the ceiling and made no difference.
+        // Each class is in file order already; the stable sort interleaves
+        // them.
+        std.mem.sort(Plan.Job, cut.jobs.items, {}, struct {
+            fn lessThan(_: void, lhs: Plan.Job, rhs: Plan.Job) bool {
+                return lhs.file_offset < rhs.file_offset;
+            }
+        }.lessThan);
+
         // The zero fill of each destination goes out once, with the plan
         // of its first part; it depends on no read, so one job after this
         // file's reads carries all of it.
-        try cut.appendFillJob(order);
+        try cut.appendFillJob(order[0..dma_end]);
         return cut.finish(plan_arena);
+    }
+
+    /// The end of the parts of `delivery` in `order` from `start` on.
+    fn deliveryEnd(parts: []const Part, order: []const usize, start: usize, delivery: Destination.Delivery) usize {
+        var end = start;
+        while (end < order.len and parts[order[end]].destination.delivery() == delivery) : (end += 1) {}
+        return end;
     }
 
     /// The jobs and transfers of one plan as `preparePlan` cuts them.
@@ -990,9 +1072,12 @@ const Planner = struct {
         /// The file every job of the plan reads.
         source_slot: *SourceSlot,
         config: Config,
+        reads: Reads,
         /// The alignment of the plan's file (`Reads.alignmentOf`).
         alignment: usize,
         maximum_job_len: usize,
+        /// The longest logical range of a gather job.
+        gather_len: usize,
         jobs: std.ArrayList(Plan.Job) = .empty,
         transfers: std.ArrayList(Plan.Transfer) = .empty,
         items: std.ArrayList(Plan.Item) = .empty,
@@ -1046,14 +1131,15 @@ const Planner = struct {
             self.jobs.deinit(allocator);
         }
 
-        /// Cuts the runs of `order` (part indices in file order) into jobs:
-        /// each run of touching or overlapping ranges into the minimum number
-        /// of jobs, cut at part-safe boundaries where that number allows. No
-        /// job depends on another, since every DMA piece is submitted as soon
-        /// as its block is read. With an alignment (`Reads.alignmentOf`), a
-        /// job's read widens to aligned bounds around its range
-        /// (`maximumJobLen` leaves room for it), and the transfers address
-        /// the widened read.
+        /// Cuts the runs of `order` (the DMA parts' indices in file order)
+        /// into jobs: each run of touching or overlapping ranges into the
+        /// minimum number of jobs, cut at part-safe boundaries where that
+        /// number allows. No job depends on another, since every DMA piece
+        /// is submitted as soon as its block is read. With an alignment
+        /// (`Reads.alignmentOf`), a job's read widens to aligned bounds
+        /// around its range (`maximumJobLen` leaves room for it), and the
+        /// transfers address the widened read. Each job's segments are
+        /// placed in its blocks by `placeDma`.
         fn cutRuns(self: *JobCut, order: []const usize) !void {
             const allocator = self.allocator;
             const parts = self.parts;
@@ -1331,7 +1417,13 @@ const Planner = struct {
                 .item_start = item_start,
                 .item_len = segments.len,
             });
-            return .{ .len = range.data_len, .extent_start = extent_start, .extent_len = 1 };
+            return .{
+                .len = range.data_len,
+                .extent_start = extent_start,
+                .extent_len = 1,
+                // Its segments tile the job's bytes (`placeDma`).
+                .zeroed = false,
+            };
         }
 
         /// Appends `segment`'s transfers with its bytes where the read holds
@@ -1355,6 +1447,153 @@ const Planner = struct {
                 });
                 at = stop;
             }
+        }
+
+        /// Plans a gathered destination (`Destination.gathered`) whole: its
+        /// logical bytes cut into ranges of at most `gather_len`, each one
+        /// job. For every part with runs in the range the job reads the
+        /// source range those runs come from (an `Extent`, from whichever
+        /// file holds it), and it lands the range in its blocks box by box,
+        /// one transfer per box and block, its bytes no part covers zero.
+        /// A part whose source runs are out of order (a broadcast repeats
+        /// them, a transpose permutes them) reads its whole source range
+        /// in every job (`stridedRead`). An interleave of members reads
+        /// each member's rows of the range, so the range lands in one piece
+        /// per box and block whatever the interleave's granularity.
+        /// A read that does not scatter (`Plan.Extent.scatter`) has its
+        /// runs copied out of the worker's bounce buffer by
+        /// `Lattice.copyRuns` (`copyItem`). Block-scale swizzles gather this
+        /// way, as runs of four bytes. Runs under 4 KiB cost host copies,
+        /// where a program costs a compile and staging memory: on
+        /// DeepSeek-V4.1 over two GB300, laying the MXFP4 experts out here
+        /// (gate and up rows interleaved, scales swizzled) copied 77 to 189
+        /// GiB through bounce buffers, 17 to 36 s of worker time; as programs
+        /// it copied 1 to 3 GiB and loaded 0.1 to 1.1 s faster, for 4 to 6
+        /// GiB more device memory at the peak.
+        fn appendGatherJobs(self: *JobCut, destination: *Destination) !void {
+            const allocator = self.allocator;
+            const grid = &destination.grid;
+            const parts = destination.parts;
+            // reach[i]: the furthest destination byte parts[0..=i] reach, so
+            // a range's first candidate is found by bisection.
+            const reach = try allocator.alloc(u64, parts.len);
+            defer allocator.free(reach);
+            var furthest: u64 = 0;
+            for (parts, reach) |*part, *at| {
+                const spans = part.lattice.spans().?;
+                furthest = @max(furthest, part.lattice.dst_offset + spans.dst);
+                at.* = furthest;
+            }
+            var start: u64 = 0;
+            while (start < grid.total) {
+                const end = @min(grid.total, start + self.gather_len);
+                const transfer_start = self.transfers.items.len;
+                const extent_start = self.extents.items.len;
+                const landing_start = self.landings.items.len;
+                try self.landings.appendNTimes(allocator, 0, grid.box_count);
+                var landing: u64 = 0;
+                for (0..grid.box_count) |box| {
+                    const low = grid.rankIn(box, start);
+                    const high = grid.rankIn(box, end);
+                    if (high == low) continue;
+                    self.landings.items[landing_start + box] = landing -% low;
+                    try self.appendBlocked(transfer_start, .{
+                        .destination = destination,
+                        .landing = @intCast(landing),
+                        .writer_mask = grid.writers[box],
+                        .destination_offset = @intCast(low),
+                        .len = @intCast(high - low),
+                    });
+                    landing += high - low;
+                }
+                std.debug.assert(landing == end - start);
+
+                var covered: u64 = 0;
+                var index = std.sort.partitionPoint(u64, reach, start, struct {
+                    fn below(limit: u64, at: u64) bool {
+                        return at <= limit;
+                    }
+                }.below);
+                while (index < parts.len and parts[index].lattice.dst_offset < end) : (index += 1) {
+                    const part = &parts[index];
+                    const window: Plan.Window = .{
+                        .first = part.lattice.firstEndingAfter(start),
+                        .end = part.lattice.firstStartingFrom(end),
+                        .clip_start = start,
+                        .clip_end = end,
+                    };
+                    if (window.first >= window.end) continue;
+                    covered += part.lattice.coveredInWindow(.{
+                        .first = window.first,
+                        .end = window.end,
+                        .clip_start = start,
+                        .clip_end = end,
+                    });
+                    try self.appendExtent(part, window, landing_start);
+                }
+                // Each byte counts once only because interleaving strided parts
+                // are disjoint, which `Source` ensures and `backend.checkParts`
+                // does not check: overlapping ones would count shared bytes
+                // twice and hide a gap, whose stale slot bytes `zeroed` would
+                // then leave in place.
+                std.debug.assert(covered <= end - start);
+                const job_len: usize = @intCast(end - start);
+                const extent_len = self.extents.items.len - extent_start;
+                try self.jobs.append(allocator, .{
+                    .file_offset = if (extent_len != 0) self.extents.items[extent_start].file_offset else 0,
+                    .transfer_start = transfer_start,
+                    .transfer_len = self.transfers.items.len - transfer_start,
+                    .kind = .{ .dma_land = .{
+                        .len = job_len,
+                        .extent_start = extent_start,
+                        .extent_len = extent_len,
+                        .zeroed = covered < end - start,
+                    } },
+                });
+                start = end;
+            }
+        }
+
+        /// The extent reading `part`'s runs in `window`, with the one item
+        /// that places them: from the first run's first byte in the clip
+        /// range to the last run's last one when the part's source runs
+        /// are in order, else the part's whole source range.
+        fn appendExtent(self: *JobCut, part: *const Part, window: Plan.Window, landing_start: usize) !void {
+            const lattice = part.lattice;
+            const width = lattice.width;
+            var source_start = lattice.src_offset;
+            var source_end = lattice.src_offset + lattice.spans().?.src;
+            const ordered = lattice.srcOrdered();
+            if (ordered) {
+                const head = lattice.at(window.first);
+                const tail = lattice.at(window.end - 1);
+                source_start = head.src + (window.clip_start -| head.dst);
+                source_end = tail.src + width - ((tail.dst + width) -| window.clip_end);
+            }
+            const file_start = part.source.offset + source_start;
+            const file_end = part.source.offset + source_end;
+            const alignment = try self.reads.alignmentOf(part.source_slot);
+            const read_start = if (alignment == 0) file_start else std.mem.alignBackward(u64, file_start, alignment);
+            const read_end = if (alignment == 0) file_end else std.mem.alignForward(u64, file_end, alignment);
+            // The range of a part whose runs are back to back is the job's;
+            // any other part's whole range fits (`stridedRead`).
+            std.debug.assert(read_end - read_start <= self.config.request_size);
+            try self.extents.append(self.allocator, .{
+                .source_slot = part.source_slot,
+                .file_offset = read_start,
+                .len = @intCast(read_end - read_start),
+                .minimum_len = @intCast(file_end - read_start),
+                .scatter = alignment == 0 and ordered and lattice.srcTiled(),
+                .item_start = self.items.items.len,
+                .item_len = 1,
+            });
+            try self.items.append(self.allocator, .{
+                .destination = part.destination,
+                .lattice = .{ .src_offset = part.source.offset + lattice.src_offset, .dst_offset = lattice.dst_offset, .width = width, .dims = lattice.dims },
+                .window = window,
+                .landing_start = landing_start,
+            });
+            self.source_bytes +|= file_end - file_start;
         }
 
         /// Appends `transfer`, cut at block boundaries, merged with the
@@ -1402,8 +1641,9 @@ const Planner = struct {
         }
 
         /// The zero fill of the destinations whose first part is among
-        /// `order`, the file's parts, as one job that reads one block, the
-        /// zero block.
+        /// `order`, the file's DMA parts, as one job that reads one block,
+        /// the zero block. A gathered destination's jobs write its zeros
+        /// themselves.
         fn appendFillJob(self: *JobCut, order: []const usize) !void {
             const fill_start = self.transfers.items.len;
             for (order) |part_index| {
@@ -1481,6 +1721,28 @@ const Planner = struct {
         return len / block_size + @intFromBool(len % block_size != 0);
     }
 
+    /// The source bytes every job of `part` reads whole, against one read
+    /// (`Config.gather_limit`, at most a request). A part whose source runs
+    /// are back to back reads only its job's range: 0. Any other counts its
+    /// whole source range, widened to the widest alignment its file may be
+    /// read at (`Reads.boundOf`): out of order (a broadcast repeats its
+    /// runs, a transpose permutes them), every job reads that range
+    /// (`JobCut.appendExtent`); in order with gaps (a slice along an inner
+    /// axis), a job reads from its first run to its last, which the gaps
+    /// stretch past any job's length.
+    fn stridedRead(config: Config, reads: Reads, part: LoadPart) backend.Backend.StridedRead {
+        const lattice = part.lattice;
+        const limit = @min(config.request_size, config.gather_limit);
+        if (lattice.srcTiled()) return .{ .read = 0, .limit = limit };
+        const alignment = @max(reads.boundOf(part.source.file_uri), 1);
+        const start = part.source.offset + lattice.src_offset;
+        const end = start + lattice.spans().?.src;
+        return .{
+            .read = std.mem.alignForward(u64, end, alignment) - std.mem.alignBackward(u64, start, alignment),
+            .limit = limit,
+        };
+    }
+
     /// The longest tensor range one job may cover: the request size, less
     /// the two alignment units its widened read can add, so a widened job
     /// still fits a request (a credit's slot). `backend.requestSize` refuses
@@ -1492,9 +1754,10 @@ const Planner = struct {
         return request_size - 2 * alignment;
     }
 
-    /// Part indices sorted by file URI, offset, size and index: the
-    /// planner's input, taken one file group at a time (`fileGroupEnd`), in
-    /// file order.
+    /// Part indices sorted by file URI, delivery class
+    /// (`Destination.Delivery`), offset, size and index: the planner's
+    /// input, taken one file group at a time (`fileGroupEnd`), each class
+    /// in file order.
     fn sortedPartOrder(allocator: std.mem.Allocator, parts: []const Part) ![]usize {
         const order = try allocator.alloc(usize, parts.len);
         for (order, 0..) |*index, i| index.* = i;
@@ -1506,6 +1769,9 @@ const Planner = struct {
                 const right = ctx.parts[rhs];
                 const uri_order = std.mem.order(u8, left.source.file_uri, right.source.file_uri);
                 if (uri_order != .eq) return uri_order == .lt;
+                const left_delivery = left.destination.delivery();
+                const right_delivery = right.destination.delivery();
+                if (left_delivery != right_delivery) return @backingInt(left_delivery) < @backingInt(right_delivery);
                 const left_offset = left.fileRange().start;
                 const right_offset = right.fileRange().start;
                 if (left_offset != right_offset) return left_offset < right_offset;
@@ -1803,7 +2069,8 @@ fn readFilePositionalAllV(
 }
 
 /// Every worker read goes through here, under a read permit: a failure is
-/// recorded with the file. Once the loader failed, returns its first error.
+/// recorded with the file, since a landing job's extents can come from files
+/// other than its plan's. Once the loader failed, returns its first error.
 /// Consumes `args.iovecs` (`readFilePositionalAllV`).
 fn readSlot(
     loader: *Loader,
@@ -1841,7 +2108,8 @@ fn readSlot(
 /// (`Plan.Item`, `walkItem`). An extent marked for it scatters
 /// straight into the blocks, `max_positional_iovecs` ranges per call; any
 /// other lands in the worker's bounce buffer and is copied from there: a
-/// direct read, whose ranges must be aligned.
+/// direct read, whose ranges must be aligned, and a gather read whose
+/// source runs are out of order or repeat (a transpose, a broadcast).
 fn landJob(
     loader: *Loader,
     plan: *const Plan,
@@ -1849,6 +2117,9 @@ fn landJob(
     blocks: []const host_memory.Block,
     scratch: *ReadRequest.Scratch,
 ) !void {
+    if (land.zeroed) {
+        for (blocks) |block| @memset(block[0..loader.plan_config.block_size], 0);
+    }
     for (plan.extents[land.extent_start..][0..land.extent_len]) |extent| {
         try landExtent(loader, extent, plan.items[extent.item_start..][0..extent.item_len], plan.landings, blocks, scratch);
     }
@@ -1892,7 +2163,7 @@ fn landExtent(
         .blocks = blocks,
         .block_size = block_size,
     };
-    for (items) |item| try walkItem(item, landings, &sink);
+    for (items) |item| try copyItem(item, landings, &sink);
 }
 
 /// Hands `sink` every run of `item` as `place(.{ .source, .landing, .len })`,
@@ -1922,6 +2193,56 @@ fn walkRuns(lattice: backend.Lattice, window: Plan.Window, grid: *const ShardGri
             source += piece_end - at;
             at = piece_end;
         }
+    }
+}
+
+/// `walkItem` from the bounce buffer, a stretch at a time where that pays:
+/// a stretch of the destination landing in one piece, inside one run of
+/// the grid and one block, has its whole runs copied by
+/// `Lattice.copyRuns`, and only the runs its ends cut go one at a time. A
+/// stretch costs a few bisections, so items with few runs per stretch (a
+/// part of a few wide runs, a grid that cuts every row) are walked.
+fn copyItem(item: Plan.Item, landings: []const u64, sink: *CopySink) !void {
+    const lattice = item.lattice;
+    const window = item.window;
+    const grid = &item.destination.grid;
+    if (lattice.dims.len == 0 or window.first >= window.end) return walkItem(item, landings, sink);
+    const start = @max(window.clip_start, lattice.at(window.first).dst);
+    const stop = @min(window.clip_end, lattice.at(window.end - 1).dst + lattice.width);
+    if (start >= stop) return;
+    const stretches = grid.runCount(.{ .start = start, .end = stop }) + (stop - start) / sink.block_size + 1;
+    if (window.end - window.first < 16 * stretches) return walkItem(item, landings, sink);
+    const table = landings[item.landing_start..][0..grid.box_count];
+    const source = @intFromPtr(sink.bounce.ptr) -% @as(usize, @intCast(sink.file_offset));
+    var at = start;
+    while (at < stop) {
+        const box, const box_offset = grid.locate(at);
+        const landing: usize = @intCast(table[box] +% box_offset);
+        const in_block = landing % sink.block_size;
+        const stretch_end = @min(
+            grid.runEnd(.{ .offset = at, .limit = stop }),
+            at + (sink.block_size - in_block),
+        );
+        // The address logical offset zero would have, were the whole
+        // destination laid out like this stretch.
+        const destination = @intFromPtr(sink.blocks[landing / sink.block_size].ptr) + in_block -% @as(usize, @intCast(at));
+        const touched = @max(window.first, lattice.firstEndingAfter(at));
+        const whole = @max(window.first, lattice.firstStartingFrom(at));
+        const whole_end = @min(window.end, lattice.firstEndingAfter(stretch_end));
+        const touched_end = @min(window.end, lattice.firstStartingFrom(stretch_end));
+        if (whole < whole_end) {
+            try walkRuns(lattice, .{ .first = touched, .end = whole, .clip_start = at, .clip_end = stretch_end }, grid, table, sink);
+            lattice.copyRuns(.{
+                .first = whole,
+                .end = whole_end,
+                .source_base = source,
+                .target_base = destination,
+            });
+            try walkRuns(lattice, .{ .first = whole_end, .end = touched_end, .clip_start = at, .clip_end = stretch_end }, grid, table, sink);
+        } else {
+            try walkRuns(lattice, .{ .first = touched, .end = touched_end, .clip_start = at, .clip_end = stretch_end }, grid, table, sink);
+        }
+        at = stretch_end;
     }
 }
 
@@ -2647,6 +2968,7 @@ fn initPlainParts(
             .grid = .init(platform, source.shape),
             .output = output,
             .parts = @as(*[1]Part, part),
+            .gathered = false,
             .unread_bytes = .init(source.byteSize()),
             .progress = .none,
         };
@@ -2681,6 +3003,8 @@ test "the planner opens only local files to ask about direct I/O" {
     try vfs.registerBackend("remote", .{ .io = io, .read_hints = .remote });
     const vfs_io = vfs.io();
     const reads: Planner.Reads = .{ .io = vfs_io, .vfs = &vfs, .policy = .on, .alignment = 4096 };
+    try std.testing.expectEqual(@as(usize, 0), reads.boundOf("remote://bucket/model.safetensors"));
+    try std.testing.expectEqual(@as(usize, 4096), reads.boundOf(path));
 
     // A remote file is read exact, without an open on the planner.
     var remote: SourceSlot = .{ .uri = "remote://bucket/model.safetensors" };
@@ -2695,6 +3019,31 @@ test "the planner opens only local files to ask about direct I/O" {
     const alignment = try reads.alignmentOf(&local);
     const file = local.file.readyValue().?.*;
     try std.testing.expectEqual(@as(usize, if (vfs.useDirectIo(file, .on)) 4096 else 0), alignment);
+}
+
+test "a strided part whose source runs are not back to back counts its whole source range" {
+    // [32, 16] u8 at a file offset off a 64-byte alignment.
+    const source: safetensors.Tensor = .{ .file_uri = "wide.bin", .name = "wide", .shape = .init(.{ 32, 16 }, .u8), .offset = 100 };
+    const config: Planner.Config = .{ .block_size = 256, .request_size = 512 };
+    // Transposed, 512 runs of one byte: every job reads all 512 bytes,
+    // 576 widened to the alignment.
+    const transposed: LoadPart = .{ .source = &source, .lattice = .{ .width = 1, .dims = &.{
+        .{ .count = 16, .src_stride = 1, .dst_stride = 32 },
+        .{ .count = 32, .src_stride = 16, .dst_stride = 1 },
+    } } };
+    try std.testing.expectEqual(@as(backend.Backend.StridedRead, .{ .read = 512, .limit = 512 }), Planner.stridedRead(config, fixedReads(0), transposed));
+    try std.testing.expectEqual(576, Planner.stridedRead(config, fixedReads(64), transposed).read);
+    // A bigger block calibration picked does not raise the limit past the
+    // smallest one's request.
+    const bigger_block: Planner.Config = .{ .block_size = 1024, .request_size = 1024, .gather_limit = 512 };
+    try std.testing.expectEqual(512, Planner.stridedRead(bigger_block, fixedReads(0), transposed).limit);
+    // Every other row, in order: the gaps stretch a job's range, so the
+    // whole range counts, from the first row to the last.
+    const every_other_row: LoadPart = .{ .source = &source, .lattice = .{ .width = 16, .dims = &.{.{ .count = 16, .src_stride = 32, .dst_stride = 16 }} } };
+    try std.testing.expectEqual(15 * 32 + 16, Planner.stridedRead(config, fixedReads(0), every_other_row).read);
+    // Rows back to back read within their job's range.
+    const rows: LoadPart = .{ .source = &source, .lattice = .{ .width = 16, .dims = &.{.{ .count = 32, .src_stride = 16, .dst_stride = 16 }} } };
+    try std.testing.expectEqual(0, Planner.stridedRead(config, fixedReads(64), rows).read);
 }
 
 test "source planner coalesces exact adjacent and overlapping tensor ranges per file" {
@@ -2869,8 +3218,8 @@ const CompositeTest = struct {
         };
         const plain_shape = shape.setDim(0, 4);
         destinations = .{
-            .{ .shape = shape, .grid = .init(platform, shape), .output = &outputs[0], .parts = parts[0..3], .unread_bytes = .init(144), .progress = .none },
-            .{ .shape = plain_shape, .grid = .init(platform, plain_shape), .output = &outputs[1], .parts = parts[3..4], .unread_bytes = .init(64), .progress = .none },
+            .{ .shape = shape, .grid = .init(platform, shape), .output = &outputs[0], .parts = parts[0..3], .gathered = false, .unread_bytes = .init(144), .progress = .none },
+            .{ .shape = plain_shape, .grid = .init(platform, plain_shape), .output = &outputs[1], .parts = parts[3..4], .gathered = false, .unread_bytes = .init(64), .progress = .none },
         };
 
         const order = try Planner.sortedPartOrder(allocator, &parts);
@@ -4242,5 +4591,354 @@ test "column-sharded tensors load as one DMA piece per device and block, read ex
         // Every credit is free once the workers stopped (`stopWorkers`).
         loader.stopWorkers();
         try std.testing.expectEqual(@as(usize, 0), loader.credits.inUse(io));
+    }
+}
+
+test "a strided part of a remote file is checked against its exact source range" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = Platform.init(allocator, io, .cpu, .{ .cpu = .{ .device_count = 1 } }) catch |err| switch (err) {
+        error.Unavailable, error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer platform.deinit(allocator, io);
+    var bytes: [128 * 128]u8 = undefined;
+    testing.pattern(&bytes, 1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var registry: safetensors.TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try testing.writeSafetensors(allocator, io, tmp.dir, "square.safetensors", &registry, &.{
+        .{ .name = "square", .dtype = "U8", .dims = &.{ 128, 128 }, .bytes = &bytes },
+    });
+    var vfs: VFS = try .init(allocator, io);
+    defer vfs.deinit();
+    // The same file through a registered scheme: a remote file, read exact.
+    try vfs.registerBackend("remote", .{ .io = io, .read_hints = .remote });
+    const local = registry.tensors.get("square").?;
+    var remote = local;
+    var uri_buffer: [1100]u8 = undefined;
+    remote.file_uri = try std.fmt.bufPrint(&uri_buffer, "remote://{s}", .{local.file_uri});
+    std.debug.assert(local.offset % 4096 != 0);
+
+    var transposed: [128 * 128]u8 = undefined;
+    for (0..128) |column| {
+        for (0..128) |row| transposed[column * 128 + row] = bytes[row * 128 + column];
+    }
+    // Transposed: its source read whole by every job, a request exactly,
+    // at an offset off the direct I/O alignment.
+    const dims = [_]backend.Lattice.Dim{
+        .{ .count = 128, .src_stride = 1, .dst_stride = 128 },
+        .{ .count = 128, .src_stride = 128, .dst_stride = 1 },
+    };
+    const loader = try Loader.create(allocator, vfs.io(), platform, .{ .read_parallelism = 2, .read_hints = .local, .direct_io = .auto });
+    defer loader.destroy();
+    try std.testing.expectEqual(VFS.direct_io_alignment, loader.reads.alignment);
+    loader.plan_config.request_size = bytes.len;
+
+    var output: Buffer = undefined;
+    const part: LoadPart = .{ .source = &remote, .lattice = .{ .width = 1, .dims = &dims } };
+    const fit = loader.stridedRead(part);
+    try std.testing.expectEqual(fit.limit, fit.read);
+    const spec: LoadSpec = .{ .shape = .init(.{ 128, 128 }, .u8), .memory = .default, .output = &output, .parts = (&part)[0..1] };
+    try loader.awaitBatch(try loader.submit(&.{spec}, .none));
+    defer output.deinit();
+    try testing.expectShards(allocator, io, &output, &transposed, .default);
+
+    // A local file may be read directly: its range widened to the alignment
+    // no longer fits.
+    if (VFS.direct_io_alignment != 0) {
+        const local_part: LoadPart = .{ .source = &local, .lattice = .{ .width = 1, .dims = &dims } };
+        const widened = loader.stridedRead(local_part);
+        try std.testing.expect(widened.read > widened.limit);
+    }
+}
+
+test "randomized planner property test matches a byte-by-byte oracle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng: std.Random.DefaultPrng = .init(0x5a4d4c_2612);
+    const rng = prng.random();
+
+    const file_count = 3;
+    const file_size = 512;
+    var file_bytes: [file_count][file_size]u8 = undefined;
+    for (&file_bytes, 0..) |*buf, f| testing.pattern(buf, @intCast(11 + f * 7));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: [file_count][std.Io.Dir.max_path_bytes]u8 = undefined;
+    var slots: [file_count]SourceSlot = undefined;
+    var opened: usize = 0;
+    defer for (slots[0..opened]) |*slot| slot.deinit(io);
+    const file_names = [_][]const u8{ "f0.bin", "f1.bin", "f2.bin" };
+    for (&slots, &paths, file_names, &file_bytes) |*slot, *path, name, *bytes| {
+        slot.* = .{ .uri = try writeTestFile(tmp.dir, io, name, bytes, path) };
+        opened += 1;
+    }
+
+    var fixture: TestLoader = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+    const loader = &fixture.loader;
+
+    const device_counts = [_]usize{ 1, 2, 4 };
+    const alignments = [_]usize{ 0, 16, 32 };
+    const block_sizes = [_]usize{ 32, 64 };
+    const request_sizes = [_]usize{ 128, 256 };
+
+    for (device_counts) |device_count| {
+        var devices: testing.Devices = try .init(allocator, io, device_count);
+        defer devices.deinit();
+        const mesh = try devices.mesh("tp");
+
+        for (0..12) |trial| {
+            const alignment = alignments[rng.uintLessThan(usize, alignments.len)];
+            const block_size = block_sizes[rng.uintLessThan(usize, block_sizes.len)];
+            const request_size = request_sizes[rng.uintLessThan(usize, request_sizes.len)];
+            const staging_gain: usize = if (trial % 2 == 0) 1 else std.math.maxInt(usize);
+            loader.plan_config = .{
+                .block_size = block_size,
+                .request_size = request_size,
+                .minimum_staging_gain = staging_gain,
+            };
+
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const aa = arena.allocator();
+
+            // Each trial mixes 4 destinations:
+            // 0: composite contiguous parts with random gaps/tail (plain/staged DMA)
+            // 1: column-sharded single/multi-part DMA (exercises staging + cuts)
+            // 2: gathered row interleave across multiple files with zero gaps
+            // 3: gathered strided transpose or broadcast with zero tail
+            const dest_count = 4;
+            const destinations = try aa.alloc(Destination, dest_count);
+            const outputs = try aa.alloc(Buffer, dest_count);
+            const expected = try aa.alloc([]u8, dest_count);
+            var parts_list: std.ArrayList(Part) = .empty;
+
+            // Destination 0: composite contiguous [rows, 16] u8
+            const d0_rows: i64 = 12;
+            const d0_raw = Shape.init(.{ .row = d0_rows, .col = 16 }, .u8);
+            const d0_shape = if (device_count == 1)
+                d0_raw.withPartitioning(devices.platform.replicated_mesh, .{})
+            else if (trial % 3 == 0)
+                d0_raw.withPartitioning(&mesh, .{ .row = .model })
+            else if (trial % 3 == 1)
+                d0_raw.withPartitioning(&mesh, .{ .col = .model })
+            else
+                d0_raw.withPartitioning(devices.platform.replicated_mesh, .{});
+            const d0_total: usize = @intCast(d0_shape.byteSize());
+            expected[0] = try aa.alloc(u8, d0_total);
+            @memset(expected[0], 0);
+            const d0_part_start = parts_list.items.len;
+            var cursor: u64 = 0;
+            while (cursor < d0_total) {
+                const gap = rng.uintLessThan(u64, 24);
+                cursor += gap;
+                if (cursor >= d0_total) break;
+                const width = @min(d0_total - cursor, 1 + rng.uintLessThan(u64, 48));
+                const f = rng.uintLessThan(usize, file_count);
+                const file_off = rng.uintLessThan(u64, file_size - width);
+                const src = try aa.create(safetensors.Tensor);
+                src.* = .{ .file_uri = slots[f].uri, .name = "d0", .shape = .init(.{width}, .u8), .offset = file_off };
+                try parts_list.append(aa, .{
+                    .source = src,
+                    .source_slot = &slots[f],
+                    .destination = &destinations[0],
+                    .lattice = .{ .dst_offset = cursor, .width = width },
+                });
+                @memcpy(expected[0][@intCast(cursor)..][0..@intCast(width)], file_bytes[f][@intCast(file_off)..][0..@intCast(width)]);
+                cursor += width;
+            }
+            if (parts_list.items.len == d0_part_start) {
+                const src = try aa.create(safetensors.Tensor);
+                src.* = .{ .file_uri = slots[0].uri, .name = "d0_fb", .shape = .init(.{16}, .u8), .offset = 7 };
+                try parts_list.append(aa, .{
+                    .source = src,
+                    .source_slot = &slots[0],
+                    .destination = &destinations[0],
+                    .lattice = .{ .dst_offset = 0, .width = 16 },
+                });
+                @memcpy(expected[0][0..16], file_bytes[0][7..23]);
+            }
+            const d0_part_end = parts_list.items.len;
+
+            // Destination 1: column-sharded [16, 16] u8 from 2 adjacent/disjoint segments
+            const d1_raw = Shape.init(.{ .row = 16, .col = 16 }, .u8);
+            const d1_shape = if (device_count == 1)
+                d1_raw.withPartitioning(devices.platform.replicated_mesh, .{})
+            else
+                d1_raw.withPartitioning(&mesh, .{ .col = .model });
+            expected[1] = try aa.alloc(u8, @intCast(d1_shape.byteSize()));
+            @memset(expected[1], 0);
+            const d1_part_start = parts_list.items.len;
+            const d1_split = 64 + rng.uintLessThan(u64, 128);
+            const d1_f0 = rng.uintLessThan(usize, file_count);
+            const d1_off0 = rng.uintLessThan(u64, file_size - d1_split);
+            const d1_src0 = try aa.create(safetensors.Tensor);
+            d1_src0.* = .{ .file_uri = slots[d1_f0].uri, .name = "d1a", .shape = .init(.{d1_split}, .u8), .offset = d1_off0 };
+            try parts_list.append(aa, .{
+                .source = d1_src0,
+                .source_slot = &slots[d1_f0],
+                .destination = &destinations[1],
+                .lattice = .{ .dst_offset = 0, .width = d1_split },
+            });
+            @memcpy(expected[1][0..@intCast(d1_split)], file_bytes[d1_f0][@intCast(d1_off0)..][0..@intCast(d1_split)]);
+            const d1_rest = 256 - d1_split;
+            const d1_f1 = if (trial % 2 == 0) d1_f0 else rng.uintLessThan(usize, file_count);
+            const d1_off1 = if (trial % 2 == 0 and d1_off0 + 256 <= file_size) d1_off0 + d1_split else rng.uintLessThan(u64, file_size - d1_rest);
+            const d1_src1 = try aa.create(safetensors.Tensor);
+            d1_src1.* = .{ .file_uri = slots[d1_f1].uri, .name = "d1b", .shape = .init(.{d1_rest}, .u8), .offset = d1_off1 };
+            try parts_list.append(aa, .{
+                .source = d1_src1,
+                .source_slot = &slots[d1_f1],
+                .destination = &destinations[1],
+                .lattice = .{ .dst_offset = d1_split, .width = d1_rest },
+            });
+            @memcpy(expected[1][@intCast(d1_split)..][0..@intCast(d1_rest)], file_bytes[d1_f1][@intCast(d1_off1)..][0..@intCast(d1_rest)]);
+            const d1_part_end = parts_list.items.len;
+
+            // Destination 2: gathered 2-file row interleave with optional gap row: [24, 8] u8 (192 bytes)
+            const d2_raw = Shape.init(.{ .row = 24, .col = 8 }, .u8);
+            const d2_shape = if (device_count == 1)
+                d2_raw.withPartitioning(devices.platform.replicated_mesh, .{})
+            else if (trial % 2 == 0)
+                d2_raw.withPartitioning(&mesh, .{ .row = .model })
+            else
+                d2_raw.withPartitioning(&mesh, .{ .col = .model });
+            expected[2] = try aa.alloc(u8, @intCast(d2_shape.byteSize()));
+            @memset(expected[2], 0);
+            const d2_part_start = parts_list.items.len;
+            const d2_stride: u64 = if (trial % 2 == 0) 24 else 16; // 24 leaves every 3rd row zero
+            const d2_count: u64 = if (d2_stride == 24) 8 else 12;
+            const d2_dims = try aa.dupe(backend.Lattice.Dim, &.{.{ .count = d2_count, .src_stride = 8, .dst_stride = d2_stride }});
+            for (0..2) |member| {
+                const f = (trial + member) % file_count;
+                const off = rng.uintLessThan(u64, file_size - d2_count * 8);
+                const src = try aa.create(safetensors.Tensor);
+                src.* = .{ .file_uri = slots[f].uri, .name = "d2", .shape = .init(.{ d2_count, 8 }, .u8), .offset = off };
+                const lattice: backend.Lattice = .{ .dst_offset = @as(u64, member) * 8, .width = 8, .dims = d2_dims };
+                try parts_list.append(aa, .{
+                    .source = src,
+                    .source_slot = &slots[f],
+                    .destination = &destinations[2],
+                    .lattice = lattice,
+                });
+                var cur: backend.Lattice.Cursor = .init(lattice, .{ .first = 0, .end = lattice.runs() });
+                while (cur.next()) |run| {
+                    @memcpy(expected[2][@intCast(run.dst)..][0..@intCast(lattice.width)], file_bytes[f][@intCast(off + run.src)..][0..@intCast(lattice.width)]);
+                }
+            }
+            const d2_part_end = parts_list.items.len;
+
+            // Destination 3: gathered transpose or broadcast fitting in a single aligned read
+            const d3_raw = Shape.init(.{ .row = 8, .col = 8 }, .u8);
+            const d3_shape = if (device_count == 1)
+                d3_raw.withPartitioning(devices.platform.replicated_mesh, .{})
+            else
+                d3_raw.withPartitioning(&mesh, .{ .col = .model });
+            expected[3] = try aa.alloc(u8, @intCast(d3_shape.byteSize()));
+            @memset(expected[3], 0);
+            const d3_part_start = parts_list.items.len;
+            const d3_f = rng.uintLessThan(usize, file_count);
+            if (trial % 2 == 0) {
+                // Transpose [4, 8] u8 -> [8, 4] placed in top half of [8, 8] (rows 0..4, 8 bytes/row -> wait: [6, 8] from [8, 6] transpose = 48 bytes, fits in 128-2*32=64)
+                const off = rng.uintLessThan(u64, file_size - 48);
+                const src = try aa.create(safetensors.Tensor);
+                src.* = .{ .file_uri = slots[d3_f].uri, .name = "d3_t", .shape = .init(.{ 8, 6 }, .u8), .offset = off };
+                const dims = try aa.dupe(backend.Lattice.Dim, &.{
+                    .{ .count = 6, .src_stride = 1, .dst_stride = 8 },
+                    .{ .count = 8, .src_stride = 6, .dst_stride = 1 },
+                });
+                const lattice: backend.Lattice = .{ .dst_offset = 8, .width = 1, .dims = dims };
+                try parts_list.append(aa, .{
+                    .source = src,
+                    .source_slot = &slots[d3_f],
+                    .destination = &destinations[3],
+                    .lattice = lattice,
+                });
+                var cur: backend.Lattice.Cursor = .init(lattice, .{ .first = 0, .end = lattice.runs() });
+                while (cur.next()) |run| {
+                    expected[3][@intCast(run.dst)] = file_bytes[d3_f][@intCast(off + run.src)];
+                }
+            } else {
+                // Broadcast 4-byte pattern 16 times across destination 3
+                const off = rng.uintLessThan(u64, file_size - 4);
+                const src = try aa.create(safetensors.Tensor);
+                src.* = .{ .file_uri = slots[d3_f].uri, .name = "d3_b", .shape = .init(.{4}, .u8), .offset = off };
+                const dims = try aa.dupe(backend.Lattice.Dim, &.{.{ .count = 16, .src_stride = 0, .dst_stride = 4 }});
+                const lattice: backend.Lattice = .{ .dst_offset = 0, .width = 4, .dims = dims };
+                try parts_list.append(aa, .{
+                    .source = src,
+                    .source_slot = &slots[d3_f],
+                    .destination = &destinations[3],
+                    .lattice = lattice,
+                });
+                var cur: backend.Lattice.Cursor = .init(lattice, .{ .first = 0, .end = lattice.runs() });
+                while (cur.next()) |run| {
+                    @memcpy(expected[3][@intCast(run.dst)..][0..4], file_bytes[d3_f][@intCast(off + run.src)..][0..4]);
+                }
+            }
+            const d3_part_end = parts_list.items.len;
+
+            const parts = parts_list.items;
+            const shapes = [_]Shape{ d0_shape, d1_shape, d2_shape, d3_shape };
+            const ranges = [_][2]usize{
+                .{ d0_part_start, d0_part_end },
+                .{ d1_part_start, d1_part_end },
+                .{ d2_part_start, d2_part_end },
+                .{ d3_part_start, d3_part_end },
+            };
+            const gathered = [_]bool{ false, false, true, true };
+            for (destinations, outputs, shapes, ranges, gathered) |*dest, *out, shape, r, is_gathered| {
+                dest.* = .{
+                    .shape = shape,
+                    .grid = .init(devices.platform, shape),
+                    .output = out,
+                    .parts = parts[r[0]..r[1]],
+                    .gathered = is_gathered,
+                    .unread_bytes = .init(shape.byteSize()),
+                    .progress = .none,
+                };
+            }
+
+            const order = try Planner.sortedPartOrder(allocator, parts);
+            defer allocator.free(order);
+            var plans: std.ArrayList(*Plan) = .empty;
+            var file_start: usize = 0;
+            while (file_start < order.len) {
+                const file_end = Planner.fileGroupEnd(parts, order, file_start);
+                const plan = try prepareTestPlan(&arena, parts, order[file_start..file_end], loader.plan_config, alignment);
+                try plans.append(aa, plan);
+                file_start = file_end;
+            }
+
+            const zeros = try aa.alloc(u8, block_size);
+            @memset(zeros, 0);
+            var replays: [dest_count]CompositeTest.Replay = undefined;
+            var initialized: usize = 0;
+            defer for (replays[0..initialized]) |*replay| replay.deinit(allocator);
+            for (&replays, destinations) |*replay, *dest| {
+                replay.* = try .init(allocator, devices.platform.placedShape(dest.shape).packedShape());
+                initialized += 1;
+            }
+
+            for (plans.items) |plan| {
+                for (plan.jobs) |job| {
+                    const fill = job.kind == .dma_fill;
+                    const blocks = if (fill) &.{} else try CompositeTest.jobBlocks(allocator, loader, plan, job);
+                    defer allocator.free(blocks);
+                    for (plan.transfers[job.transfer_start..][0..job.transfer_len]) |transfer| {
+                        try std.testing.expect(transfer.landing % block_size + transfer.len <= block_size);
+                        const bytes = if (fill) zeros[0..transfer.len] else blocks[transfer.landing..][0..transfer.len];
+                        const dest_index = (@intFromPtr(transfer.destination) - @intFromPtr(destinations.ptr)) / @sizeOf(Destination);
+                        try replays[dest_index].write(transfer.writer_mask, transfer.destination_offset, bytes);
+                    }
+                }
+            }
+            for (&replays, expected) |*replay, exp| try replay.expect(allocator, exp);
+        }
     }
 }

@@ -66,7 +66,8 @@ pub const Options = struct {
 };
 
 /// One destination, its caller-owned output and the source ranges that fill
-/// it, as the front end checked them (`checkParts`): backends trust them.
+/// it, as the front end checked them (`checkParts`, `Backend.stridedRead`):
+/// backends trust them.
 /// Everything a spec names (its parts, their dimensions, the sources, the
 /// output) stays alive until its await; backends borrow it.
 pub const LoadSpec = struct {
@@ -163,15 +164,90 @@ pub const Lattice = struct {
     /// destination side: runs land in index order without overlapping.
     /// Needs `spans` not null.
     fn dstOrdered(self: Lattice) bool {
-        var extent = self.width;
-        var d = self.dims.len;
+        return ordered(self.dims, self.width, .dst, false);
+    }
+
+    /// Whether the source runs come in index order without overlapping,
+    /// gaps allowed: the runs of an index range lie between the first's
+    /// start and the last's end. Needs `spans` not null.
+    pub fn srcOrdered(self: Lattice) bool {
+        return ordered(self.dims, self.width, .src, false);
+    }
+
+    /// Whether the source runs are back to back in index order: an index
+    /// range reads one contiguous source range, each byte once. Needs
+    /// `spans` not null.
+    pub fn srcTiled(self: Lattice) bool {
+        return ordered(self.dims, self.width, .src, true);
+    }
+
+    /// Whether each dimension steps past everything inside it on `side`,
+    /// exactly with `exact`. The extents it sums are bounded by `spans`.
+    fn ordered(dims: []const Dim, width: u64, comptime side: enum { src, dst }, exact: bool) bool {
+        var extent = width;
+        var d = dims.len;
         while (d > 0) {
             d -= 1;
-            if (self.dims[d].count < 2) continue;
-            if (self.dims[d].dst_stride < extent) return false;
-            extent += (self.dims[d].count - 1) * self.dims[d].dst_stride;
+            if (dims[d].count < 2) continue;
+            const stride = if (side == .src) dims[d].src_stride else dims[d].dst_stride;
+            if (if (exact) stride != extent else stride < extent) return false;
+            extent += (dims[d].count - 1) * stride;
         }
         return true;
+    }
+
+    /// The first run, in index order, that ends after destination offset
+    /// `offset`; `runs()` when none does. Needs a lattice `checkParts`
+    /// accepted (`dstOrdered`).
+    pub fn firstEndingAfter(self: Lattice, offset: u64) u64 {
+        var low: u64 = 0;
+        var high = self.runs();
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.at(middle).dst + self.width > offset) high = middle else low = middle + 1;
+        }
+        return low;
+    }
+
+    /// The first run that starts at destination offset `offset` or later;
+    /// `runs()` when none does. Needs a lattice `checkParts` accepted
+    /// (`dstOrdered`).
+    pub fn firstStartingFrom(self: Lattice, offset: u64) u64 {
+        var low: u64 = 0;
+        var high = self.runs();
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.at(middle).dst >= offset) high = middle else low = middle + 1;
+        }
+        return low;
+    }
+
+    /// The destination bytes covered by runs `[args.first, args.end)` clipped
+    /// to `[args.clip_start, args.clip_end)`. Callers that already bisected
+    /// `first`/`end` use this directly to avoid repeating both binary searches.
+    pub fn coveredInWindow(self: Lattice, args: struct {
+        first: u64,
+        end: u64,
+        clip_start: u64,
+        clip_end: u64,
+    }) u64 {
+        if (args.first >= args.end) return 0;
+        var covered = (args.end - args.first) * self.width;
+        const head = self.at(args.first).dst;
+        if (head < args.clip_start) covered -= args.clip_start - head;
+        const tail = self.at(args.end - 1).dst + self.width;
+        if (tail > args.clip_end) covered -= tail - args.clip_end;
+        return covered;
+    }
+
+    /// The destination bytes of the runs inside `[range.start, range.end)`.
+    fn coveredIn(self: Lattice, range: struct { start: u64, end: u64 }) u64 {
+        return self.coveredInWindow(.{
+            .first = self.firstEndingAfter(range.start),
+            .end = self.firstStartingFrom(range.end),
+            .clip_start = range.start,
+            .clip_end = range.end,
+        });
     }
 
     /// Runs `first` to `end` (exclusive), in index order, without a
@@ -226,7 +302,10 @@ pub const Lattice = struct {
 
     /// Copies runs `first` to `end` (exclusive): the `width` bytes at
     /// `source_base + run.src` to `target_base + run.dst`, both bases being the
-    /// addresses the offsets count from (wrapping).
+    /// addresses the offsets count from (wrapping). Whole rows of the two
+    /// innermost dimensions go through nested loops, and a run of 1, 2, 4,
+    /// 8 or 16 bytes is one load and one store: a swizzle's 4-byte runs
+    /// cost a few cycles each instead of a cursor step and a `memcpy`.
     pub fn copyRuns(self: Lattice, args: struct {
         first: u64,
         end: u64,
@@ -234,13 +313,77 @@ pub const Lattice = struct {
         target_base: usize,
     }) void {
         // The copies below take the target first, as `@memcpy` does.
-        const first, const end = .{ args.first, args.end };
-        const dst, const src = .{ args.target_base, args.source_base };
-        if (first >= end) return;
-        const width: usize = @intCast(self.width);
-        var cursor: Cursor = .init(self, .{ .first = first, .end = end });
-        while (cursor.next()) |run| {
-            @memcpy(@as([*]u8, @ptrFromInt(dst +% run.dst))[0..width], @as([*]const u8, @ptrFromInt(src +% run.src))[0..width]);
+        const range: CopyRange = .{
+            .first = args.first,
+            .end = args.end,
+            .dst = args.target_base,
+            .src = args.source_base,
+        };
+        switch (self.width) {
+            inline 1, 2, 4, 8, 16 => |width| self.copyRunsOf(width, range),
+            else => self.copyRunsOf(0, range),
+        }
+    }
+
+    const CopyRange = struct { first: u64, end: u64, dst: usize, src: usize };
+    const CopySpan = struct { len: u64, dst: usize, src: usize };
+
+    /// `copyRuns` for runs of `width` bytes, or of `self.width` when zero.
+    fn copyRunsOf(self: Lattice, comptime width: usize, args: CopyRange) void {
+        if (args.first >= args.end) return;
+        const inner = self.dims[self.dims.len - @min(self.dims.len, 2) ..];
+        var row: u64 = 1;
+        for (inner) |d| row *= d.count;
+        const rows_start = std.math.divCeil(u64, args.first, row) catch
+            @panic("Lattice.copyRuns expects dimensions of nonzero counts, as checkParts ensures");
+        const rows_end = args.end / row;
+        if (rows_start >= rows_end) return self.copyEach(width, args);
+        self.copyEach(width, .{ .first = args.first, .end = rows_start * row, .dst = args.dst, .src = args.src });
+        const outer: Lattice = .{ .src_offset = self.src_offset, .dst_offset = self.dst_offset, .width = self.width, .dims = self.dims[0 .. self.dims.len - inner.len] };
+        var rows: Cursor = .init(outer, .{ .first = rows_start, .end = rows_end });
+        while (rows.next()) |start| {
+            const row_dst = args.dst +% start.dst;
+            const row_src = args.src +% start.src;
+            switch (inner.len) {
+                0 => copyRun(width, .{ .len = self.width, .dst = row_dst, .src = row_src }),
+                1 => copyLine(width, inner[0], .{ .len = self.width, .dst = row_dst, .src = row_src }),
+                else => {
+                    var line_dst = row_dst;
+                    var line_src = row_src;
+                    for (0..inner[0].count) |_| {
+                        copyLine(width, inner[1], .{ .len = self.width, .dst = line_dst, .src = line_src });
+                        line_dst +%= inner[0].dst_stride;
+                        line_src +%= inner[0].src_stride;
+                    }
+                },
+            }
+        }
+        self.copyEach(width, .{ .first = rows_end * row, .end = args.end, .dst = args.dst, .src = args.src });
+    }
+
+    fn copyEach(self: Lattice, comptime width: usize, args: CopyRange) void {
+        if (args.first >= args.end) return;
+        var cursor: Cursor = .init(self, .{ .first = args.first, .end = args.end });
+        while (cursor.next()) |run| copyRun(width, .{ .len = self.width, .dst = args.dst +% run.dst, .src = args.src +% run.src });
+    }
+
+    inline fn copyLine(comptime width: usize, d: Dim, args: CopySpan) void {
+        var to = args.dst;
+        var from = args.src;
+        for (0..d.count) |_| {
+            copyRun(width, .{ .len = args.len, .dst = to, .src = from });
+            to +%= d.dst_stride;
+            from +%= d.src_stride;
+        }
+    }
+
+    inline fn copyRun(comptime width: usize, args: CopySpan) void {
+        if (width == 0) {
+            const n: usize = @intCast(args.len);
+            @memcpy(@as([*]u8, @ptrFromInt(args.dst))[0..n], @as([*]const u8, @ptrFromInt(args.src))[0..n]);
+        } else {
+            const Word = @Int(.unsigned, 8 * width);
+            @as(*align(1) Word, @ptrFromInt(args.dst)).* = @as(*align(1) const Word, @ptrFromInt(args.src)).*;
         }
     }
 };
@@ -323,6 +466,25 @@ pub const Backend = union(enum) {
             inline else => |loader| loader.platform,
         };
     }
+
+    /// `read`, the source bytes every job of `part` reads whole, widened to
+    /// its file's alignment (0 when its jobs read only their own range:
+    /// source runs back to back, a contiguous part included), and `limit`,
+    /// the most one read takes: the front end refuses a part whose `read`
+    /// passes `limit`. Needs `checkParts`. The direct backend's limit is its
+    /// smallest read, whichever block calibration picks: the checkpoint's
+    /// read chunk (8 MiB locally) rounded up to whole blocks of the smallest
+    /// it may pick, 8 MiB or a pinned `dma_block_size`
+    /// (`direct_loader.Loader.stridedRead`); the buffered backend reads any
+    /// part.
+    pub fn stridedRead(self: Backend, part: LoadPart) StridedRead {
+        return switch (self) {
+            .direct => |loader| loader.stridedRead(part),
+            .buffered => .{ .read = 0, .limit = std.math.maxInt(u64) },
+        };
+    }
+
+    pub const StridedRead = struct { read: u64, limit: u64 };
 
     /// Whether this backend can deliver into `kind`: both backends currently
     /// take only `.default` (the host kinds need a backend that writes host
@@ -505,10 +667,12 @@ test "the cursor walks a range's runs where at places them, and copyRuns copies 
     var actual: [4096]u8 = undefined;
     var dims_buffer: [5]Lattice.Dim = undefined;
     for (0..2000) |_| {
-        const lattice = randomLattice(random, dims_buffer[0..random.intRangeAtMost(usize, 0, dims_buffer.len)]);
+        var lattice = randomLattice(random, dims_buffer[0..random.intRangeAtMost(usize, 0, dims_buffer.len)]);
+        // The widths `copyRuns` moves as one word, and others; a wider run
+        // may overlap its neighbours, which no part does.
+        if (random.boolean()) lattice.width = ([_]u64{ 1, 2, 4, 8, 16 })[random.uintLessThan(usize, 5)];
         const spans = lattice.spans().?;
-        if (lattice.src_offset + spans.src > source.len or lattice.dst_offset + spans.dst > expected.len) continue;
-        try std.testing.expect(lattice.dstOrdered());
+        if (lattice.src_offset + spans.src > source.len or lattice.dst_offset + spans.dst > expected.len or !lattice.dstOrdered()) continue;
         const runs = lattice.runs();
         const first = random.uintAtMost(u64, runs);
         const end = random.intRangeAtMost(u64, first, runs);
@@ -529,6 +693,37 @@ test "the cursor walks a range's runs where at places them, and copyRuns copies 
             .target_base = @intFromPtr(&actual),
         });
         try std.testing.expectEqualSlices(u8, &expected, &actual);
+    }
+}
+
+test "Lattice binary search and coveredIn match a run-by-run oracle" {
+    var prng: std.Random.DefaultPrng = .init(0x7a11_ce);
+    const random = prng.random();
+    var dims_buffer: [4]Lattice.Dim = undefined;
+    for (0..300) |_| {
+        const lattice = randomLattice(random, dims_buffer[0..random.intRangeAtMost(usize, 0, dims_buffer.len)]);
+        const spans = lattice.spans().?;
+        const dst_limit = lattice.dst_offset + spans.dst + 5;
+        const start = random.uintAtMost(u64, dst_limit);
+        const end = random.intRangeAtMost(u64, start, dst_limit);
+
+        const runs = lattice.runs();
+        var oracle_first: u64 = runs;
+        var oracle_end: u64 = runs;
+        var oracle_covered: u64 = 0;
+        for (0..runs) |i| {
+            const run = lattice.at(i);
+            const run_start = run.dst;
+            const run_end = run.dst + lattice.width;
+            if (oracle_first == runs and run_end > start) oracle_first = i;
+            if (oracle_end == runs and run_start >= end) oracle_end = i;
+            const lo = @max(run_start, start);
+            const hi = @min(run_end, end);
+            if (hi > lo) oracle_covered += hi - lo;
+        }
+        try std.testing.expectEqual(oracle_first, lattice.firstEndingAfter(start));
+        try std.testing.expectEqual(oracle_end, lattice.firstStartingFrom(end));
+        try std.testing.expectEqual(oracle_covered, lattice.coveredIn(.{ .start = start, .end = end }));
     }
 }
 
