@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const constants = @import("zml/constants");
 const meta = @import("zml/meta");
@@ -51,15 +52,29 @@ pub const Buffer = struct {
     pub const Shard = struct {
         _platform: *const Platform,
         _pjrt_buffer: *pjrt.Buffer,
+        _local_shape: Shape,
 
         pub fn devicePtr(self: *const Shard) *anyopaque {
             return self._pjrt_buffer.opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
+        }
+
+        /// Copies this shard's bytes to `destination`, which must hold the
+        /// shard's byte size, and waits for the copy. Requests an untiled
+        /// row-major host layout when a 2D+ shard is not already row-major.
+        pub fn toHost(self: *const Shard, io: std.Io, destination: []u8) !void {
+            const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, self._pjrt_buffer, self._local_shape);
+            const maybe_event = try self._pjrt_buffer.toHostBuffer(self._platform.pjrt_api, destination, host_layout);
+            if (maybe_event) |event| {
+                defer event.deinit(self._platform.pjrt_api);
+                try event.await(self._platform.pjrt_api, io);
+            }
         }
     };
 
     pub const ShardIterator = struct {
         _platform: *const Platform,
         _shards: []const *pjrt.Buffer,
+        _local_shape: Shape,
         _index: usize = 0,
 
         pub fn remaining(self: *ShardIterator) usize {
@@ -73,6 +88,7 @@ pub const Buffer = struct {
             return .{
                 ._pjrt_buffer = self._shards[self._index],
                 ._platform = self._platform,
+                ._local_shape = self._local_shape,
             };
         }
     };
@@ -118,10 +134,18 @@ pub const Buffer = struct {
         return @intCast(self._shards.len);
     }
 
+    /// One shard per device of the shape's mesh (the platform's replicated
+    /// mesh when it names none), in that mesh's canonical device order.
     pub fn shards(self: *const Buffer) ShardIterator {
+        const packed_shape = self._shape.packedShape();
+        const local_shape = if (self._shards.len == 0)
+            packed_shape
+        else
+            placementOrPanic(self._platform, packed_shape).localShape(packed_shape);
         return .{
             ._platform = self._platform,
             ._shards = self._shards.constSlice(),
+            ._local_shape = local_shape,
         };
     }
 
@@ -141,8 +165,7 @@ pub const Buffer = struct {
         opts: FromOptions,
     ) !Buffer {
         var pjrt_shards: Shards = .empty;
-        var packed_shape = shape_.packedShape();
-        if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
+        const packed_shape = platform.placedShape(shape_.packedShape());
         const byte_strides = packed_shape.computeByteStrides();
         const placement = Sharding.Placement.initWithByteStrides(&packed_shape, byte_strides.constSlice()) catch |err| {
             @branchHint(.cold);
@@ -155,7 +178,6 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
         const byte_size: usize = if (packed_shape.rank() == 0)
             packed_shape.dtype().sizeOf()
         else
@@ -163,8 +185,8 @@ pub const Buffer = struct {
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
         const base_ptr = data_.ptr;
 
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (placement.mesh().?.devicesInCanonicalOrder(), 0..) |device, device_index| {
+            const memory = deviceMemory(platform, device, opts.memory);
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
                 .data = placement.shardPtr(device_index, base_ptr),
@@ -247,10 +269,8 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-
-        for (platform.physical_mesh.devices_in_canonical_order) |device| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (metadata.placement.mesh().?.devicesInCanonicalOrder()) |device| {
+            const memory = deviceMemory(platform, device, opts.memory);
             const args: pjrt.Client.CreateUninitializedBufferArgs = .{
                 // Change for each device
                 .dst = .{ .memory = memory.pjrt_memory },
@@ -289,18 +309,98 @@ pub const Buffer = struct {
         return res;
     }
 
+    /// Allocates an owning host-mapped buffer of `shape_` filled with `value`.
+    ///
+    /// Each distinct shard box is backed by a refcounted `.host_pinned`
+    /// allocation shared across its replicas, filled once with `value`, and
+    /// exposed to each device of its mesh as a `.default`-space view whose
+    /// PJRT deletion callback frees the allocation when the last view goes
+    /// away. Returns `error.Unsupported` when `!platform.supportsHostMapped()`.
+    ///
+    /// Rejects sub-byte dtypes (`bitSizeOf() < 8`) and dtype mismatches
+    /// between `shape_` and `value`. Callers with packed sub-byte tensors
+    /// should pass `shape.packedShape()` with a `.u8` `value`.
+    pub fn splatHostMapped(
+        io: std.Io,
+        platform: *const Platform,
+        shape_: Shape,
+        value: DataType.Value,
+    ) !Buffer {
+        if (!platform.supportsHostMapped()) return error.Unsupported;
+        stdx.debug.assert(
+            shape_.dtype().bitSizeOf() >= 8,
+            "Buffer.splatHostMapped does not support sub-byte dtype {t}; pass shape.packedShape() with a .u8 value",
+            .{shape_.dtype()},
+        );
+        stdx.debug.assert(
+            value.dtype() == shape_.dtype(),
+            "Buffer.splatHostMapped value dtype {t} does not match shape {f}",
+            .{ value.dtype(), shape_ },
+        );
+
+        const api = platform.pjrt_api;
+        const metadata: PjrtBufferMetadata = .init(platform, shape_);
+        const devices = metadata.placement.mesh().?.devicesInCanonicalOrder();
+        const dims = metadata.placement.local_dims.constSlice();
+        const shard_bytes = metadata.placement.localShape(metadata.shape).byteSize();
+        const pattern = value.asBytes();
+        std.debug.assert(pattern.len == shape_.dtype().sizeOf());
+
+        // Creation holds a reference to every shared allocation and its views
+        // one each. Declared before `pjrt_buffers`'s errdefer so a failure
+        // destroys views first and this releases the owners.
+        var shared: [MAX_NUM_SHARDS]?*SharedHostAllocation = @splat(null);
+        var boxes: [MAX_NUM_SHARDS]Sharding.Placement.Slices = undefined;
+        defer for (shared[0..devices.len]) |allocation| {
+            if (allocation) |a| a.release();
+        };
+
+        var pjrt_buffers: Shards = .empty;
+        errdefer for (pjrt_buffers.constSlice()) |buffer| buffer.deinit(api);
+
+        for (devices, 0..) |device, index| {
+            const box = metadata.placement.slices(index, metadata.shape);
+            boxes[index] = box;
+            const owner_index: usize = for (0..index) |prev| {
+                if (sameShardBox(boxes[prev], box)) break prev;
+            } else index;
+
+            if (owner_index == index) {
+                const host_memory = deviceMemory(platform, device, .host_pinned).pjrt_memory;
+                const allocation = try SharedHostAllocation.create(io, platform, .{
+                    .dims = dims,
+                    .element_type = metadata.ty,
+                    .layout = metadata.layout,
+                    .memory = host_memory,
+                });
+                shared[index] = allocation;
+                fillPattern(allocation.data[0..shard_bytes], pattern);
+            }
+
+            const allocation = shared[owner_index].?;
+            const device_space = deviceMemory(platform, device, .default).pjrt_memory;
+            pjrt_buffers.appendAssumeCapacity(try allocation.view(platform, .{
+                .dims = dims,
+                .element_type = metadata.ty,
+                .layout = metadata.layout,
+                .memory = device_space,
+            }));
+        }
+
+        return fromPjrtBuffers(platform, shape_, pjrt_buffers.constSlice());
+    }
+
     /// Copies the content of the Buffer to the provided slice.
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
         stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
 
-        const placement = placementOrPanic(self._platform, self._shape);
+        const placement = self.readbackPlacement();
         const local_shape = placement.localShape(self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        for (self._shards.constSlice(), 0..) |shard, shard_index| {
             // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
             const sub_slice = placement.shardSlice(shard_index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
 
-            const shard = self._shards.get(shard_index);
             const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
             const size_bytes = local_shape.byteSize();
             const destination = sub_slice.data()[0..size_bytes];
@@ -319,15 +419,14 @@ pub const Buffer = struct {
         const slice = try Slice.alloc(allocator, self.shape());
         errdefer slice.free(allocator);
 
-        const placement = placementOrPanic(self._platform, self._shape);
+        const placement = self.readbackPlacement();
         const local_shape = placement.localShape(self._shape);
 
         var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
+        for (self._shards.constSlice(), 0..) |shard, shard_index| {
             const sub_slice = placement.shardSlice(shard_index, slice);
-            const shard = self._shards.get(shard_index);
             const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
             const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout);
             if (maybe_event) |event| {
@@ -343,11 +442,30 @@ pub const Buffer = struct {
         return slice;
     }
 
-    /// The memory used by this Buffer across all devices
-    /// ie: `num_devices * shard_byte_size`
-    /// `shard_byte_size` can be up to `self.shape().byteSize()` when the buffer is fully replicated.
-    pub fn byteSize(self: Buffer) usize {
+    /// The placement of a buffer read back, which holds one shard per device
+    /// of its mesh: an empty one was not loaded (a failed or cancelled load),
+    /// or was freed.
+    fn readbackPlacement(self: Buffer) Sharding.Placement {
+        // `placementOrPanic` places a shape that names no mesh on the
+        // platform's replicated mesh.
         const placement = placementOrPanic(self._platform, self._shape);
+        const devices = placement.mesh().?.numDevices();
+        stdx.debug.assert(
+            self._shards.len == devices,
+            "Buffer {f} holds {d} shards for {d} devices: it was not loaded, or was freed",
+            .{ self._shape, self._shards.len, devices },
+        );
+        return placement;
+    }
+
+    /// The memory used by this Buffer across all devices, i.e.
+    /// `num_devices * shard_byte_size` (`shard_byte_size` can be up to
+    /// `self.shape().byteSize()` when the buffer is fully replicated).
+    /// Returns `0` for an unloaded or freed buffer (`_shards.len == 0`) and
+    /// asserts shard count matches its mesh otherwise.
+    pub fn byteSize(self: Buffer) usize {
+        if (self._shards.len == 0) return 0;
+        const placement = self.readbackPlacement();
         return placement.localShape(self._shape).byteSize() * self._shards.len;
     }
 
@@ -426,6 +544,239 @@ test "device round-trip" {
     }
 }
 
+test "a buffer on a sub-mesh has one shard per device of that mesh" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var devices: testing.Devices = try .init(allocator, io, 4);
+    defer devices.deinit();
+    const platform = devices.platform;
+    // Two of the four devices, out of the platform's order.
+    const nodes = [_]Sharding.PhysicalNode{ .device(platform.devices[3]), .device(platform.devices[1]) };
+    var physical: Sharding.PhysicalMesh = try .fromTree(allocator, platform.target, .axis(.bus, .tree, &nodes));
+    defer physical.deinit(allocator);
+    const mesh: Sharding.Mesh = try .init("pair", &physical, .mesh(.{ .model = .high_bandwidth }), .parseBindings(.{ .model = .bus }));
+
+    var values: [8]u32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @intCast(i);
+    const shape = Shape.init(.{ .b = 4, .d = 2 }, .u32).withPartitioning(&mesh, .{ .b = .model });
+    var buffer: Buffer = try .fromBytes(io, platform, shape, std.mem.sliceAsBytes(&values));
+    defer buffer.deinit();
+    try testing.expectShards(allocator, io, &buffer, std.mem.sliceAsBytes(&values), .default);
+
+    const read: Slice = try buffer.toSliceAlloc(allocator, io);
+    defer read.free(allocator);
+    try std.testing.expectEqualSlices(u32, &values, read.constItems(u32));
+    var into: [8]u32 = undefined;
+    try buffer.toSlice(io, .init(shape, std.mem.sliceAsBytes(&into)));
+    try std.testing.expectEqualSlices(u32, &values, &into);
+
+    const pinned: Buffer.HostAccessible = try .init(allocator, io, platform, shape, .undonatable);
+    defer pinned.deinit(allocator);
+    pinned.view(u32).copyFrom(&values);
+    try testing.expectShards(allocator, io, &pinned.buffer, std.mem.sliceAsBytes(&values), .host_pinned);
+}
+
+test "splatHostMapped shares allocations across replicas and frees them on deinit" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var devices: testing.Devices = try .init(allocator, io, 4);
+    defer devices.deinit();
+    const platform = devices.platform;
+    if (!platform.supportsHostMapped()) return error.SkipZigTest;
+
+    const baseline = liveHostAllocations();
+    const mesh = try devices.mesh("tp");
+
+    // Replicated across 4 devices: 1 shared host allocation.
+    {
+        const replicated_shape = Shape.init(.{ .row = 4, .col = 3 }, .u32);
+        const value = DataType.Value.init(.u32, @as(u32, 0x1234_5678));
+        var buf: Buffer = try .splatHostMapped(io, platform, replicated_shape, value);
+        defer buf.deinit();
+        try std.testing.expectEqual(baseline + 1, liveHostAllocations());
+        const expected: [12]u32 = @splat(0x1234_5678);
+        try testing.expectShards(allocator, io, &buf, std.mem.sliceAsBytes(&expected), .host_mapped);
+    }
+    try std.testing.expectEqual(baseline, liveHostAllocations());
+
+    // Sharded across 4 devices: 4 distinct shard boxes -> 4 allocations.
+    {
+        const sharded_shape = Shape.init(.{ .row = 8, .col = 2 }, .u16).withPartitioning(&mesh, .{ .row = .model });
+        const value = DataType.Value.init(.u16, @as(u16, 0xBEEF));
+        var buf: Buffer = try .splatHostMapped(io, platform, sharded_shape, value);
+        defer buf.deinit();
+        try std.testing.expectEqual(baseline + 4, liveHostAllocations());
+        const expected: [16]u16 = @splat(0xBEEF);
+        try testing.expectShards(allocator, io, &buf, std.mem.sliceAsBytes(&expected), .host_mapped);
+    }
+    try std.testing.expectEqual(baseline, liveHostAllocations());
+
+    // 2D mesh with 2 shards x 2 replicas -> 2 distinct shard boxes -> 2 allocations.
+    {
+        const nodes = [_]Sharding.PhysicalNode{
+            .device(platform.devices[0]),
+            .device(platform.devices[1]),
+            .device(platform.devices[2]),
+            .device(platform.devices[3]),
+        };
+        var physical: Sharding.PhysicalMesh = try .fromTree(allocator, platform.target, .axis(.bus, .tree, &.{
+            .axis(.link, .tree, nodes[0..2]),
+            .axis(.link, .tree, nodes[2..4]),
+        }));
+        defer physical.deinit(allocator);
+        const dp_tp: Sharding.Mesh = try .init(
+            "dp_tp",
+            &physical,
+            .mesh(.{ .data = .low_bandwidth, .model = .high_bandwidth }),
+            .parseBindings(.{ .data = .bus, .model = .link }),
+        );
+        const shape = Shape.init(.{ .row = 4, .col = 2 }, .u8).withPartitioning(&dp_tp, .{ .row = .model });
+        const value = DataType.Value.init(.u8, @as(u8, 0x5A));
+        var buf: Buffer = try .splatHostMapped(io, platform, shape, value);
+        defer buf.deinit();
+        try std.testing.expectEqual(baseline + 2, liveHostAllocations());
+        const expected: [8]u8 = @splat(0x5A);
+        try testing.expectShards(allocator, io, &buf, &expected, .host_mapped);
+    }
+    try std.testing.expectEqual(baseline, liveHostAllocations());
+}
+
+pub const HostBufferError = pjrt.ApiError || std.mem.Allocator.Error;
+
+pub const HostBufferArgs = struct {
+    dims: []const i64,
+    element_type: pjrt.BufferType,
+    layout: pjrt.MemoryLayout,
+    memory: *const pjrt.Memory,
+};
+
+/// An uninitialized buffer in a host memory space, once its allocation
+/// completed: its host pointer is valid only then.
+pub fn createHostBuffer(
+    io: std.Io,
+    platform: *const Platform,
+    args: HostBufferArgs,
+) HostBufferError!*pjrt.Buffer {
+    const api = platform.pjrt_api;
+    const buffer = try platform.pjrt_client.createUninitializedBuffer(api, .{
+        .dims = args.dims,
+        .element_type = args.element_type,
+        .layout = args.layout,
+        .dst = .{ .memory = args.memory },
+    });
+    errdefer buffer.deinit(api);
+    const ready = buffer.readyEvent(api);
+    defer ready.deinit(api);
+    try ready.await(api, io);
+    return buffer;
+}
+
+/// One host allocation that devices of a box read through views of it, in
+/// their pinned host memory space or, for `host_mapped`, their default one:
+/// the owner buffer is not a shard, every view holds a reference that its
+/// deletion callback drops, and the last drop destroys the owner. PJRT runs
+/// a view's callback once the view's memory is out of use, after any
+/// execution still reading it, so the allocation outlives its readers
+/// whatever order the shards are freed in, including views of the shards
+/// (`Buffer.createView`) that their owner outlives. Allocated on the process
+/// heap (`smp_allocator`): the last view may go long after the creator.
+///
+/// Writing through one view shows on every device, so a shard of a
+/// replicated host-resident buffer must not be donated to an execution that
+/// writes it, as with `Buffer.HostAccessible.init(.undonatable)`.
+pub const SharedHostAllocation = struct {
+    /// Allocations not released yet, counted in tests only.
+    var live: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+
+    api: *const pjrt.Api,
+    owner: *pjrt.Buffer,
+    data: [*]u8,
+    /// One per live view, and one for the creator while it creates them.
+    references: std.atomic.Value(usize) = .init(1),
+
+    pub fn create(
+        io: std.Io,
+        platform: *const Platform,
+        args: HostBufferArgs,
+    ) HostBufferError!*SharedHostAllocation {
+        const api = platform.pjrt_api;
+        const self = try std.heap.smp_allocator.create(SharedHostAllocation);
+        errdefer std.heap.smp_allocator.destroy(self);
+        const owner = try createHostBuffer(io, platform, args);
+        errdefer owner.deinit(api);
+        self.* = .{
+            .api = api,
+            .owner = owner,
+            .data = @ptrCast(try owner.opaqueDeviceMemoryDataPointer(api)),
+        };
+        if (builtin.is_test) _ = live.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    /// A shard view in `args.memory`, holding a reference: the host space of
+    /// its device, or the default one where kernels read the allocation in
+    /// place.
+    pub fn view(
+        self: *SharedHostAllocation,
+        platform: *const Platform,
+        args: HostBufferArgs,
+    ) pjrt.ApiError!*pjrt.Buffer {
+        _ = self.references.fetchAdd(1, .monotonic);
+        errdefer self.release();
+        return platform.pjrt_client.createViewOfDeviceBuffer(platform.pjrt_api, .{
+            .device_buffer_ptr = self.data,
+            .dims = args.dims,
+            .element_type = args.element_type,
+            .layout = args.layout,
+            .memory = args.memory,
+            .on_delete_callback = &onViewDeleted,
+            .on_delete_callback_arg = self,
+        });
+    }
+
+    fn onViewDeleted(_: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
+        const self: *SharedHostAllocation = @ptrCast(@alignCast(context.?));
+        self.release();
+    }
+
+    pub fn release(self: *SharedHostAllocation) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        self.owner.deinit(self.api);
+        std.heap.smp_allocator.destroy(self);
+        if (builtin.is_test) _ = live.fetchSub(1, .monotonic);
+    }
+};
+
+/// Shared host allocations not released yet, in tests.
+pub fn liveHostAllocations() usize {
+    if (!builtin.is_test) @compileError("buffer.liveHostAllocations is for tests");
+    return SharedHostAllocation.live.load(.acquire);
+}
+
+fn sameShardBox(a: Sharding.Placement.Slices, b: Sharding.Placement.Slices) bool {
+    if (a.len != b.len) return false;
+    for (a.constSlice(), b.constSlice()) |sa, sb| {
+        if (sa.start != sb.start or sa.size != sb.size) return false;
+    }
+    return true;
+}
+
+fn fillPattern(dst: []u8, pattern: []const u8) void {
+    if (dst.len == 0) return;
+    std.debug.assert(dst.len % pattern.len == 0);
+    if (pattern.len == 1) {
+        @memset(dst, pattern[0]);
+        return;
+    }
+    @memcpy(dst[0..pattern.len], pattern);
+    var filled: usize = pattern.len;
+    while (filled < dst.len) {
+        const step = @min(filled, dst.len - filled);
+        @memcpy(dst[filled..][0..step], dst[0..step]);
+        filled += step;
+    }
+}
+
 pub const PjrtBufferMetadata = struct {
     shape: Shape,
     ty: pjrt.BufferType,
@@ -476,10 +827,16 @@ pub fn rowMajorHostLayout(
     return .tiled(.{ .minor_to_major = row_major, .tile_dims = &.{}, .tile_dims_sizes = &.{} });
 }
 
+/// The `kind` memory of `device`, a device of a buffer's mesh, which names it
+/// by its index in `platform.devices`. Outside `Buffer` for `Buffer.HostAccessible`.
+pub fn deviceMemory(platform: *const Platform, device: Sharding.Device, kind: Memory.Kind) *const Memory {
+    stdx.debug.assert(device.id < platform.devices.len, "Mesh device {d} is not one of the {d} devices of {t}", .{ device.id, platform.devices.len, platform.target });
+    return platform.devices[device.id].memory(kind) orelse stdx.debug.panic("Device {d} doesn't have {t} memory", .{ device.id, kind });
+}
+
 fn placementOrPanic(platform: *const Platform, shape: Shape) Sharding.Placement {
-    var sh = shape;
-    if (sh._sharding.mesh == null) sh._sharding.mesh = platform.replicated_mesh;
-    return Sharding.Placement.init(&sh) catch |err| {
+    const placed = platform.placedShape(shape);
+    return Sharding.Placement.init(&placed) catch |err| {
         @branchHint(.cold);
         std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ shape, err });
     };

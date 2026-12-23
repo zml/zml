@@ -584,6 +584,35 @@ pub const Platform = struct {
         try writer.writeAll(" }");
     }
 
+    /// `shape` placed as a buffer places it: on its mesh, or replicated on
+    /// every device (`replicated_mesh`) when it names none.
+    pub fn placedShape(self: *const Platform, shape: zml.Shape) zml.Shape {
+        stdx.debug.assert(!shape.containsPartitionSpec(.open), "Platform.placedShape expects a closed sharding, got {f}", .{shape});
+        var placed = shape;
+        if (placed._sharding.mesh == null) placed._sharding.mesh = self.replicated_mesh;
+        return placed;
+    }
+
+    /// Whether devices on this platform can read refcounted `.host_pinned`
+    /// allocations in place through `.default`-space views (`Buffer.splatHostMapped`
+    /// and the loader's `.host_mapped` memory kind).
+    ///
+    /// Excludes TPU, Neuron, Metal, and Furiosa even when `.host_pinned`
+    /// resolves to a memory space: Neuron and Metal map every kind to default
+    /// device memory, and TPU / Furiosa do not support in-place kernel reads
+    /// of host pointers via `.default` views.
+    pub fn supportsHostMapped(self: *const Platform) bool {
+        const supported_target = switch (self.target) {
+            .cpu, .cuda, .rocm, .oneapi => true,
+            .tpu, .neuron, .metal, .furiosa => false,
+        };
+        if (!supported_target or self.devices.len == 0) return false;
+        for (self.devices) |*device| {
+            if (device.memory(.host_pinned) == null) return false;
+        }
+        return true;
+    }
+
     pub fn memoryKind(self: *const Platform, kind: Memory.Kind) []const u8 {
         for (self.memories) |mem| {
             if (mem.isOfKind(kind)) {
