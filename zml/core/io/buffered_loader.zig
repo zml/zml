@@ -670,7 +670,7 @@ test "buffered loader assembles a composite destination in reused staging" {
     const big_shape = Shape.init(.{ .row = 16, .col = 8 }, .u16).withPartitioning(&mesh, .{ .row = .model });
     const big_whole = [_]LoadPart{.whole(registry.tensors.getPtr("big").?)};
 
-    const loader = try Loader.create(allocator, io, platform, .{ .read_parallelism = 2, .read_hints = .local });
+    const loader = try Loader.create(allocator, io, platform, .{ .read_parallelism = 2, .read_hints = .local, .direct_io = .auto });
     defer loader.destroy();
     // A bigger tensor first, so the composite, its strided source range
     // included, reuses its staging buffer and only the zeroing keeps its
@@ -740,7 +740,7 @@ test "buffered loader zeroes leading, interior, and trailing gaps for contiguous
     @memcpy(expected[16..48], &p0);
     @memcpy(expected[64..96], &p1);
 
-    const loader = try Loader.create(allocator, io, platform, .{ .read_parallelism = 2, .read_hints = .local });
+    const loader = try Loader.create(allocator, io, platform, .{ .read_parallelism = 2, .read_hints = .local, .direct_io = .auto });
     defer loader.destroy();
     var first: Buffer = undefined;
     try loader.awaitBatch(try loader.submit(&.{.{ .shape = shape, .memory = .default, .output = &first, .parts = &dirty_parts }}, .none));
@@ -773,7 +773,7 @@ test "a worker waiting for its staging loads nothing once the loader failed" {
     const shape = Shape.init(.{ .row = 8, .col = 8 }, .u8);
     const parts = [_]LoadPart{.whole(registry.tensors.getPtr("x").?)};
 
-    const loader = try Loader.create(allocator, io, devices.platform, .{ .read_parallelism = 1, .read_hints = .local });
+    const loader = try Loader.create(allocator, io, devices.platform, .{ .read_parallelism = 1, .read_hints = .local, .direct_io = .auto });
     defer loader.destroy();
     // The test holds the whole budget, one slot of the tensor, so the
     // worker waits for its staging until the loader failed.
@@ -815,7 +815,7 @@ test "an aborted loader leaves each output as it was or whole, and stays failed"
     }
     defer for (&outputs) |*output| output.deinit();
 
-    const loader = try Loader.create(allocator, io, devices.platform, .{ .read_parallelism = 1, .read_hints = .local });
+    const loader = try Loader.create(allocator, io, devices.platform, .{ .read_parallelism = 1, .read_hints = .local, .direct_io = .auto });
     defer loader.destroy();
     const batch = try loader.submit(&specs, .none);
     loader.abort();
@@ -869,6 +869,7 @@ test "buffered loader runs overlapping batches over their cursors, with or witho
         const loader = try Loader.create(allocator, io, devices.platform, .{
             .read_parallelism = 4,
             .read_hints = .{ .read_chunk_size = 32, .high_latency = true },
+            .direct_io = .auto,
         });
         defer loader.destroy();
         // Both batches are in flight before either is awaited, each with
@@ -919,6 +920,7 @@ test "a tensor from a high-latency HTTP source splits its read over the free per
     const loader = try Loader.create(allocator, vfs.io(), devices.platform, .{
         .read_parallelism = 4,
         .read_hints = .{ .read_chunk_size = object.len / 4, .high_latency = true },
+        .direct_io = .auto,
     });
     defer loader.destroy();
     var output: Buffer = undefined;

@@ -1,8 +1,8 @@
 //! The seam between the front end (loader.zig) and its backends: the
-//! `LoadSpec` contract they trust, its parts' byte runs (`Lattice`), shared
-//! source-file handle caching (`LazyOnce`, `SourceSlots`), the backend a
-//! load runs on (`Backend`), and the memory kinds it takes
-//! (`Backend.supportsMemory`).
+//! `LoadSpec` contract they trust, its parts' byte runs (`Lattice`), the
+//! source request size (`requestSize`), shared source-file handle caching
+//! (`LazyOnce`, `SourceSlots`), the backend a load runs on (`Backend`), and
+//! the memory kinds it takes (`Backend.supportsMemory`).
 const std = @import("std");
 
 const VFS = @import("vfs");
@@ -13,7 +13,29 @@ const Platform = @import("../platform.zig").Platform;
 const safetensors = @import("../safetensors.zig");
 const Shape = @import("../shape.zig").Shape;
 const buffered_loader = @import("buffered_loader.zig");
+const dma_calibration = @import("dma_calibration.zig");
 const Memory = @import("TensorStore.zig").Memory;
+
+/// The largest source request, and so the largest DMA block: a request is
+/// a whole number of blocks, at least one.
+pub const max_read_request_size: usize = 32 * 1024 * 1024;
+
+/// The source request for DMA blocks of `block_size`: the read chunk
+/// rounded up to whole blocks, one block at least. Null unless the block is
+/// a nonzero multiple of `alignment` (`readAlignment`: reads land in
+/// blocks), and the request is at most `max_read_request_size` and, with an
+/// alignment, longer than two units, so a read widened by a unit at each
+/// end fits.
+pub fn requestSize(args: struct { read_chunk_size: usize, block_size: usize, alignment: usize }) ?usize {
+    if (args.block_size == 0 or args.block_size % @max(args.alignment, 1) != 0) return null;
+    // Bounded before the rounding, which then cannot overflow.
+    const least = @max(args.read_chunk_size, args.block_size);
+    if (least > max_read_request_size) return null;
+    const request = std.mem.alignForwardAnyAlign(usize, least, args.block_size);
+    if (request > max_read_request_size) return null;
+    if (args.alignment != 0 and request <= 2 * args.alignment) return null;
+    return request;
+}
 
 /// The loader's options as its front end checked them, for the backends.
 pub const Options = struct {
@@ -21,6 +43,16 @@ pub const Options = struct {
     read_parallelism: usize,
     /// The checkpoint's VFS backend's read hints.
     read_hints: VFS.ReadHints,
+    /// The DMA block, else one calibration picks.
+    dma_block_size: ?usize = null,
+    /// Whether local files are read directly (`VFS.useDirectIo`).
+    direct_io: VFS.DirectIo,
+
+    /// The blocks calibration may select: `dma_block_size`, else
+    /// `dma_calibration.default_block_sizes`.
+    pub fn dmaBlockSizes(self: *const Options) []const usize {
+        return if (self.dma_block_size) |*block_size| block_size[0..1] else &dma_calibration.default_block_sizes;
+    }
 };
 
 /// One destination, its caller-owned output and the source ranges that fill
@@ -558,4 +590,35 @@ test "SourceSlots opens each URI once across concurrent callers and caches failu
     const missing = try std.fmt.bufPrint(&missing_buf, "{s}.missing", .{path});
     try std.testing.expectError(error.FileNotFound, slots.open(allocator, io, missing));
     try std.testing.expectError(error.FileNotFound, slots.open(allocator, io, missing));
+}
+
+test "requestSize rounds the read chunk up to whole blocks of whole alignment units" {
+    const mib: usize = 1 << 20;
+    // One block at least, the chunk rounded up to whole blocks, and a
+    // rounded request past the largest refused.
+    try std.testing.expectEqual(16 * mib, requestSize(.{ .read_chunk_size = 8 * mib, .block_size = 16 * mib, .alignment = 4096 }));
+    try std.testing.expectEqual(9 * mib, requestSize(.{ .read_chunk_size = 8 * mib, .block_size = 3 * mib, .alignment = 4096 }));
+    try std.testing.expectEqual(null, requestSize(.{ .read_chunk_size = 32 * mib, .block_size = 24 * mib, .alignment = 0 }));
+    // Without an alignment any nonzero block; with one, only its multiples.
+    try std.testing.expectEqual(8 * mib + 2048, requestSize(.{ .read_chunk_size = 8 * mib, .block_size = 8 * mib + 2048, .alignment = 0 }));
+    try std.testing.expectEqual(null, requestSize(.{ .read_chunk_size = 8 * mib, .block_size = 8 * mib + 2048, .alignment = 4096 }));
+    try std.testing.expectEqual(null, requestSize(.{ .read_chunk_size = 8 * mib, .block_size = 0, .alignment = 0 }));
+    // A request of two alignment units cannot hold a read widened at both
+    // ends.
+    try std.testing.expectEqual(null, requestSize(.{ .read_chunk_size = 4096, .block_size = 8192, .alignment = 4096 }));
+    try std.testing.expectEqual(3 * 4096, requestSize(.{ .read_chunk_size = 4096, .block_size = 3 * 4096, .alignment = 4096 }));
+}
+
+test "LazyOnce preserves its finite error across repeated callers" {
+    const Context = struct {
+        fn init(calls: *usize) error{FileNotFound}!u32 {
+            calls.* += 1;
+            return error.FileNotFound;
+        }
+    };
+    var once: LazyOnce(u32) = .{};
+    var calls: usize = 0;
+    try std.testing.expectError(error.FileNotFound, once.ensure(std.testing.io, Context.init, .{&calls}));
+    try std.testing.expectError(error.FileNotFound, once.ensure(std.testing.io, Context.init, .{&calls}));
+    try std.testing.expectEqual(@as(usize, 1), calls);
 }
