@@ -651,10 +651,14 @@ pub const GCS = struct {
         const self: *GCS = @alignCast(@fieldParentPtr("base", VFSBase.as(userdata)));
         switch (operation) {
             .file_read_streaming => |o| {
+                var requested: usize = 0;
+                for (o.data) |buf| requested += buf.len;
+                if (requested == 0) return .{ .file_read_streaming = 0 };
+
                 const handle = self.getFileHandle(o.file);
                 const total = self.performRead(handle, o.data, handle.pos) catch |err| {
                     log.err("Failed to perform read for file {s} at pos {d}: {any}", .{ handle.uri, handle.pos, err });
-                    return .{ .file_read_streaming = error.EndOfStream };
+                    return .{ .file_read_streaming = error.InputOutput };
                 };
 
                 if (total == 0) {

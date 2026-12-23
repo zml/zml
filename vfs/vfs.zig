@@ -1126,6 +1126,8 @@ test "dirRealPathFile strips scheme" {
 test {
     _ = HF;
     _ = @import("gcs.zig");
+    _ = @import("http_acceptance_test.zig");
     _ = @import("parallel_read.zig");
+    _ = @import("range_read.zig");
     _ = @import("request.zig");
 }

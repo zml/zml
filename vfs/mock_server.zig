@@ -41,6 +41,10 @@ pub const MockServer = struct {
         /// Paths answered with a status of their own (404, 403, ...).
         refusals: []const Refusal = &.{},
         redirects: []const Redirect = &.{},
+        /// Answer GET with 200 OK and the whole object, ignoring Range.
+        ignore_range: bool = false,
+        /// Custom Content-Range header sent on GET responses (for malformed-header tests).
+        content_range_override: ?[]const u8 = null,
     };
 
     tcp: std.Io.net.Server,
@@ -53,6 +57,8 @@ pub const MockServer = struct {
     objects: []const Object,
     refusals: []const Refusal,
     redirects: []const Redirect,
+    ignore_range: bool,
+    content_range_override: ?[]const u8,
     get_barrier: std.Io.Event = .unset,
     head_requests: std.atomic.Value(usize) = .init(0),
     get_requests: std.atomic.Value(usize) = .init(0),
@@ -83,6 +89,8 @@ pub const MockServer = struct {
             .objects = opts.objects,
             .refusals = opts.refusals,
             .redirects = opts.redirects,
+            .ignore_range = opts.ignore_range,
+            .content_range_override = opts.content_range_override,
         };
     }
 
@@ -265,8 +273,21 @@ pub const MockServer = struct {
                     _ = self.first_get_after_throttle_ns.cmpxchgStrong(0, nowNs(io), .release, .monotonic);
                 }
 
+                if (self.ignore_range) {
+                    const extra: []const std.http.Header = if (self.content_range_override) |cr|
+                        &.{.{ .name = "Content-Range", .value = cr }}
+                    else
+                        &.{};
+                    try request.respond(body, .{
+                        .status = .ok,
+                        .keep_alive = false,
+                        .extra_headers = extra,
+                    });
+                    return;
+                }
+
                 var content_range_buffer: [96]u8 = undefined;
-                const content_range = try std.fmt.bufPrint(
+                const content_range = self.content_range_override orelse try std.fmt.bufPrint(
                     &content_range_buffer,
                     "bytes {d}-{d}/{d}",
                     .{ range.start, range.end, body.len },
