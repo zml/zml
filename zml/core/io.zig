@@ -197,7 +197,7 @@ pub const TensorStore = struct {
             }
             // Unspecified tensor axes are treated as replicated
             const partition: Sharding.Partitioning = if (parsed_tags) |p_tags|
-                .parse(p_tags, resolved_mesh, .replicated, partitioning)
+                Sharding.Partitioning.Logical.init(partitioning).resolve(p_tags, resolved_mesh, .replicated)
             else
                 partitioning;
             return self.maybeCreateTensorInternal(subkey, parsed_tags, .{ .mesh = resolved_mesh, .partition = partition });
@@ -208,7 +208,7 @@ pub const TensorStore = struct {
                 stdx.debug.panic("Checkpoint has no tensor named {s}{s}", .{ self.prefix() orelse "", subkey });
         }
 
-        pub fn maybeCreateHostPinnedTensor(self: View, subkey: []const u8, tags: anytype, mesh_: @EnumLiteral(), comptime partitioning: anytype) ?Tensor {
+        pub fn maybeCreateHostPinnedTensor(self: View, subkey: []const u8, tags: anytype, mesh_: @EnumLiteral(), partitioning: anytype) ?Tensor {
             const tensor = self.maybeCreateTensor(subkey, comptime parseTags(tags), mesh_, partitioning);
             if (tensor) |t| {
                 const storage = self.store.id_to_sources.getPtr(t.id);

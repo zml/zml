@@ -165,8 +165,9 @@ pub const Tensor = struct {
 
     /// Declares this tensor's sharding on `mesh_`.
     /// Pass a `*const Mesh`, or a mesh name such as `.tp` during compilation.
-    /// `partitioning` accepts a `Sharding.Partitioning` or a mapping from dimension
-    /// tags to logical mesh axes, `.replicated`, or `.open`.
+    /// `partitioning` accepts a `Sharding.Partitioning`, or anything
+    /// `Sharding.Partitioning.Logical.init` accepts: a mapping from dimension tags
+    /// to logical mesh axes, `.replicated`, or `.open`.
     ///
     /// During compilation, emits a graph constraint. For example,
     /// `x.withPartitioning(.tp, .{ .h = .model })` splits dimension `h` over `model`
@@ -187,7 +188,7 @@ pub const Tensor = struct {
 
         if (@TypeOf(partitioning) != Sharding.Partitioning) {
             const default: Sharding.PartitionSpec = if (Compiler.currentOrNull() == null) .replicated else .open;
-            const parsed = Sharding.Partitioning.parse(self._shape.tags(), mesh_, default, partitioning);
+            const parsed = Sharding.Partitioning.Logical.init(partitioning).resolve(self._shape.tags(), mesh_, default);
             return self.withPartitioning(mesh_, parsed);
         }
 

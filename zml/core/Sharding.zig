@@ -429,121 +429,292 @@ pub const Partitioning = packed struct {
         try std.testing.expectEqual(PartitionSpec.out_of_bound, comptime_parts.get(7));
     }
 
-    /// Parse a struct literal into a partitioning object.
-    /// The struct passed to partitioning must only have fields names present in `tags`.
-    /// The ordering of tags matter, the return struct will map names to axis as specified by `tags`.
-    /// The default value is important.
-    /// In Tensor code unspecified axis will be inferred as `.open` while in shape code, it's `.replicated`.
-    pub fn parse(tags: []const [*:0]const u8, mesh: *const Mesh, default_value: PartitionSpec, partitioning: anytype) Partitioning {
-        const logical = if (@TypeOf(partitioning) == Logical)
-            partitioning
-        else
-            // capture all the comptime logic in Logical.
-            comptime Logical.parse(partitioning);
+    /// A reusable, mesh-independent partitioning keyed by tensor axis tags.
+    /// Values name logical mesh axes (eg `.model`), or are `.replicated` / `.open`.
+    /// It is resolved into a positional `Partitioning` once the tensor tags and the mesh are known,
+    /// so the same value can be applied to tensors with reordered axes, or on different meshes.
+    pub const Logical = struct {
+        pub const Spec = union(enum) {
+            /// Sharded along the logical mesh axis with this name.
+            axis: Shape.Tag,
+            replicated,
+            open,
 
-        return logical.applyUseAll(tags, mesh, default_value);
-    }
+            pub fn init(value: anytype) Spec {
+                const V = @TypeOf(value);
+                if (V == Spec) return value;
+                if (V == @EnumLiteral()) return switch (value) {
+                    .replicated => .replicated,
+                    .open => .open,
+                    else => .{ .axis = Shape.toTag(value) },
+                };
+                if (V == Shape.Tag) return .{ .axis = value };
+                stdx.debug.compileError("Partitioning.Logical.Spec expects a logical axis tag, .replicated or .open, got {}", .{V});
+            }
 
-    pub const Logical = union(enum) {
+            pub fn resolve(self: Spec, mesh: *const Mesh) PartitionSpec {
+                return switch (self) {
+                    .replicated => .replicated,
+                    .open => .open,
+                    .axis => |t| .sharded(@intCast(mesh.resolveLogicalAxis(t) orelse {
+                        stdx.debug.panic("{f} has no logical axis '{s}'", .{ mesh, t });
+                    })),
+                };
+            }
+        };
+
+        const Entry = struct { tag: Shape.Tag, spec: Spec };
+        const Default = enum { inherit, replicated, open };
+
+        /// Its unused capacity is defined, so that equal partitionings are equal values,
+        /// as `std.testing.expectEqualDeep` compares them.
+        _entries: stdx.BoundedArray(Entry, MAX_RANK) = .{ .buffer = @splat(.{ .tag = "", .spec = .open }), .len = 0 },
+        /// Spec of the axes without an entry. `.inherit` defers to the default of the caller.
+        _default: Default = .inherit,
+
         /// Replicates every dimension, including when used as a graph constraint.
-        replicated,
-        mapping: struct {
-            src: Shape.TagsArray,
-            tgt: Shape.TagsArray,
-        },
+        pub const replicated: Logical = .{ ._default = .replicated };
 
-        const replicated_tag: Shape.Tag = Shape.toTag(.replicated);
-        const open_tag: Shape.Tag = Shape.toTag(.open);
-
-        /// Accepts `.replicated`, an existing logical partitioning, or a mapping
-        /// supported by `parse`.
-        pub fn init(v: anytype) Logical {
-            const V = @TypeOf(v);
-
-            return switch (V) {
-                Logical, @EnumLiteral() => v,
-                else => Logical.parse(v),
+        /// Accepts a `Logical`, `.replicated`, or a struct mapping tensor axis tags to specs,
+        /// eg `.{ .out = .model, .in = .replicated }`. Null optional specs are skipped.
+        pub fn init(specs: anytype) Logical {
+            const T = @TypeOf(specs);
+            if (T == Logical) return specs;
+            if (T == @EnumLiteral()) return switch (specs) {
+                .replicated => Logical.replicated,
+                else => @compileError("Only .replicated is supported as a standalone partitioning enum literal"),
             };
+            stdx.debug.assertComptime(
+                stdx.meta.isStruct(T) and (!stdx.meta.isTuple(T) or std.meta.fieldNames(T).len == 0),
+                "Partitioning.Logical expects a struct of partition specs or .replicated, got {}",
+                .{T},
+            );
+
+            var result: Logical = .{};
+            inline for (comptime std.meta.fieldNames(T)) |field_name| {
+                const value = @field(specs, field_name);
+                const spec: ?Spec = if (@typeInfo(@TypeOf(value)) == .optional) (if (value) |v| Spec.init(v) else null) else Spec.init(value);
+                if (spec) |s| result._entries.append(.{ .tag = Shape.toTag(field_name), .spec = s }) catch stdx.debug.panic("Too many partitioning axes, max: {d}", .{MAX_RANK});
+            }
+            return result;
         }
 
-        pub fn parse(v: anytype) Logical {
-            const V = @TypeOf(v);
+        /// Compatibility alias for `init`.
+        pub const parse = Logical.init;
 
-            var src_: Shape.TagsArray = .empty;
-            var tgt_: Shape.TagsArray = .empty;
-
-            if (comptime stdx.meta.isStruct(V)) {
-                const field_names = comptime std.meta.fieldNames(V);
-                stdx.debug.assertComptime(field_names.len <= @TypeOf(src_).max_len, "Too many tags in struct {} ({d})", .{ V, field_names.len });
-                inline for (field_names) |field_name| {
-                    const fv = @field(v, field_name);
-                    tgt_.appendAssumeCapacity(@tagName(fv));
-
-                    if (!comptime stdx.meta.isTuple(V)) {
-                        src_.appendAssumeCapacity(field_name);
-                    }
+        /// Extracts a logical partitioning from `shape`'s sharding.
+        /// Replicated axes are omitted (represented by `_default = .replicated`).
+        /// Panics if a sharded or open axis on a placed shape is untagged or has a duplicate tag.
+        pub fn fromShape(shape: Shape) Logical {
+            const mesh = shape._sharding.mesh orelse {
+                return if (shape._sharding.isFullyReplicated()) .replicated else .{ ._default = .open };
+            };
+            var result: Logical = .{ ._default = .replicated };
+            for (0..shape.rank()) |ax| {
+                const part = shape.partition(ax);
+                switch (part) {
+                    .replicated => continue,
+                    .out_of_bound => stdx.debug.panic("Partitioning.Logical.fromShape saw out_of_bound partition on axis {d} of {f}", .{ ax, shape }),
+                    else => {
+                        const tag = shape.tag(ax);
+                        if (tag == Shape.TagUnknown or std.mem.eql(u8, std.mem.span(tag), "_")) {
+                            stdx.debug.panic("Partitioning.Logical.fromShape requires a tag on non-replicated axis {d} of {f}", .{ ax, shape });
+                        }
+                        for (result._entries.constSlice()) |entry| {
+                            if (std.mem.eql(u8, std.mem.span(entry.tag), std.mem.span(tag))) {
+                                stdx.debug.panic("Partitioning.Logical.fromShape cannot represent duplicate axis tag '{s}' in {f}", .{ tag, shape });
+                            }
+                        }
+                        const spec: Spec = if (part == .open) .open else .{ .axis = mesh.logical.axes.get(part.meshAxis().?) };
+                        result._entries.appendAssumeCapacity(.{ .tag = tag, .spec = spec });
+                    },
                 }
-                return .{ .mapping = .{ .src = src_, .tgt = tgt_ } };
             }
-
-            stdx.debug.compileError("Sharding.Partitioning.parse expects a struct of enum literals, eg {{ .b = .data, .d = .model }}, got: {any}", .{V});
+            return result;
         }
 
-        test "Logical.parse" {
-            const logical = comptime Logical.parse(.{ .a = .x, .b = .y });
-
-            try std.testing.expectEqualSlices(Shape.Tag, &.{ "a".ptr, "b".ptr }, logical.mapping.src.constSlice());
-            try std.testing.expectEqualSlices(Shape.Tag, &.{ "x".ptr, "y".ptr }, logical.mapping.tgt.constSlice());
-        }
-
-        test "Logical.replicated" {
-            const mesh: Mesh = .initTest(.logical, .{.model});
-            const tags: []const Shape.Tag = &.{ "a", "b" };
-            const logical: Logical = .replicated;
-            for ([_]PartitionSpec{ .open, .replicated }) |default| {
-                try std.testing.expectEqual(Partitioning.replicated(tags.len), logical.applyUseAll(tags, &mesh, default));
-            }
-            const unspecified = Logical.parse(.{});
-            try std.testing.expectEqual(Partitioning.open(tags.len), unspecified.applyUseAll(tags, &mesh, .open));
-        }
-
-        pub fn apply(logical: *const Logical, tags: []const [*:0]const u8, mesh: *const Mesh, default_value: PartitionSpec) struct { Partitioning, ?u8 } {
-            const mapping = switch (logical.*) {
-                .replicated => return .{ .replicated(tags.len), null },
-                .mapping => |*mapping_| mapping_,
+        /// Returns whether every axis (including omitted ones, resolved against `default`
+        /// when this partitioning inherits the caller's default) is replicated.
+        pub fn isReplicated(self: Logical, default: PartitionSpec) bool {
+            const default_replicated = switch (self._default) {
+                .replicated => true,
+                .open => false,
+                .inherit => default == .replicated,
             };
-
-            var partition_: Partitioning = .repeat(default_value, tags.len);
-            var missing_src_axis: ?u8 = null;
-
-            for (0.., mapping.src.slice(), mapping.tgt.slice()) |i, shape_tag, mesh_tag| {
-                const shape_ax = Shape.axisFromTagMaybe(tags, shape_tag) orelse {
-                    missing_src_axis = @intCast(i);
-                    continue;
-                };
-
-                const spec: PartitionSpec = if (mesh_tag == Logical.replicated_tag)
-                    .replicated
-                else if (mesh_tag == Logical.open_tag)
-                    .open
-                else spec: {
-                    const mesh_ax = mesh.resolveLogicalAxis(mesh_tag) orelse {
-                        stdx.debug.panic("{f} has no logical axis '{s}'", .{ mesh, mesh_tag });
-                    };
-                    break :spec .sharded(@intCast(mesh_ax));
-                };
-                partition_ = partition_.set(shape_ax, spec);
+            if (!default_replicated) return false;
+            for (self._entries.constSlice()) |entry| {
+                if (entry.spec != .replicated) return false;
             }
-            return .{ partition_, missing_src_axis };
+            return true;
         }
 
-        pub fn applyUseAll(logical: *const Logical, tags: []const [*:0]const u8, mesh: *const Mesh, default_value: PartitionSpec) Partitioning {
-            const p, const missing_shape_axis = logical.apply(tags, mesh, default_value);
-
-            if (missing_shape_axis) |ax| {
-                std.debug.panic("{f} doesn't have an axis {s} to be partitioned on.", .{ stdx.fmt.stringsZ(tags), logical.mapping.src.get(ax) });
+        /// Returns the spec of `tag_` when every other axis (including omitted ones, resolved
+        /// against `default`) is replicated, or `null` when any other axis is non-replicated or open.
+        pub fn only(self: Logical, tag_: anytype, default: PartitionSpec) ?Spec {
+            const default_replicated = switch (self._default) {
+                .replicated => true,
+                .open => false,
+                .inherit => default == .replicated,
+            };
+            if (!default_replicated) return null;
+            const axis_tag = Shape.toTag(tag_);
+            var found: ?Spec = null;
+            for (self._entries.constSlice()) |entry| {
+                if (std.mem.eql(u8, std.mem.span(entry.tag), std.mem.span(axis_tag))) {
+                    found = entry.spec;
+                } else if (entry.spec != .replicated) {
+                    return null;
+                }
             }
-            return p;
+            return found orelse .replicated;
+        }
+
+        /// Returns the spec of the given tensor axis, or the explicit default when it has no entry
+        /// (`null` when omitted axes inherit the caller's default).
+        pub fn get(self: Logical, tag_: anytype) ?Spec {
+            const axis_tag = Shape.toTag(tag_);
+            for (self._entries.constSlice()) |entry| {
+                if (std.mem.eql(u8, std.mem.span(entry.tag), std.mem.span(axis_tag))) return entry.spec;
+            }
+            return switch (self._default) {
+                .inherit => null,
+                .replicated => .replicated,
+                .open => .open,
+            };
+        }
+
+        /// Resolves the partitioning of a tensor with the given axis tags on `mesh`.
+        /// Every entry must name one of `tags`.
+        pub fn resolve(self: Logical, tags: []const Shape.Tag, mesh: *const Mesh, default_value: PartitionSpec) Partitioning {
+            const default_spec: PartitionSpec = switch (self._default) {
+                .inherit => default_value,
+                .replicated => .replicated,
+                .open => .open,
+            };
+            var res: Partitioning = .repeat(default_spec, tags.len);
+            for (self._entries.constSlice()) |entry| {
+                const ax = Shape.axisFromTagMaybe(tags, entry.tag) orelse {
+                    stdx.debug.panic("{f} doesn't have an axis {s} to be partitioned on.", .{ stdx.fmt.stringsZ(tags), entry.tag });
+                };
+                res = res.set(ax, entry.spec.resolve(mesh));
+            }
+            return res;
+        }
+
+        test "Logical resolves by tensor axis name on any mesh" {
+            const tp: Mesh = .initTest(.tp, .{.model});
+            const ep: Mesh = .initTest(.ep, .{ .experts, .model });
+            const specs: []const Spec = &.{ .init(.model), .replicated, .open };
+            for (specs) |spec| {
+                const logical: Logical = .init(.{ .out = spec, .in = .replicated });
+                const parsed: Logical = .parse(.{ .out = spec, .in = .replicated });
+                try std.testing.expectEqualDeep(logical, parsed);
+
+                const out = logical.get(.out).?;
+                try std.testing.expectEqual(std.meta.activeTag(spec), std.meta.activeTag(out));
+                try std.testing.expectEqual(spec.resolve(&ep), out.resolve(&ep));
+                try std.testing.expectEqual(null, logical.get(.batch));
+
+                const tags: []const Shape.Tag = &.{ "in", "batch", "out" };
+                try std.testing.expectEqualSlices(
+                    PartitionSpec,
+                    &.{ .replicated, .open, spec.resolve(&tp) },
+                    logical.resolve(tags, &tp, .open).toArray()[0..3],
+                );
+                try std.testing.expectEqual(spec.resolve(&ep), logical.resolve(tags, &ep, .replicated).get(2));
+            }
+            try std.testing.expectEqual(PartitionSpec.sharded(1), Spec.init(.model).resolve(&ep));
+        }
+
+        test "Logical replicated default, isReplicated, and optional specs" {
+            const tp: Mesh = .initTest(.tp, .{.model});
+            const logical: Logical = .init(.replicated);
+            try std.testing.expect(logical.get(.out).? == .replicated);
+            try std.testing.expect(logical.isReplicated(.open));
+            try std.testing.expect(logical.isReplicated(.replicated));
+            try std.testing.expectEqual(Partitioning.replicated(2), logical.resolve(&.{ "a", "b" }, &tp, .open));
+
+            const inherited: Logical = .parse(.{});
+            try std.testing.expect(inherited.isReplicated(.replicated));
+            try std.testing.expect(!inherited.isReplicated(.open));
+            try std.testing.expectEqual(Partitioning.open(2), inherited.resolve(&.{ "a", "b" }, &tp, .open));
+
+            const explicit_repl: Logical = .init(.{ .a = .replicated });
+            try std.testing.expect(explicit_repl.isReplicated(.replicated));
+            try std.testing.expect(!explicit_repl.isReplicated(.open));
+
+            const maybe: ?Spec = null;
+            const partial: Logical = .init(.{ .a = maybe, .b = @as(?Spec, .init(.model)) });
+            try std.testing.expectEqual(@as(usize, 1), partial._entries.len);
+            try std.testing.expect(!partial.isReplicated(.replicated));
+            try std.testing.expectEqual(Partitioning.init(&.{ .open, .mesh_axis_0 }), partial.resolve(&.{ "a", "b" }, &tp, .open));
+        }
+
+        test "Logical.fromShape" {
+            const tp: Mesh = .initTest(.tp, .{ .data, .model });
+
+            // Meshless replicated and open shapes.
+            const unplaced_repl = Logical.fromShape(Shape.init(.{ 4, 8 }, .f32));
+            try std.testing.expectEqualDeep(Logical.replicated, unplaced_repl);
+            try std.testing.expect(unplaced_repl.isReplicated(.open));
+
+            var open_shape = Shape.init(.{ .a = 4, .b = 8 }, .f32);
+            open_shape._sharding = .open;
+            const unplaced_open = Logical.fromShape(open_shape);
+            try std.testing.expect(!unplaced_open.isReplicated(.replicated));
+            try std.testing.expect(unplaced_open.get(.a).? == .open);
+            try std.testing.expectEqual(Partitioning.open(2), unplaced_open.resolve(&.{ "a", "b" }, &tp, .replicated));
+
+            // Placed shape with untagged replicated axis and tagged sharded axis.
+            const mixed = Shape.init(.{ .a = 4, .b = 8 }, .f32)
+                .withPartialTags(.{ .a, ._ })
+                .withPartitioning(&tp, .{ .a = .model });
+            const from_mixed = Logical.fromShape(mixed);
+            try std.testing.expectEqual(@as(usize, 1), from_mixed._entries.len);
+            try std.testing.expectEqual(PartitionSpec.sharded(1), from_mixed.get(.a).?.resolve(&tp));
+            try std.testing.expect(from_mixed.get(.b).? == .replicated);
+            try std.testing.expect(!from_mixed.isReplicated(.replicated));
+            try std.testing.expectEqual(
+                Partitioning.init(&.{ .mesh_axis_1, .replicated }),
+                from_mixed.resolve(mixed.tags(), &tp, .open),
+            );
+
+            // Placed shape with all axes replicated collapses to Logical.replicated.
+            const placed_repl = Shape.init(.{ 4, 8 }, .f32).withPartitioning(&tp, .{});
+            try std.testing.expectEqualDeep(Logical.replicated, Logical.fromShape(placed_repl));
+
+            // Placed shape with an explicit open tagged axis.
+            const placed_open = Shape.init(.{ .a = 4, .b = 8 }, .f32).withPartitioning(&tp, .{ .a = .model, .b = .open });
+            const from_placed_open = Logical.fromShape(placed_open);
+            try std.testing.expectEqual(
+                Partitioning.init(&.{ .mesh_axis_1, .open }),
+                from_placed_open.resolve(placed_open.tags(), &tp, .replicated),
+            );
+        }
+
+        test "Logical.only" {
+            const mesh: Mesh = .initTest(.m, .{ .dp, .model });
+            try std.testing.expect(Logical.replicated.only(.b, .replicated).? == .replicated);
+            try std.testing.expect(Logical.replicated.only(.b, .open).? == .replicated);
+
+            const b_dp: Logical = .init(.{ .b = .dp });
+            try std.testing.expectEqual(PartitionSpec.sharded(0), b_dp.only(.b, .replicated).?.resolve(&mesh));
+            try std.testing.expectEqual(null, b_dp.only(.b, .open));
+
+            const b_repl: Logical = .init(.{ .b = .replicated });
+            try std.testing.expect(b_repl.only(.b, .replicated).? == .replicated);
+
+            const b_dp_d_repl: Logical = .init(.{ .b = .dp, .d = .replicated });
+            try std.testing.expectEqual(PartitionSpec.sharded(0), b_dp_d_repl.only(.b, .replicated).?.resolve(&mesh));
+
+            const b_dp_d_model: Logical = .init(.{ .b = .dp, .d = .model });
+            try std.testing.expectEqual(null, b_dp_d_model.only(.b, .replicated));
+
+            const b_open: Logical = .init(.{ .b = .open });
+            try std.testing.expect(b_open.only(.b, .replicated).? == .open);
+
+            const all_open: Logical = .{ ._default = .open };
+            try std.testing.expectEqual(null, all_open.only(.b, .replicated));
         }
     };
 };
