@@ -325,7 +325,10 @@ fn blockwise(b: *tcl.Builder, a: Axes, in: Args, cfg: Cfg, comptime format: Form
     const bb = blockRows(cfg);
     // One block per expert at least, then enough for every route.
     const max_blocks = std.math.divCeil(i64, @max(cfg.num_tokens * cfg.top_k - cfg.local_num_experts, 0), bb) catch unreachable;
-    const chunks = std.math.divCeil(i64, max_blocks + cfg.local_num_experts, blocks_per_chunk) catch unreachable;
+    const raw_chunks = std.math.divCeil(i64, max_blocks + cfg.local_num_experts, blocks_per_chunk) catch unreachable;
+    // WORKAROUND (TCC 2026.5.0b0): odd chunk counts past 1 (e.g. Go=7 for T=768, E=128, K=8)
+    // fail tactic selection ("selected transition Bridge(O171) has no tactic").
+    const chunks = if (raw_chunks > 1) std.mem.alignForward(i64, raw_chunks, 2) else raw_chunks;
     const BB = b.axis("BB", bb);
     const BGi = b.axis("BGi", blocks_per_chunk);
     const Go = b.axis("Go", chunks);

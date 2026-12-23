@@ -149,6 +149,21 @@ fn prepareFp8SmallBatch(cfg: kernels.Cfg, inputs: kernels.Kernel(.fp8_block128, 
     return .{ padded, prepared };
 }
 
+test "tcl blockwise fp8 aligns odd chunk counts past 1" {
+    const ir = try kernels.Kernel(.fp8_block128, .blockwise).emit(std.testing.allocator, .{
+        .num_tokens = 768,
+        .top_k = 8,
+        .local_num_experts = 128,
+        .hidden_size = 2048,
+        .expert_intermediate_size = 512,
+        .weight_scale_dtype = .f32,
+        .activation = .swiglu,
+    });
+    defer std.testing.allocator.free(ir);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "Go = 8 : i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "Go = 7 : i64") == null);
+}
+
 test "tcl fused experts run on furiosa" {
     try testFusedExperts(.{ .swiglu = .{} });
     try testFusedExperts(.geglu_tanh);
