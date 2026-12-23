@@ -24,6 +24,8 @@ const safetensors = @import("../safetensors.zig");
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
 const Tensor = @import("../tensor.zig").Tensor;
+const load_log = @import("log.zig").load;
+const testing = @import("../testing.zig");
 
 const TensorStore = @This();
 
@@ -40,7 +42,7 @@ pub const Memory = enum {
     /// buffer is a device-kind view of it (`createViewOfDeviceBuffer`),
     /// and the memory goes with the last view. For a table too large for
     /// device memory, of which a step reads a few rows. XLA counts the
-    /// views against device memory.
+    /// views against device memory (`TensorStore.hostMappedBytes`).
     host_mapped,
 
     /// Whether the bytes live in host memory, written by the CPU.
@@ -318,6 +320,29 @@ pub fn mesh(store: *const TensorStore, name: @EnumLiteral()) *const Sharding.Mes
     , .{ name_slice, stdx.fmt.slice(store.meshes) });
 }
 
+/// The bytes on one device of every tensor the store delivers
+/// `.host_mapped`, each counted by its shard: what XLA counts against
+/// device memory for those views, which a model gives back through
+/// `Compiler.Options.extra_device_memory_bytes`. Call once every binding
+/// and `setMemory` is done. A tensor whose mesh partitions do not divide
+/// its dimensions is `IncompatibleSharding`, logged.
+pub fn hostMappedBytes(self: *const TensorStore) !u64 {
+    self.assertUnmoved();
+    var bytes: u64 = 0;
+    var it = self.id_to_sources.iterator();
+    while (it.next()) |entry| switch (entry.value_ptr.*) {
+        .load => |load| if (load.memory == .host_mapped) {
+            const shard = Sharding.shardedShape(load.source.shape) catch |err| {
+                load_log.err("tensor {} {f}, delivered host_mapped: its dimensions are not divisible by its mesh partitions", .{ entry.key_ptr.*, load.source.shape });
+                return err;
+            };
+            bytes += shard.byteSize();
+        },
+        .compute => {},
+    };
+    return bytes;
+}
+
 /// What model code holds: a key prefix over the store's checkpoint, to look
 /// tensors up, bind them and set their memory. A value that keeps its own
 /// copy of the prefix (256 bytes at most, longer panics) and points to the
@@ -557,4 +582,34 @@ test "setMemory changes where the loader delivers a bound tensor" {
     try std.testing.expectEqual(Memory.host_mapped, store.bindingOf(tensor.id).?.load.memory);
     view_.setMemory(tensor, .default);
     try std.testing.expectEqual(Memory.default, store.bindingOf(tensor.id).?.load.memory);
+}
+
+test "hostMappedBytes counts one device's shard of each host_mapped tensor" {
+    const allocator = std.testing.allocator;
+    var devices: testing.Devices = try .init(allocator, std.testing.io, 2);
+    defer devices.deinit();
+    const tp = try devices.mesh("tp");
+    var registry: safetensors.TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try registry.registerTensor(.{ .file_uri = "weights", .name = "rows", .shape = .init(.{ 8, 2 }, .u8), .offset = 0 });
+    try registry.registerTensor(.{ .file_uri = "weights", .name = "scale", .shape = .init(.{4}, .u8), .offset = 16 });
+    try registry.registerTensor(.{ .file_uri = "weights", .name = "dense", .shape = .init(.{4}, .u8), .offset = 20 });
+    try registry.registerTensor(.{ .file_uri = "weights", .name = "odd", .shape = .init(.{ 3, 2 }, .u8), .offset = 24 });
+    var store: TensorStore = .init(allocator, &registry, .{ .meshes = &.{&tp} });
+    defer store.deinit();
+
+    const view_ = store.view();
+    const rows = view_.createTensor("rows", .{ .row, .col }, .tp, .{ .row = .model });
+    const scale = view_.createReplicatedTensor("scale", null);
+    _ = view_.createReplicatedTensor("dense", null);
+    try std.testing.expectEqual(0, try store.hostMappedBytes());
+    view_.setMemory(rows, .host_mapped);
+    view_.setMemory(scale, .host_mapped);
+    // Half the rows, and the whole replicated scale.
+    try std.testing.expectEqual(8 + 4, try store.hostMappedBytes());
+
+    // Three rows do not split over two devices.
+    const odd = view_.createTensor("odd", .{ .row, .col }, .tp, .{ .row = .model });
+    view_.setMemory(odd, .host_mapped);
+    try std.testing.expectError(error.IncompatibleSharding, store.hostMappedBytes());
 }
