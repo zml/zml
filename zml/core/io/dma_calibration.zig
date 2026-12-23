@@ -1,13 +1,13 @@
 //! DMA sizing for the direct backend: the block size, decided once when the
 //! backend is created. It screens `default_block_sizes` (8 and 16 MiB), or
-//! the candidate list in `Options.block_sizes`, on one representative device,
-//! at `depth` pipelined transfers per device over alternating paired rounds,
-//! and keeps the smallest block whose median per-round ratio to the round
-//! peak stays within 3.5% of the best. The ring it measures in stays mapped
-//! as the load's first pinned capacity. CPU returns the smallest candidate
-//! without measuring: its plugin's transfer is a memcpy, and a load takes
-//! the same time at every block size. The buffered backend has nothing to
-//! size.
+//! the one block `zml.io.Loader.Options.dma_block_size` gives, on one
+//! representative device, at `depth` pipelined transfers per device over
+//! alternating paired rounds, and keeps the smallest block whose median
+//! per-round ratio to the round peak stays within 3.5% of the best. The ring
+//! it measures in stays mapped as the load's first pinned capacity.
+//! CPU returns the smallest candidate without measuring: its plugin's
+//! transfer is a memcpy, and a load takes the same time at every block
+//! size. The buffered backend has nothing to size.
 const std = @import("std");
 
 const pjrt = @import("pjrt");
