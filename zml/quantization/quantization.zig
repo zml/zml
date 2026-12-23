@@ -12,6 +12,70 @@ const Tensor = zml.Tensor;
 pub const nvfp4_block_size = 16;
 pub const mx_block_size = 32;
 
+/// Numeric quantization descriptor.
+pub const Format = struct {
+    value_dtype: DataType,
+    scale_dtype: DataType,
+    global_scale_dtype: ?DataType = null,
+    granularity: Granularity,
+
+    pub const Granularity = union(enum) {
+        /// 1D group along the quantized axis.
+        per_group: i64,
+        /// 2D weight block.
+        per_block: [2]i64,
+        /// One scale per slice along the quantized axis.
+        per_channel,
+        /// One scalar scale for the entire tensor.
+        per_tensor,
+    };
+
+    // Quantization schemes.
+    pub const nvfp4: Format = .{ .value_dtype = .f4e2m1, .scale_dtype = .f8e4m3fn, .global_scale_dtype = .f32, .granularity = .{ .per_group = nvfp4_block_size } };
+    pub const mxfp4: Format = .{ .value_dtype = .f4e2m1, .scale_dtype = .f8e8m0, .granularity = .{ .per_group = mx_block_size } };
+    pub const mxfp8: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f8e8m0, .granularity = .{ .per_group = mx_block_size } };
+    pub const fp8_block32: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 32, 32 } } };
+    pub const fp8_block128: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 128, 128 } } };
+    pub const fp8_per_channel: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .per_channel };
+    pub const fp8_per_tensor: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .per_tensor };
+
+    pub fn eql(a: Format, b: Format) bool {
+        return std.meta.eql(a, b);
+    }
+
+    pub fn isMx(self: Format) bool {
+        return self.scale_dtype == .f8e8m0 and std.meta.eql(self.granularity, .{ .per_group = mx_block_size });
+    }
+
+    pub fn valueMax(self: Format) f32 {
+        return switch (self.value_dtype) {
+            .f4e2m1, .f8e4m3fn => self.value_dtype.maxValue().as(f32),
+            // ROCm FNUZ kernels cap at 224 (448 / 2) rather than Float8E4M3FNUZ.max (240).
+            .f8e4m3fnuz => 224.0,
+            else => stdx.debug.panic("unsupported quantized value dtype {s}", .{@tagName(self.value_dtype)}),
+        };
+    }
+
+    pub fn scaleMin(self: Format) f32 {
+        return switch (self.scale_dtype) {
+            // E4M3FN normal minimum (2^-6); keeps scales out of subnormals.
+            .f8e4m3fn => 0x1p-6,
+            .f8e8m0 => DataType.f8e8m0.minValue().as(f32),
+            .f32 => std.math.floatMin(f32),
+            else => stdx.debug.panic("unsupported quantized scale dtype {s}", .{@tagName(self.scale_dtype)}),
+        };
+    }
+
+    pub fn scaleMax(self: Format) f32 {
+        return switch (self.scale_dtype) {
+            .f8e4m3fn => zml.floats.Float8E4M3FN.max.toF32(),
+            .f8e8m0 => zml.floats.Float8E8M0.max.toF32(),
+            .f32 => zml.floats.Float32.max.toF32(),
+            else => stdx.debug.panic("unsupported quantized scale dtype {s}", .{@tagName(self.scale_dtype)}),
+        };
+    }
+};
+
 pub const Quantization = struct {
     scheme: Scheme, // decided when the checkpoint is read
     scales: Tensor,
@@ -705,4 +769,21 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
             try std.testing.expectEqual(expected, value);
         }
     }
+}
+
+test "Format presets and helpers" {
+    try std.testing.expect(Format.mxfp4.isMx());
+    try std.testing.expect(Format.mxfp8.isMx());
+    try std.testing.expect(!Format.nvfp4.isMx());
+    try std.testing.expect(!Format.fp8_block32.isMx());
+
+    try std.testing.expectEqual(@as(f32, 6.0), Format.nvfp4.valueMax());
+    try std.testing.expectEqual(@as(f32, 448.0), Format.mxfp8.valueMax());
+    const fnuz_format: Format = .{ .value_dtype = .f8e4m3fnuz, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 128, 128 } } };
+    try std.testing.expectEqual(@as(f32, 224.0), fnuz_format.valueMax());
+
+    try std.testing.expectEqual(@as(f32, 0x1p-6), Format.nvfp4.scaleMin());
+    try std.testing.expectEqual(@as(f32, 448.0), Format.nvfp4.scaleMax());
+    try std.testing.expect(Format.nvfp4.eql(Format.nvfp4));
+    try std.testing.expect(!Format.nvfp4.eql(Format.mxfp4));
 }
