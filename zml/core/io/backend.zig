@@ -1,10 +1,43 @@
-//! The seam between the loader's front end and its backends: the byte
-//! runs of a load's parts (`Lattice`).
+//! The seam between the loader's front end and its backends: the
+//! `LoadSpec` contract they trust, its parts' byte runs (`Lattice`),
+//! and shared source-file handle caching (`LazyOnce`, `SourceSlots`).
 const std = @import("std");
 
+const VFS = @import("vfs");
 const constants = @import("zml/constants");
 
+const Buffer = @import("../buffer.zig").Buffer;
 const safetensors = @import("../safetensors.zig");
+const Shape = @import("../shape.zig").Shape;
+const Memory = @import("TensorStore.zig").Memory;
+
+/// The loader's options as its front end checked them, for the backends.
+pub const Options = struct {
+    /// Source reads in flight at once.
+    read_parallelism: usize,
+    /// The checkpoint's VFS backend's read hints.
+    read_hints: VFS.ReadHints,
+};
+
+/// One destination, its caller-owned output and the source ranges that fill
+/// it, as the front end checked them (`checkParts`): backends trust them.
+/// Everything a spec names (its parts, their dimensions, the sources, the
+/// output) stays alive until its await; backends borrow it.
+pub const LoadSpec = struct {
+    /// The destination's global shape, which the output buffer keeps. Its
+    /// sharding places the bytes on the devices; a shape without a mesh is
+    /// replicated over every device (`Platform.placedShape`).
+    shape: Shape,
+    /// Where the bytes go. A host kind comes only with contiguous parts
+    /// (`Lattice.dims` empty).
+    memory: Memory,
+    /// Written whole once the destination's buffers exist, and not touched
+    /// before: a failure leaves it as it was or holding those buffers.
+    output: *Buffer,
+    /// What fills the destination's logical bytes, in ascending, disjoint
+    /// destination order; every byte no part covers is zero.
+    parts: []const LoadPart,
+};
 
 /// The bytes of `source` that `lattice` moves: its source offsets relative
 /// to the tensor's data, its destination offsets into the destination's
@@ -165,6 +198,142 @@ pub const Lattice = struct {
     }
 };
 
+/// Whether `parts` keep the `LoadSpec` contract for a destination of
+/// `destination_bytes`: there is at least one, each is non-empty and inside
+/// its source and the destination, and they come in ascending destination
+/// order, each starting at or after the previous contiguous part's end or
+/// strided part's start. Each part's bytes end in their file at least
+/// `VFS.direct_io_alignment` below `maxInt(u64)`, so a read of them widened
+/// to the alignment does not overflow. Strided parts must land in index
+/// order (`Lattice.dstOrdered`); interleaving ones are only checked against
+/// each other by the bytes they cover together, since only `Source` makes
+/// them, disjoint by construction.
+pub fn checkParts(parts: []const LoadPart, destination_bytes: u64) bool {
+    if (parts.len == 0) return false;
+    var floor: u64 = 0;
+    var covered: u64 = 0;
+    for (parts) |part| {
+        const lattice = part.lattice;
+        if (lattice.width == 0 or lattice.dims.len > max_part_dims) return false;
+        const spans = lattice.spans() orelse return false;
+        if (!lattice.dstOrdered()) return false;
+        const source_end = std.math.add(u64, lattice.src_offset, spans.src) catch return false;
+        const file_end = std.math.add(u64, part.source.offset, source_end) catch return false;
+        const end = std.math.add(u64, lattice.dst_offset, spans.dst) catch return false;
+        if (source_end > part.source.byteSize() or file_end > std.math.maxInt(u64) - VFS.direct_io_alignment) return false;
+        if (end > destination_bytes or lattice.dst_offset < floor) return false;
+        floor = if (lattice.dims.len == 0) end else lattice.dst_offset;
+        covered +|= lattice.runs() * lattice.width;
+    }
+    return covered <= destination_bytes;
+}
+
+/// A value initialized at most once by whichever task touches it first,
+/// with the initializer that task passes. Concurrent callers wait on the
+/// event; a failed initialization keeps its error code and re-materializes
+/// the same error for every later caller.
+pub fn LazyOnce(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const Status = enum(u8) {
+            uninitialized,
+            initializing,
+            ready,
+            failed,
+        };
+
+        value: T = undefined,
+        status: std.atomic.Value(Status) = .init(.uninitialized),
+        error_code: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
+        initialized: std.Io.Event = .unset,
+
+        /// The error set of `initFn`, which returns `T`.
+        fn InitError(comptime initFn: anytype) type {
+            return @typeInfo(@typeInfo(@TypeOf(initFn)).@"fn".return_type.?).error_union.error_set;
+        }
+
+        pub fn ensure(self: *Self, io: std.Io, comptime initFn: anytype, args: std.meta.ArgsTuple(@TypeOf(initFn))) InitError(initFn)!*T {
+            while (true) switch (self.status.load(.acquire)) {
+                .uninitialized => {
+                    if (self.status.cmpxchgStrong(.uninitialized, .initializing, .acq_rel, .acquire) != null) continue;
+                    self.value = @call(.auto, initFn, args) catch |err| {
+                        self.error_code.store(@intFromError(err), .release);
+                        self.status.store(.failed, .release);
+                        self.initialized.set(io);
+                        return err;
+                    };
+                    self.status.store(.ready, .release);
+                    self.initialized.set(io);
+                    return &self.value;
+                },
+                .initializing => self.initialized.waitUncancelable(io),
+                .ready => return &self.value,
+                .failed => return @errorCast(@errorFromInt(self.error_code.load(.acquire))),
+            };
+        }
+
+        /// The value when initialization has completed successfully.
+        pub fn readyValue(self: *Self) ?*T {
+            return if (self.status.load(.acquire) == .ready) &self.value else null;
+        }
+    };
+}
+
+/// One cached source file opened at most once via `LazyOnce`, closed when
+/// `SourceSlots.deinit` destroys the table.
+pub const SourceSlot = struct {
+    uri: []const u8,
+    file: LazyOnce(std.Io.File) = .{},
+
+    pub fn ensure(self: *SourceSlot, io: std.Io) std.Io.File.OpenError!std.Io.File {
+        const file = try self.file.ensure(io, std.Io.Dir.openFile, .{ .cwd(), io, self.uri, .{ .mode = .read_only } });
+        return file.*;
+    }
+
+    pub fn deinit(self: *SourceSlot, io: std.Io) void {
+        if (self.file.readyValue()) |file| file.close(io);
+    }
+};
+
+/// Thread-safe cache of open source handles keyed by `file_uri`.
+///
+/// The mutex guards ONLY map lookup and insertion, and is released before
+/// `SourceSlot.ensure` opens the file: concurrent tasks targeting different
+/// URIs open in parallel without blocking each other, while concurrent tasks
+/// targeting the same URI coalesce behind a single `LazyOnce` open.
+pub const SourceSlots = struct {
+    mutex: std.Io.Mutex = .init,
+    slots: std.StringHashMapUnmanaged(*SourceSlot) = .empty,
+
+    pub fn getOrCreate(self: *SourceSlots, allocator: std.mem.Allocator, io: std.Io, uri: []const u8) std.mem.Allocator.Error!*SourceSlot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.slots.get(uri)) |slot| return slot;
+        const owned = try allocator.dupe(u8, uri);
+        errdefer allocator.free(owned);
+        const slot = try allocator.create(SourceSlot);
+        errdefer allocator.destroy(slot);
+        slot.* = .{ .uri = owned };
+        try self.slots.putNoClobber(allocator, owned, slot);
+        return slot;
+    }
+
+    pub fn open(self: *SourceSlots, allocator: std.mem.Allocator, io: std.Io, uri: []const u8) (std.mem.Allocator.Error || std.Io.File.OpenError)!std.Io.File {
+        const slot = try self.getOrCreate(allocator, io, uri);
+        return slot.ensure(io);
+    }
+
+    pub fn deinit(self: *SourceSlots, allocator: std.mem.Allocator, io: std.Io) void {
+        var it = self.slots.valueIterator();
+        while (it.next()) |slot| {
+            slot.*.deinit(io);
+            allocator.free(slot.*.uri);
+            allocator.destroy(slot.*);
+        }
+        self.slots.deinit(allocator);
+    }
+};
+
 /// A random lattice whose runs land in order (`Lattice.dstOrdered`), its
 /// source strides anything, zero (a broadcast) included.
 fn randomLattice(random: std.Random, dims: []Lattice.Dim) Lattice {
@@ -217,4 +386,81 @@ test "the cursor walks a range's runs where at places them, and copyRuns copies 
         });
         try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
+}
+
+test "checkParts refuses parts outside their source or destination, out of order or overlapping" {
+    // A source of 16 bytes into a destination of 32.
+    const source: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = 0 };
+    // Sixteen bytes ending at the largest file offset a read widened to the
+    // alignment can reach, and one byte later.
+    const last: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = std.math.maxInt(u64) - VFS.direct_io_alignment - 16 };
+    const past_last: safetensors.Tensor = .{ .file_uri = "memory", .name = "s", .shape = .init(.{16}, .u8), .offset = last.offset + 1 };
+    // Runs of 4 bytes, every other 4 bytes of the destination.
+    const every_other: []const Lattice.Dim = &.{.{ .count = 4, .src_stride = 4, .dst_stride = 8 }};
+    const refused = [_][]const LoadPart{
+        &.{},
+        &.{.{ .source = &source, .lattice = .{ .width = 0 } }},
+        // Past the source, past the destination, an overflow, and past the
+        // largest file offset.
+        &.{.{ .source = &source, .lattice = .{ .src_offset = 8, .width = 9 } }},
+        &.{.{ .source = &source, .lattice = .{ .dst_offset = 24, .width = 9 } }},
+        &.{.{ .source = &source, .lattice = .{ .src_offset = std.math.maxInt(u64), .width = 1 } }},
+        &.{.whole(&past_last)},
+        // Overlapping, and descending.
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 8 } } },
+        &.{ .{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4 } }, .{ .source = &source, .lattice = .{ .width = 4 } } },
+        // Strided: runs that overlap on the destination, a dimension of no
+        // step, strides whose span overflows, past the source, past the
+        // destination, and descending.
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 2 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 0, .src_stride = 4, .dst_stride = 8 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .width = 4, .dims = &.{.{ .count = 1 << 40, .src_stride = 0, .dst_stride = 1 << 40 }} } }},
+        &.{.{ .source = &source, .lattice = .{ .src_offset = 4, .width = 4, .dims = every_other } }},
+        &.{.{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4, .dims = every_other } }},
+        &.{ .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } } },
+        // Interleaving strided parts that cover more than the destination,
+        // and contiguous parts overlapping beside a strided one.
+        &.{ .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } } },
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 16, .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 8 }} } } },
+    };
+    for (refused) |parts| try std.testing.expect(!checkParts(parts, 32));
+    const accepted = [_][]const LoadPart{
+        // Back to back.
+        &.{ .{ .source = &source, .lattice = .{ .width = 16 } }, .{ .source = &source, .lattice = .{ .dst_offset = 16, .width = 16 } } },
+        // Two strided parts interleaving their runs.
+        &.{ .{ .source = &source, .lattice = .{ .width = 4, .dims = every_other } }, .{ .source = &source, .lattice = .{ .dst_offset = 4, .width = 4, .dims = every_other } } },
+        // A contiguous part, then a strided one.
+        &.{ .{ .source = &source, .lattice = .{ .width = 8 } }, .{ .source = &source, .lattice = .{ .dst_offset = 8, .width = 4, .dims = &.{.{ .count = 2, .src_stride = 4, .dst_stride = 8 }} } } },
+        // A broadcast: one source run repeated over the destination.
+        &.{.{ .source = &source, .lattice = .{ .width = 8, .dims = &.{.{ .count = 4, .src_stride = 0, .dst_stride = 8 }} } }},
+        // Ending at the largest file offset.
+        &.{.whole(&last)},
+    };
+    for (accepted) |parts| try std.testing.expect(checkParts(parts, 32));
+}
+
+test "SourceSlots opens each URI once across concurrent callers and caches failures" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const created = try tmp.dir.createFile(io, "shard.bin", .{ .read = true });
+    defer created.close(io);
+    try created.writePositionalAll(io, "abcdefgh", 0);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try created.realPath(io, &path_buf)];
+
+    var slots: SourceSlots = .{};
+    defer slots.deinit(allocator, io);
+
+    const f1 = try slots.open(allocator, io, path);
+    const f2 = try slots.open(allocator, io, path);
+    try std.testing.expectEqual(f1.handle, f2.handle);
+    try std.testing.expectEqual(@as(usize, 1), slots.slots.count());
+
+    var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buf, "{s}.missing", .{path});
+    try std.testing.expectError(error.FileNotFound, slots.open(allocator, io, missing));
+    try std.testing.expectError(error.FileNotFound, slots.open(allocator, io, missing));
 }
