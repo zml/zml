@@ -728,6 +728,72 @@ pub const Platform = struct {
         const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return null;
         return if (attribute.int64 > 0) std.math.cast(u32, attribute.int64) else null;
     }
+
+    /// What a platform's FP8 GEMMs read (`fp8Target`): the encoding and the
+    /// scale layout that model code binds FP8 weights in for the platform;
+    /// `encoding` is also what `zml.quantization.quantizeInput` quantizes
+    /// activations to.
+    pub const Fp8Target = enum {
+        /// No native block-FP8 GEMM: activations stay BF16 (`quantizeInput`),
+        /// and weights keep the checkpoint's encoding.
+        none,
+        /// E4M3 FNUZ encoding (CDNA3) with unswizzled scales.
+        e4m3fnuz,
+        /// E4M3 FN encoding (CUDA pre-Blackwell, CDNA4, RDNA4, Furiosa) with
+        /// unswizzled scales.
+        e4m3fn,
+        /// E4M3 FN encoding with 128x4 swizzled e8m0 scales for Blackwell's
+        /// block-scaled MMA (CUDA sm_10x).
+        e4m3fn_swizzled_scales,
+
+        pub fn encoding(self: Fp8Target) ?zml.DataType {
+            return switch (self) {
+                .none => null,
+                .e4m3fnuz => .f8e4m3fnuz,
+                .e4m3fn, .e4m3fn_swizzled_scales => .f8e4m3fn,
+            };
+        }
+
+        pub fn swizzledScales(self: Fp8Target) bool {
+            return self == .e4m3fn_swizzled_scales;
+        }
+    };
+
+    /// This platform's FP8 target: on CUDA, `.e4m3fn` (`.e4m3fn_swizzled_scales`
+    /// on sm_10x); on ROCm, by architecture (`.none` when its compute capability
+    /// is unknown); on Furiosa, `.e4m3fn`; elsewhere, CPU included, `.none`.
+    /// The only platform switch for block-FP8 weights.
+    pub fn fp8Target(self: *const Platform) Fp8Target {
+        return switch (self.target) {
+            .cuda => if (cuda.computeCapability(self)) |cc| (if (cc.major == 10) .e4m3fn_swizzled_scales else .e4m3fn) else .e4m3fn,
+            .rocm => if (rocm.computeCapability(self)) |capability| switch (capability.architecture()) {
+                .cdna4, .rdna4 => .e4m3fn,
+                .cdna3 => .e4m3fnuz,
+                .cdna1, .cdna2, .rdna2, .rdna3, .rdna3_5 => .none,
+            } else .none,
+            .furiosa => .e4m3fn,
+            else => .none,
+        };
+    }
+
+    test "Fp8Target encoding and swizzledScales" {
+        try std.testing.expectEqual(@as(?zml.DataType, null), Fp8Target.none.encoding());
+        try std.testing.expect(!Fp8Target.none.swizzledScales());
+
+        try std.testing.expectEqual(@as(?zml.DataType, .f8e4m3fnuz), Fp8Target.e4m3fnuz.encoding());
+        try std.testing.expect(!Fp8Target.e4m3fnuz.swizzledScales());
+
+        try std.testing.expectEqual(@as(?zml.DataType, .f8e4m3fn), Fp8Target.e4m3fn.encoding());
+        try std.testing.expect(!Fp8Target.e4m3fn.swizzledScales());
+
+        try std.testing.expectEqual(@as(?zml.DataType, .f8e4m3fn), Fp8Target.e4m3fn_swizzled_scales.encoding());
+        try std.testing.expect(Fp8Target.e4m3fn_swizzled_scales.swizzledScales());
+
+        const platform = zml.testing.env();
+        if (platform.target == .cpu) {
+            try std.testing.expectEqual(Fp8Target.none, platform.fp8Target());
+        }
+    }
 };
 
 pub const CreateOptions = struct {
