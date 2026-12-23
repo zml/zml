@@ -11,5 +11,6 @@ filegroup(
         "//zml/core/kernel/mosaic_tpu",
         "//zml/core/kernel/tcl",
         "//zml/core/kernel/triton",
+        "//zml/core/kernel/xegpu",
     ],
 )

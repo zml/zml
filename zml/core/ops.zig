@@ -1148,6 +1148,96 @@ pub fn fly(inputs: anytype, outputs: anytype, opts: FlyOps) [outputs.len]Tensor 
     return outputs_;
 }
 
+pub const XeGpuOpts = struct {
+    name: []const u8,
+    ir: []const u8,
+    grid: [3]i32,
+    block: [3]i32,
+    subgroup_size: i32 = 16,
+    shared_mem_bytes: i64 = 0,
+    zeroed_args: []const i32 = &.{},
+    output_operand_aliases: []const stablehlo.CustomCallOpts.OutputOperandAlias = &.{},
+};
+
+pub fn xegpu(inputs: anytype, outputs: anytype, opts: XeGpuOpts) [outputs.len]Tensor {
+    const compiler = Compiler.current();
+    const mlir_ctx = compiler.mlir_ctx;
+    var arena = std.heap.ArenaAllocator.init(compiler.allocator);
+    defer arena.deinit();
+
+    var values: [inputs.len]*const mlir.Value = undefined;
+    inline for (0..inputs.len) |i| {
+        values[i] = inputs[i].value();
+    }
+
+    var res_types: [outputs.len]*const mlir.Type = undefined;
+    inline for (outputs, 0..) |output, i| {
+        res_types[i] = mlirx.Type.rankedTensor(mlir_ctx, output);
+    }
+
+    const grid_attr = mlir.Attribute.array(mlir_ctx, &.{
+        .int(mlir_ctx, .i32, opts.grid[0]),
+        .int(mlir_ctx, .i32, opts.grid[1]),
+        .int(mlir_ctx, .i32, opts.grid[2]),
+    });
+    const block_attr = mlir.Attribute.array(mlir_ctx, &.{
+        .int(mlir_ctx, .i32, opts.block[0]),
+        .int(mlir_ctx, .i32, opts.block[1]),
+        .int(mlir_ctx, .i32, opts.block[2]),
+    });
+
+    var attrs: stdx.BoundedArray(mlir.NamedAttribute, 8) = .empty;
+    attrs.appendSliceAssumeCapacity(&.{
+        .named(mlir_ctx, "name", .string(mlir_ctx, opts.name)),
+        .named(mlir_ctx, "ir", .string(mlir_ctx, opts.ir)),
+        .named(mlir_ctx, "grid", grid_attr),
+        .named(mlir_ctx, "block", block_attr),
+        .named(mlir_ctx, "subgroup_size", .int(mlir_ctx, .i32, opts.subgroup_size)),
+    });
+    if (opts.shared_mem_bytes > 0) attrs.appendAssumeCapacity(.named(mlir_ctx, "shared_mem_bytes", .int(mlir_ctx, .i64, opts.shared_mem_bytes)));
+    if (opts.zeroed_args.len > 0) {
+        const Opts = stablehlo.CustomCallOpts;
+        var zeroed: stdx.BoundedArray(*const mlir.Attribute, Opts.MAX_OPERANDS + Opts.MAX_RESULTS) = .empty;
+        for (opts.zeroed_args) |i| {
+            std.debug.assert(i >= 0 and i < inputs.len + outputs.len);
+            zeroed.appendAssumeCapacity(.int(mlir_ctx, .i32, i));
+        }
+        attrs.appendAssumeCapacity(.named(mlir_ctx, "zeroed_outputs", .array(mlir_ctx, zeroed.constSlice())));
+    }
+    const backend_config: *const mlir.Attribute = .dict(mlir_ctx, attrs.constSlice());
+
+    var operands_layouts: [inputs.len][]const usize = undefined;
+    inline for (inputs, 0..) |input, i| {
+        operands_layouts[i] = arena.allocator().dupe(usize, toUsize(constants.minorToMajor(input.rank())).constSlice()) catch unreachable;
+    }
+    var results_layouts: [outputs.len][]const usize = undefined;
+    inline for (outputs, 0..) |output, i| {
+        results_layouts[i] = arena.allocator().dupe(usize, toUsize(constants.minorToMajor(output.rank())).constSlice()) catch unreachable;
+    }
+
+    const op = stablehlo.custom_call(
+        mlir_ctx,
+        &values,
+        &res_types,
+        .{
+            .call_target_name = "__gpu$xla.gpu.xegpu",
+            .backend_config = .{ .typed_ffi = backend_config },
+            .has_side_effect = false,
+            .operand_layouts = &operands_layouts,
+            .result_layouts = &results_layouts,
+            .output_operand_aliases = opts.output_operand_aliases,
+        },
+        compiler.location,
+    ).appendTo(compiler.currentScope().block);
+
+    var outputs_: [outputs.len]Tensor = undefined;
+    inline for (outputs, 0..) |output, i| {
+        outputs_[i] = Tensor._result(output, op.result(i));
+    }
+
+    return outputs_;
+}
+
 test "fly custom call, both entry ABIs" {
     const zml = @import("core.zig");
     const platform = zml.testing.env();
