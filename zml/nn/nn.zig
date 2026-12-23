@@ -66,6 +66,14 @@ pub const Linear = struct {
         const q = self.quantization.?;
         const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
         const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
+        // XLA un-swizzles block-scaled MX scales before sharding propagation; a
+        // bitcast on a swizzled .u8 scale loses K-split sharding across the
+        // bitcast and corrupts scale bytes. Swizzled MX scales must arrive
+        // already typed .f8e8m0 from load time.
+        // FIXME: We would corrupt GLM 5.4 scales on gb300x4 with u8, need to investigate.
+        if (q.swizzled_scales) {
+            stdx.debug.assert(q.scales.dtype() != .u8, "Linear.forwardScaled: swizzled MX scales must be typed .f8e8m0, not .u8", .{});
+        }
         const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
         const acc = scaledDot(
             lhs,
