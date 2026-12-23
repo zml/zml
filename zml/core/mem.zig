@@ -259,6 +259,21 @@ pub fn Bufferized(comptime T: type) type {
     return meta.MapRestrict(Tensor, Buffer).map(T);
 }
 
+/// The field of `Bufferized(Model)` that holds the struct `Model`'s field
+/// `name`, or null when `Bufferized` strips it. `Bufferized` keeps the
+/// fields holding tensors, in order, and renumbers a tuple's.
+fn bufferizedField(comptime Model: type, comptime name: []const u8) ?[]const u8 {
+    @setEvalBranchQuota(10_000);
+    const info = @typeInfo(Model).@"struct";
+    var index: usize = 0;
+    for (info.field_names, info.field_types, info.field_attrs) |field_name, Field, attrs| {
+        if (attrs.@"comptime" or !meta.Contains(Field, Tensor)) continue;
+        if (std.mem.eql(u8, field_name, name)) return @typeInfo(Bufferized(Model)).@"struct".field_names[index];
+        index += 1;
+    }
+    return null;
+}
+
 fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bufferized(@TypeOf(model))) !void {
     @setEvalBranchQuota(10_000);
     const Model = @TypeOf(model);
@@ -277,8 +292,16 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
     const type_info = @typeInfo(ModelBufferized);
     switch (type_info) {
         .@"struct" => |struct_type_info| {
-            inline for (struct_type_info.field_names) |field_name| {
-                try bufferizeInner(allocator, @field(model, field_name), &@field(bufferized_, field_name));
+            var initialized_fields: usize = 0;
+            errdefer inline for (struct_type_info.field_names, 0..) |field_name, index| {
+                if (index < initialized_fields)
+                    deinitBufferized(allocator, &@field(bufferized_, field_name));
+            };
+            inline for (@typeInfo(Model).@"struct".field_names) |field_name| {
+                if (comptime bufferizedField(Model, field_name)) |buffer_field| {
+                    try bufferizeInner(allocator, @field(model, field_name), &@field(bufferized_, buffer_field));
+                    initialized_fields += 1;
+                }
             }
         },
         .@"union" => {
@@ -297,16 +320,28 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
                 try bufferizeInner(allocator, model.?, &bufferized_.*.?);
             }
         },
-        .array => for (model, bufferized_) |src, *dst| {
-            try bufferizeInner(allocator, src, dst);
+        .array => {
+            var initialized: usize = 0;
+            errdefer for (bufferized_.*[0..initialized]) |*element| deinitBufferized(allocator, element);
+            for (model, bufferized_) |src, *dst| {
+                try bufferizeInner(allocator, src, dst);
+                initialized += 1;
+            }
         },
         .pointer => |p| {
             switch (p.size) {
                 .slice => {
-                    bufferized_.* = try allocator.alignedAlloc(p.child, .fromByteUnits(p.attrs.@"align" orelse @alignOf(p.child)), model.len);
-                    for (model, bufferized_.*) |src, *dst| {
-                        try bufferizeInner(allocator, src, dst);
+                    const allocated = try allocator.alignedAlloc(p.child, .fromByteUnits(p.attrs.@"align" orelse @alignOf(p.child)), model.len);
+                    var initialized: usize = 0;
+                    errdefer {
+                        for (allocated[0..initialized]) |*element| deinitBufferized(allocator, element);
+                        allocator.free(allocated);
                     }
+                    for (model, allocated) |src, *dst| {
+                        try bufferizeInner(allocator, src, dst);
+                        initialized += 1;
+                    }
+                    bufferized_.* = allocated;
                 },
                 else => unreachable,
             }
@@ -316,12 +351,48 @@ fn bufferizeInner(allocator: std.mem.Allocator, model: anytype, bufferized_: *Bu
     }
 }
 
-/// Convert a model to its bufferized form by replacing Tensor fields with Buffer
-/// and allocating any required slices using the provided allocator.
-pub inline fn bufferize(allocator: std.mem.Allocator, comptime ModelType: type, model: *const ModelType) !Bufferized(ModelType) {
-    var bufferized: Bufferized(ModelType) = undefined;
+/// Convert the model `model` points to into its bufferized form by replacing
+/// Tensor fields with Buffer and allocating any required slices using the
+/// provided allocator.
+pub inline fn bufferize(allocator: std.mem.Allocator, model: anytype) !Bufferized(@TypeOf(model.*)) {
+    var bufferized: Bufferized(@TypeOf(model.*)) = undefined;
     try bufferizeInner(allocator, model.*, &bufferized);
     return bufferized;
+}
+
+/// Deinitializes every accelerator buffer of the tree `value` points to and
+/// frees the recursive slice storage allocated by `bufferize`.
+pub fn deinitBufferized(allocator: std.mem.Allocator, value: anytype) void {
+    const Ptr = @TypeOf(value);
+    const T = @typeInfo(Ptr).pointer.child;
+    if (T == Tensor) @compileError("mem.deinitBufferized takes the buffers bufferize returns, not the model");
+    if (T == Buffer) {
+        const buffer: *Buffer = @constCast(value);
+        buffer.deinit();
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names) |field_name| {
+            deinitBufferized(allocator, &@field(value, field_name));
+        },
+        .@"union" => switch (value.*) {
+            inline else => |*payload| deinitBufferized(allocator, payload),
+        },
+        .optional => if (value.*) |*payload| {
+            deinitBufferized(allocator, payload);
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                for (value.*) |*element| deinitBufferized(allocator, element);
+                allocator.free(value.*);
+            },
+            else => @compileError("mem.deinitBufferized takes the buffers bufferize returns, not " ++ @typeName(T)),
+        },
+        .array => for (&value.*) |*element| deinitBufferized(allocator, element),
+        // What `Bufferized` makes of a union arm or a whole tree without a tensor.
+        .void => {},
+        else => @compileError("mem.deinitBufferized takes the buffers bufferize returns, not " ++ @typeName(T)),
+    }
 }
 
 test "UninitializedBufferAllocator payload fits and is aligned" {
@@ -405,7 +476,7 @@ test "bufferize handles arrays" {
         .init(.{4}, .f32),
         .init(.{8}, .f32),
     } };
-    const b = try bufferize(std.testing.allocator, Model, &model);
+    const b = try bufferize(std.testing.allocator, &model);
     try std.testing.expectEqual(model.layers[0].shape(), b.layers[0].shape());
     try std.testing.expectEqual(model.layers[1].shape(), b.layers[1].shape());
 }
@@ -417,8 +488,78 @@ test "bufferize handles slices" {
     };
     const Model = struct { layers: []Tensor };
     const model: Model = .{ .layers = &layers };
-    const b = try bufferize(std.testing.allocator, Model, &model);
+    const b = try bufferize(std.testing.allocator, &model);
     defer std.testing.allocator.free(b.layers);
     try std.testing.expectEqual(2, b.layers.len);
     try std.testing.expectEqual(model.layers[1].shape(), b.layers[1].shape());
+}
+
+test "bufferize maps a tuple's fields as Bufferized renumbers them" {
+    const Model = struct { u32, Tensor, []Tensor, [2]Tensor };
+    const a: Tensor = .init(.{2}, .f32);
+    const b: Tensor = .init(.{3}, .f16);
+    var tensors = [_]Tensor{ a, b };
+    const model: Model = .{ 3, a, &tensors, .{ b, a } };
+    var bufferized = try bufferize(std.testing.allocator, &model);
+    defer deinitBufferized(std.testing.allocator, &bufferized);
+    try std.testing.expect(bufferized[0].shape().eql(a.shape()));
+    try std.testing.expectEqual(2, bufferized[1].len);
+    try std.testing.expect(bufferized[1][1].shape().eql(b.shape()));
+    try std.testing.expect(bufferized[2][0].shape().eql(b.shape()));
+    try std.testing.expect(bufferized[2][1].shape().eql(a.shape()));
+}
+
+test "bufferize rolls back earlier slice fields on allocation failure" {
+    const Model = struct {
+        first: []const Tensor,
+        second: []const Tensor,
+    };
+    var tensors: [1]Tensor = undefined;
+    const model: Model = .{ .first = &tensors, .second = &tensors };
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+
+    if (bufferize(failing.allocator(), &model)) |result| {
+        var unexpected = result;
+        deinitBufferized(failing.allocator(), &unexpected);
+        return error.ExpectedOutOfMemory;
+    } else |err| {
+        try std.testing.expect(err == error.OutOfMemory);
+    }
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "deinitBufferized frees recursive const slices" {
+    const Layer = struct { weights: []const Tensor };
+    const Model = struct {
+        layers: []const Layer,
+        fixed: [2]Tensor,
+    };
+    var weights: [2]Tensor = undefined;
+    const layers = [_]Layer{
+        .{ .weights = weights[0..1] },
+        .{ .weights = weights[1..2] },
+    };
+    const model: Model = .{ .layers = &layers, .fixed = undefined };
+    var bufferized = try bufferize(std.testing.allocator, &model);
+    deinitBufferized(std.testing.allocator, &bufferized);
+}
+
+test "deinitBufferized frees slices under optionals and unions" {
+    const Layer = struct { weights: []const Tensor };
+    const Ffn = union(enum) { dense: Layer, experts: []const Layer, none: void };
+    const Model = struct {
+        present: ?Layer,
+        absent: ?Layer,
+        ffns: [3]Ffn,
+    };
+    var weights: [3]Tensor = undefined;
+    const experts = [_]Layer{ .{ .weights = weights[0..1] }, .{ .weights = weights[1..3] } };
+    const model: Model = .{
+        .present = .{ .weights = &weights },
+        .absent = null,
+        .ffns = .{ .{ .dense = .{ .weights = weights[2..3] } }, .{ .experts = &experts }, .none },
+    };
+    var bufferized = try bufferize(std.testing.allocator, &model);
+    deinitBufferized(std.testing.allocator, &bufferized);
 }

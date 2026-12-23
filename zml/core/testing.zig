@@ -451,7 +451,7 @@ pub fn testLayer(
     var exe_results = try exe.results(allocator);
     defer exe_results.deinit(allocator);
 
-    var args_buffers = try zml.mem.bufferize(arena.allocator(), ArgsT, &args);
+    var args_buffers = try zml.mem.bufferize(arena.allocator(), &args);
     defer freeDeviceMemoryButKeepHostMetadataMemory(&args_buffers);
 
     {
