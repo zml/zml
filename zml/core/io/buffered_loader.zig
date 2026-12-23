@@ -207,7 +207,8 @@ pub const Loader = struct {
                 .target_base = @intFromPtr(tensor.ptr),
             });
         }
-        // The front end asks no host kind of this backend.
+        // The front end asks no host kind of this backend
+        // (`Backend.supportsMemory`).
         std.debug.assert(spec.memory == .default);
         // The shape's sharding places the bytes; a shape without a mesh is
         // replicated, as `Buffer.from` places it.
