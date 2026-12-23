@@ -2,13 +2,19 @@ const std = @import("std");
 
 const stdx = @import("stdx");
 
-const parallel_read = @import("parallel_read.zig");
-const Backend = @import("base.zig").Backend;
 const VFSBase = @import("base.zig").VFSBase;
+const Backend = @import("base.zig").Backend;
+const range_read = @import("range_read.zig");
+const request = @import("request.zig");
 
 const log = std.log.scoped(.@"zml/vfs/http");
 
 pub const HTTP = struct {
+    pub const Options = struct {
+        protocol: Protocol,
+        retry: request.Retry = .{},
+    };
+
     const Handle = struct {
         pub const Type = enum {
             file,
@@ -39,26 +45,25 @@ pub const HTTP = struct {
 
     const Protocol = enum { http, https };
 
-    const max_redirects: usize = 10;
-
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
-    client: *std.http.Client,
     protocol: Protocol,
+    governor: request.Governor,
     handles: stdx.SegmentedList(Handle, 0) = .{},
     closed_handles: std.ArrayList(u32) = .empty,
     base: VFSBase,
 
-    pub fn init(allocator: std.mem.Allocator, inner: std.Io, http_client: *std.http.Client, protocol: Protocol) !HTTP {
+    pub fn init(allocator: std.mem.Allocator, inner: std.Io, http_client: *std.http.Client, options: Options) !HTTP {
         return .{
             .allocator = allocator,
             .base = .init(inner),
-            .client = http_client,
-            .protocol = protocol,
+            .protocol = options.protocol,
+            .governor = .init(inner, http_client, .{ .name = "http", .rate_limits_with_503 = false, .retry = options.retry }),
         };
     }
 
     pub fn deinit(self: *HTTP) void {
+        self.governor.logTotals();
         var idx: usize = 0;
         while (idx < self.handles.len) : (idx += 1) {
             const is_closed = for (self.closed_handles.items) |closed_idx| {
@@ -112,15 +117,16 @@ pub const HTTP = struct {
         if (self.closed_handles.pop()) |idx| {
             return .{ idx, self.handles.at(idx) };
         }
+        try self.closed_handles.ensureTotalCapacity(self.allocator, self.handles.len + 1);
         return .{ @intCast(self.handles.len), try self.handles.addOne(self.allocator) };
     }
 
-    fn closeHandle(self: *HTTP, idx: u32) !void {
+    fn closeHandle(self: *HTTP, idx: u32) void {
         self.mutex.lockUncancelable(self.base.inner);
         defer self.mutex.unlock(self.base.inner);
 
         self.handles.at(idx).deinit(self.allocator);
-        try self.closed_handles.append(self.allocator, idx);
+        self.closed_handles.appendAssumeCapacity(idx);
     }
 
     fn getFileHandle(self: *HTTP, file: std.Io.File) *Handle {
@@ -159,9 +165,9 @@ pub const HTTP = struct {
                 if (requested == 0) return .{ .file_read_streaming = 0 };
 
                 const handle = self.getFileHandle(o.file);
-                const total = self.performRead(handle, o.data, handle.pos) catch |err| {
-                    log.err("Failed to perform read for file {s} at pos {d}: {any}", .{ handle.uri, handle.pos, err });
-                    return .{ .file_read_streaming = error.InputOutput };
+                const total = self.performRead(handle, o.data, handle.pos) catch |err| switch (self.governor.readFailure(handle.uri, handle.pos, err)) {
+                    error.Canceled => return error.Canceled,
+                    error.Unexpected => return .{ .file_read_streaming = error.InputOutput },
                 };
 
                 if (total == 0) {
@@ -183,8 +189,10 @@ pub const HTTP = struct {
         var path_buffer: [8 * 1024]u8 = undefined;
         const path = self.resolvePath(dir, sub_path, &path_buffer) catch return std.Io.Dir.OpenError.SystemResources;
 
+        var new_handle = Handle.init(self.allocator, .directory, path, 0) catch return std.Io.Dir.OpenError.Unexpected;
+        errdefer new_handle.deinit(self.allocator);
         const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
-        handle.* = Handle.init(self.allocator, .directory, path, 0) catch return std.Io.Dir.OpenError.Unexpected;
+        handle.* = new_handle;
 
         return .{ .handle = @intCast(idx) };
     }
@@ -208,7 +216,9 @@ pub const HTTP = struct {
 
     fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
-        const size = self.fetchSize(dir, sub_path) catch return std.Io.Dir.StatFileError.Unexpected;
+        var path_buffer: [8 * 1024]u8 = undefined;
+        const path = self.resolvePath(dir, sub_path, &path_buffer) catch return std.Io.Dir.StatFileError.SystemResources;
+        const size = self.fetchSize(path) catch |err| return self.governor.openFailure(path, err);
 
         return .{
             .inode = @intCast(0),
@@ -223,18 +233,24 @@ pub const HTTP = struct {
         };
     }
 
-    fn dirAccess(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {}
+    fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, _: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
+        const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
+        var path_buffer: [8 * 1024]u8 = undefined;
+        const path = self.resolvePath(dir, sub_path, &path_buffer) catch return std.Io.Dir.AccessError.SystemResources;
+        _ = self.fetchSize(path) catch |err| return self.governor.openFailure(path, err);
+    }
 
     fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, _: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
 
-        const size = self.fetchSize(dir, sub_path) catch return std.Io.File.OpenError.Unexpected;
-
         var path_buffer: [8 * 1024]u8 = undefined;
         const path = self.resolvePath(dir, sub_path, &path_buffer) catch return std.Io.File.OpenError.SystemResources;
+        const size = self.fetchSize(path) catch |err| return self.governor.openFailure(path, err);
 
+        var new_handle = Handle.init(self.allocator, .file, path, size) catch return std.Io.File.OpenError.Unexpected;
+        errdefer new_handle.deinit(self.allocator);
         const idx, const handle = self.openHandle() catch return std.Io.File.OpenError.Unexpected;
-        handle.* = Handle.init(self.allocator, .file, path, size) catch return std.Io.File.OpenError.Unexpected;
+        handle.* = new_handle;
 
         return .{ .handle = @intCast(idx), .flags = .{ .nonblocking = false } };
     }
@@ -242,7 +258,7 @@ pub const HTTP = struct {
     fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
         for (dirs) |dir| {
-            self.closeHandle(@intCast(dir.handle)) catch unreachable;
+            self.closeHandle(@intCast(dir.handle));
         }
     }
 
@@ -290,27 +306,25 @@ pub const HTTP = struct {
     fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
         for (files) |file| {
-            self.closeHandle(@intCast(file.handle)) catch unreachable;
+            self.closeHandle(@intCast(file.handle));
         }
     }
 
     fn fileReadPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
         const handle = self.getFileHandle(file);
-        return self.performRead(handle, data, offset) catch |err| {
-            log.err("Failed to perform read for file {s} at pos {d}: {any}", .{ handle.uri, offset, err });
-            return std.Io.File.ReadPositionalError.Unexpected;
-        };
+        return self.performRead(handle, data, offset) catch |err| self.governor.readFailure(handle.uri, offset, err);
     }
 
     fn fileSeekBy(userdata: ?*anyopaque, file: std.Io.File, relative_offset: i64) std.Io.File.SeekError!void {
         const self: *HTTP = @fieldParentPtr("base", VFSBase.as(userdata));
         const handle = self.getFileHandle(file);
 
+        // Saturates at both ends; `@abs` takes `minInt(i64)` too.
         handle.pos = if (relative_offset >= 0)
-            handle.pos + @as(u64, @intCast(relative_offset))
+            handle.pos +| @abs(relative_offset)
         else
-            handle.pos - @as(u64, @intCast(-relative_offset));
+            handle.pos -| @abs(relative_offset);
     }
 
     fn fileSeekTo(userdata: ?*anyopaque, file: std.Io.File, absolute_offset: u64) std.Io.File.SeekError!void {
@@ -326,107 +340,34 @@ pub const HTTP = struct {
         return path.len;
     }
 
-    fn fetchSize(self: *HTTP, dir: std.Io.Dir, sub_path: []const u8) !u64 {
-        var path_buffer: [8 * 1024]u8 = undefined;
+    /// The size of the object at `url` (a resolved path without its scheme),
+    /// from a HEAD of the end of its redirect chain, as far as a read's GET
+    /// follows it (`request.max_redirects`).
+    fn fetchSize(self: *HTTP, url: []const u8) !u64 {
         var url_buffer: [8 * 1024]u8 = undefined;
-        var redirect_buffer: [8 * 1024]u8 = undefined;
-        var aux_buffer: []u8 = &redirect_buffer;
+        const full_url = try std.fmt.bufPrint(&url_buffer, "{s}://{s}", .{ @tagName(self.protocol), url });
+        var chain: request.HeadChain = .{};
+        const end = try chain.resolve(&self.governor, .{ .target = url, .start_url = full_url, .max_hops = request.max_redirects }, {}, urlAuthorization);
+        return end.size orelse error.MissingContentLength;
+    }
 
-        const scheme = @tagName(self.protocol);
-        const url = try self.resolvePath(dir, sub_path, &path_buffer);
-        const full_url = try std.fmt.bufPrint(&url_buffer, "{s}://{s}", .{ scheme, url });
-
-        var uri = std.Uri.parse(full_url) catch return std.Io.File.OpenError.BadPathName;
-        var remaining_redirects: usize = max_redirects;
-        while (true) {
-            var req = try self.client.request(.HEAD, uri, .{
-                .redirect_behavior = .unhandled,
-                .headers = .{ .accept_encoding = .{ .override = "identity" } },
-            });
-            defer req.deinit();
-
-            try req.sendBodiless();
-
-            const res = try req.receiveHead(&.{});
-
-            switch (res.head.status.class()) {
-                .server_error, .client_error => {
-                    log.err("Failed to fetch size for {s}", .{url});
-                    log.err("{s}", .{res.head.bytes});
-                    return error.ServerError;
-                },
-                .informational => return error.UnexpectedStatus,
-                .success => return res.head.content_length orelse return error.MissingContentLength,
-                .redirect => {
-                    if (remaining_redirects == 0) return error.TooManyHttpRedirects;
-                    remaining_redirects -= 1;
-
-                    const location = res.head.location orelse return error.HttpRedirectLocationMissing;
-                    if (location.len > aux_buffer.len) return error.HttpRedirectLocationOversize;
-                    @memcpy(aux_buffer[0..location.len], location);
-                    uri = uri.resolveInPlace(location.len, &aux_buffer) catch |err| switch (err) {
-                        error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
-                        else => return error.HttpRedirectLocationInvalid,
-                    };
-                    continue;
-                },
-            }
-        }
+    /// Only what the URL carries: std's basic authorization from its
+    /// userinfo, as on every GET.
+    fn urlAuthorization(_: void, _: []const u8) std.http.Client.Request.Headers.Value {
+        return .default;
     }
 
     fn performRead(self: *HTTP, handle: *Handle, data: []const []u8, offset: u64) !usize {
-        const take = parallel_read.readSize(handle.size, offset, data);
-        if (take == 0) return 0;
-
-        var range_buf: [64]u8 = undefined;
-        const range_header = std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ offset, offset + take - 1 }) catch unreachable;
-
         var url_buffer: [8 * 1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "{s}://{s}", .{ @tagName(self.protocol), handle.uri });
         const uri: std.Uri = try .parse(url);
-
-        var req = try self.client.request(.GET, uri, .{
-            .redirect_behavior = @fromBackingInt(@intCast(max_redirects)),
-            .headers = .{ .accept_encoding = .{ .override = "identity" } },
-            .extra_headers = &.{.{ .name = "Range", .value = range_header }},
-        });
-        defer req.deinit();
-
-        try req.sendBodiless();
-
-        var redirect_buffer: [8 * 1024]u8 = undefined;
-        var res = try req.receiveHead(&redirect_buffer);
-
-        if (res.head.status != .partial_content and res.head.status != .ok) {
-            log.err("Failed to perform read for {s}", .{handle.uri});
-            log.err("{s}", .{res.head.bytes});
-            return error.RequestFailed;
-        }
-
-        const content_range = try parallel_read.contentRangeFromHead(&res.head);
-
-        const reader = res.reader(&.{});
-
-        if (content_range) |cr| {
-            if (cr.start > offset) return error.InvalidContentRange;
-            if (cr.start < offset) {
-                try reader.discardAll64(offset - cr.start);
-            }
-        } else if (res.head.status == .ok) {
-            if (offset > 0) {
-                try reader.discardAll64(offset);
-            }
-        }
-
-        var total_read: usize = 0;
-        for (data) |buf| {
-            const n = reader.readSliceShort(buf) catch |err| {
-                if (total_read > 0) return total_read;
-                return err;
-            };
-            total_read += n;
-            if (n < buf.len) break;
-        }
-        return total_read;
+        return range_read.performRangeRead(&self.governor, .{
+            .request = .{ .target = url, .key = request.authorityOf(uri) },
+            // The object `fetchSize` found at the end of the chain.
+            .redirects = .follow,
+            .data = data,
+            .offset = offset,
+            .file_size = handle.size,
+        }, &uri, range_read.static);
     }
 };
