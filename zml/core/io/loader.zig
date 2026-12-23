@@ -50,10 +50,12 @@ const PrepareError = std.mem.Allocator.Error || error{InvalidBinding};
 /// once and warms the device allocators and backend asynchronously.
 ///
 /// What it borrows. The platform outlives the loader and every buffer it
-/// loads. `io` outlives the loader: the backend's tasks run on it and open
-/// the source files through it. `load` borrows the model, `buffers`, `store`,
-/// and `progress` for the duration of the call. The loaded buffers are the
-/// caller's and outlive the loader.
+/// loads. `io`, and the VFS behind it, outlive the loader: its tasks run on
+/// `io`, and the direct backend opens each source file through it and keeps
+/// it open until `deinit`, under a copy of the file's path, so nothing of
+/// the store is kept past `load`. `load` borrows the model, `buffers`,
+/// `store`, and `progress` for the duration of the call. The loaded buffers
+/// are the caller's and outlive the loader.
 ///
 /// Call `load` serially on the owning task; source reads and transfers run
 /// concurrently inside the backend, and program compiles run on tasks of
@@ -75,9 +77,11 @@ const PrepareError = std.mem.Allocator.Error || error{InvalidBinding};
 /// act on: a missing checkpoint file is `FileNotFound`; a denied one
 /// `AccessDenied` locally and `PermissionDenied` remotely; a file that ends
 /// inside a tensor `UnexpectedEndOfFile`; host memory the backend cannot
-/// allocate `OutOfMemory`; device memory exhaustion PJRT's
-/// `ResourceExhausted`. The rest (PJRT, the compiler, a remote that failed)
-/// passes through as its source names it.
+/// allocate, pin or fit under its mapped ceiling `OutOfMemory`; device
+/// memory exhaustion PJRT's `ResourceExhausted`; an io that cannot run the
+/// loader's tasks concurrently `ConcurrencyUnavailable`. The rest (PJRT,
+/// the compiler, a remote that failed) passes through as its source names
+/// it.
 pub const Loader = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -115,7 +119,8 @@ pub const Loader = struct {
     pub const max_read_parallelism: usize = 128;
 
     /// Checks `opts` and returns at once. Warming the device allocators and
-    /// creating the backend run on a task of the loader's own, or here when
+    /// creating the backend (for the direct one: DMA calibration and the
+    /// pinned pre-growth) run on a task of the loader's own, or here when
     /// `io` has no concurrency; the first `load` waits for that task and
     /// returns its error. A read width out of range is `InvalidOptions`,
     /// logged.
@@ -183,8 +188,9 @@ pub const Loader = struct {
     }
 
     /// Cancels `init`'s task when no `load` awaited it, destroying what it
-    /// built, and destroys the backend: its workers and its host staging.
-    /// The buffers it loaded stay the caller's.
+    /// built, and destroys the backend: its host memory, its workers and the
+    /// files it keeps open, closed through `io`. The buffers it loaded stay
+    /// the caller's.
     pub fn deinit(self: *Loader) void {
         if (self.loadsStarted()) std.debug.panic("Loader.deinit called with in-flight loads still active", .{});
         self.queued.deinit(self.allocator);
@@ -789,6 +795,16 @@ fn prepareSpec(
         load_log.err("{f} from {s}: its parts leave their sources or its {d} bytes, pass the largest file offset, or come out of order", .{ target, key, shape.byteSize() });
         return error.InvalidBinding;
     }
+    // The direct backend writes only the bytes its parts cover until gap
+    // zero-fill lands.
+    if (backend_ == .direct) {
+        var covered: u64 = 0;
+        for (parts) |part| covered += part.lattice.width;
+        if (covered != shape.byteSize()) {
+            load_log.err("{f} from {s}: {d} of its {d} bytes covered by no part (padding), which this loader does not zero on {t}", .{ target, key, shape.byteSize() - covered, shape.byteSize(), platform.target });
+            return error.InvalidBinding;
+        }
+    }
     return .{ .shape = shape, .memory = memory, .output = output, .parts = parts };
 }
 
@@ -1178,26 +1194,40 @@ test "loader assembles contiguous composite sources on every backend" {
 
     const Source = TensorStore.Source;
     const view = store.view();
-    // Concatenate sliced halves along axis 0 and append two zero-padded rows.
-    const composed = Source.concatenate(&.{
+    // Concatenate sliced halves along axis 0 (works on every backend), plus a
+    // padded variant that buffered handles while direct still refuses gaps.
+    const joined = Source.concatenate(&.{
         view.source("a", .{ .row, .col }).slice(.row, .{ .start = 1, .end = 3 }),
         view.source("b", .{ .row, .col }).slice(.row, .{ .start = 2, .end = 4 }),
-    }, .row).pad(0, .{ .row = Source.Pad{ .high = 2 } });
+    }, .row);
+    const padded = joined.pad(0, .{ .row = Source.Pad{ .high = 2 } });
 
-    const Model = struct { weight: Tensor };
-    const model: Model = .{ .weight = composed.withPartitioning(.tp, .{ .row = .model }).bind() };
+    const JoinedModel = struct { weight: Tensor };
+    const joined_model: JoinedModel = .{ .weight = joined.withPartitioning(.tp, .{ .row = .model }).bind() };
+    var joined_expected: [64]u8 = undefined;
+    @memcpy(joined_expected[0..32], a[16..48]);
+    @memcpy(joined_expected[32..64], b[32..64]);
 
-    var expected: [96]u8 = @splat(0);
-    @memcpy(expected[0..32], a[16..48]);
-    @memcpy(expected[32..64], b[32..64]);
+    const padded_model: JoinedModel = .{ .weight = padded.withPartitioning(.tp, .{ .row = .model }).bind() };
+    var padded_expected: [96]u8 = @splat(0);
+    @memcpy(padded_expected[0..64], &joined_expected);
 
     for (std.enums.values(TestBackend)) |kind| {
-        var buffers = try mem.bufferize(allocator, &model);
+        var buffers = try mem.bufferize(allocator, &joined_model);
         defer mem.deinitBufferized(allocator, &buffers);
         var loader = try kind.initLoader(allocator, io, devices.platform, .{ .read_parallelism = 2 });
         defer loader.deinit();
-        try loader.load(&model, &buffers, &store, .none);
-        try testing.expectShards(allocator, io, &buffers.weight, &expected, .default);
+        try loader.load(&joined_model, &buffers, &store, .none);
+        try testing.expectShards(allocator, io, &buffers.weight, &joined_expected, .default);
+
+        var padded_buffers = try mem.bufferize(allocator, &padded_model);
+        defer mem.deinitBufferized(allocator, &padded_buffers);
+        if (kind == .default and backend.loadsDirect(devices.platform)) {
+            try std.testing.expectError(error.InvalidBinding, loader.load(&padded_model, &padded_buffers, &store, .none));
+        } else {
+            try loader.load(&padded_model, &padded_buffers, &store, .none);
+            try testing.expectShards(allocator, io, &padded_buffers.weight, &padded_expected, .default);
+        }
     }
 }
 
@@ -1333,9 +1363,11 @@ test "a failed set-up fails the first load, and deinit frees the rest" {
     var fixture: LoaderTestFixture = undefined;
     try fixture.init(std.testing.allocator, io);
     defer fixture.deinit();
-    // `init` allocates nothing; the set-up's first allocation, inside the
-    // backend, fails.
-    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    // `init` allocates nothing; fail inside backend creation so it unwinds
+    // what it built before it. Direct creates several structures; buffered
+    // only allocates the loader itself.
+    const fail_index: usize = if (backend.loadsDirect(fixture.platform)) 2 else 0;
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
     var loader = try Loader.init(failing.allocator(), io, fixture.platform, .{ .read_parallelism = 2 });
     defer loader.deinit();
     var output = try mem.bufferize(std.testing.allocator, &fixture.value);
@@ -1427,6 +1459,7 @@ test "a rejected binding or a program of the wrong output fails the loader" {
         .{ .tensor = fixture.computed("value", foreign[2], LoaderTestFixture.Identity{}) },
         .{ .tensor = pinned },
         .{ .tensor = fixture.store.view().source("value", .{.x}).broad(Shape.init(.{ .y = 2, .x = 4 }, .u8)).withPartitioning(.replicated, .{}).bind() },
+        .{ .tensor = fixture.store.view().source("second", .{.x}).pad(0, .{ .x = TensorStore.Source.Pad{ .high = 2 } }).withPartitioning(.replicated, .{}).bind(), .skip = !backend.loadsDirect(platform) },
         .{ .tensor = fixture.computed("value", fixture.value, Rows{}) },
         .{ .tensor = fixture.computed("value", misplaced, LoaderTestFixture.Identity{}), .skip = !splits },
     };
@@ -1573,4 +1606,59 @@ test "a program places its output as the tensor it computes, sharded or replicat
     try loader.load(&model, &buffers, &store, .none);
     try testing.expectShards(allocator, io, &buffers.sharded, &rows, .default);
     try testing.expectShards(allocator, io, &buffers.replicated, &rows, .default);
+}
+
+test "the front end loads through the buffered backend and fails with it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: LoaderTestFixture = undefined;
+    try fixture.init(allocator, io);
+    defer fixture.deinit();
+    var loader = try Loader.initBuffered(allocator, io, fixture.platform, .{ .read_parallelism = 2 });
+    defer loader.deinit();
+
+    // A tensor, one assembled from value's first half and second's last
+    // half, and a program tensor, in a group of its own.
+    const Source = TensorStore.Source;
+    const view = fixture.store.view();
+    const Model = struct { value: Tensor, assembled: Tensor, computed: Tensor };
+    const model: Model = .{
+        .value = fixture.value,
+        .assembled = Source.concatenate(&.{
+            view.source("value", .{.x}).slice(.x, .{ .end = 2 }),
+            view.source("second", .{.x}).slice(.x, .{ .start = 2 }),
+        }, .x).withPartitioning(.replicated, .{}).bind(),
+        .computed = fixture.computed("value", fixture.value, LoaderTestFixture.Add{ .value = 1 }),
+    };
+    var buffers = try mem.bufferize(allocator, &model);
+    defer mem.deinitBufferized(allocator, &buffers);
+    try loader.load(&model, &buffers, &fixture.store, .none);
+    try testing.expectShards(allocator, io, &buffers.value, &LoaderTestFixture.contents, .default);
+    try testing.expectShards(allocator, io, &buffers.assembled, &.{ 1, 2, 7, 8 }, .default);
+    try testing.expectShards(allocator, io, &buffers.computed, &.{ 2, 3, 4, 5 }, .default);
+
+    // A missing file fails the loader, and every later call with it.
+    var broken = try mem.bufferize(allocator, &fixture.missing);
+    defer broken.deinit();
+    try std.testing.expectError(error.FileNotFound, loader.load(&fixture.missing, &broken, &fixture.store, .none));
+    try LoaderTestFixture.expectFailed(&loader, error.FileNotFound);
+    try std.testing.expectEqual(@as(usize, 0), broken._shards.len);
+    try std.testing.expectError(error.FileNotFound, loader.load(&fixture.value, &broken, &fixture.store, .none));
+}
+
+test "the buffered backend refuses host memory, which CPU's devices have" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: LoaderTestFixture = undefined;
+    try fixture.init(allocator, io);
+    defer fixture.deinit();
+    var loader = try Loader.initBuffered(allocator, io, fixture.platform, .{ .read_parallelism = 2 });
+    defer loader.deinit();
+    const pinned = fixture.store.view().createReplicatedTensor("second", null);
+    fixture.store.view().setMemory(pinned, .host_pinned);
+    var buffer = try mem.bufferize(allocator, &pinned);
+    defer buffer.deinit();
+    try std.testing.expectError(error.InvalidBinding, loader.load(&pinned, &buffer, &fixture.store, .none));
+    try LoaderTestFixture.expectFailed(&loader, error.InvalidBinding);
+    try std.testing.expectEqual(@as(usize, 0), buffer._shards.len);
 }

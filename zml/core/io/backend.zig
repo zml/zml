@@ -1,8 +1,9 @@
 //! The seam between the front end (loader.zig) and its backends: the
 //! `LoadSpec` contract they trust, its parts' byte runs (`Lattice`), the
 //! source request size (`requestSize`), shared source-file handle caching
-//! (`LazyOnce`, `SourceSlots`), the backend a load runs on (`Backend`), and
-//! the memory kinds it takes (`Backend.supportsMemory`).
+//! (`LazyOnce`, `SourceSlots`), which backend a platform takes
+//! (`loadsDirect`), and which memory kinds a backend delivers into
+//! (`Backend.supportsMemory`).
 const std = @import("std");
 
 const VFS = @import("vfs");
@@ -13,6 +14,7 @@ const Platform = @import("../platform.zig").Platform;
 const safetensors = @import("../safetensors.zig");
 const Shape = @import("../shape.zig").Shape;
 const buffered_loader = @import("buffered_loader.zig");
+const direct_loader = @import("direct_loader.zig");
 const dma_calibration = @import("dma_calibration.zig");
 const Memory = @import("TensorStore.zig").Memory;
 
@@ -281,9 +283,9 @@ pub fn loadsDirect(platform: *const Platform) bool {
     };
 }
 
-/// The transfer implementation a load runs on: the buffered backend, which
-/// places each whole tensor with `Buffer.from`.
+/// The transfer implementation selected for the platform (`loadsDirect`).
 pub const Backend = union(enum) {
+    direct: *direct_loader.Loader,
     buffered: *buffered_loader.Loader,
 
     pub fn init(
@@ -292,7 +294,10 @@ pub const Backend = union(enum) {
         platform_: *const Platform,
         opts: Options,
     ) !Backend {
-        return .{ .buffered = try buffered_loader.Loader.create(allocator, io, platform_, opts) };
+        return if (loadsDirect(platform_))
+            .{ .direct = try direct_loader.Loader.create(allocator, io, platform_, opts) }
+        else
+            .{ .buffered = try buffered_loader.Loader.create(allocator, io, platform_, opts) };
     }
 
     /// Publishes `specs`, and completes one item of `progress` per spec.
@@ -311,18 +316,18 @@ pub const Backend = union(enum) {
         };
     }
 
-    /// Whether this backend can deliver into `kind`: the buffered backend
-    /// takes only `.default` (the host kinds need a backend that writes host
+    /// Whether this backend can deliver into `kind`: both backends currently
+    /// take only `.default` (the host kinds need a backend that writes host
     /// memory in place), and `.host_mapped` always defers to
     /// `Platform.supportsHostMapped()` as the single platform capability gate.
     pub fn supportsMemory(self: Backend, kind: Memory) bool {
         return switch (kind) {
             .default => true,
             .host_pinned => switch (self) {
-                .buffered => false,
+                .direct, .buffered => false,
             },
             .host_mapped => self.platform().supportsHostMapped() and switch (self) {
-                .buffered => false,
+                .direct, .buffered => false,
             },
         };
     }
@@ -352,6 +357,7 @@ pub const Backend = union(enum) {
 
 /// A published batch of the backend that published it.
 pub const Submission = union(enum) {
+    direct: *direct_loader.Batch,
     buffered: *buffered_loader.Batch,
 };
 
