@@ -230,9 +230,11 @@ pub const Loader = struct {
     /// and backend setup overlap with compilation.
     ///
     /// The first `load` awaits `init`'s setup task and fails with its error.
-    /// Once a `load` succeeds, the same `Loader` can be reused for subsequent
-    /// sequential `load` calls with the same or different `TensorStore`s,
-    /// logging one summary info line per `load`.
+    /// Once a `load` succeeds, freed device memory (program inputs and
+    /// temporaries among it) is released back to the devices
+    /// (`Platform.releaseFreedDeviceMemory`), and the same `Loader` can be
+    /// reused for subsequent sequential `load` calls with the same or
+    /// different `TensorStore`s, logging one summary info line per `load`.
     pub fn load(
         self: *Loader,
         model: anytype,
@@ -293,14 +295,17 @@ pub const Loader = struct {
 
     /// Publishes queued program groups oldest first, retires every submission
     /// in publish order (running each group's programs once its inputs land),
-    /// and logs one summary line.
+    /// releases freed device memory back to the devices
+    /// (`Platform.releaseFreedDeviceMemory`), and logs one summary line.
     fn wait(self: *Loader) !void {
         if (self.failure) |err| return err;
+        const started = self.loadsStarted();
         self.drain() catch |err| {
             self.fail(err);
             return err;
         };
         self.releasePrograms();
+        if (started) self.platform.releaseFreedDeviceMemory();
     }
 
     fn drain(self: *Loader) !void {
