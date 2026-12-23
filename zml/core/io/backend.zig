@@ -434,6 +434,10 @@ pub fn loadsDirect(platform: *const Platform) bool {
     };
 }
 
+/// Bytes per device, by `platform.devices` index: `Platform.init` refuses
+/// more devices than it holds.
+pub const DeviceBytes = [Platform.MAX_NUM_DEVICES]u64;
+
 /// The transfer implementation selected for the platform (`loadsDirect`).
 pub const Backend = union(enum) {
     direct: *direct_loader.Loader,
@@ -504,6 +508,16 @@ pub const Backend = union(enum) {
                 .direct => true,
                 .buffered => false,
             },
+        };
+    }
+
+    /// Device bytes of the sealed submissions not allocated yet, per
+    /// `platform.devices` index; null when this backend does not count its
+    /// allocations (the buffered one).
+    pub fn unallocatedBytes(self: Backend) ?DeviceBytes {
+        return switch (self) {
+            .direct => |loader| loader.unallocatedBytes(),
+            .buffered => null,
         };
     }
 
