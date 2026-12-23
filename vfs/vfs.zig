@@ -1,30 +1,57 @@
+//! A `std.Io` over local files and remote objects. A bare path or a `file://`
+//! URI is served by the inner io; a URI such as
+//! `hf://org/model/model.safetensors` or `s3://bucket/key` by the backend
+//! registered for its scheme (`registerBackend`). Readers take `io()` and need
+//! not know which they read; one that must (to size its reads) asks `fromIo`.
+//!
+//! The VFS, and every backend registered on it, must outlive each file
+//! opened through it.
+//!
+//! A remote path is read-only: creating or deleting a file or a directory
+//! there, or opening a file for writing, is logged at err and fails with
+//! `ReadOnlyFileSystem`. A local file fails as the inner io does (a denied
+//! one is `AccessDenied` there).
 const std = @import("std");
 
 const stdx = @import("stdx");
 
-pub const File = @import("file.zig").File;
 pub const GCS = @import("gcs.zig").GCS;
 pub const HF = @import("hf.zig").HF;
 pub const HTTP = @import("http.zig").HTTP;
 pub const S3 = @import("s3.zig").S3;
-pub const VFSBase = @import("base.zig").VFSBase;
+const base_module = @import("base.zig");
+pub const Backend = base_module.Backend;
+pub const ReadHints = base_module.ReadHints;
+const VFSBase = base_module.VFSBase;
 
 const log = std.log.scoped(.@"zml/vfs");
+/// For the refusals of writes to a remote path, which tests trigger on
+/// purpose; every other err here still fails a test (`scopedLog`).
+const refusal_log = base_module.scopedLog(.@"zml/vfs");
 
+/// Indices 0-2 are the standard streams, so `std.Io.File.stdout()` and
+/// friends resolve to their own descriptor; the cwd placeholder follows.
 const CWD_HANDLE: u32 = 3;
+
+const local_scheme = "file";
 
 const VFS = @This();
 const Handle = struct {
     handle: u32,
     backend: std.Io,
     scheme: ?[]const u8 = null,
+    read_hints: ReadHints = .local,
     flags: std.Io.File.Flags = .{ .nonblocking = false },
+
+    fn innerFile(self: *const Handle) std.Io.File {
+        return .{ .handle = @intCast(self.handle), .flags = self.flags };
+    }
 };
 
 allocator: std.mem.Allocator,
 mutex: std.Io.Mutex = .init,
 
-backends: std.StringHashMapUnmanaged(std.Io) = .empty,
+backends: std.StringHashMapUnmanaged(Backend) = .empty,
 schemes: std.ArrayList([]u8) = .empty,
 handles: stdx.SegmentedList(Handle, 128) = .{},
 closed_handles: std.ArrayList(u32) = .empty,
@@ -41,10 +68,16 @@ pub fn init(allocator: std.mem.Allocator, base_io: std.Io) !VFS {
     try handles.append(allocator, .{ .handle = std.posix.STDOUT_FILENO, .backend = base_io });
     try handles.append(allocator, .{ .handle = std.posix.STDERR_FILENO, .backend = base_io });
     try handles.append(allocator, .{ .handle = CWD_HANDLE, .backend = base_io });
+    std.debug.assert(handles.len == CWD_HANDLE + 1);
+
+    var closed_handles: std.ArrayList(u32) = .empty;
+    errdefer closed_handles.deinit(allocator);
+    try closed_handles.ensureTotalCapacity(allocator, handles.len);
 
     return .{
         .allocator = allocator,
         .handles = handles,
+        .closed_handles = closed_handles,
         .base = base,
     };
 }
@@ -58,7 +91,10 @@ pub fn deinit(self: *VFS) void {
     self.schemes.deinit(self.allocator);
 }
 
-pub fn register(self: *VFS, scheme: []const u8, backend: std.Io) std.mem.Allocator.Error!void {
+/// Serves `scheme` with `backend`, replacing any backend registered under
+/// it. `scheme` is copied into the VFS.
+pub fn registerBackend(self: *VFS, scheme: []const u8, backend: Backend) std.mem.Allocator.Error!void {
+    if (std.mem.eql(u8, scheme, local_scheme)) @panic("VFS.registerBackend: file:// is the VFS's own scheme");
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
@@ -76,40 +112,65 @@ pub fn register(self: *VFS, scheme: []const u8, backend: std.Io) std.mem.Allocat
     gop.value_ptr.* = backend;
 }
 
-pub fn unregister(self: *VFS, scheme: []const u8) bool {
-    self.mutex.lockUncancelable(self.base.inner);
-    defer self.mutex.unlock(self.base.inner);
-
-    return self.backends.remove(scheme);
-}
-
+/// The `std.Io` of this VFS. It points into the VFS, which must not move
+/// once this was called.
 pub fn io(self: *VFS) std.Io {
     return .{
         .userdata = &self.base,
-        .vtable = &comptime VFSBase.vtable(.{
-            .operate = operate,
-            .dirOpenDir = dirOpenDir,
-            .dirStat = dirStat,
-            .dirStatFile = dirStatFile,
-            .dirAccess = dirAccess,
-            .dirCreateFile = dirCreateFile,
-            .dirOpenFile = dirOpenFile,
-            .dirClose = dirClose,
-            .dirRead = dirRead,
-            .dirRealPath = dirRealPath,
-            .dirRealPathFile = dirRealPathFile,
-            .fileStat = fileStat,
-            .fileLength = fileLength,
-            .fileClose = fileClose,
-            .fileWritePositional = fileWritePositional,
-            .fileWriteFileStreaming = fileWriteFileStreaming,
-            .fileWriteFilePositional = fileWriteFilePositional,
-            .fileReadPositional = fileReadPositional,
-            .fileSeekBy = fileSeekBy,
-            .fileSeekTo = fileSeekTo,
-            .fileRealPath = fileRealPath,
-        }),
+        .vtable = &io_vtable,
     };
+}
+
+/// The VFS behind an `Io`, or null for any other implementation: a reader
+/// that opened a file through `any_io` asks this VFS about that handle.
+pub fn fromIo(any_io: std.Io) ?*VFS {
+    if (any_io.vtable != &io_vtable) return null;
+    return @fieldParentPtr("base", VFSBase.as(any_io.userdata));
+}
+
+const io_vtable: std.Io.VTable = VFSBase.vtable(.{
+    .operate = operate,
+    .dirCreateDir = dirCreateDir,
+    .dirCreateDirPath = dirCreateDirPath,
+    .dirCreateDirPathOpen = dirCreateDirPathOpen,
+    .dirOpenDir = dirOpenDir,
+    .dirStat = dirStat,
+    .dirStatFile = dirStatFile,
+    .dirAccess = dirAccess,
+    .dirCreateFile = dirCreateFile,
+    .dirCreateFileAtomic = dirCreateFileAtomic,
+    .dirOpenFile = dirOpenFile,
+    .dirClose = dirClose,
+    .dirRead = dirRead,
+    .dirRealPath = dirRealPath,
+    .dirRealPathFile = dirRealPathFile,
+    .dirDeleteFile = dirDeleteFile,
+    .dirDeleteDir = dirDeleteDir,
+    .fileStat = fileStat,
+    .fileLength = fileLength,
+    .fileClose = fileClose,
+    .fileWritePositional = fileWritePositional,
+    .fileWriteFileStreaming = fileWriteFileStreaming,
+    .fileWriteFilePositional = fileWriteFilePositional,
+    .fileReadPositional = fileReadPositional,
+    .fileSeekBy = fileSeekBy,
+    .fileSeekTo = fileSeekTo,
+    .fileRealPath = fileRealPath,
+});
+
+/// The read hints of the backend serving `path`, for a reader sizing its
+/// requests. A path resolves as it does for `openFile`: a bare path or a
+/// `file://` URI is local (`ReadHints.local`), and a scheme no backend
+/// serves is `VFSNotRegistered`.
+pub fn readHints(self: *VFS, path: []const u8) !ReadHints {
+    return (try self.lookupDir(.cwd(), path)).read_hints;
+}
+
+/// Whether `path` resolves to the inner `Io`'s files; an unregistered scheme
+/// does not. Opens nothing.
+pub fn isLocal(self: *VFS, path: []const u8) bool {
+    const resolved = self.lookupDir(.cwd(), path) catch return false;
+    return resolved.scheme == null;
 }
 
 fn openHandle(self: *VFS) !struct { u32, *Handle } {
@@ -119,37 +180,39 @@ fn openHandle(self: *VFS) !struct { u32, *Handle } {
     if (self.closed_handles.pop()) |idx| {
         return .{ idx, self.handles.at(idx) };
     }
+    try self.closed_handles.ensureTotalCapacity(self.allocator, self.handles.len + 1);
     return .{ @intCast(self.handles.len), try self.handles.addOne(self.allocator) };
 }
 
-fn closeHandle(self: *VFS, idx: u32) !void {
+fn closeHandle(self: *VFS, idx: u32) void {
     if (idx == CWD_HANDLE) return;
 
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
-    try self.closed_handles.append(self.allocator, idx);
+    self.closed_handles.appendAssumeCapacity(idx);
 }
 
-fn getFileHandle(self: *VFS, file: std.Io.File) Handle {
+fn getFileHandle(self: *VFS, file: std.Io.File) *Handle {
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
-    return self.handles.at(@intCast(file.handle)).*;
+    return self.handles.at(@intCast(file.handle));
 }
 
-fn getDirHandle(self: *VFS, dir: std.Io.Dir) Handle {
+fn getDirHandle(self: *VFS, dir: std.Io.Dir) *Handle {
     self.mutex.lockUncancelable(self.base.inner);
     defer self.mutex.unlock(self.base.inner);
 
-    if (std.meta.eql(dir, std.Io.Dir.cwd())) return self.handles.at(CWD_HANDLE).*;
-    return self.handles.at(@intCast(dir.handle)).*;
+    if (std.meta.eql(dir, std.Io.Dir.cwd())) return self.handles.at(CWD_HANDLE);
+    return self.handles.at(@intCast(dir.handle));
 }
 
 const LookupResult = struct {
     scheme: ?[]const u8,
     dir: std.Io.Dir,
     backend: std.Io,
+    read_hints: ReadHints,
 };
 
 fn parseScheme(path: []const u8) ?struct { scheme: []const u8, rest: []const u8 } {
@@ -173,6 +236,15 @@ fn lookupDir(self: *VFS, dir: std.Io.Dir, sub_path: ?[]const u8) !LookupResult {
     // backend double-prefixes the dir's path.
     if (sub_path) |sp| {
         if (parseScheme(sp)) |parsed| {
+            if (std.mem.eql(u8, parsed.scheme, local_scheme)) {
+                return .{
+                    .scheme = null,
+                    .dir = std.Io.Dir.cwd(),
+                    .backend = self.base.inner,
+                    .read_hints = .local,
+                };
+            }
+
             self.mutex.lockUncancelable(self.base.inner);
             defer self.mutex.unlock(self.base.inner);
 
@@ -181,19 +253,26 @@ fn lookupDir(self: *VFS, dir: std.Io.Dir, sub_path: ?[]const u8) !LookupResult {
             return .{
                 .scheme = entry.key_ptr.*,
                 .dir = std.Io.Dir.cwd(),
-                .backend = entry.value_ptr.*,
+                .backend = entry.value_ptr.io,
+                .read_hints = entry.value_ptr.read_hints,
             };
         }
     }
 
     if (std.meta.eql(dir, std.Io.Dir.cwd())) {
-        return .{ .scheme = null, .dir = dir, .backend = self.base.inner };
+        return .{
+            .scheme = null,
+            .dir = dir,
+            .backend = self.base.inner,
+            .read_hints = .local,
+        };
     } else {
         const handle = self.getDirHandle(dir);
         return .{
             .scheme = handle.scheme,
             .dir = .{ .handle = @intCast(handle.handle) },
             .backend = handle.backend,
+            .read_hints = handle.read_hints,
         };
     }
 }
@@ -202,20 +281,35 @@ fn stripScheme(path: []const u8) []const u8 {
     return if (parseScheme(path)) |parsed| parsed.rest else path;
 }
 
+/// The inner `Io`'s directory for creating or deleting `sub_path` from
+/// `dir`. A remote path is refused: no remote backend writes, and the base
+/// layer under each one would write a local file in its place.
+fn writableDir(self: *VFS, dir: std.Io.Dir, sub_path: []const u8, operation: []const u8) error{ ReadOnlyFileSystem, Unexpected }!std.Io.Dir {
+    const resolved = self.lookupDir(dir, sub_path) catch |err| {
+        log.err("Failed to lookup backend to {s} '{s}' : {any}", .{ operation, sub_path, err });
+        return error.Unexpected;
+    };
+    if (resolved.scheme) |scheme| {
+        refusal_log.err("Cannot {s} '{s}': {s} paths are read-only", .{ operation, sub_path, scheme });
+        return error.ReadOnlyFileSystem;
+    }
+    return resolved.dir;
+}
+
 fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     switch (operation) {
         .file_read_streaming => |o| {
             const handle = self.getFileHandle(o.file);
             return handle.backend.vtable.operate(handle.backend.userdata, .{ .file_read_streaming = .{
-                .file = .{ .handle = @intCast(handle.handle), .flags = handle.flags },
+                .file = handle.innerFile(),
                 .data = o.data,
             } });
         },
         .file_write_streaming => |o| {
             const handle = self.getFileHandle(o.file);
             return handle.backend.vtable.operate(handle.backend.userdata, .{ .file_write_streaming = .{
-                .file = .{ .handle = @intCast(handle.handle), .flags = handle.flags },
+                .file = handle.innerFile(),
                 .header = o.header,
                 .data = o.data,
                 .splat = o.splat,
@@ -225,6 +319,32 @@ fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable
             return self.base.inner.vtable.operate(self.base.inner.userdata, operation);
         },
     }
+}
+
+fn dirCreateDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirError!void {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "create directory");
+    return self.base.inner.vtable.dirCreateDir(self.base.inner.userdata, dir_, stripScheme(sub_path), permissions);
+}
+
+fn dirCreateDirPath(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirPathError!std.Io.Dir.CreatePathStatus {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "create directory");
+    return self.base.inner.vtable.dirCreateDirPath(self.base.inner.userdata, dir_, stripScheme(sub_path), permissions);
+}
+
+fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions, options: std.Io.Dir.OpenOptions) std.Io.Dir.CreateDirPathOpenError!std.Io.Dir {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "create directory");
+    const inner = self.base.inner;
+    const fs_dir = try inner.vtable.dirCreateDirPathOpen(inner.userdata, dir_, stripScheme(sub_path), permissions, options);
+    errdefer fs_dir.close(inner);
+    const idx, const handle = self.openHandle() catch return std.Io.Dir.CreateDirPathOpenError.Unexpected;
+    handle.* = .{
+        .handle = @intCast(fs_dir.handle),
+        .backend = inner,
+    };
+    return .{ .handle = @intCast(idx) };
 }
 
 fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
@@ -241,6 +361,7 @@ fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, opti
         .handle = @intCast(fs_dir.handle),
         .backend = resolved.backend,
         .scheme = resolved.scheme,
+        .read_hints = resolved.read_hints,
     };
     return .{ .handle = @intCast(idx) };
 }
@@ -254,7 +375,7 @@ fn dirStat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.D
     return resolved.backend.vtable.dirStat(resolved.backend.userdata, resolved.dir);
 }
 
-pub fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for dir stat file '{s}' : {any}", .{ sub_path, err });
@@ -263,7 +384,7 @@ pub fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8,
     return resolved.backend.vtable.dirStatFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), options);
 }
 
-pub fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
+fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const resolved = self.lookupDir(dir, sub_path) catch |err| {
         log.err("Failed to lookup backend for dir access '{s}' : {any}", .{ sub_path, err });
@@ -272,23 +393,26 @@ pub fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, o
     return resolved.backend.vtable.dirAccess(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), options);
 }
 
-pub fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
-    const resolved = self.lookupDir(dir, sub_path) catch |err| {
-        log.err("Failed to lookup backend for dir create file '{s}' : {any}", .{ sub_path, err });
-        return std.Io.File.OpenError.Unexpected;
-    };
-
-    const file = try resolved.backend.vtable.dirCreateFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), flags);
-    errdefer file.close(resolved.backend);
+    const dir_ = try self.writableDir(dir, sub_path, "create file");
+    const inner = self.base.inner;
+    const file = try inner.vtable.dirCreateFile(inner.userdata, dir_, stripScheme(sub_path), flags);
+    errdefer file.close(inner);
     const idx, const handle = self.openHandle() catch return std.Io.File.OpenError.Unexpected;
     handle.* = .{
         .handle = @intCast(file.handle),
-        .backend = resolved.backend,
-        .scheme = resolved.scheme,
+        .backend = inner,
         .flags = file.flags,
     };
     return .{ .handle = @intCast(idx), .flags = file.flags };
+}
+
+/// The atomic file holds the inner `Io`'s handles, not this VFS's.
+fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.CreateFileAtomicOptions) std.Io.Dir.CreateFileAtomicError!std.Io.File.Atomic {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "create file");
+    return self.base.inner.vtable.dirCreateFileAtomic(self.base.inner.userdata, dir_, stripScheme(sub_path), options);
 }
 
 fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, flags: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
@@ -297,13 +421,18 @@ fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, fla
         log.err("Failed to lookup backend for opening file '{s}' : {any}", .{ sub_path, err });
         return std.Io.File.OpenError.Unexpected;
     };
+    if (flags.mode != .read_only and resolved.scheme != null) {
+        refusal_log.err("Cannot open '{s}' for writing: {s} paths are read-only", .{ sub_path, resolved.scheme.? });
+        return error.ReadOnlyFileSystem;
+    }
     const file = try resolved.backend.vtable.dirOpenFile(resolved.backend.userdata, resolved.dir, stripScheme(sub_path), flags);
     errdefer file.close(resolved.backend);
-    const idx, const handle = self.openHandle() catch return std.Io.Dir.OpenError.Unexpected;
+    const idx, const handle = self.openHandle() catch return std.Io.File.OpenError.Unexpected;
     handle.* = .{
         .handle = @intCast(file.handle),
         .backend = resolved.backend,
         .scheme = resolved.scheme,
+        .read_hints = resolved.read_hints,
         .flags = file.flags,
     };
     return .{ .handle = @intCast(idx), .flags = handle.flags };
@@ -317,7 +446,7 @@ fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
             continue;
         };
         resolved.backend.vtable.dirClose(resolved.backend.userdata, &.{resolved.dir});
-        self.closeHandle(@intCast(dir.handle)) catch unreachable;
+        self.closeHandle(@intCast(dir.handle));
     }
 }
 
@@ -368,31 +497,43 @@ fn dirRealPathFile(userdata: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8
     }
 }
 
+fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteFileError!void {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "delete file");
+    return self.base.inner.vtable.dirDeleteFile(self.base.inner.userdata, dir_, stripScheme(sub_path));
+}
+
+fn dirDeleteDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteDirError!void {
+    const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
+    const dir_ = try self.writableDir(dir, sub_path, "delete directory");
+    return self.base.inner.vtable.dirDeleteDir(self.base.inner.userdata, dir_, stripScheme(sub_path));
+}
+
 fn fileStat(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileStat(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
+    return handle.backend.vtable.fileStat(handle.backend.userdata, handle.innerFile());
 }
 
 fn fileLength(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.LengthError!u64 {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileLength(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags });
+    return handle.backend.vtable.fileLength(handle.backend.userdata, handle.innerFile());
 }
 
 fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     for (files) |file| {
         const handle = self.getFileHandle(file);
-        handle.backend.vtable.fileClose(handle.backend.userdata, &.{.{ .handle = @intCast(handle.handle), .flags = handle.flags }});
-        self.closeHandle(@intCast(file.handle)) catch unreachable;
+        handle.backend.vtable.fileClose(handle.backend.userdata, &.{handle.innerFile()});
+        self.closeHandle(@intCast(file.handle));
     }
 }
 
 fn fileWritePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileWritePositional(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, header, data, splat, offset);
+    return handle.backend.vtable.fileWritePositional(handle.backend.userdata, handle.innerFile(), header, data, splat, offset);
 }
 
 fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.File.Writer.WriteFileError!usize {
@@ -407,13 +548,13 @@ fn fileWriteFileStreaming(userdata: ?*anyopaque, file: std.Io.File, header: []co
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
     reader.io = src_handle.backend;
-    reader.file = .{ .handle = @intCast(src_handle.handle), .flags = src_handle.flags };
+    reader.file = src_handle.innerFile();
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
     }
 
-    return dst_handle.backend.vtable.fileWriteFileStreaming(dst_handle.backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit);
+    return dst_handle.backend.vtable.fileWriteFileStreaming(dst_handle.backend.userdata, dst_handle.innerFile(), header, reader, limit);
 }
 
 fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, reader: *std.Io.File.Reader, limit: std.Io.Limit, offset: u64) std.Io.File.WriteFilePositionalError!usize {
@@ -428,31 +569,31 @@ fn fileWriteFilePositional(userdata: ?*anyopaque, file: std.Io.File, header: []c
     const original_src_io = reader.io;
     const original_src_handle = reader.file;
     reader.io = src_handle.backend;
-    reader.file = .{ .handle = @intCast(src_handle.handle), .flags = src_handle.flags };
+    reader.file = src_handle.innerFile();
     defer {
         reader.io = original_src_io;
         reader.file = original_src_handle;
     }
 
-    return dst_handle.backend.vtable.fileWriteFilePositional(dst_handle.backend.userdata, .{ .handle = @intCast(dst_handle.handle), .flags = dst_handle.flags }, header, reader, limit, offset);
+    return dst_handle.backend.vtable.fileWriteFilePositional(dst_handle.backend.userdata, dst_handle.innerFile(), header, reader, limit, offset);
 }
 
 fn fileReadPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileReadPositional(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, data, offset);
+    return handle.backend.vtable.fileReadPositional(handle.backend.userdata, handle.innerFile(), data, offset);
 }
 
 fn fileSeekBy(userdata: ?*anyopaque, file: std.Io.File, relative_offset: i64) std.Io.File.SeekError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileSeekBy(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, relative_offset);
+    return handle.backend.vtable.fileSeekBy(handle.backend.userdata, handle.innerFile(), relative_offset);
 }
 
 fn fileSeekTo(userdata: ?*anyopaque, file: std.Io.File, absolute_offset: u64) std.Io.File.SeekError!void {
     const self: *VFS = @fieldParentPtr("base", VFSBase.as(userdata));
     const handle = self.getFileHandle(file);
-    return handle.backend.vtable.fileSeekTo(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, absolute_offset);
+    return handle.backend.vtable.fileSeekTo(handle.backend.userdata, handle.innerFile(), absolute_offset);
 }
 
 fn fileRealPath(userdata: ?*anyopaque, file: std.Io.File, out_buffer: []u8) std.Io.File.RealPathError!usize {
@@ -461,10 +602,71 @@ fn fileRealPath(userdata: ?*anyopaque, file: std.Io.File, out_buffer: []u8) std.
 
     if (handle.scheme) |s| {
         const prefix = try std.fmt.bufPrint(out_buffer, "{s}://", .{s});
-        const path_len = try handle.backend.vtable.fileRealPath(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer[prefix.len..]);
+        const path_len = try handle.backend.vtable.fileRealPath(handle.backend.userdata, handle.innerFile(), out_buffer[prefix.len..]);
         return prefix.len + path_len;
     } else {
-        return try handle.backend.vtable.fileRealPath(handle.backend.userdata, .{ .handle = @intCast(handle.handle), .flags = handle.flags }, out_buffer);
+        return try handle.backend.vtable.fileRealPath(handle.backend.userdata, handle.innerFile(), out_buffer);
+    }
+}
+
+test "VFS gives the read hints of local and registered paths" {
+    var filesystem = try VFS.init(std.testing.allocator, std.testing.io);
+    defer filesystem.deinit();
+    const hints: ReadHints = .{ .read_chunk_size = 32 * 1024 * 1024, .high_latency = true };
+    try filesystem.registerBackend("test", .{ .io = std.testing.io, .read_hints = hints });
+
+    try std.testing.expectEqual(hints, try filesystem.readHints("test://bucket/object"));
+    try std.testing.expect(!filesystem.isLocal("test://bucket/object"));
+
+    for ([_][]const u8{ "/tmp/model.safetensors", "models/model.safetensors", "file:///tmp/model.safetensors" }) |path| {
+        try std.testing.expectEqual(ReadHints{ .read_chunk_size = 8 * 1024 * 1024, .high_latency = false }, try filesystem.readHints(path));
+        try std.testing.expect(filesystem.isLocal(path));
+    }
+    try std.testing.expectError(error.VFSNotRegistered, filesystem.readHints("missing://bucket/object"));
+    try std.testing.expect(!filesystem.isLocal("missing://bucket/object"));
+    try std.testing.expectEqual(@as(?*VFS, &filesystem), VFS.fromIo(filesystem.io()));
+    try std.testing.expectEqual(@as(?*VFS, null), VFS.fromIo(std.testing.io));
+}
+
+test "VFS serves bare paths and file:// URIs from the inner Io" {
+    const testing_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const created = try tmp.dir.createFile(testing_io, "bare.bin", .{ .read = true });
+    try created.writePositionalAll(testing_io, "bare path bytes", 0);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try created.realPath(testing_io, &path_buffer)];
+    created.close(testing_io);
+
+    var filesystem = try VFS.init(std.testing.allocator, testing_io);
+    defer filesystem.deinit();
+    const vfs_io = filesystem.io();
+
+    var uri_buffer: [std.fs.max_path_bytes + 8]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&uri_buffer, "file://{s}", .{path});
+    for ([_][]const u8{ path, uri }) |open_path| {
+        var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings(path, real_buffer[0..try std.Io.Dir.cwd().realPathFile(vfs_io, open_path, &real_buffer)]);
+        const opened = try std.Io.Dir.openFile(.cwd(), vfs_io, open_path, .{ .mode = .read_only });
+        defer opened.close(vfs_io);
+        const handle = filesystem.getFileHandle(opened);
+        try std.testing.expectEqual(@as(?[]const u8, null), handle.scheme);
+        var contents: [15]u8 = undefined;
+        try std.testing.expectEqual(contents.len, try opened.readPositionalAll(vfs_io, &contents, 0));
+        try std.testing.expectEqualStrings("bare path bytes", &contents);
+    }
+}
+
+test "standard streams resolve to their own descriptors" {
+    var vfs: VFS = try .init(std.testing.allocator, std.testing.io);
+    defer vfs.deinit();
+
+    const files = [_]std.Io.File{ .stdin(), .stdout(), .stderr() };
+    const fds = [_]std.posix.fd_t{ std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO, std.posix.STDERR_FILENO };
+    for (files, fds) |file, fd| {
+        const handle = vfs.getFileHandle(file);
+        try std.testing.expectEqual(fd, handle.innerFile().handle);
+        try std.testing.expect(handle.backend.vtable == vfs.base.inner.vtable);
     }
 }
 
@@ -488,11 +690,9 @@ test "copy a local file through the VFS" {
     const destination_uri = try std.fmt.allocPrint(allocator, "file://{s}/destination", .{path_buffer[0..path_len]});
     defer allocator.free(destination_uri);
 
-    var file_backend: File = .init(allocator, process_io, .{});
-    defer file_backend.deinit();
+    // `file://` is the VFS's own scheme: no backend to register.
     var vfs: VFS = try .init(allocator, process_io);
     defer vfs.deinit();
-    try vfs.register("file", file_backend.io());
 
     const vfs_io = vfs.io();
     {
@@ -513,6 +713,109 @@ test "copy a local file through the VFS" {
     try std.testing.expectEqualSlices(u8, &source_data, copied);
 }
 
+test "creates and deletes on a local path go to the inner Io, from a path or an open directory" {
+    const testing_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
+    var vfs: VFS = try .init(std.testing.allocator, testing_io);
+    defer vfs.deinit();
+    const vfs_io = vfs.io();
+
+    var uri_buffer: [std.fs.max_path_bytes + 16]u8 = undefined;
+    {
+        const opened = try std.Io.Dir.cwd().createDirPathOpen(vfs_io, try std.fmt.bufPrint(&uri_buffer, "file://{s}/a/b", .{root}), .{});
+        defer opened.close(vfs_io);
+        // Relative to the descriptor the VFS's handle stands for.
+        try opened.createDir(vfs_io, "c", .default_dir);
+        try opened.writeFile(vfs_io, .{ .sub_path = "c/file", .data = "bytes" });
+        try tmp.dir.access(testing_io, "a/b/c/file", .{});
+        try opened.deleteFile(vfs_io, "c/file");
+        try opened.deleteDir(vfs_io, "c");
+        // A colon without "://" is part of a local name.
+        try opened.writeFile(vfs_io, .{ .sub_path = "notes:old.txt", .data = "bytes" });
+        try tmp.dir.access(testing_io, "a/b/notes:old.txt", .{});
+        try opened.deleteFile(vfs_io, "notes:old.txt");
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "a/b/notes:old.txt", .{}));
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "a/b/c", .{}));
+    try std.Io.Dir.cwd().createDirPath(vfs_io, try std.fmt.bufPrint(&uri_buffer, "{s}/a/d", .{root}));
+    try tmp.dir.access(testing_io, "a/d", .{});
+    try std.Io.Dir.cwd().deleteDir(vfs_io, try std.fmt.bufPrint(&uri_buffer, "{s}/a/d", .{root}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "a/d", .{}));
+}
+
+test "creates and deletes on a remote path fail and write nothing anywhere" {
+    const testing_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing_io, .{ .sub_path = "existing", .data = "bytes" });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
+
+    // The inner `Io` itself serves `s3`, rooted at the test's directory: a
+    // write that got past the VFS would land there.
+    var vfs: VFS = try .init(std.testing.allocator, testing_io);
+    defer vfs.deinit();
+    try vfs.registerBackend("s3", .{ .io = testing_io, .read_hints = .remote });
+    const vfs_io = vfs.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var uri_buffer: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const uri = struct {
+        fn at(buffer: []u8, root_: []const u8, name: []const u8) ![]const u8 {
+            return std.fmt.bufPrint(buffer, "s3://{s}/{s}", .{ root_, name });
+        }
+    }.at;
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.createFile(vfs_io, try uri(&uri_buffer, root, "key"), .{}));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.openFile(vfs_io, try uri(&uri_buffer, root, "existing"), .{ .mode = .read_write }));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.createFileAtomic(vfs_io, try uri(&uri_buffer, root, "key"), .{}));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.createDir(vfs_io, try uri(&uri_buffer, root, "dir"), .default_dir));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.createDirPath(vfs_io, try uri(&uri_buffer, root, "a/b")));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.createDirPathOpen(vfs_io, try uri(&uri_buffer, root, "a/b"), .{}));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.deleteFile(vfs_io, try uri(&uri_buffer, root, "existing")));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cwd.deleteDir(vfs_io, try uri(&uri_buffer, root, "dir")));
+    // A directory opened on the remote is no way around it.
+    const bucket = try cwd.openDir(vfs_io, try std.fmt.bufPrint(&uri_buffer, "s3://{s}", .{root}), .{});
+    defer bucket.close(vfs_io);
+    try std.testing.expectError(error.ReadOnlyFileSystem, bucket.createFile(vfs_io, "key", .{}));
+    try std.testing.expectError(error.ReadOnlyFileSystem, bucket.deleteFile(vfs_io, "existing"));
+
+    for ([_][]const u8{ "key", "dir", "a" }) |name| {
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, name, .{}));
+    }
+    try tmp.dir.access(testing_io, "existing", .{});
+}
+
+test "a name with a colon and no \"://\" is local" {
+    const testing_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing_io, .{ .sub_path = "notes:old.txt", .data = "bytes" });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
+
+    var vfs: VFS = try .init(std.testing.allocator, testing_io);
+    defer vfs.deinit();
+    const vfs_io = vfs.io();
+
+    const resolved = try vfs.lookupDir(.cwd(), "notes:old.txt");
+    try std.testing.expectEqual(@as(?[]const u8, null), resolved.scheme);
+
+    const dir = try std.Io.Dir.openDir(.cwd(), vfs_io, root, .{});
+    defer dir.close(vfs_io);
+    const file = try dir.openFile(vfs_io, "notes:old.txt", .{});
+    defer file.close(vfs_io);
+    var contents: [5]u8 = undefined;
+    try std.testing.expectEqual(contents.len, try file.readPositionalAll(vfs_io, &contents, 0));
+    try std.testing.expectEqualStrings("bytes", &contents);
+
+    var real_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real_path = real_path_buffer[0..try dir.realPathFile(vfs_io, "notes:old.txt", &real_path_buffer)];
+    try std.testing.expect(std.mem.endsWith(u8, real_path, "/notes:old.txt"));
+}
+
 test stripScheme {
     try std.testing.expectEqualStrings("a:b", stripScheme("a:b"));
     try std.testing.expectEqualStrings("://foo", stripScheme("://foo"));
@@ -530,19 +833,16 @@ test "dirRealPathFile strips scheme" {
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(process_io, &path_buf);
-    const file_uri = try std.fmt.allocPrint(allocator, "file://{s}/sample", .{path_buf[0..dir_len]});
-    defer allocator.free(file_uri);
-
-    var file_backend: File = .init(allocator, process_io, .{ .direct_io = false });
-    defer file_backend.deinit();
+    const remote_uri = try std.fmt.allocPrint(allocator, "remote://{s}/sample", .{path_buf[0..dir_len]});
+    defer allocator.free(remote_uri);
 
     var vfs: VFS = try .init(allocator, process_io);
     defer vfs.deinit();
-    try vfs.register("file", file_backend.io());
+    try vfs.registerBackend("remote", .{ .io = process_io, .read_hints = .remote });
 
-    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const real_len = try std.Io.Dir.cwd().realPathFile(vfs.io(), file_uri, &real_buf);
-    try std.testing.expectEqualStrings(file_uri, real_buf[0..real_len]);
+    var real_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const real_len = try std.Io.Dir.cwd().realPathFile(vfs.io(), remote_uri, &real_buf);
+    try std.testing.expectEqualStrings(remote_uri, real_buf[0..real_len]);
 }
 
 test {

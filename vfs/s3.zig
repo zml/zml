@@ -3,6 +3,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 
 const parallel_read = @import("parallel_read.zig");
+const Backend = @import("base.zig").Backend;
 const VFSBase = @import("base.zig").VFSBase;
 
 const log = std.log.scoped(.@"zml/vfs/s3");
@@ -473,6 +474,13 @@ pub const S3 = struct {
                 .fileSeekTo = fileSeekTo,
                 .fileRealPath = fileRealPath,
             }),
+        };
+    }
+
+    pub fn backend(self: *S3) Backend {
+        return .{
+            .io = self.io(),
+            .read_hints = .remote,
         };
     }
 

@@ -58,9 +58,6 @@ pub fn main(init: std.process.Init) !void {
     try http_client.initDefaultProxies(allocator, init.environ_map);
     defer http_client.deinit();
 
-    var vfs_file: zml.io.VFS.File = .init(allocator, init.io, .{});
-    defer vfs_file.deinit();
-
     var vfs_https: zml.io.VFS.HTTP = try .init(allocator, init.io, &http_client, .https);
     defer vfs_https.deinit();
 
@@ -76,11 +73,10 @@ pub fn main(init: std.process.Init) !void {
     var vfs: zml.io.VFS = try .init(allocator, init.io);
     defer vfs.deinit();
 
-    try vfs.register("file", vfs_file.io());
-    try vfs.register("https", vfs_https.io());
-    try vfs.register("hf", hf_vfs.io());
-    try vfs.register("s3", s3_vfs.io());
-    try vfs.register("gs", gcs_vfs.io());
+    try vfs.registerBackend("https", vfs_https.backend());
+    try vfs.registerBackend("hf", hf_vfs.backend());
+    try vfs.registerBackend("s3", s3_vfs.backend());
+    try vfs.registerBackend("gs", gcs_vfs.backend());
 
     const io = vfs.io();
 

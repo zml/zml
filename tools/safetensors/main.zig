@@ -29,8 +29,6 @@ pub fn main(init: std.process.Init) !void {
 
     const input = args.positional.model;
 
-    var file_vfs: VFS.File = .init(allocator, init.io, .{ .direct_io = false });
-    defer file_vfs.deinit();
     var http_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .http);
     defer http_vfs.deinit();
     var https_vfs: VFS.HTTP = try .init(allocator, init.io, &client, .https);
@@ -54,12 +52,11 @@ pub fn main(init: std.process.Init) !void {
     var vfs: VFS = try .init(allocator, init.io);
     const io = vfs.io();
     defer vfs.deinit();
-    try vfs.register("file", file_vfs.io());
-    try vfs.register("http", http_vfs.io());
-    try vfs.register("https", https_vfs.io());
-    if (hf_vfs) |*backend| try vfs.register("hf", backend.io());
-    if (s3_vfs) |*backend| try vfs.register("s3", backend.io());
-    if (gcs_vfs) |*backend| try vfs.register("gs", backend.io());
+    try vfs.registerBackend("http", http_vfs.backend());
+    try vfs.registerBackend("https", https_vfs.backend());
+    if (hf_vfs) |*backend| try vfs.registerBackend("hf", backend.backend());
+    if (s3_vfs) |*backend| try vfs.registerBackend("s3", backend.backend());
+    if (gcs_vfs) |*backend| try vfs.registerBackend("gs", backend.backend());
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();

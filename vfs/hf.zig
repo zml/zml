@@ -3,6 +3,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 
 const parallel_read = @import("parallel_read.zig");
+const Backend = @import("base.zig").Backend;
 const VFSBase = @import("base.zig").VFSBase;
 
 const log = std.log.scoped(.@"zml/vfs/hf");
@@ -376,6 +377,16 @@ pub const HF = struct {
                 .fileSeekTo = fileSeekTo,
                 .fileRealPath = fileRealPath,
             }),
+        };
+    }
+
+    pub fn backend(self: *HF) Backend {
+        return .{
+            .io = self.io(),
+            .read_hints = .{
+                .read_chunk_size = 32 * 1024 * 1024,
+                .high_latency = true,
+            },
         };
     }
 
@@ -956,13 +967,13 @@ pub const HF = struct {
 
         var client: std.http.Client = .{ .allocator = gpa, .io = io_inner };
         defer client.deinit();
-        var backend = try HF.init(gpa, io_inner, &client, null, .{});
-        defer backend.deinit();
+        var hf = try HF.init(gpa, io_inner, &client, null, .{});
+        defer hf.deinit();
 
         // Prepopulate the single repo-wide tree so this test needs no network.
         const key = (try Repo.parse("org/model@revision")).toKey();
         const cache_key = try key.allocFormat(gpa);
-        const tree = backend.trees.getOrPut(gpa, cache_key) catch |err| {
+        const tree = hf.trees.getOrPut(gpa, cache_key) catch |err| {
             gpa.free(cache_key);
             return err;
         };
@@ -977,7 +988,7 @@ pub const HF = struct {
         const VFS = @import("vfs.zig");
         var vfs = try VFS.init(gpa, io_inner);
         defer vfs.deinit();
-        try vfs.register("hf", backend.io());
+        try vfs.registerBackend("hf", hf.backend());
         const vfs_io = vfs.io();
 
         const subdir = try std.Io.Dir.cwd().openDir(vfs_io, "hf://org/model@revision/subdir/", .{ .iterate = true });
@@ -1017,6 +1028,6 @@ pub const HF = struct {
         defer empty.close(vfs_io);
         var empty_it = empty.iterate();
         try std.testing.expectEqual(null, try empty_it.next(vfs_io));
-        try std.testing.expectEqual(@as(usize, 1), backend.trees.count());
+        try std.testing.expectEqual(@as(usize, 1), hf.trees.count());
     }
 };
