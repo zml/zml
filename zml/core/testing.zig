@@ -4,15 +4,10 @@ const builtin = @import("builtin");
 const meta = @import("zml/meta");
 const stdx = @import("stdx");
 
-const freeDeviceMemoryButKeepHostMetadataMemory = @import("buffer.zig").freeDeviceMemoryButKeepHostMetadataMemory;
 const Platform = @import("platform.zig").Platform;
 const Sharding = @import("Sharding.zig");
 const Slice = @import("slice.zig").Slice;
 const zml = @import("core.zig");
-/// The new loader and its store, which zml does not export.
-const Loader = @import("io/loader.zig").Loader;
-const LoaderStore = @import("io/TensorStore.zig");
-const LoadMemory = LoaderStore.Memory;
 
 const log = std.log.scoped(.@"zml/testing");
 
@@ -498,30 +493,29 @@ pub fn pattern(bytes: []u8, seed: u8) void {
     }
 }
 
-/// A store of the new loader over a copy of `registry`, for a test that
-/// builds several stores over one checkpoint: a store takes its registry's
-/// entries.
-pub fn storeOf(allocator: std.mem.Allocator, registry: *const zml.safetensors.TensorRegistry, opts: LoaderStore.Options) !LoaderStore {
+/// A store over a copy of `registry`, for a test that builds several stores
+/// over one checkpoint: a store takes its registry's entries.
+pub fn storeOf(allocator: std.mem.Allocator, registry: *const zml.safetensors.TensorRegistry, opts: zml.io.TensorStore.Options) !zml.io.TensorStore {
     var copy: zml.safetensors.TensorRegistry = .init(allocator);
     defer copy.deinit();
     for (registry.tensors.values()) |tensor| try copy.registerTensor(tensor);
     return .init(allocator, &copy, opts);
 }
 
-/// Loads `model` from `store` with the new loader, one of its own, and
-/// returns its buffers, which the caller frees with `mem.deinitBufferized`.
-/// A recipe for tests: production code creates its loader before building
-/// the model, so the loader's set-up runs meanwhile.
+/// Loads `model` from `store` with a loader of its own and returns its
+/// buffers, which the caller frees with `mem.deinitBufferized`. A recipe
+/// for tests: production code creates its loader before building the
+/// model, so the loader's set-up runs meanwhile.
 pub fn load(
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *const Platform,
     model: anytype,
-    store: *const LoaderStore,
+    store: *const zml.io.TensorStore,
 ) !zml.Bufferized(@TypeOf(model.*)) {
     var buffers = try zml.mem.bufferize(allocator, model);
     errdefer zml.mem.deinitBufferized(allocator, &buffers);
-    var loader = try Loader.init(allocator, io, platform, .{});
+    var loader = try zml.io.Loader.init(allocator, io, platform, .{});
     defer loader.deinit();
     try loader.load(model, &buffers, store, .none);
     return buffers;
@@ -533,7 +527,7 @@ pub fn load(
 /// A buffer without a mesh is replicated on the platform's devices. On
 /// CPU/neuron/metal every memory kind is the one memory space, so only
 /// CUDA/ROCm/oneAPI tell them apart.
-pub fn expectShards(allocator: std.mem.Allocator, io: std.Io, buffer: *const zml.Buffer, global: []const u8, memory: LoadMemory) !void {
+pub fn expectShards(allocator: std.mem.Allocator, io: std.Io, buffer: *const zml.Buffer, global: []const u8, memory: zml.io.TensorStore.Memory) !void {
     const platform = buffer._platform;
     const shape = platform.placedShape(buffer.shape()).packedShape();
     try std.testing.expectEqual(shape.byteSize(), global.len);
@@ -571,18 +565,6 @@ pub fn expectShards(allocator: std.mem.Allocator, io: std.Io, buffer: *const zml
         }
         try std.testing.expectEqualSlices(u8, expected, actual);
     }
-}
-
-fn countWithPrefix(store: zml.io.TensorStore.View, prefix: []const u8) usize {
-    var count: usize = 0;
-    var it = store.store.registry.tensors.iterator();
-    while (it.next()) |entry| {
-        if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) {
-            count += 1;
-        }
-    }
-
-    return count;
 }
 
 /// Test a layer implementation against reference activations stored in a TensorStore.
@@ -623,12 +605,12 @@ pub fn testLayer(
 
     const input_name = try std.fmt.allocPrint(arena.allocator(), "{s}.in", .{name});
     const input_count = meta.count(zml.Tensor, &args);
-    const expected_input_count = countWithPrefix(activation_store, input_name);
+    const store_input = activation_store.withPrefix(input_name);
+    const expected_input_count = store_input.count();
     if (input_count != expected_input_count) {
         log.warn("Reference models uses {d} inputs, but implementation uses {d}", .{ expected_input_count, input_count });
     }
 
-    const store_input = activation_store.withPrefix(input_name);
     var ctx = LocalContext{ .activation_store = store_input };
     try meta.visit(struct {
         fn cb(ctx_: *LocalContext, tensor: *zml.Tensor) !void {
@@ -646,7 +628,7 @@ pub fn testLayer(
     const output_name = try std.fmt.allocPrint(arena.allocator(), "{s}.out", .{name});
     const output_count = exe.output_shapes.len;
     const store_output = activation_store.withPrefix(output_name);
-    const expected_output_count = countWithPrefix(store_output, output_name);
+    const expected_output_count = store_output.count();
     if (output_count != expected_output_count) {
         log.warn("Reference models produces {d} outputs, but implementation produces {d}", .{ expected_output_count, output_count });
     }
@@ -657,15 +639,8 @@ pub fn testLayer(
     var exe_results = try exe.results(allocator);
     defer exe_results.deinit(allocator);
 
-    var args_buffers = try zml.mem.bufferize(arena.allocator(), &args);
-    defer freeDeviceMemoryButKeepHostMetadataMemory(&args_buffers);
-
-    {
-        var loader: zml.io.Loader = try .init(allocator, platform, .default);
-        defer loader.deinit();
-        try loader.load(io, ArgsT, &args, &args_buffers, activation_store.store, .{});
-        try loader.await(io);
-    }
+    var args_buffers = try load(allocator, io, platform, &args, activation_store.store());
+    defer zml.mem.deinitBufferized(allocator, &args_buffers);
 
     exe_args.set(.{ layer_weights, args_buffers });
 
@@ -677,17 +652,14 @@ pub fn testLayer(
     defer for (results) |*result| result.deinit();
 
     var failed: bool = false;
-    var reader_buffer: [4096]u8 = undefined;
     for (0..output_count) |i| {
         const expected_slice = s: {
             var buffer: [256]u8 = undefined;
             const subkey = try std.fmt.bufPrint(&buffer, "{d}", .{i});
-            var reader = try store_output.getReader(subkey, io, &reader_buffer);
-            defer reader.deinit();
-            const shape = store_output.getShape(subkey).?;
-            const expected_slice: zml.Slice = try .alloc(allocator, shape);
+            const tensor = store_output.get(subkey) orelse return error.TensorNotFound;
+            const expected_slice: zml.Slice = try .alloc(allocator, tensor.shape);
             errdefer expected_slice.free(allocator);
-            try reader.interface.readSliceAll(expected_slice.data());
+            try tensor.read(io, expected_slice.data());
             break :s expected_slice;
         };
         defer expected_slice.free(allocator);
@@ -710,9 +682,47 @@ pub fn testLayer(
 
     if (failed) {
         log.info("❌ check failed for {s} ! (absolute tolerance: {e} - relative tolerance: {e} - minimum_close_fraction: {d:0>3})", .{ name, opts.absolute_tolerance, opts.relative_tolerance, opts.minimum_close_fraction });
+        return error.TestUnexpectedResult;
     } else {
         log.info("✅ all good for {s} ! (absolute tolerance: {e} - relative tolerance: {e} - minimum_close_fraction: {d:0>3})", .{ name, opts.absolute_tolerance, opts.relative_tolerance, opts.minimum_close_fraction });
     }
+}
+
+test testLayer {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = env();
+
+    const Scale = struct {
+        weight: zml.Tensor,
+
+        pub fn forward(self: @This(), x: zml.Tensor) zml.Tensor {
+            return x.mul(self.weight);
+        }
+    };
+    const weight = [_]f32{ 2, -1, 0.5, 3 };
+    const input = [_]f32{ 1, 2, 3, 4 };
+    const output = [_]f32{ 2, -2, 1.5, 12 };
+    const wrong_output = [_]f32{ 2, -2, 1.5, 99 };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var registry: zml.safetensors.TensorRegistry = .init(allocator);
+    defer registry.deinit();
+    try writeSafetensors(allocator, io, tmp.dir, "layer.safetensors", &registry, &.{
+        .{ .name = "scale.weight", .dtype = "F32", .dims = &.{4}, .bytes = std.mem.sliceAsBytes(&weight) },
+        .{ .name = "x.in.0", .dtype = "F32", .dims = &.{4}, .bytes = std.mem.sliceAsBytes(&input) },
+        .{ .name = "x.out.0", .dtype = "F32", .dims = &.{4}, .bytes = std.mem.sliceAsBytes(&output) },
+        .{ .name = "bad.in.0", .dtype = "F32", .dims = &.{4}, .bytes = std.mem.sliceAsBytes(&input) },
+        .{ .name = "bad.out.0", .dtype = "F32", .dims = &.{4}, .bytes = std.mem.sliceAsBytes(&wrong_output) },
+    });
+    var store: zml.io.TensorStore = .init(allocator, &registry, .{});
+    defer store.deinit();
+
+    const layer: Scale = .{ .weight = store.view().withPrefix("scale").createReplicatedTensor("weight", null) };
+    var layer_weights = try load(allocator, io, platform, &layer, &store);
+    defer zml.mem.deinitBufferized(allocator, &layer_weights);
+    try testLayer(allocator, io, platform, layer, .forward, store.view(), "x", layer_weights, &.{}, .{});
+    try std.testing.expectError(error.TestUnexpectedResult, testLayer(allocator, io, platform, layer, .forward, store.view(), "bad", layer_weights, &.{}, .{}));
 }
 
 fn center(slice: anytype, i: usize) @TypeOf(slice) {

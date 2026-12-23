@@ -28,6 +28,7 @@ test {
 /// Buffer is a multi-dimension array, whose memory is allocated on an accelerator.
 ///
 /// * contains a handle that the ZML runtime can use to convert into a physical address, but there is no guarantee this address is visible from the CPU.
+/// * filled from a checkpoint by `zml.io.Loader`.
 /// * created from host data by `fromSlice` or `fromBytes`.
 pub const Buffer = struct {
     _platform: *const Platform,
@@ -108,17 +109,6 @@ pub const Buffer = struct {
     /// Given a flat struct (static size, no slices) containing `zml.Buffer`, `deinit` each one of them.
     pub fn deinitAll(T: type, buffers: *mem.Bufferized(T)) void {
         meta.visitFlatStruct(struct {
-            fn deinit(_: void, x: *Buffer) void {
-                x.deinit();
-            }
-        }.deinit, {}, buffers);
-    }
-
-    /// Given an arbitrary struct `deinit` all `zml.Buffer` containing.
-    /// If the struct contains slices of `zml.Buffer` the memory of the slices will NOT be freed,
-    /// This only impacts device memory.
-    pub fn freeDeviceMemoryButKeepHostMetadataMemory(T: type, buffers: *mem.Bufferized(T)) void {
-        meta.visit(struct {
             fn deinit(_: void, x: *Buffer) void {
                 x.deinit();
             }
