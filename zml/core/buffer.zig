@@ -26,12 +26,15 @@ test {
 
 /// Buffer is a multi-dimension array, whose memory is allocated on an accelerator.
 ///
+/// A Buffer only holds the shards of local devices: shard `i` lives on
+/// `platform.local_devices[i]`. In single-process this is every device.
+///
 /// * contains a handle that the ZML runtime can use to convert into a physical address, but there is no guarantee this address is visible from the CPU.
 /// * loading weights from disk directly to the `device zml.aio.loadBuffers`
 /// * can be created by calling `HostBuffer.toDevice(platform)`.
 pub const Buffer = struct {
     _platform: *const Platform,
-    _shape: Shape,
+    _global_shape: Shape,
     _shards: Shards,
 
     /// Whether executions may donate a buffer, writing their outputs into it.
@@ -46,7 +49,7 @@ pub const Buffer = struct {
 
     pub const HostAccessible = @import("buffer/HostAccessible.zig");
 
-    pub const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_DEVICES;
+    const MAX_NUM_SHARDS: u16 = Platform.MAX_NUM_LOCAL_DEVICES;
     pub const Shards = stdx.BoundedArray(*pjrt.Buffer, MAX_NUM_SHARDS);
 
     pub const Shard = struct {
@@ -112,9 +115,10 @@ pub const Buffer = struct {
 
     /// This Buffer shape.
     pub fn shape(self: Buffer) Shape {
-        return self._shape;
+        return self._global_shape;
     }
 
+    /// Number of shards held by this process.
     pub fn numShards(self: Buffer) u32 {
         return @intCast(self._shards.len);
     }
@@ -127,13 +131,14 @@ pub const Buffer = struct {
     }
 
     pub fn format(self: Buffer, writer: *std.Io.Writer) !void {
-        const pl = Sharding.Placement.init(&self._shape) catch |err| {
-            return try writer.print("Buffer({f}) with invalid sharding {} ({})", .{ self._shape, self._shape._sharding, err });
+        const pl = Sharding.Placement.init(&self._global_shape) catch |err| {
+            return try writer.print("Buffer({f}) with invalid sharding {} ({})", .{ self._global_shape, self._global_shape._sharding, err });
         };
         try writer.print("{f}", .{pl});
     }
 
     /// Copies the content of the given buffer from host memory to the accelerator memory.
+    /// `data_` is the whole tensor; in multi-process, only the regions of local devices are read.
     pub fn from(
         io: std.Io,
         platform: *const Platform,
@@ -156,7 +161,6 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
         const byte_size: usize = if (packed_shape.rank() == 0)
             packed_shape.dtype().sizeOf()
         else
@@ -164,11 +168,11 @@ pub const Buffer = struct {
         stdx.debug.assert(data_.len == byte_size, "Expected data length {}, got {}", .{ byte_size, data_.len });
         const base_ptr = data_.ptr;
 
-        for (platform.physical_mesh.devices_in_canonical_order, 0..) |device, device_index| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.local_devices) |*device| {
+            const memory = device.memory(opts.memory) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), opts.memory });
             const args: pjrt.Client.BufferFromHostBufferArgs = .{
                 // Change for each device
-                .data = placement.shardPtr(device_index, base_ptr),
+                .data = placement.shardPtr(device.global.index, base_ptr),
                 .dst = .{ .memory = memory.pjrt_memory },
                 // Constant across devices
                 .layout = layout,
@@ -188,7 +192,7 @@ pub const Buffer = struct {
             try awaitShards(pjrt_shards.constSlice(), platform, io);
         }
 
-        return .{ ._platform = platform, ._shape = shape_, ._shards = pjrt_shards };
+        return .{ ._platform = platform, ._global_shape = shape_, ._shards = pjrt_shards };
     }
 
     /// Copies the given Zig bytes to the accelerator memory and
@@ -240,7 +244,7 @@ pub const Buffer = struct {
         std.log.debug("uninitialized {f}", .{shape_});
         var buffer: Buffer = .{
             ._platform = platform,
-            ._shape = shape_,
+            ._global_shape = shape_,
             ._shards = .empty,
         };
         const metadata: PjrtBufferMetadata = .init(platform, shape_);
@@ -248,10 +252,8 @@ pub const Buffer = struct {
             shard.deinit(platform.pjrt_api);
         };
 
-        stdx.debug.assert(platform.devices[0].memory(opts.memory) != null, "Device doesn't have {} memory", .{opts.memory});
-
-        for (platform.physical_mesh.devices_in_canonical_order) |device| {
-            const memory = platform.devices[device.id].memory(opts.memory).?;
+        for (platform.local_devices) |*device| {
+            const memory = device.memory(opts.memory) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), opts.memory });
             const args: pjrt.Client.CreateUninitializedBufferArgs = .{
                 // Change for each device
                 .dst = .{ .memory = memory.pjrt_memory },
@@ -275,14 +277,14 @@ pub const Buffer = struct {
 
         return .{
             ._platform = platform,
-            ._shape = sh,
+            ._global_shape = sh,
             ._shards = Shards.fromSlice(pjrt_buffers) catch unreachable,
         };
     }
 
     /// Fetches the content of the given buffer into a stack variable of the given type.
     pub fn getValue(self: Buffer, T: type, io: std.Io) !T {
-        stdx.debug.assert(self._shape.byteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._shape.byteSize(), @typeName(T), @sizeOf(T) });
+        stdx.debug.assert(self._global_shape.byteSize() == @sizeOf(T), "Buffer {f} has {d} bytes of data, can't load it to a {s} with {d} bytes", .{ self, self._global_shape.byteSize(), @typeName(T), @sizeOf(T) });
         var res: T = undefined;
 
         try self.toSlice(io, .init(self.shape(), std.mem.asBytes(&res)));
@@ -290,28 +292,37 @@ pub const Buffer = struct {
         return res;
     }
 
-    /// Copies the content of the Buffer to the provided slice.
+    /// Copies the shards held by this process into their regions of `slice`.
+    /// In multi-process, regions held only by other processes are left untouched.
     pub fn toSlice(self: Buffer, io: std.Io, slice: Slice) !void {
-        stdx.debug.assert(self._shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._shape, slice.shape });
+        stdx.debug.assert(self._global_shape.eql(slice.shape), "Buffer shape {f} doesn't match destination slice {f}", .{ self._global_shape, slice.shape });
 
-        const placement = placementOrPanic(self._platform, self._shape);
-        const local_shape = placement.localShape(self._shape);
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            // TODO: handle replicated information, we shouldn't iterate over all the devices unless needed
-            const sub_slice = placement.shardSlice(shard_index, slice);
+        const api = self._platform.pjrt_api;
+        const placement = placementOrPanic(self._platform, self._global_shape);
+        const local_shape = placement.localShape(self._global_shape);
+        const size_bytes = local_shape.byteSize();
+        if (size_bytes == 0) return;
+
+        var events: stdx.BoundedArray(*pjrt.Event, Platform.MAX_NUM_LOCAL_DEVICES) = .empty;
+        defer for (events.constSlice()) |event| event.deinit(api);
+        errdefer for (events.constSlice()) |event| event.await(api, io) catch |err| {
+            log.warn("Copy to host failed while returning an earlier error: {}", .{err});
+        };
+
+        var destinations: stdx.BoundedArray([*]u8, Platform.MAX_NUM_LOCAL_DEVICES) = .empty;
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
+            const sub_slice = placement.shardSlice(device.global.index, slice);
             if (!sub_slice.isContiguous()) return error.NonContiguousShardRead;
+            const destination = sub_slice.data()[0..size_bytes];
+            if (std.mem.indexOfScalar([*]u8, destinations.constSlice(), destination.ptr) != null) continue;
+            destinations.appendAssumeCapacity(destination.ptr);
 
             const shard = self._shards.get(shard_index);
-            const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
-            const size_bytes = local_shape.byteSize();
-            const destination = sub_slice.data()[0..size_bytes];
-            const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, destination, host_layout);
-
-            if (maybe_event) |event| {
-                defer event.deinit(self._platform.pjrt_api);
-                try event.await(self._platform.pjrt_api, io);
-            }
+            const host_layout = try rowMajorHostLayout(api, shard, local_shape);
+            if (try shard.toHostBuffer(api, destination, host_layout)) |event| events.appendAssumeCapacity(event);
         }
+
+        for (events.constSlice()) |event| try event.await(api, io);
     }
 
     /// Copies the content of the Buffer to the provided slice.
@@ -320,14 +331,14 @@ pub const Buffer = struct {
         const slice = try Slice.alloc(allocator, self.shape());
         errdefer slice.free(allocator);
 
-        const placement = placementOrPanic(self._platform, self._shape);
-        const local_shape = placement.localShape(self._shape);
+        const placement = placementOrPanic(self._platform, self._global_shape);
+        const local_shape = placement.localShape(self._global_shape);
 
         var shard_slice = try Slice.alloc(allocator, local_shape);
         defer shard_slice.free(allocator);
 
-        for (0..self._platform.physical_mesh.devices_in_canonical_order.len) |shard_index| {
-            const sub_slice = placement.shardSlice(shard_index, slice);
+        for (self._platform.local_devices, 0..) |*device, shard_index| {
+            const sub_slice = placement.shardSlice(device.global.index, slice);
             const shard = self._shards.get(shard_index);
             const host_layout = try rowMajorHostLayout(self._platform.pjrt_api, shard, local_shape);
             const maybe_event = try shard.toHostBuffer(self._platform.pjrt_api, shard_slice.data(), host_layout);
@@ -344,16 +355,16 @@ pub const Buffer = struct {
         return slice;
     }
 
-    /// The memory used by this Buffer across all devices
-    /// ie: `num_devices * shard_byte_size`
+    /// The memory used by this Buffer across local devices,
+    /// ie: local devices × shard bytes.
     /// `shard_byte_size` can be up to `self.shape().byteSize()` when the buffer is fully replicated.
     pub fn byteSize(self: Buffer) usize {
-        const placement = placementOrPanic(self._platform, self._shape);
-        return placement.localShape(self._shape).byteSize() * self._shards.len;
+        const placement = placementOrPanic(self._platform, self._global_shape);
+        return placement.localShape(self._global_shape).byteSize() * self._shards.len;
     }
 
-    pub fn opaqueDevicePtr(self: Buffer, device_id: usize) *anyopaque {
-        return self._shards.get(device_id).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
+    pub fn opaqueDevicePtr(self: Buffer, local_shard_index: usize) *anyopaque {
+        return self._shards.get(local_shard_index).opaqueDeviceMemoryDataPointer(self._platform.pjrt_api) catch @panic("PJRT opaqueDeviceMemoryDataPointer returned an unexpected error");
     }
 
     /// Creates a view of the given buffer
@@ -377,7 +388,7 @@ pub const Buffer = struct {
             view_shard_list.appendAssumeCapacity(view_shard);
         }
 
-        return fromPjrtBuffers(platform, self._shape, view_shard_list.items);
+        return fromPjrtBuffers(platform, self._global_shape, view_shard_list.items);
     }
 };
 
@@ -406,7 +417,7 @@ test "device round-trip" {
     ), std.mem.asBytes(&x));
     // no free: x_h is stack allocated
     const x_d: zml.Buffer = try .fromSlice(io, platform, x_h);
-    try std.testing.expectEqual(platform.devices.len, x_d.numShards());
+    try std.testing.expectEqual(platform.local_devices.len, x_d.numShards());
 
     {
         const x_h_reborn: zml.Slice = try x_d.toSliceAlloc(allocator, io);

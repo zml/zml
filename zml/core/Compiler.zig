@@ -116,7 +116,7 @@ pub const Error = std.mem.Allocator.Error ||
     mlir.Error ||
     upb.SerializeError ||
     pjrtx.Client.CompileError ||
-    error{ MissingDeviceInTile, OpenShardingAtBoundaries };
+    error{OpenShardingAtBoundaries};
 
 pub const Donation = union(enum) {
     implicit: u32,
@@ -523,9 +523,11 @@ pub fn compileInternal(
     _ = result.func.appendTo(compiler.module.body());
 
     // Mesh replication is encoded in shardings within one SPMD executable.
-    const num_partitions = compiler.meshes[0].numDevices();
+    const num_global_devices = compiler.meshes[0].numDevices();
+    // XLA calls each device's share of the SPMD program a partition.
+    // It's unrelated to device partitions in Sharding.
+    const num_partitions = num_global_devices;
     const num_replicas = 1;
-    const num_devices = num_partitions * num_replicas;
 
     compiler.module.operation().setAttributeByName(
         "mhlo.num_partitions",
@@ -555,8 +557,6 @@ pub fn compileInternal(
         allocator,
         platform,
         loaded_executable,
-        num_devices,
-        num_partitions,
         // This will get copied into exe
         result.input_info.items(.shape),
         result.output_info.items(.shape),
@@ -937,11 +937,10 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
     const platform = compiler.platform;
     const main_mesh = compiler.meshes[0];
     // Mesh replicas are part of the SPMD device set, not XLA program replicas.
-    const num_partitions: i32 = @intCast(main_mesh.numDevices());
+    const num_global_devices = main_mesh.numDevices();
+    std.debug.assert(num_global_devices == platform.global_devices.len);
+    const num_partitions: i32 = @intCast(num_global_devices);
     const num_replicas = 1;
-
-    const device_assignment = try main_mesh.deviceAssignment(compiler.allocator);
-    defer compiler.allocator.free(device_assignment);
 
     var arena = std.heap.ArenaAllocator.init(compiler.allocator);
     defer arena.deinit();
@@ -964,7 +963,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
             // artificial limit get a zero-byte temporary-memory budget and
             // can trigger excessive rematerialization.
             var device_memory_size: ?u64 = null;
-            for (platform.devices) |device| {
+            for (platform.local_devices) |device| {
                 const bytes_limit = device.memoryStats().bytes_limit orelse {
                     device_memory_size = null;
                     break;
@@ -992,7 +991,7 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                     computation_device.* = try upb.new(c.xla_DeviceAssignmentProto_ComputationDevice, upb_arena);
                     _ = c.xla_DeviceAssignmentProto_ComputationDevice_add_replica_device_ids(
                         computation_device.*,
-                        @intCast(device_assignment[@intCast(i)]),
+                        @intCast(platform.global_devices[i].id()),
                         upb_arena,
                     );
                 }

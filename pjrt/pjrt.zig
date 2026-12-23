@@ -4,6 +4,9 @@ const builtin = @import("builtin");
 const c = @import("c");
 
 pub const ffi = @import("ffi.zig");
+const kv_store = @import("kv_store/api.zig");
+pub const KeyValueStore = kv_store.KeyValueStore;
+pub const KeyValueStoreError = kv_store.Error;
 
 const log_scope = .pjrt;
 const log = std.log.scoped(log_scope);
@@ -423,11 +426,20 @@ pub const Client = opaque {
         mlir,
     };
 
-    pub fn init(api: *const Api, create_options: []const NamedValue) ClientInitError!*Client {
+    /// With `key_value_store`, creates a multi-process client that exchanges topology
+    /// through it; the store must outlive the client.
+    pub fn init(api: *const Api, create_options: []const NamedValue, key_value_store: ?*const KeyValueStore) ClientInitError!*Client {
         // log.info("Loaded PJRT runtime plugin: {s}", .{api.Platform});
+        const user_arg: ?*anyopaque = if (key_value_store) |store| @ptrCast(@constCast(store)) else null;
         const ret = try api.call(.PJRT_Client_Create, .{
             .create_options = @ptrCast(create_options),
             .num_options = create_options.len,
+            .kv_get_callback = if (user_arg != null) kv_store.getCallback else null,
+            .kv_get_user_arg = user_arg,
+            .kv_put_callback = if (user_arg != null) kv_store.putCallback else null,
+            .kv_put_user_arg = user_arg,
+            .kv_try_get_callback = if (user_arg != null) kv_store.tryGetCallback else null,
+            .kv_try_get_user_arg = user_arg,
         });
         return @ptrCast(ret.client.?);
     }
