@@ -174,10 +174,14 @@ pub const Tile = struct {
         return 128 * self.n;
     }
 
-    /// TMA bytes landing in one A/B stage: unpacked FP4 A is counted as
-    /// 128x128 nibbles, then the FP8 B tile and both 512-byte scale atoms.
-    fn transactionBytes(self: Tile) u32 {
-        return @intCast(8192 + self.bStageBytes() + 2 * sf_stage_bytes);
+    /// TMA bytes landing in one A/B stage: A is 8 KiB packed FP4 (unpacked to 16 KiB in SMEM)
+    /// for MXFP4 or 16 KiB E4M3 for MXFP8, plus the FP8 B tile and both 512-byte scale atoms.
+    fn transactionBytes(self: Tile, weight_format: WeightFormat) u32 {
+        const a_bytes: i64 = switch (weight_format) {
+            .mxfp4 => 8192,
+            .mxfp8 => 16384,
+        };
+        return @intCast(a_bytes + self.bStageBytes() + 2 * sf_stage_bytes);
     }
 
     fn fields(self: Tile, b: *B) []const []const u8 {
@@ -247,6 +251,34 @@ pub const Epilogue = enum {
     route_rows,
 };
 
+/// Weight quantization format for operand A. Both formats occupy the same 16 KiB
+/// 128x128 SMEM stage and use identical 512B E8M0 block-32 scales and K=32 MMAs.
+pub const WeightFormat = enum {
+    mxfp4,
+    mxfp8,
+
+    fn smemDtype(self: WeightFormat) cute.DType {
+        return switch (self) {
+            .mxfp4 => .i8,
+            .mxfp8 => .f8e4m3fn,
+        };
+    }
+
+    fn hostWeightDtype(self: WeightFormat) cute.DType {
+        return switch (self) {
+            .mxfp4 => .i8,
+            .mxfp8 => .f8e4m3fn,
+        };
+    }
+
+    fn mmaKind(self: WeightFormat) cute.BlockScaledMmaConfig.Kind {
+        return switch (self) {
+            .mxfp4 => .mxfp4_mxfp8,
+            .mxfp8 => .mxfp8_mxfp8,
+        };
+    }
+};
+
 pub const Config = struct {
     experts: i64,
     /// GEMM output rows (4608 for gate/up, 5120 for down).
@@ -268,6 +300,11 @@ pub const Config = struct {
     /// `schedule` is then just the `[routes]` expert ids; its size and
     /// active-count sections and `route_inverse` are not read.
     direct: bool = false,
+    /// Weight format for operand A (`.mxfp4` packed u4->u8, or `.mxfp8` E4M3).
+    weight_format: WeightFormat = .mxfp4,
+    /// When true (`.before_down`), multiply routing weights inside `swiglu_mxfp8`.
+    /// When false (`.after_down`), routing weights are applied in `reduce.topkWeighted`.
+    scale_rows: bool = true,
 
     /// Rows stored per group in the routed operands: one whole N tile, of
     /// which direct routing fills only the first. A tensor map whose row mode
@@ -337,9 +374,10 @@ pub fn upQuantized(cfg: Config, a: Inputs, route_inverse: zml.Tensor, routing_we
     return .{ .q = result.q, .s = result.s };
 }
 
-/// Down projection storing FP32 `[routes, m]` in token/top-k order.
+/// Down projection storing BF16 `[routes, m]` in token/top-k order.
 pub fn downRows(cfg: Config, a: Inputs, route_inverse: zml.Tensor) zml.Tensor {
     std.debug.assert(cfg.epilogue == .route_rows);
+    std.debug.assert(!cfg.scale_rows);
     return DownRows.call(.{
         .weight = a.weight,
         .schedule = a.schedule,
@@ -352,19 +390,27 @@ pub fn downRows(cfg: Config, a: Inputs, route_inverse: zml.Tensor) zml.Tensor {
 
 /// The two projections share this kernel but get distinct symbols, so a
 /// profile shows them as separate rows instead of one merged entry.
-fn deviceName(comptime epilogue: Epilogue) [:0]const u8 {
-    return switch (epilogue) {
-        .swiglu_mxfp8 => "mxfp4_sm100_persistent_grouped_gemm_up_swiglu",
-        .route_rows => "mxfp4_sm100_persistent_grouped_gemm_down_rows",
+fn deviceName(comptime epilogue: Epilogue, comptime weight_format: WeightFormat) [:0]const u8 {
+    return switch (weight_format) {
+        .mxfp4 => switch (epilogue) {
+            .swiglu_mxfp8 => "mxfp4_sm100_persistent_grouped_gemm_up_swiglu",
+            .route_rows => "mxfp4_sm100_persistent_grouped_gemm_down_rows",
+        },
+        .mxfp8 => switch (epilogue) {
+            .swiglu_mxfp8 => "mxfp8_sm100_persistent_grouped_gemm_up_swiglu",
+            .route_rows => "mxfp8_sm100_persistent_grouped_gemm_down_rows",
+        },
     };
 }
 
 fn buildProgram(b: *B, cfg: Config) cute.FinishError!void {
     return switch (cfg.n) {
         inline 8, 16, 32, 64, 128 => |n| switch (cfg.epilogue) {
-            inline else => |epilogue| buildTiledProgram(b, cfg, comptime Tile.of(n), epilogue),
+            inline else => |epilogue| switch (cfg.weight_format) {
+                inline else => |weight_format| buildTiledProgram(b, cfg, comptime Tile.of(n), epilogue, weight_format),
+            },
         },
-        else => std.debug.panic("unsupported MXFP4 tile N {d}", .{cfg.n}),
+        else => std.debug.panic("unsupported MXFP4/MXFP8 tile N {d}", .{cfg.n}),
     };
 }
 
@@ -404,7 +450,10 @@ fn Layouts(comptime tile: Tile) type {
             );
         }
         fn tmaA(b: *B, cfg: Config) cute.TmaConfig {
-            return .{ .dtype = .f4e2m1fn, .copy_bits = 65536, .global_basis = aBasis(b), .coordinate_layout = aCoord(b, cfg), .coordinate_rank = 3, .format = .u4_unpack_u8 };
+            return switch (cfg.weight_format) {
+                .mxfp4 => .{ .dtype = .f4e2m1fn, .copy_bits = 65536, .global_basis = aBasis(b), .coordinate_layout = aCoord(b, cfg), .coordinate_rank = 3, .format = .u4_unpack_u8 },
+                .mxfp8 => .{ .dtype = .f8e4m3fn, .copy_bits = 131072, .global_basis = aBasis(b), .coordinate_layout = aCoord(b, cfg), .coordinate_rank = 3 },
+            };
         }
         fn tmaB(b: *B, cfg: Config) cute.TmaConfig {
             return .{ .dtype = .f8e4m3fn, .copy_bits = @intCast(tile.bStageBytes() * 8), .global_basis = bBasis(b), .coordinate_layout = bCoord(b, cfg), .coordinate_rank = 3 };
@@ -457,7 +506,7 @@ const EpilogueTypes = struct {
     }
 };
 
-fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue) cute.FinishError!void {
+fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue, comptime weight_format: WeightFormat) cute.FinishError!void {
     @setEvalBranchQuota(20_000);
     std.debug.assert(@rem(cfg.m, 128) == 0);
     std.debug.assert(@rem(cfg.k, 128) == 0);
@@ -469,11 +518,12 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
     const active_memref = b.memrefType(.i32, .gmem, 4, b.layoutType(b.layoutSpec(1, 1)));
     const et = EpilogueTypes.of(b, cfg);
     const i32_type = cute.DType.i32.toMlir(b.ctx);
-    const mma_type = b.blockScaledMmaType(.{ .n = @intCast(tile.n) });
-    const mma_sfb_type = b.blockScaledMmaType(.{ .n = 128 });
+    const mma_kind = comptime weight_format.mmaKind();
+    const mma_type = b.blockScaledMmaType(.{ .kind = mma_kind, .n = @intCast(tile.n) });
+    const mma_sfb_type = b.blockScaledMmaType(.{ .kind = mma_kind, .n = 128 });
 
     // Device ABI. The host function below constructs every non-buffer value.
-    b.beginFunction(deviceName(epilogue), .cuda_kernel);
+    b.beginFunction(deviceName(epilogue, weight_format), .cuda_kernel);
     const d = try b.declareArgs(switch (epilogue) {
         .swiglu_mxfp8 => .{
             .expert_ids = typed(ids_memref),
@@ -537,7 +587,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
     // Everything below reads the schedule and the quantized activations the
     // preceding grid produces, so the whole block waits here.
     b.waitForDependency();
-    buildUmmaDevice(b, cfg, tile, epilogue, d);
+    buildUmmaDevice(b, cfg, tile, epilogue, weight_format, d);
     // The epilogue has written every row this CTA owns.
     b.launchDependents();
     b.endFunction(.{ 192, 1, 1 });
@@ -547,7 +597,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
     // program when constructing typed tensor maps.
     b.beginFunction(public_name, .host);
     const operands = .{
-        .weight = .{ .ptr = cute.DType.i8 },
+        .weight = .{ .ptr = comptime weight_format.hostWeightDtype() },
         .schedule = .{ .ptr = cute.DType.i32 },
         .input_quant = .{ .ptr = cute.DType.f8e4m3fn },
         .weight_scale = .{ .ptr = cute.DType.i32 },
@@ -592,7 +642,7 @@ fn buildTiledProgram(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue:
             .expert_count = shape.expert_count,
         },
     });
-    try buildHostLaunch(b, cfg, tile, epilogue);
+    try buildHostLaunch(b, cfg, tile, epilogue, weight_format);
     b.endFunction(null);
 }
 
@@ -625,12 +675,13 @@ fn HostArgs(comptime epilogue: Epilogue) type {
 
 /// Complete staged shared-memory tensors, as Python's `PipelineTmaUmma`
 /// consumers see them.  Per-stage views are slices of these.
-fn stagedOperands(b: *B, comptime tile: Tile, storage: StageStorage) StagedOperands {
+fn stagedOperands(b: *B, comptime tile: Tile, comptime weight_format: WeightFormat, storage: StageStorage) StagedOperands {
     const L = Layouts(tile);
+    const a_dtype = comptime weight_format.smemDtype();
     const a_full = b.makeView(
-        b.recastSwizzledPointer(storage.a, .i8, .smem, 1024, L.ab_swizzle),
+        b.recastSwizzledPointer(storage.a, a_dtype, .smem, 1024, L.ab_swizzle),
         b.staticLayout(L.aSmem(b, true)),
-        b.memrefTypeFromPointer(b.swizzledPtrTy(.i8, .smem, 1024, L.ab_swizzle) catch @panic("bad A shared pointer"), b.layoutType(L.aSmem(b, true))),
+        b.memrefTypeFromPointer(b.swizzledPtrTy(a_dtype, .smem, 1024, L.ab_swizzle) catch @panic("bad A shared pointer"), b.layoutType(L.aSmem(b, true))),
     );
     const b_full = b.makeView(
         b.recastSwizzledPointer(storage.b, .f8e4m3fn, .smem, 1024, L.ab_swizzle),
@@ -642,15 +693,16 @@ fn stagedOperands(b: *B, comptime tile: Tile, storage: StageStorage) StagedOpera
     return .{ .a = a_full, .b = b_full, .sfa = sfa_full, .sfb = sfb_full };
 }
 
-fn stageBuffersAt(b: *B, comptime tile: Tile, storage: StageStorage, stage_index: V) StageBuffers {
+fn stageBuffersAt(b: *B, comptime tile: Tile, comptime weight_format: WeightFormat, storage: StageStorage, stage_index: V) StageBuffers {
     const L = Layouts(tile);
+    const a_dtype = comptime weight_format.smemDtype();
     // Keep the shared operands as staged tensors and select the current stage
     // with CuTe slicing. This is the representation used by the Python
     // PipelineTmaUmma implementation; rebuilding a memref from a runtime
     // pointer loses the staged descriptor semantics at ring wrap.
-    const full = stagedOperands(b, tile, storage);
+    const full = stagedOperands(b, tile, weight_format, storage);
     const all = cute.AlgebraToken.all;
-    const a = b.slice(full.a, .{ all, all, all, stage_index }, b.memrefTypeFromPointer(b.swizzledPtrTy(.i8, .smem, 1024, L.ab_swizzle) catch @panic("bad A stage pointer"), b.layoutType(L.aSmem(b, false))));
+    const a = b.slice(full.a, .{ all, all, all, stage_index }, b.memrefTypeFromPointer(b.swizzledPtrTy(a_dtype, .smem, 1024, L.ab_swizzle) catch @panic("bad A stage pointer"), b.layoutType(L.aSmem(b, false))));
     const rhs = b.slice(full.b, .{ all, all, all, stage_index }, b.memrefTypeFromPointer(b.swizzledPtrTy(.f8e4m3fn, .smem, 1024, L.ab_swizzle) catch @panic("bad B stage pointer"), b.layoutType(L.bSmem(b, false))));
     // One scale stage is 512 bytes, so slicing a stage out of the ring keeps
     // that alignment, not the array's.
@@ -681,7 +733,8 @@ fn stageBuffersAt(b: *B, comptime tile: Tile, storage: StageStorage, stage_index
 fn issueTmaStage(
     b: *B,
     comptime tile: Tile,
-    comptime reduction_tiles: usize,
+    comptime weight_format: WeightFormat,
+    reduction_tiles: usize,
     partitioned_a_target: cute.View,
     partitioned_b_target: cute.View,
     stage: StageBuffers,
@@ -759,7 +812,7 @@ fn issueTmaStage(
 
     var elected = b.openIf(b.electSync());
     {
-        b.mbarrierArriveExpectTx(stage.load_barrier, tile.transactionBytes());
+        b.mbarrierArriveExpectTx(stage.load_barrier, tile.transactionBytes(weight_format));
         elected.close();
     }
     b.copy(b.setTmaBarrier(exec_a, stage.load_barrier), .{a_source}, .{stage.a_destination}, .{});
@@ -784,7 +837,8 @@ fn accumulatorTmemAt(b: *B, comptime tile: Tile, tmem: V, stage: V) V {
 fn runTmaProducer(
     b: *B,
     comptime tile: Tile,
-    comptime k_tiles: usize,
+    comptime weight_format: WeightFormat,
+    k_tiles: usize,
     storage: StageStorage,
     active: V,
     tiles_m: V,
@@ -839,13 +893,13 @@ fn runTmaProducer(
                 .index = stages.carried[2],
                 .phase = stages.carried[3],
             };
-            const buffers = stageBuffersAt(b, tile, storage, state.index);
+            const buffers = stageBuffersAt(b, tile, weight_format, storage, state.index);
             var pending = b.openIf(stages.carried[0].eq(false));
             {
                 b.mbarrierWait(buffers.mma_barrier, state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
                 pending.close();
             }
-            issueTmaStage(b, tile, k_tiles, partitioned_a_target, partitioned_b_target, buffers, k, tile_m, group, expert, exec_a, exec_b, exec_sfa, exec_sfb);
+            issueTmaStage(b, tile, weight_format, k_tiles, partitioned_a_target, partitioned_b_target, buffers, k, tile_m, group, expert, exec_a, exec_b, exec_sfa, exec_sfb);
             const next_count = stages.carried[1].add(1);
             const next_state = advancePipeline(b, state.index, state.phase, tile.stages);
             const next_ready = peekBarrierIfRemaining(b, storage.mma_barriers, next_count, k_tiles, next_state);
@@ -1109,7 +1163,8 @@ fn makeMxfp4StagedMainloop(
 fn runMmaConsumer(
     b: *B,
     comptime tile: Tile,
-    comptime k_tiles: usize,
+    comptime weight_format: WeightFormat,
+    k_tiles: usize,
     storage: StageStorage,
     tiled_mma: cute.Atom,
     tmem_holding: V,
@@ -1120,7 +1175,7 @@ fn runMmaConsumer(
     // Match Python's construction order: derive A/B UMMA fragments and S2T
     // scale descriptors from the complete staged tensors once.  The K loop
     // slices these compiler-derived descriptors by PipelineState.index.
-    const staged = stagedOperands(b, tile, storage);
+    const staged = stagedOperands(b, tile, weight_format, storage);
     const staged_mainloop = makeMxfp4StagedMainloop(
         b,
         tiled_mma,
@@ -1355,7 +1410,7 @@ fn runEpilogue(
                 b.ptrTy(.f32, .tmem, offsetAlignment(16, @intCast(chunk * chunk_rows), 4)) catch @panic("bad epilogue TMEM pointer"),
             ).value();
             // Route metadata does not depend on the accumulator.
-            const routed = routedLanes(b, tile, operands, group, chunk);
+            const routed = routedLanes(b, tile, epilogue, operands, group, chunk);
             const values = b.tmemLoadVector(chunk_tmem, @intCast(chunk_rows), .{ .num_dp = 32, .num_b = 32, .num_rep = @intCast(chunk_rows) });
             b.fenceTmemLoad();
             if (chunk + 1 == tile_chunks) {
@@ -1417,8 +1472,8 @@ const RoutedLanes = struct {
     weight: ?V,
 };
 
-fn routedLanes(b: *B, comptime tile: Tile, operands: EpilogueOperands, group: V, comptime chunk: usize) RoutedLanes {
-    // Only the up projection applies routing weights.
+fn routedLanes(b: *B, comptime tile: Tile, comptime epilogue: Epilogue, operands: EpilogueOperands, group: V, comptime chunk: usize) RoutedLanes {
+    // Only the up projection applies routing weights when scale_rows is true.
     const weights = operands.routing_weights;
     if (operands.direct) return .{
         .count = b.constant(.i32, 1),
@@ -1427,6 +1482,11 @@ fn routedLanes(b: *B, comptime tile: Tile, operands: EpilogueOperands, group: V,
     };
     const lane = b.threadIdx().x.rem(32);
     const count = operands.group_sizes.get(.{group}, .i32);
+    // In swiglu_mxfp8 with scale_rows == false (.after_down), neither route nor routing weight
+    // is consumed; skip the global route_inverse load completely.
+    if (epilogue == .swiglu_mxfp8 and weights == null) {
+        return .{ .count = count, .route = b.constant(.i32, 0), .weight = null };
+    }
     // Lanes past the tile width alias row 0, which is always live. Wide tiles
     // run one 32-row chunk at a time, so lane `l` holds row `32 * chunk + l`.
     const chunk_rows = comptime tile.chunkRows();
@@ -1504,7 +1564,10 @@ fn swigluRows(b: *B, comptime tile: Tile, storage: StageStorage, operands: Epilo
             // fastmath selects: exp(-g) = 2^(-g * log2 e).
             const exp_neg = b.unaryF32("ex2.approx.ftz.f32", gate.mul(-std.math.log2e));
             var result = up_value.mul(gate).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0)));
-            result = result.mul(b.shuffleIdx(routed.weight.?, c)).to(.bf16).to(.f32);
+            if (routed.weight) |w| {
+                result = result.mul(b.shuffleIdx(w, c));
+            }
+            result = result.to(.bf16).to(.f32);
             // Up lanes hold no activation and must not raise the maxima.
             activation.* = b.select(is_gate, result, b.constant(.f32, 0));
             const maximum = b.warpMaxNonNegative(activation.*.abs());
@@ -1586,10 +1649,11 @@ fn storeTileRows(b: *B, comptime tile: Tile, operands: EpilogueOperands, routed:
     }
 }
 
-fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue, d: anytype) void {
+fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue, comptime weight_format: WeightFormat, d: anytype) void {
     const L = Layouts(tile);
     const n = tile.n;
     const stages = tile.stages;
+    const a_dtype = comptime weight_format.smemDtype();
     // Allocate the complete Python SharedStorage object as one compiler-visible
     // memref. `cute.kernel_smem_size` only accounts for memref allocations;
     // treating every field as an architecture pointer left the launch at zero
@@ -1609,7 +1673,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     const tmem_holding = sharedPointerAt(b, shared_base, tile.tmem_holding, .i32, 8);
     const storage: StageStorage = .{
         .c = sharedPointerAt(b, shared_base, tile.c, .f32, 1024),
-        .a = sharedPointerAt(b, shared_base, tile.a, .i8, 1024),
+        .a = sharedPointerAt(b, shared_base, tile.a, a_dtype, 1024),
         .b = sharedPointerAt(b, shared_base, tile.b, .f8e4m3fn, 1024),
         .sfa = sharedPointerAt(b, shared_base, tile.sfa, .f8e8m0fnu, 1024),
         .sfb = sharedPointerAt(b, shared_base, tile.sfb, .f8e8m0fnu, 1024),
@@ -1663,7 +1727,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         .{ .{ .{ n, 32 }, 1, 4 }, 1, k_tiles, cfg.groups },
         .{ .{ .{ b.basis(1, 1, .{1}), b.basis(1, 1, .{0}) }, 0, b.basis(32, 1, .{0}) }, b.basis(n, 1, .{1}), b.basis(128, 1, .{0}), b.basis(1, 1, .{2}) },
     ));
-    const staged = stagedOperands(b, tile, storage);
+    const staged = stagedOperands(b, tile, weight_format, storage);
     const smem_a_grouped = b.withLayout(staged.a, b.staticLayout(b.layoutSpec(
         .{ .{ .{ 128, 32 }, 1, 4 }, stages },
         .{ .{ .{ 128, 1 }, 0, 32 }, Tile.a_stage_bytes },
@@ -1689,7 +1753,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         one_cta,
         smem_a_grouped,
         .{b.withLayout(mma_a, a_grouped_layout)},
-        b.memrefTypeFromPointer(b.swizzledPtrTy(.i8, .smem, 1024, L.ab_swizzle) catch @panic("bad smem pointer"), b.layoutType(a_partition_layout)),
+        b.memrefTypeFromPointer(b.swizzledPtrTy(a_dtype, .smem, 1024, L.ab_swizzle) catch @panic("bad smem pointer"), b.layoutType(a_partition_layout)),
         &.{b.coordTensorType(3, a_target_layout)},
     );
     const partitioned_b = b.tmaPartition(
@@ -1741,12 +1805,10 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
 
     // Each role walks the same persistent tile sequence independently. The
     // AB and accumulator mbarriers carry all cross-warp dependencies.
+    const reduction_tiles: usize = @intCast(k_tiles);
     var tma_warp = b.openIf(warp.eq(5));
     {
-        switch (k_tiles) {
-            inline 16, 18, 32, 40 => |kt| runTmaProducer(b, tile, kt, storage, active, d.tiles_m, expert_ids, direct, partitioned_a.targets[0], partitioned_b.targets[0], exec_a, exec_b, exec_sfa, exec_sfb),
-            else => std.debug.panic("unsupported MXFP4 reduction tile count {d}", .{k_tiles}),
-        }
+        runTmaProducer(b, tile, weight_format, reduction_tiles, storage, active, d.tiles_m, expert_ids, direct, partitioned_a.targets[0], partitioned_b.targets[0], exec_a, exec_b, exec_sfa, exec_sfb);
         tma_warp.close();
     }
 
@@ -1754,10 +1816,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     {
         // Python's MMA role reaches its own TmemAllocator.wait_for_alloc site.
         b.barrierCtaSyncAligned(2, 160);
-        switch (k_tiles) {
-            inline 16, 18, 32, 40 => |kt| runMmaConsumer(b, tile, kt, storage, tiled_mma, tmem_holding, active, d.tiles_m),
-            else => unreachable,
-        }
+        runMmaConsumer(b, tile, weight_format, reduction_tiles, storage, tiled_mma, tmem_holding, active, d.tiles_m);
         mma_warp.close();
     }
 
@@ -1775,7 +1834,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
             .swiglu_mxfp8 => runEpilogue(b, tile, epilogue, storage, tmem_holding, active, d.tiles_m, direct, .{
                 .group_sizes = view(b, d.group_sizes),
                 .route_inverse = view(b, d.route_inverse),
-                .routing_weights = view(b, d.routing_weights),
+                .routing_weights = if (cfg.scale_rows) view(b, d.routing_weights) else null,
                 .q = view(b, d.q),
                 .s = view(b, d.s),
                 .direct = cfg.direct,
@@ -1793,7 +1852,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     }
 }
 
-fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue) cute.FinishError!void {
+fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: Epilogue, comptime weight_format: WeightFormat) cute.FinishError!void {
     const L = Layouts(tile);
     const host_arg = HostArgs(epilogue);
     const n = tile.n;
@@ -1807,7 +1866,10 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         .{ .{ .{ 16, 4 }, sf_stride }, .{ .{ 0, 1 }, 512 }, .{ 0, sf_stride } },
     );
 
-    const gA = b.makeTensorView(b.recastPointer(b.arg(host_arg.weight), .f4e2m1fn, .gmem, 16), b.staticLayout(a_layout));
+    const gA = switch (weight_format) {
+        .mxfp4 => b.makeTensorView(b.recastPointer(b.arg(host_arg.weight), .f4e2m1fn, .gmem, 16), b.staticLayout(a_layout)),
+        .mxfp8 => b.makeTensorView(b.arg(host_arg.weight), b.staticLayout(a_layout)),
+    };
     // `schedule` is `[group experts | group sizes | active count]`.
     const schedule = b.arg(host_arg.schedule);
     const ids = b.makeTensorView(schedule, b.staticLayout(b.layoutSpec(cfg.groups, 1)));
@@ -1842,8 +1904,9 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     const gSFB = b.makeTensorView(b.recastPointer(b.arg(host_arg.input_scale), .f8e8m0fnu, .gmem, 16), dynamic_sfb_layout);
 
     const zero_tmem = b.intToPtr(0, .f8e8m0fnu, .tmem, 1);
-    const mma = b.makeBlockScaledMma(.{ .n = @intCast(n) }, zero_tmem);
-    const mma_sfb = b.makeBlockScaledMma(.{ .n = 128 }, zero_tmem);
+    const mma_kind = comptime weight_format.mmaKind();
+    const mma = b.makeBlockScaledMma(.{ .kind = mma_kind, .n = @intCast(n) }, zero_tmem);
+    const mma_sfb = b.makeBlockScaledMma(.{ .kind = mma_kind, .n = 128 }, zero_tmem);
 
     const a_smem = b.makeComposedLayout(L.ab_swizzle, 0, L.aSmem(b, false));
     const b_smem = b.makeComposedLayout(L.ab_swizzle, 0, L.bSmem(b, false));
@@ -1866,7 +1929,7 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
     const config = b.makeLaunchConfig(.{
         .grid = .{ one, one, grid_z },
         .block = .{ b.constant(.i32, 192), one, one },
-        .dynamic_smem = b.kernelSmemSize(deviceName(epilogue)),
+        .dynamic_smem = b.kernelSmemSize(deviceName(epilogue, weight_format)),
         .stream = b.cudaStream(),
         .cluster = .{ one, one, one },
         .use_pdl = true,
@@ -1881,7 +1944,7 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         b.staticLayout(b.layoutSpec(cfg.groups, 1)),
     );
     const launch = switch (epilogue) {
-        .swiglu_mxfp8 => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
+        .swiglu_mxfp8 => b.launchEx(deviceName(epilogue, weight_format), config, mainloop ++ .{
             group_sizes,
             b.makeTensorView(b.arg(host_arg.route_inverse), b.staticLayout(b.layoutSpec(cfg.routedRows(), 1))),
             b.makeTensorView(b.arg(host_arg.routing_weights), b.staticLayout(b.layoutSpec(@max(cfg.routes, 1), 1))),
@@ -1889,7 +1952,7 @@ fn buildHostLaunch(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
             b.makeTensorView(b.arg(host_arg.scales), b.staticLayout(b.layoutSpec(.{ cfg.groups, @divExact(activations, 32) * 128 }, .{ @divExact(activations, 32) * 128, 1 }))),
             tiles_m,
         }),
-        .route_rows => b.launchEx(deviceName(epilogue), config, mainloop ++ .{
+        .route_rows => b.launchEx(deviceName(epilogue, weight_format), config, mainloop ++ .{
             group_sizes,
             b.makeTensorView(b.arg(host_arg.route_inverse), b.staticLayout(b.layoutSpec(cfg.routedRows(), 1))),
             b.makeTensorView(b.arg(host_arg.output), b.staticLayout(b.layoutSpec(.{ @max(cfg.routes, 1), cfg.m }, .{ cfg.m, 1 }))),
@@ -1914,10 +1977,38 @@ test "MXFP4 GEMM programs emit their host launch for every tile width" {
             };
             const ir = try program[0].emit(std.testing.allocator, cfg);
             defer std.testing.allocator.free(ir);
-            try std.testing.expect(std.mem.indexOf(u8, ir, deviceName(program[1])) != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, deviceName(program[1], .mxfp4)) != null);
             try std.testing.expect(std.mem.indexOf(u8, ir, "cuda.launch_ex") != null);
             try std.testing.expect(std.mem.indexOf(u8, ir, "make_non_exec_tiled_tma_load") != null);
             try std.testing.expect(std.mem.indexOf(u8, ir, std.fmt.comptimePrint("sm100.mma_bs<128x{d}x32", .{n})) != null);
+        }
+    }
+}
+
+test "MXFP8 GEMM programs emit their host launch for every tile width (GLM-5.4 6144/2048)" {
+    inline for (.{ 8, 16, 32, 64, 128 }) |n| {
+        inline for (.{ .{ UpQuantized, Epilogue.swiglu_mxfp8, 4096, 6144 }, .{ DownRows, Epilogue.route_rows, 6144, 2048 } }) |program| {
+            const cfg: Config = .{
+                .experts = 64,
+                .m = program[2],
+                .n = n,
+                .k = program[3],
+                .groups = 128,
+                .epilogue = program[1],
+                .routes = 512,
+                .direct = n == 8,
+                .weight_format = .mxfp8,
+                .scale_rows = false,
+                .swiglu_limit = null,
+            };
+            const ir = try program[0].emit(std.testing.allocator, cfg);
+            defer std.testing.allocator.free(ir);
+            try std.testing.expect(std.mem.indexOf(u8, ir, deviceName(program[1], .mxfp8)) != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, "cuda.launch_ex") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, "make_non_exec_tiled_tma_load") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, std.fmt.comptimePrint("sm100.mma_bs<128x{d}x32", .{n})) != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, "f8E4M3FN") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ir, "U4_UNPACK_U8") == null);
         }
     }
 }
