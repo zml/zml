@@ -12,7 +12,8 @@ const OneShot = paged_attn.OneShot;
 const maskCacheValues = paged_attn.maskCacheValues;
 const prefill_block = paged_attn.prefill_block;
 const Decode = @import("paged_decode.zig").Decode;
-const paged = @import("tcl.zig").paged;
+const tcl_attention = @import("tcl.zig");
+const paged = tcl_attention.paged;
 
 pub const attention_test = struct {
     pub const Options = struct {
@@ -446,6 +447,46 @@ test "tcl paged attention flash decode of many tokens on furiosa" {
         .{ .prefill = true, .seqs = &.{ .{ 37, 32784 }, .{ 5, 9000 } }, .padding = 2, .poison = .both, .opts = .{ .sliding_window = 1024 } },
         .{ .prefill = true, .seqs = &.{ .{ 70, 32784 }, .{ 0, 0 } }, .padding = 1, .poison = .both, .opts = .{ .sliding_window = 3000 } },
     }, .{ .batch = 2, .hkv = 1, .g = 2, .d = 32 });
+}
+
+test "tcl paged attention bounds flash chunk keys by total score elements" {
+    const cases = [_]struct {
+        rows: i64,
+        query_heads: i64,
+        decode: bool,
+        expected: i64,
+    }{
+        .{ .rows = 2048, .query_heads = 16, .decode = false, .expected = 512 },
+        .{ .rows = 2048, .query_heads = 32, .decode = false, .expected = 256 },
+        .{ .rows = 1024, .query_heads = 32, .decode = false, .expected = 512 },
+        .{ .rows = 2048, .query_heads = 64, .decode = false, .expected = 128 },
+        .{ .rows = 2048, .query_heads = 256, .decode = false, .expected = 64 },
+        .{ .rows = 64, .query_heads = 32, .decode = true, .expected = 4096 },
+        .{ .rows = 256, .query_heads = 32, .decode = true, .expected = 2048 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            case.expected,
+            tcl_attention.flashChunkKeys(128000, case.rows, case.query_heads, 64, case.decode),
+        );
+    }
+}
+
+test "tcl paged attention wide-head prefill compiles and matches reference on furiosa" {
+    if (zml.testing.env().target != .furiosa) return error.SkipZigTest;
+    const seqs = [_][2]i32{
+        .{ 300, 600 },
+        .{ 128, 520 },
+        .{ 64, 260 },
+        .{ 32, 32 },
+        .{ 0, 0 },
+    } ++ @as([11][2]i32, @splat(.{ 32, 128 }));
+    try runCases(64, 256, &.{.{
+        .prefill = true,
+        .seqs = &seqs,
+        .padding = 148,
+        .poison = .both,
+    }}, .{ .batch = 16, .hkv = 8, .g = 4, .d = 128 });
 }
 
 test "tcl paged attention uniform probabilities on furiosa" {
