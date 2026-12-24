@@ -18,66 +18,100 @@ const Tensor = zml.Tensor;
 
 const log = std.log.scoped(.@"zml/nn");
 
-pub const Linear = struct {
-    weight: Tensor,
-    bias: ?Tensor = null,
-    tag: Shape.Tag,
-    quantization: ?Quantization = null,
+pub const Linear = union(enum) {
+    dense: Dense,
+    quantized: Quantized,
 
-    pub fn init(weight: Tensor, bias: ?Tensor, tag: anytype) Linear {
-        return .{
-            .weight = weight,
-            .bias = bias,
-            .tag = zml.Shape.toTag(tag),
-        };
+    pub const Dense = struct {
+        weight: Tensor,
+        bias: ?Tensor = null,
+        tag: Shape.Tag,
+    };
+
+    pub const Quantized = struct {
+        weight: quantization.QuantizedTensor,
+        bias: ?Tensor = null,
+        tag: Shape.Tag,
+        input_quantizer: ?quantization.Quantizer = null,
+    };
+
+    pub fn init(weight_: Tensor, bias_: ?Tensor, tag_: anytype) Linear {
+        return .{ .dense = .{
+            .weight = weight_,
+            .bias = bias_,
+            .tag = zml.Shape.toTag(tag_),
+        } };
     }
 
     pub fn unloadBuffers(self: *zml.Bufferized(Linear)) void {
         zml.Buffer.deinitAll(Linear, self);
     }
 
-    pub fn quantizationScheme(self: Linear) ?Quantization.Scheme {
-        return if (self.quantization) |q| q.scheme else null;
+    pub fn weight(self: Linear) Tensor {
+        return switch (self) {
+            .dense => |dense| dense.weight,
+            .quantized => |quantized| quantized.weight.values,
+        };
     }
 
-    pub fn quantizationScales(self: Linear) ?Tensor {
-        return if (self.quantization) |q| q.scales else null;
+    pub fn bias(self: Linear) ?Tensor {
+        return switch (self) {
+            .dense => |dense| dense.bias,
+            .quantized => |quantized| quantized.bias,
+        };
+    }
+
+    pub fn tag(self: Linear) Shape.Tag {
+        return switch (self) {
+            .dense => |dense| dense.tag,
+            .quantized => |quantized| quantized.tag,
+        };
     }
 
     pub fn forward(self: Linear, x: Tensor, out_dtype: DataType) Tensor {
-        if (self.quantization) |q| {
-            if (quantization.quantizeInput(q, x, self.tag, zml.Compiler.current().platform)) |input| {
-                return self.forwardQuantized(input, out_dtype);
-            }
-            return self.forwardScaled(x.convert(.bf16), null, null, out_dtype);
+        switch (self) {
+            .dense => |dense| {
+                const y = x.dot(dense.weight.convert(x.dtype()), dense.tag, .{ .result = out_dtype });
+                return if (dense.bias) |bias_tensor| y.add(bias_tensor.convert(y.dtype()).broad(y.shape())) else y;
+            },
+            .quantized => |quantized| {
+                // Quantized activations with quantized weights
+                if (quantized.input_quantizer) |input_quantizer| {
+                    return self.forwardQuantized(input_quantizer.quantize(x, quantized.tag), out_dtype);
+                }
+                // Dense activations with quantized weights
+                return forwardScaled(quantized, x.convert(.bf16), null, null, out_dtype);
+            },
         }
-        const y = x.dot(self.weight.convert(x.dtype()), self.tag, .{ .result = out_dtype });
-        return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
 
     /// Apply this layer to reusable quantized activation values and scales.
     /// Convert to output_dtype before adding bias.
-    pub fn forwardQuantized(self: Linear, input: quantization.QuantizedInput, output_dtype: DataType) Tensor {
-        stdx.debug.assert(self.quantization != null, "forwardQuantized requires quantized weights", .{});
-        return self.forwardScaled(input.values, input.scales, input.global_scale, output_dtype);
+    pub fn forwardQuantized(self: Linear, input: quantization.QuantizedTensor, output_dtype: DataType) Tensor {
+        stdx.debug.assert(self == .quantized, "forwardQuantized requires quantized weights", .{});
+        return forwardScaled(self.quantized, input.values, input.scales, input.global_scale, output_dtype);
     }
 
-    fn forwardScaled(self: Linear, lhs: Tensor, lhs_scale: ?Tensor, input_global_scale: ?Tensor, output_dtype: DataType) Tensor {
-        const q = self.quantization.?;
-        const weight_global_scale: ?Tensor = if (q.global_scale) |s| s.asMultiplier() else null;
-        const weight = if (isPackedFp4(q.scheme, self.weight.dtype())) unpackFp4(self.weight, self.tag, self.tag) else self.weight;
-        const scales = if (q.scheme.isMx() and q.scales.dtype() == .u8) q.scales.bitCast(.f8e8m0) else q.scales;
+    fn forwardScaled(self: Quantized, lhs: Tensor, lhs_scale: ?Tensor, input_global_scale: ?Tensor, output_dtype: DataType) Tensor {
+        const weight_values = if (self.weight.values.dtype().bitSizeOf() > self.weight.format.value_dtype.bitSizeOf())
+            unpackFp4(self.weight.values, self.tag, self.tag)
+        else
+            self.weight.values;
+        const scales = if (self.weight.format.scale_dtype == .f8e8m0 and self.weight.scales.dtype() == .u8)
+            self.weight.scales.bitCast(.f8e8m0)
+        else
+            self.weight.scales;
         const acc = scaledDot(
             lhs,
-            weight,
+            weight_values,
             lhs_scale,
             scales,
             output_dtype,
             self.tag,
-            .{ .rhs_scale_swizzled = q.swizzled_scales },
+            .{ .rhs_scale_swizzled = self.weight.swizzled_scales },
         );
-        const y = applyGlobalScale(acc, input_global_scale, weight_global_scale).convert(output_dtype);
-        return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
+        const y = applyGlobalScale(acc, input_global_scale, self.weight.global_scale).convert(output_dtype);
+        return if (self.bias) |bias_tensor| y.add(bias_tensor.convert(y.dtype()).broad(y.shape())) else y;
     }
 };
 
@@ -253,8 +287,20 @@ test "block128 scaled dot layouts" {
 
         fn forward(x: Tensor, w: Tensor, scales: Tensor, fp8: DataType, prequantized: bool) Outputs {
             const weight = w.convert(fp8);
-            const input = quantization.quantizeBlockFp8(x, .k, 128, fp8, .f32);
-            const linear: Linear = .{ .weight = weight, .tag = Shape.toTag(.k), .quantization = .{ .scheme = .fp8_block128, .scales = scales } };
+            const input_quantizer: quantization.Quantizer = .{
+                .format = .{ .value_dtype = fp8, .scale_dtype = .f32, .granularity = .{ .per_group = 128 } },
+                .scale = .{ .method = .amax },
+            };
+            const input = input_quantizer.quantize(x, .k);
+            const linear: Linear = .{ .quantized = .{
+                .weight = .{
+                    .values = weight,
+                    .scales = scales,
+                    .format = .{ .value_dtype = fp8, .scale_dtype = scales.dtype(), .granularity = .{ .per_block = .{ 128, 128 } } },
+                },
+                .tag = Shape.toTag(.k),
+                .input_quantizer = input_quantizer,
+            } };
             return .{
                 .linear = linear.forward(x, .bf16),
                 .linear_expected = dequantize(input.values, input.scales).dot(dequantize(weight, scales), .k, .{}),
@@ -348,18 +394,22 @@ fn scaledDotReference(in: []const Tensor, out_shape: Shape) Tensor {
     return Tensor._result(out_shape, op.result(0));
 }
 
-fn applyGlobalScale(acc: Tensor, igs: ?Tensor, wgs: ?Tensor) Tensor {
-    if (igs == null and wgs == null) {
+fn applyGlobalScale(acc: Tensor, input_global_scale: ?Tensor, weight_global_scale: ?Tensor) Tensor {
+    if (input_global_scale == null and weight_global_scale == null) {
         return acc;
     }
 
     var res = acc.convert(.f32);
-    if (wgs) |w| {
-        res = res.mul(w.convert(.f32).broad(res.shape()));
+    if (weight_global_scale) |weight_scale| {
+        const scale_f32 = weight_scale.convert(.f32);
+        const normalized = if (scale_f32.count() == 1) scale_f32.asScalar() else scale_f32;
+        res = res.mul(normalized.broad(res.shape()));
     }
 
-    if (igs) |i| {
-        res = res.mul(i.convert(.f32).broad(res.shape()));
+    if (input_global_scale) |input_scale| {
+        const scale_f32 = input_scale.convert(.f32);
+        const normalized = if (scale_f32.count() == 1) scale_f32.asScalar() else scale_f32;
+        res = res.mul(normalized.broad(res.shape()));
     }
 
     return res.convert(acc.dtype());
