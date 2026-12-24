@@ -375,7 +375,7 @@ the `tt.splat` alone.
 
 | Method                       | Effect                                                      |
 |------------------------------|-------------------------------------------------------------|
-| `v.expandDims(axis)` / `b.expandDims(v, axis)` | `tt.expand_dims` — insert a size-1 axis at `axis`. Mirrors `v[:, None]` (`axis=1`) / `v[None, :]` (`axis=0`). |
+| `v.expandDims(axis)` / `b.expandDims(v, axis)` | `tt.expand_dims` — insert a size-1 axis at `axis` (negative counts from result rank `rank + 1`; scalars splat to `[1]`). Mirrors `v[:, None]` (`axis=1`) / `v[None, :]` (`axis=0`). |
 | `b.broadcastTo(v, shape)`    | `tt.broadcast` — explicit broadcast (size-1 dims → target). Rarely needed; auto-broadcast handles it. |
 | `.splatTo(shape)`            | `tt.splat` this scalar to the given shape.                  |
 | `.addPtr(offset)`            | `tt.addptr`; `offset` can be a Value or a comptime int.     |
@@ -568,7 +568,7 @@ const offs = b.arange(0, BLOCK, .i64);
 | `b.zeros(shape, dtype)`                | `tl.zeros(shape, dtype=dtype)`.                  |
 | `b.ones(shape, dtype)`                 | Ones tensor.                                     |
 | `b.splat(value, shape)`                | `tl.splat`; accepts Value or comptime scalar.    |
-| `b.expandDims(v, axis)` / `v.expandDims(axis)` | `tt.expand_dims` — insert a size-1 axis. Mirrors `v[:, None]` (`axis=1`) / `v[None, :]` (`axis=0`). |
+| `b.expandDims(v, axis)` / `v.expandDims(axis)` | `tt.expand_dims` — insert a size-1 axis (negative counts from result rank `rank + 1`; scalars splat to `[1]`). Mirrors `v[:, None]` (`axis=1`) / `v[None, :]` (`axis=0`). |
 | `b.mask2d(cond_m, cond_n, _, _)`       | `cond_m[:, None] & cond_n[None, :]` — emits the `(m,1) & (1,n)` form; auto-broadcast at the next consumer. |
 | `b.lift(value)`                        | Wrap a Zig scalar as a DSL Value; dtype inferred from source. |
 | `b.constant(dtype, value)`             | Wrap a Zig scalar as a DSL Value of a specific `DType`. |
@@ -620,7 +620,7 @@ so user code never constructs `*const mlir.Type` manually:
 | `b.dot(a, b, acc)` / `b.dotOpts(a, b, acc, opts)`   | `acc.type_()`.                              |
 | `b.dotScaled(...)` / `b.dotScaledOpts(...)`         | `acc.type_()`.                              |
 | `b.reshape(src, new_shape)` / `b.reshapeOpts(...)`  | `new_shape` + `src` element type.           |
-| `b.gather(src, indices, axis)`                      | `indices` shape + `src` element type.       |
+| `b.gather(src, indices, axis)`                      | Integer indices must match the source rank and all dimensions except the gather axis. The result has the shape of `indices` and element type of `src`.       |
 | `b.histogram(src, num_bins)` / `b.histogramOpts(...)` | `tensor<num_bins x i32>`.                 |
 | `b.fpToFp(src, out_dtype)` / `b.fpToFpOpts(...)`    | `src` shape + `out_dtype`.                  |
 | `b.convertf(src, out_dtype)` / `b.convertfOpts(...)`| `src` shape + `out_dtype`.                  |
@@ -712,12 +712,16 @@ no more hand-rolled combiner closures for the common cases.
 > `Value.minimum`). Mismatched ops here cause subtle TTIR/LLIR diffs vs
 > Python and are a frequent porting bug.
 
-When `.keep_dims = true`, the DSL inserts a trailing
-`tt.expand_dims` / `splat` so the result shape matches the input rank with a
-size-1 reduced axis (matching Python Triton). For `axis = null` (the default),
-the reduction goes through a `tt.reshape allow_reorder` first — even on rank-1
-input — so the layout-assignment pass picks the same reduction-friendly
-layout Python's frontend gets.
+Reductions and scans accept axes in `[-rank, rank)`. Negative axes count
+from the end, so `-1` selects the last dimension. Scalars have no valid
+explicit axis. With `.keep_dims = true`, the DSL restores the reduced axis
+at size 1 using `tt.expand_dims` or `tt.splat` for a scalar result.
+
+For `axis = null` (the reduction default), the DSL flattens the input with
+`tt.reshape allow_reorder` even for rank-1 inputs. With `.keep_dims = true`,
+it splats the result to size 1 in every original dimension. Current upstream
+Triton also flattens the input, but ignores the Python `can_reorder` argument
+and omits the `allow_reorder` attribute.
 
 For custom combiners, use the low-level `b.reduce(ctx, .{ .src, .axis, .elem,
 .result, .combine })` and `b.scan(ctx, .{ .src, .axis, .elem, .result,
@@ -1044,11 +1048,10 @@ Prefer `zml.kernel.triton.Kernel(Config, spec)` for the common case.
 | `tl.histogram(x, num_bins)`                   | `b.histogram(x, num_bins)`                                         |
 | `tl.histogram(x, num_bins, mask=m)`           | `b.histogramOpts(x, num_bins, .{ .mask = m })`                     |
 | `tl.reshape(x, shape)`                        | `b.reshape(x, &.{ ...shape })`                                     |
-| `tl.reshape(x, shape, can_reorder=True)`      | `b.reshapeOpts(x, &.{ ...shape }, .{ .can_reorder = true })`       |
 | `tl.cast(x, tl.bfloat16)`                     | `b.cast(x, .bf16)` (or fluent `x.to(.bf16)`)                       |
 | `tl.cast(x, tl.bf16, fp_downcast_rounding="rtne")` | `b.castOpts(x, .bf16, .{ .fp_downcast_rounding = .rtne })`     |
 | `tl.cast(x, tl.int32, bitcast=True)`          | `b.castOpts(x, .i32, .{ .bitcast = true })`                        |
-| `src[indices]` (gather)                       | `b.gather(src, indices, axis)`                                     |
+| `tl.gather(src, indices, axis)`                | `b.gather(src, indices, axis)`                                     |
 | `tl.trans(x, dims)` / `tl.permute(x, dims)`   | `b.trans(x, order)` / `b.permute(x, order)`                        |
 | `tl.cat(a, b)`                                | `b.cat(a, b)` (dim=0 default)                                      |
 | `tl.cat(a, b, can_reorder=True)`              | `b.catOpts(a, b, .{ .can_reorder = true })`                        |

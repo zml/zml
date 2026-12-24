@@ -152,6 +152,34 @@ pub fn grid_dim(ctx: *mlir.Context, dim: Dim, location: *const mlir.Location) *m
     return idOp(ctx, "gpu.grid_dim", dim, location);
 }
 
+pub fn subgroup_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "gpu.subgroup_id", .{
+        .results = .{ .flat = &.{.index(ctx)} },
+        .location = location,
+    });
+}
+
+pub fn lane_id(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "gpu.lane_id", .{
+        .results = .{ .flat = &.{.index(ctx)} },
+        .location = location,
+    });
+}
+
+pub fn subgroup_size(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "gpu.subgroup_size", .{
+        .results = .{ .flat = &.{.index(ctx)} },
+        .location = location,
+    });
+}
+
+pub fn num_subgroups(ctx: *mlir.Context, location: *const mlir.Location) *mlir.Operation {
+    return mlir.Operation.make(ctx, "gpu.num_subgroups", .{
+        .results = .{ .flat = &.{.index(ctx)} },
+        .location = location,
+    });
+}
+
 /// `gpu.shuffle`: `value` from lane `offset` (per `mode`) within `width` lanes,
 /// and whether that lane was valid (i1).
 pub fn shuffle(ctx: *mlir.Context, value: *const mlir.Value, offset: *const mlir.Value, width: *const mlir.Value, mode: ShuffleMode, location: *const mlir.Location) *mlir.Operation {

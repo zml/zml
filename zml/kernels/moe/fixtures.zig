@@ -173,7 +173,7 @@ pub fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row
         }
         switch (backend) {
             .cute => {
-                projection.weight = packFp4Bytes(projection.weight);
+                if (scheme != .mxfp8) projection.weight = packFp4Bytes(projection.weight);
                 const q = &projection.quantization.?;
                 if (scheme == .nvfp4) {
                     q.scales = q.scales.bitCast(.u8);

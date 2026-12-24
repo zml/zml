@@ -16,6 +16,7 @@ zig_library(
         "//zml/kernels/paged_attention/stablehlo",
         "//zml/kernels/paged_attention/tcl",
         "//zml/kernels/paged_attention/triton",
+        "//zml/kernels/paged_attention/xegpu",
     ],
 )
 

@@ -63,6 +63,7 @@ zig_library(
         "//dsl/mosaic_tpu:builder",
         "//dsl/tcl:builder",
         "//dsl/triton:builder",
+        "//dsl/xegpu:builder",
         "//ffi:zig",
         "//mlir",
         "//mlir/dialects/func",

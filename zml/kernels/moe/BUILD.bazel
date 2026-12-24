@@ -50,3 +50,15 @@ zig_test(
         "//zml/kernels/moe/stablehlo",
     ],
 )
+
+zig_test(
+    name = "mxfp8_sharded_test",
+    main = "mxfp8_sharded_test.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":fixtures",
+        "//zml",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/stablehlo",
+    ],
+)

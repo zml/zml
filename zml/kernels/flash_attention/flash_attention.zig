@@ -6,6 +6,7 @@ const nn = @import("zml/nn");
 pub const cute = @import("zml/kernels/flash_attention/cute");
 pub const metal = @import("zml/kernels/flash_attention/metal");
 pub const nki = @import("zml/kernels/flash_attention/nki");
+pub const xegpu = @import("zml/kernels/flash_attention/xegpu");
 const zml = @import("zml/core");
 const Options = @import("zml/attention/options");
 
@@ -18,7 +19,8 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
         .neuron => true,
         .metal => true,
         .cuda => if (cute.isAvailable(platform)) true else false,
-        .cpu, .rocm, .tpu, .oneapi, .furiosa => false,
+        .oneapi => xegpu.isAvailable(platform),
+        .cpu, .rocm, .tpu, .furiosa => false,
     };
 }
 
@@ -26,13 +28,15 @@ pub const Backend = enum {
     cute,
     nki,
     metal,
+    xegpu,
 
     pub fn auto(platform: *const zml.Platform) Backend {
         return switch (platform.target) {
             .neuron => .nki,
             .metal => .metal,
             .cuda => .cute,
-            .cpu, .rocm, .tpu, .oneapi, .furiosa => stdx.debug.panic("Flash attention is not available on the {} platform", .{platform.target}),
+            .oneapi => .xegpu,
+            .cpu, .rocm, .tpu, .furiosa => stdx.debug.panic("Flash attention is not available on the {} platform", .{platform.target}),
         };
     }
 
@@ -41,6 +45,7 @@ pub const Backend = enum {
             .cute => cute.isAvailable(platform),
             .nki => platform.target == .neuron,
             .metal => platform.target == .metal,
+            .xegpu => xegpu.isAvailable(platform),
         };
     }
 };
@@ -49,17 +54,20 @@ pub const Parameters = union(Backend) {
     cute: void,
     nki: nki.Parameters,
     metal: void,
+    xegpu: void,
 
     pub const InitOptions = union(Backend) {
         cute: void,
         nki: nki.Parameters,
         metal: void,
+        xegpu: void,
 
         pub fn fromBackend(backend: Backend) InitOptions {
             return switch (backend) {
                 .cute => .{ .cute = {} },
                 .nki => .{ .nki = .init() },
                 .metal => .{ .metal = {} },
+                .xegpu => .{ .xegpu = {} },
             };
         }
     };
@@ -69,6 +77,7 @@ pub const Parameters = union(Backend) {
             .cute => .{ .cute = {} },
             .nki => |v| .{ .nki = v },
             .metal => .{ .metal = {} },
+            .xegpu => .{ .xegpu = {} },
         };
     }
 };
@@ -77,17 +86,20 @@ pub const Metadata = union(Backend) {
     cute: void,
     nki: void,
     metal: metal.Metadata,
+    xegpu: void,
 
     pub const InitOptions = union(Backend) {
         cute: void,
         nki: void,
         metal: void,
+        xegpu: void,
 
         pub fn fromBackend(backend: Backend) InitOptions {
             return switch (backend) {
                 .cute => .{ .cute = {} },
                 .nki => .{ .nki = {} },
                 .metal => .{ .metal = {} },
+                .xegpu => .{ .xegpu = {} },
             };
         }
     };
@@ -97,6 +109,7 @@ pub const Metadata = union(Backend) {
             .cute => .{ .cute = {} },
             .nki => .{ .nki = {} },
             .metal => .{ .metal = .init() },
+            .xegpu => .{ .xegpu = {} },
         };
     }
 
@@ -104,6 +117,7 @@ pub const Metadata = union(Backend) {
         return switch (self) {
             .cute => .{ .cute = {} },
             .nki => .{ .nki = {} },
+            .xegpu => .{ .xegpu = {} },
             inline else => |v, tag| @unionInit(zml.Bufferized(Metadata), @tagName(tag), try v.initBuffer(io, platform)),
         };
     }
@@ -112,6 +126,7 @@ pub const Metadata = union(Backend) {
         switch (self.*) {
             .cute => {},
             .nki => {},
+            .xegpu => {},
             .metal => |*v| metal.Metadata.deinitBuffer(v),
         }
     }
@@ -135,5 +150,6 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
         // The NKI kernel is causal only.
         .nki => if (opts.causal) nki.attention(q, k, v, token_index, parameters.nki) else nn.sdpa(q, k, v, .{}),
         .metal => metal.attention(q, k, v, token_index, metadata.metal, opts.causal),
+        .xegpu => xegpu.attention(q, k, v, token_index, opts.causal),
     };
 }
