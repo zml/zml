@@ -55,6 +55,17 @@ pub fn isMxfp4Supported(platform: *const zml.Platform) bool {
     };
 }
 
+pub fn isMxfp8Supported(platform: *const zml.Platform) bool {
+    return switch (arch(platform) orelse return false) {
+        .sm10x => true,
+        .sm120 => false,
+    };
+}
+
+pub fn supportsMxfp8Shapes(hidden: i64, intermediate: i64) bool {
+    return sm10x.supportsMxShapes(hidden, intermediate);
+}
+
 fn currentArch() Arch {
     return arch(zml.Compiler.current().platform) orelse @panic("cute backend requires an SM100, SM103 or SM120 GPU");
 }
@@ -107,6 +118,21 @@ pub fn fusedExperts(
             }
             break :blk .mxfp4;
         },
+        .mxfp8 => blk: {
+            stdx.debug.assert(currentArch() == .sm10x, "cute MXFP8 backend requires SM100/SM103", .{});
+            stdx.debug.assert(gate_up.weight.dtype() == .f8e4m3fn and down.weight.dtype() == .f8e4m3fn, "cute MXFP8 backend expects f8e4m3fn weights, got {} and {}", .{ gate_up.weight.dtype(), down.weight.dtype() });
+            stdx.debug.assert(options.activation == .swiglu, "cute SM10x MXFP8 backend only accepts swiglu activation, got {}", .{options.activation});
+            stdx.debug.assert(options.normalize.per_route_after_down == null, "cute SM10x MXFP8 backend does not support per_route_after_down normalization", .{});
+            const h = down.weight.dim(1);
+            const e = gate_up.weight.dim(.expert);
+            sm10x.validateMxShapes(h, intermediate);
+            stdx.debug.assert(gate_up.weight.dim(2) == h and down.weight.dim(2) == intermediate, "cute MXFP8 expects unpacked weights [e, 2*inter, h] and [e, h, inter], got {f} and {f}", .{ gate_up.weight.shape(), down.weight.shape() });
+            stdx.debug.assert(gq.scales.dtype() == .i32 and dq.scales.dtype() == .i32, "cute MXFP8 expects packed i32 MN-major E8M0 scale words, got {} and {}", .{ gq.scales.dtype(), dq.scales.dtype() });
+            stdx.debug.assert(gq.scales.rank() == 3 and gq.scales.dim(0) == e and gq.scales.dim(1) == @divExact(h, 128) and gq.scales.dim(2) == 2 * intermediate, "cute MXFP8 gate_up scales must be [{}, {}, {}], got {f}", .{ e, @divExact(h, 128), 2 * intermediate, gq.scales.shape() });
+            stdx.debug.assert(dq.scales.rank() == 3 and dq.scales.dim(0) == e and dq.scales.dim(1) == @divExact(intermediate, 128) and dq.scales.dim(2) == h, "cute MXFP8 down scales must be [{}, {}, {}], got {f}", .{ e, @divExact(intermediate, 128), h, dq.scales.shape() });
+            stdx.debug.assert(gq.global_scale == null and dq.global_scale == null, "cute MXFP8 backend does not support global_scale", .{});
+            break :blk .mxfp8;
+        },
         .nvfp4 => blk: {
             stdx.debug.assert(options.activation != .relu2 and options.normalize.per_route_after_down == null, "cute NVFP4 does not support relu2 or per-route normalization", .{});
             stdx.debug.assert(gq.swizzled_scales and dq.swizzled_scales, "cute NVFP4 backend expects swizzled block scales", .{});
@@ -129,7 +155,7 @@ pub fn fusedExperts(
                 .act = .{ scale(gq.input_scale), scale(dq.input_scale) },
             } };
         },
-        else => stdx.debug.panic("cute backend only supports mxfp4 and nvfp4 quantization, got {}", .{gq.scheme}),
+        else => stdx.debug.panic("cute backend only supports mxfp4, mxfp8 and nvfp4 quantization, got {}", .{gq.scheme}),
     };
 
     const hidden = down.weight.dim(1);
@@ -159,6 +185,25 @@ pub fn fusedExperts(
                 }),
             };
         },
+        .mxfp8 => sm10x.forwardMxfp8(.{
+            .tokens = tokens,
+            .hidden = hidden,
+            .intermediate = intermediate,
+            .experts = experts,
+            .global_experts = @intCast(routing.global_num_experts),
+            .topk = topk,
+            .swiglu_limit = options.activation.swiglu.limit,
+            .routing_weight_placement = options.routing_weight_placement,
+            .inputs = .{
+                .x = input.reshape(.{ tokens, hidden }),
+                .routing_weights = routing_weights,
+                .w1 = gate_up.weight,
+                .s1 = gq.scales,
+                .w2 = down.weight,
+                .s2 = dq.scales,
+                .ids = ids,
+            },
+        }),
         .nvfp4 => |f| nvfp4: {
             const a: common.Nvfp4Inputs = .{
                 .x = input.reshape(.{ tokens, hidden }),
@@ -194,6 +239,7 @@ pub fn fusedExperts(
 /// weights.
 const Format = union(enum) {
     mxfp4,
+    mxfp8,
     nvfp4: struct {
         alpha1: zml.Tensor,
         alpha2: zml.Tensor,
