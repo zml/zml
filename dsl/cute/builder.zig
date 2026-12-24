@@ -789,8 +789,8 @@ pub const BlockScaledMma = struct {
     tiled: Atom,
 };
 
-/// SS, K-major SM100 block-scaled MMA instruction with FP4 weights as A.
-/// The instruction `kind` fixes B, the scales and K.
+/// SS, K-major SM100 block-scaled MMA instruction.
+/// The instruction `kind` fixes A, B, the scales and K.
 pub const BlockScaledMmaConfig = struct {
     kind: Kind = .mxfp4_mxfp8,
     /// M is 128 for one CTA, or 128 or 256 for a CTA pair.
@@ -802,6 +802,9 @@ pub const BlockScaledMmaConfig = struct {
         /// MXFP4 weights x MXFP8 activations: E8M0 scales every 32
         /// elements, K = 32 (PTX `kind::mxf8f6f4`).
         mxfp4_mxfp8,
+        /// MXFP8 weights x MXFP8 activations: E8M0 scales every 32
+        /// elements, K = 32 (PTX `kind::mxf8f6f4`).
+        mxfp8_mxfp8,
         /// NVFP4 x NVFP4: E4M3 scales every 16 elements, K = 64 (PTX
         /// `kind::mxf4nvf4.block16`).
         nvfp4_nvfp4,
@@ -812,28 +815,35 @@ pub const BlockScaledMmaConfig = struct {
 
     pub fn k(self: BlockScaledMmaConfig) u16 {
         return switch (self.kind) {
-            .mxfp4_mxfp8 => 32,
+            .mxfp4_mxfp8, .mxfp8_mxfp8 => 32,
             .nvfp4_nvfp4, .mxfp4_mxfp4 => 64,
+        };
+    }
+
+    fn aType(self: BlockScaledMmaConfig) DType {
+        return switch (self.kind) {
+            .mxfp8_mxfp8 => .f8e4m3fn,
+            .mxfp4_mxfp8, .nvfp4_nvfp4, .mxfp4_mxfp4 => .f4e2m1fn,
         };
     }
 
     fn bType(self: BlockScaledMmaConfig) DType {
         return switch (self.kind) {
-            .mxfp4_mxfp8 => .f8e4m3fn,
+            .mxfp4_mxfp8, .mxfp8_mxfp8 => .f8e4m3fn,
             .nvfp4_nvfp4, .mxfp4_mxfp4 => .f4e2m1fn,
         };
     }
 
     fn scaleType(self: BlockScaledMmaConfig) DType {
         return switch (self.kind) {
-            .mxfp4_mxfp8, .mxfp4_mxfp4 => .f8e8m0fnu,
+            .mxfp4_mxfp8, .mxfp8_mxfp8, .mxfp4_mxfp4 => .f8e8m0fnu,
             .nvfp4_nvfp4 => .f8e4m3fn,
         };
     }
 
     fn vecSize(self: BlockScaledMmaConfig) u8 {
         return switch (self.kind) {
-            .mxfp4_mxfp8, .mxfp4_mxfp4 => 32,
+            .mxfp4_mxfp8, .mxfp8_mxfp8, .mxfp4_mxfp4 => 32,
             .nvfp4_nvfp4 => 16,
         };
     }
@@ -2536,7 +2546,7 @@ pub const Builder = struct {
             .numCta = ctaCount(cfg.cta_group),
             .aMajor = .k,
             .bMajor = .k,
-            .aType = DType.f4e2m1fn.toMlir(self.ctx),
+            .aType = cfg.aType().toMlir(self.ctx),
             .bType = cfg.bType().toMlir(self.ctx),
             .cType = DType.f32.toMlir(self.ctx),
             .sfType = cfg.scaleType().toMlir(self.ctx),
