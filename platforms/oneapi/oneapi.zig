@@ -32,10 +32,6 @@ fn setupOneAPIEnv(driver_path: [:0]const u8) void {
     _ = c.setenv("CCL_LOG_LEVEL", c.getenv("CCL_LOG_LEVEL") orelse "error", 1);
     _ = c.setenv("CCL_ATL_TRANSPORT", "ofi", 1);
     _ = c.setenv("FI_PROVIDER", "shm", 1);
-    // collective-permute through oneccl recv/send often relies on sycl d2d memcpy underneath,
-    // that doesn't work because of peer residency likely this:
-    // https://github.com/intel/compute-runtime/issues/953
-    _ = c.setenv("XLA_ONECCL_COLLECTIVE_PERMUTE_BYPASS_SYCL_P2P", "1", 1);
     _ = c.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:*", 0);
     _ = c.setenv("ZE_ENABLE_ALT_DRIVERS", driver_path, 0);
 }
