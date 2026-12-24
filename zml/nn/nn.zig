@@ -1775,12 +1775,13 @@ pub const GatedDeltaNet = struct {
         };
     }
 
-    /// Processes a sequence with Gated Delta Net recurrence using `stablehlo.while`.
+    /// Processes a sequence with Gated Delta Net recurrence. Sequences longer than one position
+    /// go through the chunked form, with a `stablehlo.while` over chunks of up to 64 positions.
     ///
     /// Shapes:
     /// - `queries`, `keys`: .{ .s, .h, .k }
     /// - `values`, `outputs`: .{ .s, .h, .v }
-    /// - `alphas`, `betas`: .{ .s, .h }
+    /// - `alphas`, `betas`: .{ .s, .h }, with `alphas` = exp(g) in (0, 1]
     /// - `initial_state.s`: .{ .h, .v, .k }
     /// - `active_length`: integer scalar
     pub fn forward(
@@ -1807,21 +1808,190 @@ pub const GatedDeltaNet = struct {
         };
         validateInitialState(gdn, state);
 
-        const final_state = if (queries.dim(.s) == 1) blk: {
-            // avoids a `stablehlo.while`, which costs a host sync per call on GPU.
-            const next = gdn.body(state);
-            const run = gdn.cond(state);
-            break :blk GatedDeltaNet.State{
-                .s = run.broad(state.s.shape()).select(next.s, state.s),
-                .outputs = run.broad(state.outputs.shape()).select(next.outputs, state.outputs),
-                .step = run.select(next.step, state.step),
-            };
-        } else ops.@"while"(GatedDeltaNet, gdn, state);
+        if (queries.dim(.s) > 1) return gdn.chunked(initial_state.s);
 
+        const next = gdn.body(state);
+        const run = gdn.cond(state);
         return .{
-            .outputs = final_state.outputs,
-            .state = .{ .s = final_state.s },
+            .outputs = run.broad(state.outputs.shape()).select(next.outputs, state.outputs),
+            .state = .{ .s = run.broad(state.s.shape()).select(next.s, state.s) },
         };
+    }
+
+    const chunk_len = 64;
+    /// The chunked form replaces the step-by-step dot products with matmuls: keep them at f32
+    /// precision (no TF32 on GPU), so it matches the recurrence to f32 rounding.
+    const precise: Tensor.DotOpts = .{ .accumulation = .f32 };
+
+    /// Chunked form of the recurrence, as flash-linear-attention's `chunk_gated_delta_rule`:
+    /// within a chunk the delta rule is solved in closed form (WY representation), so only the
+    /// state update between chunks is sequential.
+    fn chunked(gdn: GatedDeltaNet, initial_s: Tensor) Output {
+        const dt = gdn.queries.dtype();
+        const seq_len = gdn.queries.dim(.s);
+        // Short sequences (speculative decoding) take one smaller chunk.
+        const len: i64 = @min(chunk_len, std.math.ceilPowerOfTwoAssert(u64, @intCast(seq_len)));
+        const num_chunks = std.math.divCeil(i64, seq_len, len) catch unreachable;
+        const padding = num_chunks * len - seq_len;
+
+        const position: Tensor = .iota(.init(.{ .s = seq_len }, .i32), .s);
+        const active_length = gdn.active_length
+            .convert(.i32)
+            .maximum(.scalar(0, .i32))
+            .minimum(.scalar(seq_len, .i32));
+        const active = position.cmp(.LT, active_length.broad(position.shape()));
+
+        const q = toChunks(gdn.queries, active, len, padding);
+        const k = toChunks(gdn.keys, active, len, padding);
+        const v = toChunks(gdn.values, active, len, padding);
+        const b = toChunks(gdn.betas, active, len, padding);
+        // Decay from the start of the chunk: g[t] = log(alpha[0] * ... * alpha[t]). The floor keeps
+        // log(alpha) finite, so the differences of its cumulative sums are never inf - inf.
+        const g = toChunks(gdn.alphas.maximum(.scalar(1e-30, dt)).log(), active, len, padding).cumulativeSum(.t);
+        const g_last = g.slice(.t, .single(len - 1));
+
+        // .{ .c, .h, .t, .j } matrices: row t attends to column j <= t, decayed by exp(g[t] - g[j]).
+        const k_j = k.rename(.{ .t = .j });
+        const qk = q.dot(k_j, .k, precise);
+        const mat = qk.shape();
+        const causal = Tensor.iota(mat.withDtype(.i32), .t).cmp(.GE, Tensor.iota(mat.withDtype(.i32), .j));
+        const decay = causal.select(g.broad(mat).sub(g.rename(.{ .t = .j }).broad(mat)).exp(), .scalar(0, dt));
+
+        // WY representation, .{ .c, .h, .t, .v }: u = T @ (v * beta), then w = T @ (k * beta * exp(g)).
+        const t_inv = wyInverse(k.dot(k_j, .k, precise).mul(decay).mul(b.broad(mat)));
+        const wy = t_inv.dot(Tensor.concatenate(&.{
+            v.mul(b.broad(v.shape())),
+            k.mul(b.mul(g.exp()).broad(k.shape())).rename(.{ .k = .v }),
+        }, .v).rename(.{ .t = .j }), .j, precise);
+
+        // Rows of the matmul with the corrected values: the causal attention, then the keys
+        // decayed to the end of the chunk (transposed, they update the state).
+        const k_end = k.mul(g_last.broad(g.shape()).sub(g).exp().broad(k.shape()));
+        const chunks: GatedDeltaNetChunks = .{
+            .q = q.mul(g.exp().broad(q.shape())).transpose(mat.rename(.{ .j = .k })),
+            .mix = Tensor.concatenate(&.{
+                qk.mul(decay).rename(.{ .t = .r }),
+                k_end.rename(.{ .t = .j, .k = .r }).transpose(mat.rename(.{ .t = .r })),
+            }, .r),
+            .decay = g_last.exp(),
+            .value_dim = gdn.values.dim(.v),
+        };
+
+        // The loop keeps the state as .{ .k, .v }, the layout its matmuls produce.
+        const s_kv = initial_s.swapAxes(.v, .k);
+        const outputs, const final_s = if (num_chunks == 1) blk: {
+            const out, const s = chunks.step(s_kv, wy.squeeze(.c), .single(0));
+            break :blk .{ out.insertAxes(.t, .{.c}), s };
+        } else blk: {
+            const final = ops.@"while"(GatedDeltaNetChunks, chunks, .{
+                .s = s_kv,
+                .wy = wy,
+                .chunk = .scalar(0, .i32),
+            });
+            break :blk .{ final.wy.slice(.v, .{ .end = chunks.value_dim }), final.s };
+        };
+
+        const out = outputs.contiguous(.{ .c, .t }).merge(.{ .s = .{ .c, .t } }).slice(.s, .{ .end = seq_len });
+        return .{
+            .outputs = out.transpose(gdn.values.shape()),
+            .state = .{ .s = final_s.transpose(initial_s.shape()) },
+        };
+    }
+
+    /// T = (I + L)^-1 for each strictly lower .{ .c, .h, .t, .j } matrix L. Only the strictly lower
+    /// part of `l` is read.
+    /// Doubles the inverted diagonal blocks: [[A, 0], [B, C]]^-1 = [[A^-1, 0], [-C^-1 B A^-1, C^-1]].
+    /// Unlike a Neumann series, every intermediate is a block of T, which stays bounded.
+    /// Dots only: `stablehlo.triangular_solve` is not available everywhere (Metal).
+    fn wyInverse(l: Tensor) Tensor {
+        const levels = std.math.log2_int(u64, @intCast(l.dim(.t)));
+        // lower[i]: for each pair of diagonal blocks of size 2^i, the block below the first one.
+        var lower: [std.math.log2_int(u64, chunk_len)]Tensor = undefined;
+        // .{ .c, .h, .n, .i, .j }: the diagonal blocks of l, then of its inverse.
+        var blocks = l.splitAxis(.t, .{ .n = 1, .i = .auto });
+        var level: usize = levels;
+        while (level > 0) {
+            level -= 1;
+            const size: i64 = @as(i64, 1) << @intCast(level);
+            const first: Tensor.Slice = .{ .end = size };
+            const second: Tensor.Slice = .{ .start = size };
+            lower[level] = blocks.slice(.i, second).slice(.j, first);
+            blocks = Tensor.concatenate(&.{
+                blocks.slice(.i, first).slice(.j, first).insertAxes(.i, .{.r}),
+                blocks.slice(.i, second).slice(.j, second).insertAxes(.i, .{.r}),
+            }, .r).merge(.{ .n = .{ .n, .r } });
+        }
+
+        var inv = Tensor.scalar(1, l.dtype()).broad(blocks.shape());
+        for (lower[0..levels]) |b| {
+            const pairs = inv.splitAxis(.n, .{ .n = .auto, .r = 2 });
+            const a_inv = pairs.slice(.r, .single(0));
+            const c_inv = pairs.slice(.r, .single(1));
+            const b_inv = c_inv.rename(.{ .j = .m }).dot(b.rename(.{ .i = .m }), .m, precise)
+                .rename(.{ .j = .m }).dot(a_inv.rename(.{ .i = .m }), .m, precise).negate();
+            inv = Tensor.concatenate(&.{
+                Tensor.concatenate(&.{ a_inv, Tensor.zeroes(a_inv.shape()) }, .j),
+                Tensor.concatenate(&.{ b_inv, c_inv }, .j),
+            }, .i);
+        }
+        return inv.squeeze(.n).rename(.{ .i = .t });
+    }
+
+    /// Zeroes the positions past active_length, so that they neither decay nor update the state,
+    /// and get zero outputs, whatever they hold. Then splits .s into chunks .{ .c, .t }.
+    fn toChunks(x: Tensor, active: Tensor, len: i64, padding: i64) Tensor {
+        const masked = active.broad(x.shape()).select(x, .scalar(0, x.dtype()));
+        const padded = if (padding == 0) masked else masked.pad(0, .{ .s = Tensor.Pad{ .high = padding } });
+        return padded.splitAxis(.s, .{ .c = .auto, .t = len });
+    }
+};
+
+/// `stablehlo.while` over the chunks of `GatedDeltaNet.chunked`. Per-chunk tensors have a .c axis.
+const GatedDeltaNetChunks = struct {
+    /// .{ .c, .h, .t, .k }: queries decayed from the start of the chunk.
+    q: Tensor,
+    /// .{ .c, .h, .r, .j }: causal intra-chunk attention (r < chunk_len), then keys decayed to
+    /// the end of the chunk, transposed (r - chunk_len is the key dimension).
+    mix: Tensor,
+    /// .{ .c, .h }: decay over the whole chunk.
+    decay: Tensor,
+    value_dim: i64,
+
+    pub const State = struct {
+        /// .{ .h, .k, .v }
+        s: Tensor,
+        /// .{ .c, .h, .t, .v }: u then w, see `GatedDeltaNet.chunked`. The outputs of a chunk
+        /// overwrite its u, which is read before.
+        wy: Tensor,
+        chunk: Tensor,
+    };
+
+    pub fn cond(self: GatedDeltaNetChunks, state: State) Tensor {
+        return state.chunk.cmp(.LT, .scalar(self.q.dim(.c), .i32));
+    }
+
+    pub fn body(self: GatedDeltaNetChunks, state: State) State {
+        const at: Tensor.Slice = .dynSingle(state.chunk);
+        const out, const s = self.step(state.s, state.wy.slice(.c, at), at);
+        return .{
+            .s = s,
+            .wy = state.wy.dynamicUpdateSlice(.{ .c = state.chunk, .v = Tensor.scalar(0, .i32) }, out),
+            .chunk = state.chunk.addConstant(1),
+        };
+    }
+
+    /// Returns the chunk outputs .{ .h, .t, .v } and the state after the chunk.
+    fn step(self: GatedDeltaNetChunks, s: Tensor, wy: Tensor, at: Tensor.Slice) struct { Tensor, Tensor } {
+        const u = wy.slice(.v, .{ .end = self.value_dim });
+        const w = wy.slice(.v, .{ .start = self.value_dim }).rename(.{ .v = .k });
+        const v_new = u.sub(w.dot(s, .k, GatedDeltaNet.precise));
+        const mixed = self.mix.slice(.c, at).dot(v_new.rename(.{ .t = .j }), .j, GatedDeltaNet.precise);
+        const chunk_len = wy.dim(.t);
+        const out = self.q.slice(.c, at).dot(s, .k, GatedDeltaNet.precise)
+            .add(mixed.slice(.r, .{ .end = chunk_len }).rename(.{ .r = .t }));
+        const s_new = s.mul(self.decay.slice(.c, at).broad(s.shape()))
+            .add(mixed.slice(.r, .{ .start = chunk_len }).rename(.{ .r = .k }));
+        return .{ out, s_new };
     }
 };
 
@@ -1978,6 +2148,82 @@ test "gated delta net" {
         .absolute_tolerance = 1e-4,
         .relative_tolerance = 1e-4,
     });
+}
+
+test "gated delta net chunks" {
+    // Several chunks, a padded last chunk, a batch axis, different key and value dims and an
+    // active_length inside a chunk: the chunked form must match the step-by-step recurrence.
+    const platform = zml.testing.env();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Local = struct {
+        fn recurrent(q: Tensor, k: Tensor, v: Tensor, a: Tensor, b: Tensor, s: Tensor, active_length: Tensor) GatedDeltaNet.Output {
+            const gdn: GatedDeltaNet = .{
+                .queries = normalizeL2(q, 1e-6).scale(0.25),
+                .keys = normalizeL2(k, 1e-6),
+                .values = v,
+                .alphas = a.scale(4).addConstant(3).sigmoid(),
+                .betas = b.sigmoid(),
+                .active_length = active_length,
+            };
+            const final = ops.@"while"(GatedDeltaNet, gdn, .{ .s = s, .outputs = .zeroes(v.shape()), .step = .scalar(0, .i32) });
+            return .{ .outputs = final.outputs, .state = .{ .s = final.s } };
+        }
+
+        fn chunked(q: Tensor, k: Tensor, v: Tensor, a: Tensor, b: Tensor, s: Tensor, active_length: Tensor) GatedDeltaNet.Output {
+            const alphas = a.scale(4).addConstant(3).sigmoid();
+            return GatedDeltaNet.forward(normalizeL2(q, 1e-6).scale(0.25), normalizeL2(k, 1e-6), v, alphas, b.sigmoid(), .{ .s = s }, active_length);
+        }
+    };
+
+    const shapes = [_]zml.Shape{
+        .init(.{ .b = 2, .s = 150, .h = 2, .k = 16 }, .f32),
+        .init(.{ .b = 2, .s = 150, .h = 2, .k = 16 }, .f32),
+        .init(.{ .b = 2, .s = 150, .h = 2, .v = 8 }, .f32),
+        .init(.{ .b = 2, .s = 150, .h = 2 }, .f32),
+        .init(.{ .b = 2, .s = 150, .h = 2 }, .f32),
+        .init(.{ .b = 2, .h = 2, .v = 8, .k = 16 }, .f32),
+    };
+    var args: [shapes.len]Tensor = undefined;
+    var buffers: [shapes.len]zml.Buffer = undefined;
+    var prng = std.Random.DefaultPrng.init(0);
+    for (shapes, &args, &buffers) |shape, *arg, *buffer| {
+        arg.* = .fromShape(shape);
+        const slice: zml.Slice = try .alloc(allocator, shape);
+        defer slice.free(allocator);
+        for (slice.items(f32)) |*x| x.* = prng.random().float(f32) * 2 - 1;
+        buffer.* = try .fromSlice(io, platform, slice);
+    }
+    defer for (&buffers) |*buffer| buffer.deinit();
+    const length: Tensor = .init(.{}, .u32);
+
+    var recurrent_exe = try platform.compileFn(allocator, io, Local.recurrent, .{ args[0], args[1], args[2], args[3], args[4], args[5], length }, .{});
+    defer recurrent_exe.deinit();
+    var chunked_exe = try platform.compileFn(allocator, io, Local.chunked, .{ args[0], args[1], args[2], args[3], args[4], args[5], length }, .{});
+    defer chunked_exe.deinit();
+    var recurrent_runner = try recurrent_exe.runner(allocator);
+    defer recurrent_runner.deinit(allocator);
+    var chunked_runner = try chunked_exe.runner(allocator);
+    defer chunked_runner.deinit(allocator);
+
+    for ([_]u32{ 140, 0, 1000 }) |active_length| {
+        var length_buffer = try zml.Buffer.scalar(io, platform, active_length, .u32);
+        defer length_buffer.deinit();
+        const inputs = .{ buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], buffers[5], length_buffer };
+
+        var expected: zml.Bufferized(GatedDeltaNet.Output) = undefined;
+        recurrent_runner.run(io, inputs, .{&expected}, .{ .wait = true });
+        defer expected.outputs.deinit();
+        defer expected.state.s.deinit();
+        var result: zml.Bufferized(GatedDeltaNet.Output) = undefined;
+        chunked_runner.run(io, inputs, .{&result}, .{ .wait = true });
+        defer result.outputs.deinit();
+        defer result.state.s.deinit();
+
+        try zml.testing.expectClose(io, expected.outputs, result.outputs, .{});
+        try zml.testing.expectClose(io, expected.state.s, result.state.s, .{});
+    }
 }
 
 /// Options controlling generation. The default values correspond to greedy decoding.
