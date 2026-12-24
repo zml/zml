@@ -21,3 +21,25 @@ zig_test(
     name = "test",
     deps = [":nn"],
 )
+
+# One target per bench/<name>.zig: //zml/nn:bench_<name>. Each compares two implementations of
+# an nn function (kernels, temps, HLO size, time, outputs); see bench/bench.zig. Run with
+# `bazel run //zml/nn:bench_<name>` plus platform flags.
+[
+    zig_test(
+        name = "bench_" + src[len("bench/"):-len(".zig")],
+        srcs = ["bench/bench.zig"],
+        main = src,
+        tags = ["manual"],
+        deps = [
+            ":nn",
+            "//stdx",
+            "//zml/core",
+        ],
+    )
+    for src in glob(
+        ["bench/*.zig"],
+        allow_empty = True,
+        exclude = ["bench/bench.zig"],
+    )
+]
