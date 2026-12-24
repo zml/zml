@@ -19,7 +19,7 @@ pub fn isAvailable(platform: *const zml.Platform) bool {
         .neuron => true,
         .metal => true,
         .cuda => if (cute.isAvailable(platform)) true else false,
-        .oneapi => xegpu.isAvailable(platform),
+        .oneapi => true,
         .cpu, .rocm, .tpu, .furiosa => false,
     };
 }
@@ -45,7 +45,7 @@ pub const Backend = enum {
             .cute => cute.isAvailable(platform),
             .nki => platform.target == .neuron,
             .metal => platform.target == .metal,
-            .xegpu => xegpu.isAvailable(platform),
+            .xegpu => platform.target == .oneapi,
         };
     }
 };

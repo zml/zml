@@ -364,6 +364,12 @@ pub const Platform = struct {
                 platform_device.* = try .init(arena, pjrt_device, platform);
             }
             sortDevicesById(target, devices);
+            if (target == .oneapi and !oneapi.supportsXeGpu(platform)) {
+                std.debug.panic(
+                    "Intel oneAPI platform requires an XeGPU-capable GPU (XeHPC, Xe2, Xe3, or Xe3P), got compute_capability='{s}'",
+                    .{oneapi.computeCapability(platform) orelse "unknown"},
+                );
+            }
             for (memories) |*platform_memory| {
                 platform_memory.populateAddressableByDevices();
             }
@@ -1006,6 +1012,30 @@ pub const metal = struct {
     }
 };
 
+pub const oneapi = struct {
+    pub fn computeCapability(platform: *const zml.Platform) ?[]const u8 {
+        if (platform.target != .oneapi or platform.devices.len == 0) return null;
+        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "compute_capability") orelse return null;
+        return attribute.string;
+    }
+
+    /// Matches XLA's XeGPU compiler target support (`ChipNameForDevice`):
+    /// XeHPC (PVC), Xe2 (BMG/LNL), Xe3 (PTL), and Xe3P (CRI).
+    pub fn isXeGpuArch(cc: []const u8) bool {
+        return std.mem.eql(u8, cc, "XeHPC") or
+            std.mem.startsWith(u8, cc, "Xe2") or
+            std.mem.startsWith(u8, cc, "Xe3") or
+            std.mem.eql(u8, cc, "Unknown(gen=20)") or
+            std.mem.eql(u8, cc, "Unknown(gen=30)") or
+            std.mem.eql(u8, cc, "Unknown(gen=35)");
+    }
+
+    pub fn supportsXeGpu(platform: *const zml.Platform) bool {
+        const cc = computeCapability(platform) orelse return false;
+        return isXeGpuArch(cc);
+    }
+};
+
 pub const tpu = struct {
     /// Hardware properties for each TPU generation and variant.
     /// Capacities, compute resources, and peak rates are per TensorCore, including
@@ -1433,4 +1463,17 @@ test "platform defaultMemoryLayout is boring" {
             },
         });
     }
+}
+
+test "oneapi.isXeGpuArch" {
+    try std.testing.expect(oneapi.isXeGpuArch("XeHPC"));
+    try std.testing.expect(oneapi.isXeGpuArch("Xe2HPG"));
+    try std.testing.expect(oneapi.isXeGpuArch("Xe2LPG"));
+    try std.testing.expect(oneapi.isXeGpuArch("Xe3"));
+    try std.testing.expect(oneapi.isXeGpuArch("Xe3PXPC"));
+    try std.testing.expect(oneapi.isXeGpuArch("Unknown(gen=20)"));
+    try std.testing.expect(!oneapi.isXeGpuArch("XeHPG"));
+    try std.testing.expect(!oneapi.isXeGpuArch("XeLP"));
+    try std.testing.expect(!oneapi.isXeGpuArch("XeLPG"));
+    try std.testing.expect(!oneapi.isXeGpuArch("unknown"));
 }

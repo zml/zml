@@ -66,13 +66,7 @@ pub const Backend = enum {
                     .nvfp4 => if (zml.platform.rocm.computeCapability(platform) == .gfx942) .fly else .triton,
                 };
             },
-            .oneapi => b: {
-                const s = scheme orelse break :b if (dtype == .bf16 or dtype == .f16 or dtype == .f32) .xegpu else error.UnsupportedQuantization;
-                break :b switch (s) {
-                    .fp8_block128, .fp8_per_tensor, .fp8_per_channel, .fp8_block32, .mxfp8 => if (dtype == .f8e4m3fn or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
-                    .mxfp4, .nvfp4 => if (dtype == .f4e2m1 or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
-                };
-            },
+            .oneapi => .xegpu,
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
             .furiosa => b: {
                 const s = scheme orelse break :b .tcl;

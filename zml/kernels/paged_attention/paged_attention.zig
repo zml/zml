@@ -296,7 +296,7 @@ test "Backend.auto selects xegpu on oneAPI" {
 
 test pagedAttention {
     const platform = zml.testing.env();
-    const reference_backend: Backend = if (Backend.xegpu.isAvailable(platform) or Backend.metal.isAvailable(platform))
+    const reference_backend: Backend = if (platform.target == .oneapi or Backend.metal.isAvailable(platform))
         .stablehlo
     else if (Backend.triton.isAvailable(platform))
         .triton

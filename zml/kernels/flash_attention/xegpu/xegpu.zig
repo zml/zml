@@ -15,10 +15,6 @@ test {
 
 const xe = zml.kernel.xegpu;
 
-pub fn isAvailable(platform: *const zml.Platform) bool {
-    return platform.target == .oneapi;
-}
-
 fn supportedHeadDim(head_dim: i64) bool {
     return switch (head_dim) {
         32, 64, 96, 128, 160, 192, 256, 384, 512 => true,
