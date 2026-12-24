@@ -243,6 +243,29 @@ pub const Value = struct {
     }
 };
 
+/// Normalize a possibly-negative axis into `[0, ndim)`, matching Triton's `_wrap_axis`.
+fn normalizedAxis(axis: i32, ndim: usize) ?i32 {
+    const n: i32 = @intCast(ndim);
+    if (axis < -n or axis >= n) return null;
+    return if (axis >= 0) axis else axis + n;
+}
+
+fn wrapAxis(axis: i32, ndim: usize) i32 {
+    return normalizedAxis(axis, ndim) orelse {
+        const n: i32 = @intCast(ndim);
+        std.debug.panic("invalid axis {d}. Expected {d} <= axis < {d}", .{ axis, -n, n });
+    };
+}
+
+test "axis bounds exclude both out-of-range endpoints and all scalar axes" {
+    try std.testing.expect(normalizedAxis(-3, 2) == null);
+    try std.testing.expect(normalizedAxis(2, 2) == null);
+    try std.testing.expect(normalizedAxis(-1, 0) == null);
+    try std.testing.expect(normalizedAxis(0, 0) == null);
+    try std.testing.expectEqual(@as(i32, 0), wrapAxis(-2, 2));
+    try std.testing.expectEqual(@as(i32, 1), wrapAxis(1, 2));
+}
+
 fn computeReducedType(src_shape: []const i64, axis: i32, elem: *const mlir.Type) *const mlir.Type {
     if (src_shape.len <= 1) return elem;
     var out: stdx.BoundedArray(i64, mlir.ShapedType.MAX_RANK) = .empty;
@@ -290,12 +313,13 @@ pub const PrintOpts = struct {
     hex: bool = false,
 };
 
-/// `axis=null` reduces all dims.
+/// `axis=null` reduces all dims. Negative axes count from the last dimension.
 pub const ReduceOpts = struct {
     axis: ?i32 = null,
     keep_dims: bool = false,
 };
 
+/// Negative axes count from the last dimension.
 pub const ScanOpts = struct {
     axis: i32 = 0,
     reverse: bool = false,
@@ -360,6 +384,7 @@ pub const InlineAsmOpts = struct {
     pack: i32 = 1,
 };
 
+/// Negative `dim` counts from the last dimension.
 pub const CatOpts = struct {
     can_reorder: bool = false,
     dim: i32 = 0,
@@ -419,6 +444,7 @@ pub fn WhileScope(comptime N: usize, comptime M: usize) type {
 pub fn ReduceArgs(comptime CtxT: type) type {
     return struct {
         src: Value,
+        /// Negative axes count from the last dimension.
         axis: i32,
         elem: *const mlir.Type,
         result: *const mlir.Type,
@@ -429,6 +455,7 @@ pub fn ReduceArgs(comptime CtxT: type) type {
 pub fn ScanArgs(comptime CtxT: type) type {
     return struct {
         src: Value,
+        /// Negative axes count from the last dimension.
         axis: i32,
         reverse: bool = false,
         elem: *const mlir.Type,
@@ -958,7 +985,10 @@ pub const Builder = struct {
 
     fn reduceDispatch(self: *Builder, src: Value, opts: ReduceOpts, comptime kind: enum { sum, max, min }) Value {
         const src_shape = src.shape();
-        const input: Value, const axis: i32 = if (opts.axis) |a| .{ src, a } else blk: {
+        const input: Value, const axis: i32 = if (opts.axis) |a| .{
+            src,
+            wrapAxis(a, src_shape.len),
+        } else blk: {
             var total: i64 = 1;
             for (0..src_shape.len) |i| total *= src_shape.get(i);
             break :blk .{ self.reshapeOpts(src, &.{total}, .{ .can_reorder = true }), 0 };
@@ -992,7 +1022,6 @@ pub const Builder = struct {
             for (0..src_shape.len) |_| ones_shape.appendAssumeCapacity(1);
             return self.splat(out, ones_shape.constSlice());
         }
-        if (in_shape.len <= 1) return self.splat(out, &.{1});
         return self.expandDims(out, axis);
     }
 
@@ -1034,15 +1063,19 @@ pub const Builder = struct {
         });
     }
 
+    /// `tt.expand_dims` — insert a size-1 dimension at `axis` (negative axes
+    /// count from the result rank `rank + 1`). Scalars splat to `[1]`.
     pub fn expandDims(self: *Builder, value: Value, axis: i32) Value {
         const in_shape = value.shape();
+        const norm = wrapAxis(axis, in_shape.len + 1);
+        if (!value.isTensor()) return self.splat(value, &.{1});
         var out_shape: stdx.BoundedArray(i64, mlir.ShapedType.MAX_RANK) = .empty;
-        const ax: usize = @intCast(axis);
+        const ax: usize = @intCast(norm);
         for (0..in_shape.len + 1) |i| {
             if (i == ax) out_shape.appendAssumeCapacity(1) else out_shape.appendAssumeCapacity(in_shape.get(if (i < ax) i else i - 1));
         }
         const ty = mlir.Type.rankedTensor(out_shape.constSlice(), value.elemType());
-        return self.emit(ttir.expand_dims(self.ctx, value.inner, axis, ty, self.loc()));
+        return self.emit(ttir.expand_dims(self.ctx, value.inner, norm, ty, self.loc()));
     }
 
     pub fn broadcastTo(self: *Builder, value: Value, result_shape: []const i64) Value {
@@ -1475,7 +1508,7 @@ pub const Builder = struct {
         std.debug.assert(ls.len == rs.len);
         for (0..ls.len) |i| std.debug.assert(ls.get(i) == rs.get(i));
         const rank: i32 = @intCast(ls.len);
-        const dim: usize = @intCast(if (opts.dim < 0) opts.dim + rank else opts.dim);
+        const dim: usize = @intCast(wrapAxis(opts.dim, ls.len));
         var order: stdx.BoundedArray(i32, mlir.ShapedType.MAX_RANK) = .empty;
         for (0..ls.len) |i| order.appendAssumeCapacity(@intCast(i));
         order.insert(dim, rank) catch unreachable;
@@ -1516,10 +1549,26 @@ pub const Builder = struct {
         return self.emit(ttir.unsplat(self.ctx, src.inner, src.elemType(), self.loc()));
     }
 
-    /// tt.gather — output shape matches indices, element type matches src.
+    fn validateGather(src: Value, indices: Value, axis: usize) !void {
+        if (!indices.isIntElem()) return error.NonIntegerIndices;
+        const rank = src.rank();
+        if (indices.rank() != rank) return error.RankMismatch;
+        for (0..rank) |d| {
+            if (d != axis and indices.dim(d) != src.dim(d)) return error.DimensionMismatch;
+        }
+    }
+
+    /// `tt.gather` — output shape matches indices, element type matches src.
+    /// Negative `axis` counts from the last dimension.
     pub fn gather(self: *Builder, src: Value, indices: Value, axis: i32) Value {
+        const norm = wrapAxis(axis, src.rank());
+        validateGather(src, indices, @intCast(norm)) catch |err| switch (err) {
+            error.NonIntegerIndices => @panic("gather indices must be integers"),
+            error.RankMismatch => @panic("gather source and indices must have the same rank"),
+            error.DimensionMismatch => @panic("gather shapes must match outside the gather axis"),
+        };
         const result_ty = mlir.Type.rankedTensor(indices.shape().constSlice(), src.elemType());
-        return self.emit(ttir.gather(self.ctx, src.inner, indices.inner, axis, result_ty, false, self.loc()));
+        return self.emit(ttir.gather(self.ctx, src.inner, indices.inner, norm, result_ty, false, self.loc()));
     }
 
     /// tt.histogram — output is `tensor<num_bins x i32>`. Use `histogramOpts` for mask.
@@ -2011,6 +2060,7 @@ pub const Builder = struct {
     /// `ctx` is separate from `args` so `ReduceArgs(@TypeOf(ctx))` can be
     /// inferred.
     pub fn reduce(self: *Builder, ctx: anytype, args: ReduceArgs(@TypeOf(ctx))) Value {
+        const axis = wrapAxis(args.axis, args.src.rank());
         const region = mlir.Block.init(&.{ args.elem, args.elem }, &.{ self.loc(), self.loc() });
 
         self.pushBlock(region);
@@ -2020,13 +2070,14 @@ pub const Builder = struct {
         _ = ttir.reduce_return(self.ctx, &.{combined.inner}, self.loc()).appendTo(region);
         self.popBlock();
 
-        const op = ttir.reduce(self.ctx, &.{args.src.inner}, args.axis, region, &.{args.result}, self.loc());
+        const op = ttir.reduce(self.ctx, &.{args.src.inner}, axis, region, &.{args.result}, self.loc());
         _ = op.appendTo(self.currentBlock());
         return .{ .inner = op.result(0), .kernel = self };
     }
 
     /// `tt.scan` along `axis`, single-input. See `ScanArgs` for fields.
     pub fn scan(self: *Builder, ctx: anytype, args: ScanArgs(@TypeOf(ctx))) Value {
+        const axis = wrapAxis(args.axis, args.src.rank());
         const region = mlir.Block.init(&.{ args.elem, args.elem }, &.{ self.loc(), self.loc() });
 
         self.pushBlock(region);
@@ -2036,7 +2087,7 @@ pub const Builder = struct {
         _ = ttir.scan_return(self.ctx, &.{combined.inner}, self.loc()).appendTo(region);
         self.popBlock();
 
-        const op = ttir.scan(self.ctx, &.{args.src.inner}, args.axis, args.reverse, region, &.{args.result}, self.loc());
+        const op = ttir.scan(self.ctx, &.{args.src.inner}, axis, args.reverse, region, &.{args.result}, self.loc());
         _ = op.appendTo(self.currentBlock());
         return .{ .inner = op.result(0), .kernel = self };
     }
@@ -2237,4 +2288,88 @@ test "loads can expand pointer tensors while stores preserve their shape" {
 
     const ir = try b.finish();
     defer std.testing.allocator.free(ir);
+}
+
+/// Reads the `axis` attribute of the op that produced `v`.
+fn opAxis(v: Value) i32 {
+    const attr = v.inner.owner().?.attributeByName("axis").?;
+    return attr.isA(mlir.IntegerAttribute).?.value(i32);
+}
+
+test "negative axes count from the last dimension" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "negative_axes", &.{});
+    defer b.deinit();
+
+    const input = b.full(&.{ 4, 8 }, 1, .f32);
+
+    // Reductions: 2D and 1D, with and without keep_dims, plus direct low-level reduce.
+    const rows = b.sumOpts(input, .{ .axis = -1 });
+    try std.testing.expectEqualSlices(i64, &.{4}, rows.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 1), opAxis(rows));
+    const cols = b.maxOpts(input, .{ .axis = -2, .keep_dims = true });
+    try std.testing.expectEqualSlices(i64, &.{ 1, 8 }, cols.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 0), opAxis(cols));
+    const vec = b.full(&.{8}, 1, .f32);
+    const scalar = b.minOpts(vec, .{ .axis = -1 });
+    try std.testing.expect(!scalar.isTensor());
+    const kept_1d = b.sumOpts(vec, .{ .axis = -1, .keep_dims = true });
+    try std.testing.expectEqualSlices(i64, &.{1}, kept_1d.shape().constSlice());
+    const raw_reduced = b.reduce({}, .{
+        .src = input,
+        .axis = -1,
+        .elem = input.elemType(),
+        .result = mlir.Type.rankedTensor(&.{4}, input.elemType()),
+        .combine = struct {
+            fn c(kk: *Builder, lhs: Value, rhs: Value, _: void) Value {
+                return kk.addf(lhs, rhs);
+            }
+        }.c,
+    });
+    try std.testing.expectEqualSlices(i64, &.{4}, raw_reduced.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 1), opAxis(raw_reduced));
+
+    // Scans: shape is unchanged, so assert the axis attribute on each tt.scan op.
+    const scan_last = b.cumsumOpts(input, .{ .axis = -1 });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, scan_last.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 1), opAxis(scan_last));
+    const scan_first = b.cumprodOpts(input, .{ .axis = -2 });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, scan_first.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 0), opAxis(scan_first));
+
+    // expandDims: wraps against rank + 1 and splats scalars.
+    const exp_last = b.expandDims(input, -1);
+    try std.testing.expectEqualSlices(i64, &.{ 4, 8, 1 }, exp_last.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 2), opAxis(exp_last));
+    const exp_mid = b.expandDims(input, -2);
+    try std.testing.expectEqualSlices(i64, &.{ 4, 1, 8 }, exp_mid.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 1), opAxis(exp_mid));
+    const exp_first = b.expandDims(input, -3);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 4, 8 }, exp_first.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 0), opAxis(exp_first));
+    const exp_scalar = b.expandDims(b.constant(.f32, 0), -1);
+    try std.testing.expectEqualSlices(i64, &.{1}, exp_scalar.shape().constSlice());
+
+    // gather: result takes the indices' shape, so assert the axis attribute on tt.gather.
+    const indices = b.full(&.{ 4, 2 }, 0, .i32);
+    try std.testing.expectError(error.NonIntegerIndices, Builder.validateGather(input, input, 1));
+    try std.testing.expectError(error.RankMismatch, Builder.validateGather(input, b.full(&.{4}, 0, .i32), 1));
+    try std.testing.expectError(error.DimensionMismatch, Builder.validateGather(input, indices, 0));
+    const gathered = b.gather(input, indices, -1);
+    try std.testing.expectEqualSlices(i64, &.{ 4, 2 }, gathered.shape().constSlice());
+    try std.testing.expectEqual(@as(i32, 1), opAxis(gathered));
+
+    // catOpts: negative dim wraps via wrapAxis.
+    const catted = b.catOpts(input, input, .{ .dim = -1 });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 16 }, catted.shape().constSlice());
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+
+    try std.testing.expect(std.mem.indexOf(u8, ir, "axis = -") == null);
 }
