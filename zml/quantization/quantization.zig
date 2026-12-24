@@ -12,6 +12,352 @@ const Tensor = zml.Tensor;
 pub const nvfp4_block_size = 16;
 pub const mx_block_size = 32;
 
+/// Numeric quantization descriptor.
+pub const Format = struct {
+    value_dtype: DataType,
+    scale_dtype: DataType,
+    global_scale_dtype: ?DataType = null,
+    granularity: Granularity,
+
+    pub const Granularity = union(enum) {
+        /// 1D group along the quantized axis.
+        per_group: i64,
+        /// 2D weight block.
+        per_block: [2]i64,
+        /// One scale per slice along the quantized axis.
+        per_channel,
+        /// One scalar scale for the entire tensor.
+        per_tensor,
+    };
+
+    // Quantization schemes.
+    pub const nvfp4: Format = .{ .value_dtype = .f4e2m1, .scale_dtype = .f8e4m3fn, .global_scale_dtype = .f32, .granularity = .{ .per_group = nvfp4_block_size } };
+    pub const mxfp4: Format = .{ .value_dtype = .f4e2m1, .scale_dtype = .f8e8m0, .granularity = .{ .per_group = mx_block_size } };
+    pub const mxfp8: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f8e8m0, .granularity = .{ .per_group = mx_block_size } };
+    pub const fp8_block32: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 32, 32 } } };
+    pub const fp8_block128: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 128, 128 } } };
+    pub const fp8_per_channel: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .per_channel };
+    pub const fp8_per_tensor: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .per_tensor };
+
+    pub fn eql(self: Format, other: Format) bool {
+        return std.meta.eql(self, other);
+    }
+
+    pub fn isMx(self: Format) bool {
+        return self.scale_dtype == .f8e8m0 and std.meta.eql(self.granularity, .{ .per_group = mx_block_size });
+    }
+
+    pub fn valueMax(self: Format) f32 {
+        return switch (self.value_dtype) {
+            .f4e2m1, .f8e4m3fn => self.value_dtype.maxValue().as(f32),
+            // ROCm FNUZ kernels cap at 224 (448 / 2) rather than Float8E4M3FNUZ.max (240).
+            .f8e4m3fnuz => 224.0,
+            else => stdx.debug.panic("unsupported quantized value dtype {s}", .{@tagName(self.value_dtype)}),
+        };
+    }
+
+    pub fn scaleMin(self: Format) f32 {
+        return switch (self.scale_dtype) {
+            // E4M3FN normal minimum (2^-6); keeps scales out of subnormals.
+            .f8e4m3fn => 0x1p-6,
+            .f8e8m0 => DataType.f8e8m0.minValue().as(f32),
+            .f32 => std.math.floatMin(f32),
+            else => stdx.debug.panic("unsupported quantized scale dtype {s}", .{@tagName(self.scale_dtype)}),
+        };
+    }
+
+    pub fn scaleMax(self: Format) f32 {
+        return switch (self.scale_dtype) {
+            .f8e4m3fn => zml.floats.Float8E4M3FN.max.toF32(),
+            .f8e8m0 => zml.floats.Float8E8M0.max.toF32(),
+            .f32 => zml.floats.Float32.max.toF32(),
+            else => stdx.debug.panic("unsupported quantized scale dtype {s}", .{@tagName(self.scale_dtype)}),
+        };
+    }
+};
+
+/// Quantized values, scales, numeric `Format`, and optional multiplicative global scale.
+pub const QuantizedTensor = struct {
+    values: Tensor,
+    scales: Tensor,
+    /// Optional multiplicative global scale
+    global_scale: ?Tensor = null,
+    format: Format,
+    /// HACK: `scales` is stored in the 128x4 blocked layout of Blackwell's block-scaled mma.
+    swizzled_scales: bool = false,
+
+    /// Reconstruct FP32 values by bitCasting to the Format expected type and apply scales
+    pub fn dequantize(self: QuantizedTensor, axis: anytype) Tensor {
+        // Check if unpacking is needed
+        const values = if (self.values.dtype().bitSizeOf() > self.format.value_dtype.bitSizeOf()) blk: {
+            const axis_tag = Shape.toTag(axis);
+            break :blk self.values.bitCast(self.format.value_dtype)
+                .merge(.{ .unpacked = .{ axis_tag, .bitcast } })
+                .renameTag(.unpacked, axis_tag);
+        } else self.values;
+        const scales = (if (self.scales.dtype() == .u8) self.scales.bitCast(self.format.scale_dtype) else self.scales).convert(.f32);
+        const x = values.convert(.f32);
+        const result = if (self.format.granularity == .per_tensor)
+            x.mul(broadcastScale(scales, x.shape()))
+        else blk: {
+            const grouped, _ = Quantizer.groupAxis(x, axis, self.format);
+            const grouped_scales = scales.reshape(grouped.shape().setDim(.elem, 1));
+            break :blk Quantizer.ungroupAxis(grouped.mul(grouped_scales.broad(grouped.shape())), x.shape(), self.format);
+        };
+        const global_scale = self.global_scale orelse return result;
+        return result.mul(broadcastScale(global_scale, result.shape()));
+    }
+
+    pub fn reuseBuffer(self: QuantizedTensor, other: QuantizedTensor) QuantizedTensor {
+        return .{
+            .values = self.values.reuseBuffer(other.values),
+            .scales = self.scales.reuseBuffer(other.scales),
+            .global_scale = if (self.global_scale != null and other.global_scale != null)
+                self.global_scale.?.reuseBuffer(other.global_scale.?)
+            else
+                self.global_scale,
+            .format = self.format,
+            .swizzled_scales = self.swizzled_scales,
+        };
+    }
+
+    pub fn withPartitioning(self: QuantizedTensor, mesh: anytype, partitioning: anytype) QuantizedTensor {
+        return .{
+            .values = self.values.withPartitioning(mesh, partitioning),
+            .scales = self.scales.withPartitioning(mesh, partitioning),
+            .global_scale = if (self.global_scale) |global_scale|
+                if (global_scale.shape().count() == 1)
+                    global_scale
+                else
+                    global_scale.withPartitioning(mesh, partitioning)
+            else
+                null,
+            .format = self.format,
+            .swizzled_scales = self.swizzled_scales,
+        };
+    }
+
+    pub fn replicate(self: QuantizedTensor) QuantizedTensor {
+        return .{
+            .values = self.values.replicate(),
+            .scales = self.scales.replicate(),
+            .global_scale = if (self.global_scale) |global_scale|
+                if (global_scale.shape().count() == 1)
+                    global_scale
+                else
+                    global_scale.replicate()
+            else
+                null,
+            .format = self.format,
+            .swizzled_scales = self.swizzled_scales,
+        };
+    }
+};
+
+/// The largest power of two at most `raw_scale`, for positive normal values.
+pub fn floorPowerOfTwo(raw_scale: Tensor) Tensor {
+    return raw_scale.bitCast(.u32).logical(.AND, .scalar(0xff800000, .u32)).bitCast(.f32);
+}
+
+fn floorPow2Scalar(value: f32) f32 {
+    return @bitCast(@as(u32, @bitCast(value)) & 0xff800000);
+}
+
+fn broadcastScale(scale: Tensor, target_shape: Shape) Tensor {
+    const scale_f32 = scale.convert(.f32);
+    return (if (scale_f32.count() == 1) scale_f32.asScalar() else scale_f32).broad(target_shape);
+}
+
+/// Action of a quantization recipe: target `Format` plus `Scaler`.
+pub const Quantizer = struct {
+    format: Format,
+    scale: Scaler,
+    global_scale: ?Scaler = null,
+
+    /// How a quantization scale is derived and rounded.
+    pub const Scaler = struct {
+        method: Method,
+        rounder: Rounder = .none,
+
+        pub const Method = union(enum) {
+            /// Pre-calibrated scale tensor.
+            calibrated: Tensor,
+            /// Dynamic scale from the maximum absolute value (`amax / value_max`).
+            amax,
+            /// Per-group search between `amax / 6` and `amax / 4` picking the lower L1 error.
+            four_over_six,
+        };
+
+        pub const Rounder = enum {
+            none,
+            /// Smallest power of two at least the raw scale (OCP MX spec RCEIL).
+            ceil_pow2,
+            /// Largest power of two at most the raw scale (OCP MX spec FLOOR).
+            floor_pow2,
+
+            pub fn round(self: Rounder, raw_scale: Tensor) Tensor {
+                return switch (self) {
+                    .none => raw_scale,
+                    .ceil_pow2 => ceilPowerOfTwo(raw_scale),
+                    .floor_pow2 => floorPowerOfTwo(raw_scale),
+                };
+            }
+        };
+
+        pub fn eql(self: Scaler, other: Scaler) bool {
+            if (std.meta.activeTag(self.method) != std.meta.activeTag(other.method) or self.rounder != other.rounder) return false;
+            return switch (self.method) {
+                .calibrated => |tensor| tensor.id == other.method.calibrated.id,
+                .amax, .four_over_six => true,
+            };
+        }
+    };
+
+    pub fn validate(self: Quantizer) void {
+        if (self.global_scale) |global| {
+            stdx.debug.assert(global.method != .four_over_six, "global_scale does not support .four_over_six", .{});
+        }
+        if (self.scale.method == .four_over_six) {
+            stdx.debug.assert(self.format.value_dtype == .f4e2m1, ".four_over_six requires .f4e2m1 values, got {s}", .{@tagName(self.format.value_dtype)});
+        }
+        if (self.format.scale_dtype == .f8e8m0 and self.scale.method != .calibrated) {
+            stdx.debug.assert(self.scale.rounder != .none, "E8M0 scales require .ceil_pow2 or .floor_pow2 rounding", .{});
+        }
+    }
+
+    pub fn eql(self: Quantizer, other: Quantizer) bool {
+        const global_eql = if (self.global_scale) |self_global|
+            (if (other.global_scale) |other_global| self_global.eql(other_global) else false)
+        else
+            other.global_scale == null;
+        return self.format.eql(other.format) and self.scale.eql(other.scale) and global_eql;
+    }
+
+    /// Quantize `x` along `axis` according to this configuration.
+    pub fn quantize(self: Quantizer, x: Tensor, axis: anytype) QuantizedTensor {
+        self.validate();
+        const scaled_x, const global_scale = self.applyGlobalScale(x.convert(.f32), axis);
+        const grouped, const scale_shape = groupAxis(scaled_x, axis, self.format);
+
+        const values, const scales = switch (self.scale.method) {
+            .calibrated => |calibrated_scale| blk: {
+                const rounded = if (self.scale.rounder != .none) self.scale.rounder.round(calibrated_scale.convert(.f32)) else calibrated_scale;
+                const scale = rounded.convert(self.format.scale_dtype);
+                break :blk .{ quantizeValues(grouped, scale, self.format), scale };
+            },
+            .amax => blk: {
+                const scale = deriveScale(grouped, .elem, self.format, self.format.valueMax(), self.scale.rounder);
+                break :blk .{ quantizeValues(grouped, scale, self.format), scale };
+            },
+            .four_over_six => blk: {
+                const six = self.fourOverSixCandidate(grouped, 6.0);
+                const four = self.fourOverSixCandidate(grouped, 4.0);
+                const use_four = four.err.cmp(.LT, six.err);
+                break :blk .{
+                    use_four.broad(grouped.shape().withDtype(.bool)).select(four.values, six.values),
+                    use_four.select(four.scales, six.scales),
+                };
+            },
+        };
+
+        return .{
+            .values = ungroupAxis(values, x.shape().withDtype(self.format.value_dtype), self.format),
+            .scales = if (self.scale.method == .calibrated) scales else scales.reshape(scale_shape),
+            .global_scale = global_scale,
+            .format = self.format,
+        };
+    }
+
+    /// Quantize `x` along `axis` and immediately reconstruct it in FP32, keeping the rounding boundaries.
+    pub fn quantizeDequantize(self: Quantizer, x: Tensor, axis: anytype) Tensor {
+        var quantized = self.quantize(x, axis);
+        quantized.values = quantized.values.optimizationBarrier();
+        quantized.scales = quantized.scales.optimizationBarrier();
+        return quantized.dequantize(axis);
+    }
+
+    fn applyGlobalScale(self: Quantizer, x_f32: Tensor, axis: anytype) struct { Tensor, ?Tensor } {
+        const global_scaler = self.global_scale orelse return .{ x_f32, null };
+        var global_format = self.format;
+        global_format.scale_dtype = self.format.global_scale_dtype orelse .f32;
+        const global_scale: Tensor = switch (global_scaler.method) {
+            .calibrated => |calibrated_scale| (if (global_scaler.rounder != .none) global_scaler.rounder.round(calibrated_scale.convert(.f32)) else calibrated_scale).convert(global_format.scale_dtype),
+            .amax => blk: {
+                // Narrow-range block scales (E4M3FN) need the global scale to keep block scales within [2^-6, 256].
+                const inner_scale_target: f32 = if (self.format.scale_dtype == .f8e4m3fn) floorPow2Scalar(self.format.scaleMax()) else 1.0;
+                break :blk deriveScale(x_f32, axis, global_format, inner_scale_target * self.format.valueMax(), global_scaler.rounder);
+            },
+            .four_over_six => stdx.debug.panic("global_scale does not support .four_over_six", .{}),
+        };
+        return .{ x_f32.div(broadcastScale(global_scale, x_f32.shape())), global_scale };
+    }
+
+    fn groupAxis(x: Tensor, axis: anytype, format: Format) struct { Tensor, Shape } {
+        return switch (format.granularity) {
+            .per_group => |group_size| blk: {
+                stdx.debug.assert(@mod(x.dim(axis), group_size) == 0, "width must be divisible by {}, got {f}", .{ group_size, x.shape() });
+                break :blk .{
+                    x.splitAxis(axis, .{ .group = -1, .elem = group_size }),
+                    x.shape().setDim(axis, @divExact(x.dim(axis), group_size)).withDtype(format.scale_dtype),
+                };
+            },
+            .per_channel => .{
+                x.splitAxis(axis, .{ .group = 1, .elem = x.dim(axis) }),
+                x.shape().setDim(axis, 1).withDtype(format.scale_dtype),
+            },
+            .per_tensor => .{
+                x.reshape(.{ .group = 1, .elem = x.count() }),
+                Shape.init(.{}, format.scale_dtype),
+            },
+            .per_block => |block| blk: {
+                stdx.debug.assert(x.rank() >= 2, "per_block requires rank >= 2, got {f}", .{x.shape()});
+                const row_axis: usize = x.rank() - 2;
+                const col_axis: usize = x.rank() - 1;
+                stdx.debug.assert(@mod(x.dim(row_axis), block[0]) == 0 and @mod(x.dim(col_axis), block[1]) == 0, "per_block shape {f} must be divisible by {}x{}", .{ x.shape(), block[0], block[1] });
+                const grouped = x.splitAxis(row_axis, .{ .row_group = -1, .row_elem = block[0] })
+                    .splitAxis(col_axis + 1, .{ .col_group = -1, .col_elem = block[1] })
+                    .swapAxes(.row_elem, .col_group)
+                    .merge(.{ .elem = .{ .row_elem, .col_elem } });
+                const scale_shape = x.shape()
+                    .setDim(row_axis, @divExact(x.dim(row_axis), block[0]))
+                    .setDim(col_axis, @divExact(x.dim(col_axis), block[1]))
+                    .withDtype(format.scale_dtype);
+                break :blk .{ grouped, scale_shape };
+            },
+        };
+    }
+
+    fn ungroupAxis(values: Tensor, target_shape: Shape, format: Format) Tensor {
+        return switch (format.granularity) {
+            .per_block => |block| values.splitAxis(.elem, .{ .row_elem = block[0], .col_elem = block[1] })
+                .swapAxes(.col_group, .row_elem)
+                .reshape(target_shape),
+            .per_group, .per_channel, .per_tensor => values.reshape(target_shape),
+        };
+    }
+
+    fn deriveScale(x: Tensor, axis: anytype, format: Format, target_max: f32, rounder: Scaler.Rounder) Tensor {
+        const max_scale = format.scaleMax();
+        const cap: f32 = if (rounder == .none) max_scale else floorPow2Scalar(max_scale);
+        const raw = x.abs().scale(1.0 / target_max).clamp(.scalar(format.scaleMin(), .f32), .scalar(cap, .f32));
+        return rounder.round(raw.max(axis)).convert(format.scale_dtype);
+    }
+
+    fn quantizeValues(grouped: Tensor, scales: Tensor, format: Format) Tensor {
+        const value_max = format.valueMax();
+        return grouped.div(broadcastScale(scales, grouped.shape()))
+            .clamp(.scalar(-value_max, .f32), .scalar(value_max, .f32))
+            .convert(format.value_dtype);
+    }
+
+    fn fourOverSixCandidate(self: Quantizer, grouped: Tensor, target_max: f32) struct { values: Tensor, scales: Tensor, err: Tensor } {
+        const scales = deriveScale(grouped, .elem, self.format, target_max, self.scale.rounder);
+        const values = quantizeValues(grouped, scales, self.format);
+        const err = values.convert(.f32).mul(broadcastScale(scales, grouped.shape())).sub(grouped).abs().sum(.elem);
+        return .{ .values = values, .scales = scales, .err = err };
+    }
+};
+
 pub const Quantization = struct {
     scheme: Scheme, // decided when the checkpoint is read
     scales: Tensor,
@@ -705,4 +1051,139 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
             try std.testing.expectEqual(expected, value);
         }
     }
+}
+
+test "Format presets and helpers" {
+    try std.testing.expect(Format.mxfp4.isMx());
+    try std.testing.expect(Format.mxfp8.isMx());
+    try std.testing.expect(!Format.nvfp4.isMx());
+    try std.testing.expect(!Format.fp8_block32.isMx());
+
+    try std.testing.expectEqual(@as(f32, 6.0), Format.nvfp4.valueMax());
+    try std.testing.expectEqual(@as(f32, 448.0), Format.mxfp8.valueMax());
+    const fnuz_format: Format = .{ .value_dtype = .f8e4m3fnuz, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 128, 128 } } };
+    try std.testing.expectEqual(@as(f32, 224.0), fnuz_format.valueMax());
+
+    try std.testing.expectEqual(@as(f32, 0x1p-6), Format.nvfp4.scaleMin());
+    try std.testing.expectEqual(@as(f32, 448.0), Format.nvfp4.scaleMax());
+    try std.testing.expect(Format.nvfp4.eql(Format.nvfp4));
+    try std.testing.expect(!Format.nvfp4.eql(Format.mxfp4));
+}
+
+test "QuantizedTensor.dequantize unpacks FP4 and applies global scale" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    const Local = struct {
+        fn forward(packed_values: Tensor, scales: Tensor, global_scale: Tensor) Tensor {
+            const tensor: QuantizedTensor = .{
+                .values = packed_values,
+                .scales = scales,
+                .global_scale = global_scale,
+                .format = Format.nvfp4,
+            };
+            return tensor.dequantize(.in);
+        }
+    };
+
+    // Low nibble 0x2 = +1.0, high nibble 0x4 = +2.0 in E2M1.
+    const packed_values: Tensor = .init(.{ .out = 1, .in = 8 }, .u8);
+    const scales: Tensor = .init(.{ .out = 1, .in = 1 }, .f8e4m3fn);
+    const global_scale: Tensor = .init(.{1}, .f32);
+
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{ packed_values, scales, global_scale }, .{});
+    defer exe.deinit();
+
+    const host_values: [8]u8 = @splat(0x42);
+    const host_scales = [_]u8{0x40}; // 2.0 in f8e4m3fn
+    const host_global = [_]f32{0.5};
+
+    var values_buf = try zml.Buffer.fromBytes(io, platform, packed_values.shape(), &host_values);
+    defer values_buf.deinit();
+    var scales_buf = try zml.Buffer.fromBytes(io, platform, scales.shape(), &host_scales);
+    defer scales_buf.deinit();
+    var global_buf = try zml.Buffer.fromBytes(io, platform, global_scale.shape(), std.mem.asBytes(&host_global));
+    defer global_buf.deinit();
+
+    var output: zml.Buffer = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ values_buf, scales_buf, global_buf }, .{&output}, .{ .wait = true });
+    defer output.deinit();
+
+    var result = try output.toSliceAlloc(allocator, io);
+    defer result.free(allocator);
+    // (1.0, 2.0) * 2.0 * 0.5 = (1.0, 2.0) repeated 8 times.
+    var expected: [16]f32 = undefined;
+    for (&expected, 0..) |*value, i| value.* = if (i % 2 == 0) 1.0 else 2.0;
+    try std.testing.expectEqualSlices(f32, &expected, result.constItems(f32));
+}
+
+test "Quantizer validation and equality" {
+    const calibrated_scale: Tensor = .init(.{}, .f32);
+    const nvfp4_calibrated: Quantizer = .{ .format = Format.nvfp4, .scale = .{ .method = .amax }, .global_scale = .{ .method = .{ .calibrated = calibrated_scale } } };
+    const nvfp4_dynamic: Quantizer = .{ .format = Format.nvfp4, .scale = .{ .method = .amax }, .global_scale = .{ .method = .amax, .rounder = .ceil_pow2 } };
+    const nvfp4_four_over_six: Quantizer = .{ .format = Format.nvfp4, .scale = .{ .method = .four_over_six }, .global_scale = .{ .method = .amax, .rounder = .ceil_pow2 } };
+    const fp8_group128: Format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_group = 128 } };
+
+    inline for (.{
+        Quantizer{ .format = Format.mxfp8, .scale = .{ .method = .amax, .rounder = .ceil_pow2 } },
+        Quantizer{ .format = Format.mxfp8, .scale = .{ .method = .amax, .rounder = .floor_pow2 } },
+        Quantizer{ .format = Format.mxfp4, .scale = .{ .method = .amax, .rounder = .ceil_pow2 } },
+        Quantizer{ .format = Format.mxfp4, .scale = .{ .method = .four_over_six, .rounder = .ceil_pow2 } },
+        Quantizer{ .format = fp8_group128, .scale = .{ .method = .amax } },
+        Quantizer{ .format = Format.fp8_per_channel, .scale = .{ .method = .amax } },
+        Quantizer{ .format = Format.fp8_per_tensor, .scale = .{ .method = .{ .calibrated = calibrated_scale } } },
+        nvfp4_calibrated,
+        nvfp4_dynamic,
+        nvfp4_four_over_six,
+    }) |quantizer| {
+        quantizer.validate();
+        try std.testing.expect(quantizer.eql(quantizer));
+    }
+    try std.testing.expect(!nvfp4_calibrated.eql(nvfp4_dynamic));
+    try std.testing.expect(!nvfp4_dynamic.eql(nvfp4_four_over_six));
+}
+
+test "Quantizer.quantize supports 2D per_block granularity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+
+    const Local = struct {
+        const Outputs = struct { reconstructed: Tensor, scales: Tensor };
+
+        fn forward(x: Tensor) Outputs {
+            const quantizer: Quantizer = .{
+                .format = .{ .value_dtype = .f8e4m3fn, .scale_dtype = .f32, .granularity = .{ .per_block = .{ 2, 2 } } },
+                .scale = .{ .method = .amax },
+            };
+            const quantized = quantizer.quantize(x, .in);
+            return .{ .reconstructed = quantized.dequantize(.in), .scales = quantized.scales };
+        }
+    };
+
+    // 4x4 matrix with four distinct 2x2 tiles (values 1, 2, 4, 8).
+    const x: Tensor = .init(.{ .out = 4, .in = 4 }, .f32);
+    const host = [16]f32{
+        1, 1, 2, 2,
+        1, 1, 2, 2,
+        4, 4, 8, 8,
+        4, 4, 8, 8,
+    };
+
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{x}, .{});
+    defer exe.deinit();
+    try zml.testing.expectEqualShapes(.init(.{ .out = 2, .in = 2 }, .f32), exe.output_shapes[1]);
+
+    var buffer = try zml.Buffer.fromBytes(io, platform, x.shape(), std.mem.asBytes(&host));
+    defer buffer.deinit();
+    var output: zml.Bufferized(Local.Outputs) = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{buffer}, .{&output}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Local.Outputs, &output);
+
+    try zml.testing.expectClose(io, buffer, output.reconstructed, .{ .absolute_tolerance = 1e-5, .relative_tolerance = 1e-5, .minimum_close_fraction = 1 });
 }
