@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const mlir = @import("mlir");
 const stdx = @import("stdx");
 const zml = @import("zml/core");
 const xe = zml.kernel.xegpu;
@@ -11,14 +10,6 @@ const paged_attn = @import("paged_attn.zig");
 const paged_decode = @import("paged_decode.zig");
 const paged_prefill = @import("paged_prefill.zig");
 const paged_sparse = @import("paged_sparse.zig");
-
-test {
-    _ = common;
-    _ = paged_attn;
-    _ = paged_decode;
-    _ = paged_prefill;
-    _ = paged_sparse;
-}
 
 pub const Options = struct {
     batch_size: usize,
@@ -638,89 +629,4 @@ fn dispatch(ctx: DispatchCtx) zml.Tensor {
         .block = .{ @intCast(16 * heads_per_wg), 1, 1 },
         .subgroup_size = 16,
     }).out;
-}
-
-test "pagedAttention traces sparse indices and FP8 KV across all XeGPU dispatch paths on CPU" {
-    const platform = zml.testing.env();
-
-    var comp = zml.Compiler.init(std.testing.allocator, std.testing.io, platform, .{});
-    defer comp.deinit();
-    comp.activate();
-    defer comp.deactivate();
-
-    const block = mlir.Block.init(&.{}, &.{});
-    const scope = comp.pushBlock(block);
-    defer scope.pop();
-
-    const TraceCase = struct {
-        total_q: i64,
-        batch: usize,
-        hkv: i64,
-        hg: i64,
-        hd: i64,
-        page_size: i64 = 16,
-        num_pages: i64 = 64,
-        max_blocks: usize = 32,
-        is_prefill: bool = false,
-        max_seqlen_q: usize = 1,
-        q_dt: zml.DataType = .bf16,
-        kv_dt: zml.DataType = .bf16,
-        topk: ?i64 = null,
-        sink_rank: u8 = 0,
-        bias_extent: i64 = 0,
-    };
-
-    const cases = [_]TraceCase{
-        // Sparse .mask = .indices: Qwen4 prefill, Qwen4 decode Split-K + FP8 KV, Mistral5 wide-head + FP8 KV, f32 Sg16 fallback.
-        .{ .total_q = 64, .batch = 2, .hkv = 2, .hg = 8, .hd = 128, .is_prefill = true, .max_seqlen_q = 32, .q_dt = .bf16, .kv_dt = .bf16, .topk = 2048, .sink_rank = 1, .bias_extent = 16 },
-        .{ .total_q = 2, .batch = 2, .hkv = 2, .hg = 8, .hd = 128, .is_prefill = false, .q_dt = .bf16, .kv_dt = .f8e4m3fn, .topk = 2048, .sink_rank = 2 },
-        .{ .total_q = 1, .batch = 1, .hkv = 1, .hg = 16, .hd = 512, .page_size = 32, .is_prefill = false, .q_dt = .bf16, .kv_dt = .f8e5m2, .topk = 2048, .sink_rank = 1 },
-        .{ .total_q = 4, .batch = 2, .hkv = 2, .hg = 4, .hd = 160, .is_prefill = false, .q_dt = .f32, .kv_dt = .f8e4m3fn, .topk = 65, .sink_rank = 1, .bias_extent = 8 },
-        // Standard .mask = .standard with FP8 KV: decode (even & odd d_blocks), prefill (hd=128 & 256), fallbacks (page_size=12, f32).
-        .{ .total_q = 4, .batch = 4, .hkv = 2, .hg = 8, .hd = 128, .is_prefill = false, .q_dt = .bf16, .kv_dt = .f8e4m3fn, .sink_rank = 1 },
-        .{ .total_q = 2, .batch = 2, .hkv = 2, .hg = 4, .hd = 48, .max_blocks = 64, .is_prefill = false, .q_dt = .f16, .kv_dt = .f8e5m2 },
-        .{ .total_q = 128, .batch = 2, .hkv = 2, .hg = 8, .hd = 128, .is_prefill = true, .max_seqlen_q = 64, .q_dt = .bf16, .kv_dt = .f8e4m3fn, .sink_rank = 1 },
-        .{ .total_q = 64, .batch = 2, .hkv = 2, .hg = 4, .hd = 256, .is_prefill = true, .max_seqlen_q = 32, .q_dt = .f16, .kv_dt = .f8e5m2 },
-        .{ .total_q = 4, .batch = 2, .hkv = 2, .hg = 8, .hd = 64, .page_size = 12, .is_prefill = false, .q_dt = .bf16, .kv_dt = .f8e4m3fn },
-        .{ .total_q = 4, .batch = 2, .hkv = 2, .hg = 4, .hd = 128, .is_prefill = false, .q_dt = .f32, .kv_dt = .f8e5m2, .bias_extent = 16 },
-    };
-
-    for (cases) |c| {
-        const q = zml.Tensor.zeroes(.init(.{ .b = c.total_q, .hkv = c.hkv, .hg = c.hg, .hd = c.hd }, c.q_dt));
-        const kc = zml.Tensor.zeroes(.init(.{ .page = c.num_pages, .k_chunk = c.page_size, .hkv = c.hkv, .hd = c.hd }, c.kv_dt));
-        const vc = zml.Tensor.zeroes(.init(.{ .page = c.num_pages, .k_chunk = c.page_size, .hkv = c.hkv, .hd = c.hd }, c.kv_dt));
-        const params: Parameters = .{
-            .block_table = zml.Tensor.zeroes(.init(.{ .b = @as(i64, @intCast(c.batch)), .p = @as(i64, @intCast(c.max_blocks)) }, .i32)),
-            .seq_lens = zml.Tensor.zeroes(.init(.{ .b = @as(i64, @intCast(c.batch)) }, .i32)),
-            .query_start_len = zml.Tensor.zeroes(.init(.{ .b = @as(i64, @intCast(c.batch + 1)) }, .i32)),
-            .options_ = .{
-                .batch_size = c.batch,
-                .max_num_pages = c.max_blocks,
-                .max_seqlen_q = c.max_seqlen_q,
-                .is_prefill = c.is_prefill,
-            },
-        };
-        const sink: ?zml.Tensor = switch (c.sink_rank) {
-            0 => null,
-            1 => zml.Tensor.zeroes(.init(.{ .h = c.hkv * c.hg }, .f32)),
-            2 => zml.Tensor.zeroes(.init(.{ .b = c.total_q, .h = c.hkv * c.hg }, .f32)),
-            else => unreachable,
-        };
-        const rel_bias: ?zml.Tensor = if (c.bias_extent > 0)
-            zml.Tensor.zeroes(.init(.{ .b = c.total_q, .h = c.hkv * c.hg, .distance = c.bias_extent }, .f32))
-        else
-            null;
-        const opts: AttentionOptions = .{
-            .mask = if (c.topk) |tk|
-                .{ .indices = zml.Tensor.zeroes(.init(.{ .b = c.total_q, .topk = tk }, .i32)) }
-            else
-                .{ .standard = .{ .causal = true } },
-            .sink = sink,
-            .rel_bias = rel_bias,
-        };
-
-        const out = pagedAttention(params, q, kc, vc, opts);
-        try zml.testing.expectEqualShapes(q.shape(), out.shape());
-        try std.testing.expect(out.value().owner().?.verify());
-    }
 }

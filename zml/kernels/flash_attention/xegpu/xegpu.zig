@@ -7,12 +7,6 @@ const common = @import("common.zig");
 const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 
-test {
-    _ = common;
-    _ = decode;
-    _ = prefill;
-}
-
 const xe = zml.kernel.xegpu;
 
 fn supportedHeadDim(head_dim: i64) bool {
@@ -22,14 +16,14 @@ fn supportedHeadDim(head_dim: i64) bool {
     };
 }
 
-const DecodePlan = struct {
+pub const DecodePlan = struct {
     splits: i64,
     sg_k: i64,
     bn: i64,
     m_rows: i64,
 };
 
-fn planDecode(batch: i64, key_length: i64, query_heads: i64, kv_heads: i64, head_dim: i64, core_count: i64) DecodePlan {
+pub fn planDecode(batch: i64, key_length: i64, query_heads: i64, kv_heads: i64, head_dim: i64, core_count: i64) DecodePlan {
     const group = @divExact(query_heads, kv_heads);
     const m_rows: i64 = if (group <= 4) 4 else 8;
     const g_tiles = @divTrunc(group + m_rows - 1, m_rows);
@@ -289,18 +283,4 @@ fn callDecode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor
             .block = .{ @intCast(head_dim), 1, 1 },
         },
     ).out;
-}
-
-test "planDecode scales splits with batch and key length" {
-    const p1 = planDecode(1, 4096, 32, 8, 128, 32);
-    try std.testing.expect(p1.splits == 32 and p1.sg_k == 2 and p1.m_rows == 4);
-
-    const p1_xve = planDecode(1, 4096, 32, 8, 128, 256);
-    try std.testing.expectEqual(p1, p1_xve);
-
-    const p_short = planDecode(1, 64, 32, 8, 128, 32);
-    try std.testing.expectEqual(@as(i64, 1), p_short.splits);
-
-    const p_big_batch = planDecode(16, 4096, 32, 8, 128, 32);
-    try std.testing.expectEqual(@as(i64, 1), p_big_batch.splits);
 }

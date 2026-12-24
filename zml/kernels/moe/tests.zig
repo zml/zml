@@ -1015,6 +1015,34 @@ test "Mosaic TPU square projections use standard Linear weight layout" {
     }, .{});
 }
 
+test "Backend.xegpu contract" {
+    var cpu_platform: zml.Platform = undefined;
+    cpu_platform.target = .cpu;
+    var oneapi_platform: zml.Platform = undefined;
+    oneapi_platform.target = .oneapi;
+
+    try std.testing.expect(!zml.moe.Backend.xegpu.isAvailable(&cpu_platform));
+    try std.testing.expect(zml.moe.Backend.xegpu.isAvailable(&oneapi_platform));
+    try std.testing.expect(!zml.moe.Backend.triton.isAvailable(&oneapi_platform));
+
+    const plain_concat: zml.moe.ExpertsLayout = .{ .gate_up = .concatenated, .packing = .plain };
+    try std.testing.expectEqual(plain_concat, try zml.moe.Backend.xegpu.expertsLayout(null));
+    inline for (std.enums.values(zml.Quantization.Scheme)) |scheme| {
+        try std.testing.expectEqual(plain_concat, try zml.moe.Backend.xegpu.expertsLayout(scheme));
+    }
+
+    try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, null, .bf16));
+    try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, null, .f16));
+    try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, null, .f32));
+    for ([_]zml.Quantization.Scheme{ .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32, .mxfp8 }) |scheme| {
+        try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, scheme, .f8e4m3fn));
+    }
+    for ([_]zml.Quantization.Scheme{ .mxfp4, .nvfp4 }) |scheme| {
+        try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, scheme, .f4e2m1));
+        try std.testing.expectEqual(zml.moe.Backend.xegpu, try zml.moe.Backend.auto(&oneapi_platform, scheme, .u8));
+    }
+}
+
 test "XeGPU compatibility matrix" {
     const platform = zml.testing.env();
     const pipeline: Pipeline = .{ .platform = platform };

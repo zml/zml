@@ -1,29 +1,35 @@
 load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
+_SRCS = [
+    "common.zig",
+    "paged_attn.zig",
+    "paged_decode.zig",
+    "paged_prefill.zig",
+    "paged_sparse.zig",
+]
+
+_DEPS = [
+    "//mlir",
+    "//stdx",
+    "//zml/core",
+    "//zml/kernels/paged_attention/options",
+]
+
 zig_library(
     name = "xegpu",
-    srcs = [
-        "common.zig",
-        "paged_attn.zig",
-        "paged_decode.zig",
-        "paged_prefill.zig",
-        "paged_sparse.zig",
-    ],
+    srcs = _SRCS,
     import_name = "zml/kernels/paged_attention/xegpu",
     main = "xegpu.zig",
     tags = ["manual"],
     visibility = ["//visibility:public"],
-    deps = [
-        "//mlir",
-        "//stdx",
-        "//zml/core",
-        "//zml/kernels/paged_attention/options",
-    ],
+    deps = _DEPS,
 )
 
 zig_test(
     name = "test",
-    deps = [":xegpu"],
+    srcs = _SRCS + ["xegpu.zig"],
+    main = "test.zig",
+    deps = _DEPS,
 )
 
 zig_test(

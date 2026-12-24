@@ -21,7 +21,6 @@
 
 const std = @import("std");
 
-const mlir = @import("mlir");
 const zml = @import("zml/core");
 const xe = zml.kernel.xegpu;
 
@@ -587,91 +586,3 @@ pub const PagedAttnDpas = struct {
         }
     }
 };
-
-// =============================================================================
-// CPU / MLIR verification tests (zero GPU)
-// =============================================================================
-
-fn verifyMlirIr(ir: [:0]const u8) !void {
-    const ctx = try xe.newContext();
-    defer ctx.deinit();
-    const parsed = try mlir.Module.parse(ctx, ir);
-    defer parsed.deinit();
-    try std.testing.expect(parsed.operation().verify());
-}
-
-test "PagedAttnDpas and PagedAttnSg16 emit verified MLIR for FP8 KV caches" {
-    const allocator = std.testing.allocator;
-
-    // PagedAttnDpas: bf16 + f8e4m3fn, f16 + f8e5m2 (non-16 page_size=12 fallback).
-    inline for (.{ .{ zml.DataType.bf16, DType.f8e4m3fn }, .{ zml.DataType.f16, DType.f8e5m2 } }) |pair| {
-        const q_zml_dt = pair[0];
-        const kv_xe_dt = pair[1];
-        const cfg: Config = .{
-            .dtype = xe.from(q_zml_dt),
-            .kv_dtype = kv_xe_dt,
-            .total_q_tokens = 4,
-            .num_heads = 16,
-            .num_kv_heads = 2,
-            .head_dim = 64,
-            .page_size = 12,
-            .num_seqs = 2,
-            .max_blocks = 8,
-            .causal = true,
-            .sliding_window = -1,
-            .scale = 0.125,
-            .has_sinks = true,
-            .bias_extent = 0,
-        };
-        const shapes = [_]zml.Shape{
-            .init(.{ 4, 16, 64 }, q_zml_dt),
-            .init(.{ 16, 12, 2, 64 }, .u8),
-            .init(.{ 16, 12, 2, 64 }, .u8),
-            .init(.{ 2, 8 }, .i32),
-            .init(.{2}, .i32),
-            .init(.{3}, .i32),
-            .init(.{ 4, 16 }, .f32),
-            .init(.{ 1, 1, 1 }, .f32),
-            .init(.{ 4, 16, 64 }, q_zml_dt),
-        };
-        const ir = try PagedAttnDpas.Kernel.emit(allocator, cfg, &shapes);
-        defer allocator.free(ir);
-        try std.testing.expect(std.mem.indexOf(u8, ir, "xegpu.dpas") != null);
-        try verifyMlirIr(ir);
-    }
-
-    // PagedAttnSg16: f32 query with f8e4m3fn and f8e5m2 KV caches.
-    inline for (.{ DType.f8e4m3fn, DType.f8e5m2 }) |kv_xe_dt| {
-        const cfg: Config = .{
-            .dtype = .f32,
-            .kv_dtype = kv_xe_dt,
-            .total_q_tokens = 4,
-            .num_heads = 8,
-            .num_kv_heads = 2,
-            .head_dim = 128,
-            .page_size = 16,
-            .num_seqs = 2,
-            .max_blocks = 8,
-            .causal = true,
-            .sliding_window = 32,
-            .scale = 1.0 / @sqrt(@as(f32, 128.0)),
-            .has_sinks = true,
-            .bias_extent = 16,
-            .heads_per_wg = PagedAttnSg16.headsPerWg(4),
-        };
-        const shapes = [_]zml.Shape{
-            .init(.{ 4, 8, 128 }, .f32),
-            .init(.{ 16, 16, 2, 128 }, .u8),
-            .init(.{ 16, 16, 2, 128 }, .u8),
-            .init(.{ 2, 8 }, .i32),
-            .init(.{2}, .i32),
-            .init(.{3}, .i32),
-            .init(.{ 4, 8 }, .f32),
-            .init(.{ 4, 8, 16 }, .f32),
-            .init(.{ 4, 8, 128 }, .f32),
-        };
-        const ir = try PagedAttnSg16.Kernel.emit(allocator, cfg, &shapes);
-        defer allocator.free(ir);
-        try verifyMlirIr(ir);
-    }
-}

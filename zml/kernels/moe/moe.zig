@@ -299,31 +299,3 @@ pub fn forwardMoe(
         .out_specs = partitioning.out_specs,
     });
 }
-
-test "Backend.xegpu contract" {
-    var cpu_platform: zml.Platform = undefined;
-    cpu_platform.target = .cpu;
-    var oneapi_platform: zml.Platform = undefined;
-    oneapi_platform.target = .oneapi;
-
-    try std.testing.expect(!Backend.xegpu.isAvailable(&cpu_platform));
-    try std.testing.expect(Backend.xegpu.isAvailable(&oneapi_platform));
-    try std.testing.expect(!Backend.triton.isAvailable(&oneapi_platform));
-
-    const plain_concat: ExpertsLayout = .{ .gate_up = .concatenated, .packing = .plain };
-    try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(null));
-    inline for (std.enums.values(Quantization.Scheme)) |scheme| {
-        try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(scheme));
-    }
-
-    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .bf16));
-    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f16));
-    try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f32));
-    for ([_]Quantization.Scheme{ .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32, .mxfp8 }) |scheme| {
-        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f8e4m3fn));
-    }
-    for ([_]Quantization.Scheme{ .mxfp4, .nvfp4 }) |scheme| {
-        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f4e2m1));
-        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .u8));
-    }
-}
