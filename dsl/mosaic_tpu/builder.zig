@@ -394,8 +394,7 @@ pub const MatmulOpts = struct {
 };
 
 /// Target TensorCore geometry used by `Builder.allocAcc` and pipeline tiling.
-/// Plain value struct so `dsl/mosaic_tpu` stays free of `zml/core` dependencies;
-/// `zml.kernel.mosaic_tpu.targetGeometry` populates it from `ComputeCapability`.
+/// ZML fills this from the TPU architecture so the DSL stays independent of hardware discovery.
 pub const Target = struct {
     num_lanes: i64 = 128,
     num_sublanes: i64 = 8,
