@@ -118,6 +118,60 @@ pub fn dtypeFromBufferType(pjrt_type: pjrt.BufferType) DataType {
     };
 }
 
+/// Sign-extends unpacked signed sub-byte integers (`i2`, `i4`) in place after a
+/// PJRT `ToHostBuffer` transfer.
+///
+/// XLA unpacks sub-byte device buffers via `xla::UnpackIntN`, which always
+/// zero-fills the high-order bits of each output byte regardless of signedness:
+/// - https://github.com/openxla/xla/blob/fc31477d352ed8edc223648524382f9b10a7699b/xla/util.h#L896-L904
+/// - https://github.com/openxla/xla/blob/fc31477d352ed8edc223648524382f9b10a7699b/xla/pjrt/common_pjrt_client.cc#L1626-L1655
+///
+/// Unsigned sub-byte types (`u2`, `u4`, `f4e2m1`) already match Zig's
+/// zero-extended in-memory representation, whereas Zig stores signed sub-byte
+/// integers (`i2`, `i4`) sign-extended in their backing byte (and compares all
+/// 8 bits in `std.mem.eql`).
+///
+/// Example for `i4(-3)`:
+/// - Logical `i4`:          `1101`
+/// - XLA after unpacking:   `00001101` (`0x0D`)
+/// - Zig `i4` in memory:    `11111101` (`0xFD`)
+pub fn signExtendSubByteInts(dtype: DataType, bytes: []u8) void {
+    switch (dtype) {
+        inline else => |dt| if (comptime dt.isSubByte() and dt.isSignedInt()) {
+            const Bits = @Int(.unsigned, dt.bitSizeOf());
+            const Signed = dt.toZigType();
+            for (bytes) |*b| {
+                const bits: Bits = @truncate(b.*);
+                b.* = @bitCast(@as(i8, @as(Signed, @bitCast(bits))));
+            }
+        },
+    }
+}
+
+test signExtendSubByteInts {
+    // All 16 zero-extended i4 values from XLA UnpackIntN -> Zig sign-extended i4.
+    var i4_bytes: [16]u8 = undefined;
+    for (&i4_bytes, 0..) |*b, i| b.* = @intCast(i);
+    signExtendSubByteInts(.i4, &i4_bytes);
+    const expected_i4 = [_]i4{ 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1 };
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_i4), &i4_bytes);
+    try std.testing.expectEqualSlices(i4, &expected_i4, std.mem.bytesAsSlice(i4, &i4_bytes));
+
+    // All 4 zero-extended i2 values -> Zig sign-extended i2.
+    var i2_bytes = [_]u8{ 0x00, 0x01, 0x02, 0x03 };
+    signExtendSubByteInts(.i2, &i2_bytes);
+    const expected_i2 = [_]i2{ 0, 1, -2, -1 };
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_i2), &i2_bytes);
+    try std.testing.expectEqualSlices(i2, &expected_i2, std.mem.bytesAsSlice(i2, &i2_bytes));
+
+    // Unsigned sub-byte and >= 8-bit dtypes are untouched.
+    for ([_]DataType{ .u4, .u2, .f4e2m1, .i8 }) |dt| {
+        var bytes = [_]u8{ 0x00, 0x03, 0x08, 0x0F };
+        signExtendSubByteInts(dt, &bytes);
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x03, 0x08, 0x0F }, &bytes);
+    }
+}
+
 test bufferTypeFromDtype {
     inline for (@typeInfo(DataType).@"enum".field_values) |field_value| {
         const dt: DataType = @fromBackingInt(@intCast(field_value));
