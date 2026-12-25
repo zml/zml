@@ -72,11 +72,8 @@ fn decode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, sc
     const num_kv_heads: i32 = @intCast(k.dim(.h));
     const keys: i32 = @intCast(k.dim(.k));
     const nrows = batch * num_heads;
-    const core_count = blk: {
-        const platform = zml.Compiler.current().platform;
-        break :blk platform.coreCountPerDevice() orelse std.debug.panic("Metal device has no core_count attribute", .{});
-    };
-    const launch = attention_metal.vecLaunch(nrows, @divExact(num_heads, num_kv_heads), keys, @intCast(core_count));
+    const core_count = zml.Compiler.current().platform.capabilities.metal.gpu_core_count;
+    const launch = attention_metal.vecLaunch(nrows, @divExact(num_heads, num_kv_heads), keys, core_count);
     const args: flash_attn.FaVec.HostArgs = .{ .num_heads = num_heads, .n_kv = num_kv_heads, .k_len = keys, .scale = scale };
 
     const dst = if (launch.splits == 1) q.shape() else zml.Shape.init(.{nrows * (head_dim * launch.splits + 2 * launch.splits)}, .f32);
@@ -115,7 +112,7 @@ fn prefill(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor, l
         .k_len = keys,
         .scale = scale,
     };
-    if (zml.platform.metal.hasNax(zml.Compiler.current().platform)) {
+    if (zml.Compiler.current().platform.capabilities.metal.has_nax) {
         const nax_spec = flash_attn_nax.FaNax.tileSpec(head_dim).?;
         const nax_q_blocks: u32 = @intCast(@divFloor(queries + nax_spec.bq - 1, nax_spec.bq));
         return flash_attn_nax.FaNax.Kernel.call(
