@@ -1118,41 +1118,45 @@ pub const Shape = struct {
         }
     }
 
+    /// Deprecated: favor computeElementStrides to avoid code breaking on sub-byte types like f4e2m1.
     /// Computes the strides of the shape in units of bytes.
     /// For a shape {d0, d1, d2} of type T, the strides would be
     /// {(d1*d2)*sizeof(T), d2*sizeof(T), 1*sizeof(T)}.
+    /// Sub-byte type aren't supported, see `computeElementStrides` for that.
+    // TODO: totally remove
     pub fn computeByteStrides(self: Shape) stdx.BoundedArray(i64, constants.MAX_RANK) {
+        if (self.dtype().bitSizeOf() < 8) @panic("Can't compute byte strides for sub byte types.");
         return self.computeStrides(self.dtype().sizeOf());
     }
 
     test computeByteStrides {
         {
-            const s = Shape.init(.{ 2, 3, 4 }, .f16); // 2 bytes
+            const s: Shape = .init(.{ 2, 3, 4 }, .f16); // 2 bytes
             const strides = s.computeByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 12 * 2, 4 * 2, 1 * 2 }, strides.constSlice());
         }
 
         {
-            const s = Shape.init(.{ 4, 1024 }, .bf16); // 2 bytes
+            const s: Shape = .init(.{ 4, 1024 }, .bf16); // 2 bytes
             const strides = s.computeByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 1024 * 2, 1 * 2 }, strides.constSlice());
         }
 
         {
-            const s = Shape.init(.{ 5, 6 }, .c64); // 8 bytes (f32 + f32)
+            const s: Shape = .init(.{ 5, 6 }, .c64); // 8 bytes (f32 + f32)
             const strides = s.computeByteStrides();
             try std.testing.expectEqual(@sizeOf(std.math.Complex(f32)), 8);
             try std.testing.expectEqualSlices(i64, &.{ 6 * 8, 1 * 8 }, strides.constSlice());
         }
 
         {
-            const s = Shape.init(.{ 128, 512 }, .i8); // 1 byte
+            const s: Shape = .init(.{ 128, 512 }, .i8); // 1 byte
             const strides = s.computeByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 512, 1 }, strides.constSlice());
         }
 
         {
-            const s = Shape.init(.{ 1, 4096 }, .u32); // 4 bytes
+            const s: Shape = .init(.{ 1, 4096 }, .u32); // 4 bytes
             const strides = s.computeByteStrides();
             try std.testing.expectEqualSlices(i64, &.{ 4096 * 4, 1 * 4 }, strides.constSlice());
         }
@@ -1162,15 +1166,24 @@ pub const Shape = struct {
             const strides = s.computeByteStrides();
             try std.testing.expectEqualSlices(i64, &.{}, strides.constSlice());
         }
-    }
 
-    test "byte strides handle zero dimensions and maximum rank" {
-        const empty = Shape.init(.{ 2, 0, 5 }, .f32).computeByteStrides();
-        try std.testing.expectEqualSlices(i64, &.{ 0, 20, 4 }, empty.constSlice());
-        const full_rank = Shape.init(.{ 2, 3, 5, 7, 11, 13, 17, 19 }, .u8).computeByteStrides();
-        try std.testing.expectEqualSlices(i64, &.{ 4849845, 1616615, 323323, 46189, 4199, 323, 19, 1 }, full_rank.constSlice());
-        const large = Shape.init(.{std.math.maxInt(i64)}, .f64).computeByteStrides();
-        try std.testing.expectEqualSlices(i64, &.{8}, large.constSlice());
+        {
+            const s: Shape = .init(.{ 2, 0, 5 }, .f32); // empty
+            const strides = s.computeByteStrides();
+            try std.testing.expectEqualSlices(i64, &.{ 0, 20, 4 }, strides.constSlice());
+        }
+
+        {
+            const s: Shape = .init(.{ 2, 3, 5, 7, 11, 13, 17, 19 }, .u8); // full rank
+            const strides = s.computeByteStrides();
+            try std.testing.expectEqualSlices(i64, &.{ 4849845, 1616615, 323323, 46189, 4199, 323, 19, 1 }, strides.constSlice());
+        }
+
+        {
+            const s: Shape = .init(.{std.math.maxInt(i64)}, .f64); // large value
+            const strides = s.computeByteStrides();
+            try std.testing.expectEqualSlices(i64, &.{8}, strides.constSlice());
+        }
     }
 
     fn computeStrides(self: Shape, element_size: i64) stdx.BoundedArray(i64, constants.MAX_RANK) {

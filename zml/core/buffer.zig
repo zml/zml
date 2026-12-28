@@ -145,7 +145,7 @@ pub const Buffer = struct {
         var packed_shape = shape_.packedShape();
         if (packed_shape._sharding.mesh == null) packed_shape._sharding.mesh = platform.replicated_mesh;
         const byte_strides = packed_shape.computeByteStrides();
-        const placement = Sharding.Placement.initWithByteStrides(&packed_shape, byte_strides.constSlice()) catch |err| {
+        const placement = Sharding.Placement.init(&packed_shape) catch |err| {
             @branchHint(.cold);
             std.debug.panic("Buffer shape {f} is incompatible with its mesh: {t}", .{ packed_shape, err });
         };
@@ -405,13 +405,14 @@ test "device round-trip" {
         .{ .b = .model },
     ), std.mem.asBytes(&x));
     // no free: x_h is stack allocated
+    std.log.warn("Created slice x_h: {f}", .{x_h});
     const x_d: zml.Buffer = try .fromSlice(io, platform, x_h);
     try std.testing.expectEqual(platform.devices.len, x_d.numShards());
 
     {
         const x_h_reborn: zml.Slice = try x_d.toSliceAlloc(allocator, io);
         defer x_h_reborn.free(allocator);
-
+        std.log.warn("Created slice x_h_reborn: {f}", .{x_h_reborn});
         errdefer std.log.err(" - reference: {d}\n- actual: {d}", .{ x_h, x_h_reborn });
         try zml.testing.expectClose(io, x_h, x_h_reborn, .exact_match);
     }
@@ -421,7 +422,7 @@ test "device round-trip" {
         const x_h_reborn: zml.Slice = .init(x_h.shape, std.mem.asBytes(&x_2));
         // no free: x_h_reborn is stack allocated
         try x_d.toSlice(io, x_h_reborn);
-
+        std.log.warn("Created slice x_h_reborn (bis): {f}", .{x_h_reborn});
         errdefer std.log.err(" - reference: {d}\n- actual: {d}", .{ x_h, x_h_reborn });
         try zml.testing.expectClose(io, x_h, x_h_reborn, .exact_match);
     }

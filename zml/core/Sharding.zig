@@ -2378,19 +2378,20 @@ pub const Placement = struct {
     byte_steps: [MAX_MESH_RANK]u64,
 
     pub fn init(shape: *const Shape) error{IncompatibleSharding}!Placement {
-        const byte_strides = shape.computeByteStrides();
-        return initWithByteStrides(shape, byte_strides.constSlice());
+        const elem_strides = shape.computeElementStrides();
+        return initWithElemStrides(shape, elem_strides.constSlice());
     }
 
     /// Reuse the caller's contiguous byte strides without recomputing them.
-    pub fn initWithByteStrides(shape: *const Shape, byte_strides: []const i64) error{IncompatibleSharding}!Placement {
-        std.debug.assert(byte_strides.len == shape.rank());
+    pub fn initWithElemStrides(shape: *const Shape, elem_strides: []const i64) error{IncompatibleSharding}!Placement {
+        std.debug.assert(elem_strides.len == shape.rank());
         if (builtin.mode == .debug) std.debug.assert(shape._sharding.partition.hasUniqueAxes());
         var result: Placement = .{
             .local_dims = .{ .buffer = undefined, .len = shape.rank() },
             .mesh_ptr = shape._sharding.mesh,
             .byte_steps = @splat(0),
         };
+        const bitsize = shape._dtype.bitSizeOf();
         for (shape.dims(), result.local_dims.slice(), 0..) |dim, *result_local_dim, ax| {
             result_local_dim.* = dim;
             const mesh_ = result.mesh_ptr orelse continue;
@@ -2399,7 +2400,7 @@ pub const Placement = struct {
             if (@rem(dim, count) != 0) return error.IncompatibleSharding;
             const local_dim = @divExact(dim, count);
             result_local_dim.* = local_dim;
-            result.byte_steps[logical_axis] = @intCast(local_dim * byte_strides[ax]);
+            result.byte_steps[logical_axis] = @intCast(@divExact(local_dim * elem_strides[ax] * bitsize, 8));
         }
         return result;
     }
@@ -2482,7 +2483,7 @@ pub const Placement = struct {
             .mutable = slice.mutable,
             .shape = pl.localShape(slice.shape),
             .offset_bytes = offset_bytes,
-            .byte_strides = slice.byte_strides,
+            .elem_strides = slice.elem_strides,
         };
     }
 

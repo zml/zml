@@ -528,10 +528,19 @@ pub const Tensor = struct {
             .{ start, start + count, self.name, self.shape },
         );
 
+        const offset_elem = self.shape.computeElementStrides().get(0);
+        const offset_bytes = @divExact(start * offset_elem * self.shape.dtype().bitSizeOf(), 8);
         var sliced = self;
-        sliced.offset += @intCast(start * self.shape.computeByteStrides().get(0));
+        sliced.offset += @intCast(offset_bytes);
         sliced.shape = self.shape.setDim(0, count);
         return sliced;
+    }
+
+    test sliceFirstAxis {
+        const x: Tensor = .{ .file_uri = "", .name = "foo", .shape = .init(.{ 16, 8 }, .f4e2m1), .offset = 0xa000 };
+        const y = x.sliceFirstAxis(8, 4);
+        try std.testing.expectEqual(0xa020, y.offset);
+        try std.testing.expectEqual(4, y.shape.dim(0));
     }
 
     pub fn reader(self: Tensor, io: std.Io, buffer: []u8, opts: TensorReader.InitOpts) !TensorReader {

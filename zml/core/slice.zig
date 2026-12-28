@@ -23,19 +23,18 @@ pub const Slice = struct {
     mutable: bool,
     shape: Shape,
     offset_bytes: usize = 0,
-    byte_strides: stdx.BoundedArray(i64, constants.MAX_RANK),
+    elem_strides: stdx.BoundedArray(i64, constants.MAX_RANK),
 
     pub fn init(shape: Shape, bytes: anytype) Slice {
         stdx.debug.assertComptime(isBytes(@TypeOf(bytes)), "Expected \"bytes\" to be a []u8 or []const u8, got {s}", .{@typeName(@TypeOf(bytes))});
         stdx.debug.assert(bytes.len == shape.byteSize(), "Expected \"bytes\" to have the same length as shape.byteSize() ({}), got {}", .{ shape.byteSize(), bytes.len });
         const type_info = @typeInfo(@TypeOf(bytes));
-        const byte_strides = shape.computeByteStrides();
         return .{
             .bytes = bytes,
             .mutable = !type_info.pointer.attrs.@"const",
             .shape = shape,
             .offset_bytes = 0,
-            .byte_strides = byte_strides,
+            .elem_strides = shape.computeElementStrides(),
         };
     }
 
@@ -46,7 +45,7 @@ pub const Slice = struct {
             .mutable = false,
             .shape = shape,
             .offset_bytes = 0,
-            .byte_strides = shape.computeByteStrides(),
+            .elem_strides = shape.computeElementStrides(),
         };
     }
 
@@ -68,7 +67,7 @@ pub const Slice = struct {
             .mutable = true,
             .shape = shape_,
             .offset_bytes = 0,
-            .byte_strides = shape_.computeByteStrides(),
+            .elem_strides = shape_.computeElementStrides(),
         };
     }
 
@@ -92,9 +91,12 @@ pub const Slice = struct {
     }
 
     pub fn isContiguous(slice: Slice) bool {
-        const expected = slice.shape.computeByteStrides();
-        for (expected.slice(), slice.byte_strides.slice()) |exp, actual| {
-            if (exp != actual) return false;
+        const expected = slice.shape.computeElementStrides();
+        for (expected.slice(), slice.elem_strides.slice()) |exp, actual| {
+            if (exp != actual) {
+                std.log.warn("expected strides {any} for slice {f}", .{ expected.slice(), slice });
+                return false;
+            }
         }
         return true;
     }
@@ -103,7 +105,7 @@ pub const Slice = struct {
     /// This respects transpositions and non-contiguous views.
     pub fn elementStrides(self: Slice) stdx.BoundedArray(i64, constants.MAX_RANK) {
         const element_size = @as(i64, @intCast(self.dtype().sizeOf()));
-        var res = self.byte_strides;
+        var res = self.elem_strides;
         for (res.slice()) |*stride| {
             // We divide the actual byte strides by the size of the data type
             stride.* = @divExact(stride.*, element_size);
@@ -116,8 +118,9 @@ pub const Slice = struct {
 
         stdx.debug.assert(start >= 0 and size >= 0 and start + size <= dim, "subSlice out of bounds: axis {d} start {d} size {d} dim {d}", .{ axis, start, size, dim });
 
-        const stride_bytes = slice.byte_strides.get(axis);
-        const new_offset = @as(i64, @intCast(slice.offset_bytes)) + start * stride_bytes;
+        const stride_elem = slice.elem_strides.get(axis);
+        const jump_bytes = @divExact(start * stride_elem * slice.shape._dtype.bitSizeOf(), 8);
+        const new_offset = @as(i64, @intCast(slice.offset_bytes)) + jump_bytes;
         stdx.debug.assert(new_offset >= 0, "subSlice produced negative offset: {d}", .{new_offset});
 
         var res = slice;
@@ -130,7 +133,7 @@ pub const Slice = struct {
         const axis = slice.shape.axis(axis_);
         var res = slice;
         res.shape = slice.shape.drop(axis);
-        _ = res.byte_strides.orderedRemove(@intCast(axis));
+        _ = res.elem_strides.orderedRemove(@intCast(axis));
         return res;
     }
 
@@ -142,7 +145,12 @@ pub const Slice = struct {
     }
 
     pub fn constData(slice: Slice) []const u8 {
-        if (builtin.mode == .debug) std.debug.assert(slice.isContiguous());
+        if (builtin.mode == .debug) {
+            if (!slice.isContiguous()) {
+                std.log.err("Can't {f}.constData() because not-contiguous", .{slice});
+            }
+            std.debug.assert(slice.isContiguous());
+        }
         const end = slice.offset_bytes + slice.shape.byteSize();
         return slice.bytes[slice.offset_bytes..end];
     }
@@ -157,8 +165,12 @@ pub const Slice = struct {
         return @ptrCast(@alignCast(slice.constData()));
     }
 
+    /// Returns contiguous runs in storage type T (e.g. Float4E2M1.Packed).
+    /// Each run must start on a storage item boundary. The last item may be partially filled.
     pub fn contiguousItemsIterator(slice: *const Slice, comptime T: type) ContiguousItemsIterator(T) {
-        std.debug.assert(slice.dtype() == DataType.fromZigType(T));
+        std.debug.assert(switch (slice.dtype()) {
+            inline else => |dt| T == dt.toPackedZigType(),
+        });
         return .init(slice);
     }
 
@@ -166,11 +178,11 @@ pub const Slice = struct {
         return struct {
             slice: *const Slice,
             contiguous_axis_start: u4,
-            contiguous_item_count: usize,
-            outer_index: usize,
-            outer_count: usize,
-            outer_coords: [constants.MAX_RANK]usize,
-            next_offset_bytes: usize,
+            items_per_run: usize,
+            elems_per_item: usize,
+            remaining_runs: usize,
+            outer_coords: [constants.MAX_RANK]i64,
+            next_offset_elems: i64,
 
             const Iterator = @This();
 
@@ -178,46 +190,40 @@ pub const Slice = struct {
                 const rank = slice.shape.rank();
                 const total_count = slice.shape.count();
                 var contiguous_axis_start: u4 = rank;
-                var contiguous_item_count: usize = 1;
-                var expected_stride: i64 = @intCast(@sizeOf(T));
+                var contiguous_elem_count: i64 = 1;
 
                 var axis = rank;
                 while (axis > 0) {
                     axis -= 1;
                     const dim = slice.shape.dim(axis);
-                    const stride = slice.byte_strides.get(axis);
-                    if (dim != 1 and stride != expected_stride) break;
+                    const stride = slice.elem_strides.get(axis);
+                    if (dim != 1 and stride != contiguous_elem_count) break;
                     contiguous_axis_start = axis;
-                    contiguous_item_count *= @intCast(dim);
-                    expected_stride *= dim;
+                    contiguous_elem_count *= dim;
                 }
 
-                if (total_count == 0) {
-                    contiguous_item_count = 0;
-                }
-
+                const elems_per_item = @divExact(@sizeOf(T) * 8, slice.dtype().bitSizeOf());
+                const run_len: usize = @intCast(contiguous_elem_count);
                 return .{
                     .slice = slice,
                     .contiguous_axis_start = contiguous_axis_start,
-                    .contiguous_item_count = contiguous_item_count,
-                    .outer_index = 0,
-                    .outer_count = if (contiguous_item_count == 0) 0 else total_count / contiguous_item_count,
+                    .items_per_run = std.math.divCeil(usize, run_len, elems_per_item) catch unreachable,
+                    .elems_per_item = elems_per_item,
+                    .remaining_runs = if (total_count == 0) 0 else @divExact(total_count, run_len),
                     .outer_coords = @splat(0),
-                    .next_offset_bytes = slice.offset_bytes,
+                    .next_offset_elems = @intCast(@divExact(slice.offset_bytes, @sizeOf(T)) * elems_per_item),
                 };
             }
 
             pub fn next(self: *Iterator) ?[]const T {
-                if (self.outer_index >= self.outer_count) return null;
+                if (self.remaining_runs == 0) return null;
 
-                const start = self.next_offset_bytes;
-                self.outer_index += 1;
-                if (self.outer_index < self.outer_count) {
-                    self.advanceOuterCoords();
-                }
+                const start = @divExact(@as(usize, @intCast(self.next_offset_elems)), self.elems_per_item);
+                self.remaining_runs -= 1;
+                if (self.remaining_runs != 0) self.advanceOuterCoords();
 
-                const byte_len = self.contiguous_item_count * @sizeOf(T);
-                return @ptrCast(@alignCast(self.slice.bytes[start..][0..byte_len]));
+                const storage: []const T = @ptrCast(@alignCast(self.slice.bytes));
+                return storage[start..][0..self.items_per_run];
             }
 
             fn advanceOuterCoords(self: *Iterator) void {
@@ -226,13 +232,20 @@ pub const Slice = struct {
                     axis -= 1;
 
                     self.outer_coords[axis] += 1;
-                    self.next_offset_bytes = @intCast(@as(i64, @intCast(self.next_offset_bytes)) + self.slice.byte_strides.get(axis));
+                    const stride = self.slice.elem_strides.get(axis);
+                    self.next_offset_elems += stride;
 
-                    const dim: usize = @intCast(self.slice.shape.dim(axis));
+                    const dim = self.slice.shape.dim(axis);
                     if (self.outer_coords[axis] < dim) return;
 
                     self.outer_coords[axis] = 0;
-                    self.next_offset_bytes = @intCast(@as(i64, @intCast(self.next_offset_bytes)) - @as(i64, @intCast(dim)) * self.slice.byte_strides.get(axis));
+                    self.next_offset_elems -= dim * stride;
+                }
+            }
+
+            pub fn stream(self: *Iterator, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                while (self.next()) |contiguous| {
+                    try writer.writeAll(@ptrCast(contiguous));
                 }
             }
         };
@@ -242,7 +255,7 @@ pub const Slice = struct {
         slice: @This(),
         writer: *std.Io.Writer,
     ) std.Io.Writer.Error!void {
-        return writer.print("Slice({f})@0x{x} [mut={}, off={d}, strides={any}]", .{ slice.shape, @intFromPtr(slice.bytes.ptr), slice.mutable, slice.offset_bytes, slice.byte_strides.slice() });
+        return writer.print("Slice({f})@0x{x} [mut={}, off={d}, strides={any}]", .{ slice.shape, @intFromPtr(slice.bytes.ptr), slice.mutable, slice.offset_bytes, slice.elem_strides.slice() });
     }
 
     pub fn formatNumber(slice: Slice, writer: *std.Io.Writer, n: std.fmt.Number) std.Io.Writer.Error!void {
@@ -280,7 +293,7 @@ pub const Slice = struct {
                     const T = dt.toPackedZigType();
                     const n = slice.shape.dim(0);
                     const elem_per_bytes: comptime_int = @max(1, 8 / comptime dt.bitSizeOf());
-                    const stride = @divExact(slice.byte_strides.get(0), @as(i64, @sizeOf(T)));
+                    const stride = slice.elem_strides.get(0);
 
                     // Fetch n next elements, accounting for strides and packing
                     const needed_len: usize = @as(usize, if (n == 0) 0 else @intCast(@abs((n - 1) * stride) + 1)) / elem_per_bytes;
@@ -309,11 +322,13 @@ pub const Slice = struct {
         _ = try writer.write("{\n");
 
         const n: u64 = @intCast(slice.shape.dim(0));
+        const elem_stride: usize = @intCast(slice.shape.computeElementStrides().get(0));
+        const byte_stride: usize = @divExact(elem_stride * slice.shape._dtype.bitSizeOf(), 8);
+        const bytes = slice.constData();
         if (n >= num_rows) {
             // Write first rows
             for (0..@min(num_rows, n)) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice: Slice = .initConst(slice.shape.drop(0), bytes[d * byte_stride ..][0..byte_stride]);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
@@ -325,15 +340,13 @@ pub const Slice = struct {
             }
             // Write last rows
             for (@max(n - num_rows, num_rows)..n) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice: Slice = .initConst(slice.shape.drop(0), bytes[d * byte_stride ..][0..byte_stride]);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
         } else {
             for (0..n) |d| {
-                const byte_stride: usize = @intCast(slice.shape.computeByteStrides().get(0));
-                const sub_slice: Slice = .init(slice.shape.drop(0), slice.constData()[d * byte_stride ..][0..byte_stride]);
+                const sub_slice: Slice = .initConst(slice.shape.drop(0), bytes[d * byte_stride ..][0..byte_stride]);
                 try sub_slice.prettyPrintIndented(writer, num_rows, indent_level + 2, options);
                 try writer.writeAll(",\n");
             }
@@ -371,6 +384,50 @@ pub const Slice = struct {
         }
     }
 };
+
+test "contiguousItemsIterator(f32)" {
+    const data = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const storage = Slice.initConst(.init(.{ 2, 2, 4 }, .f32), @ptrCast(&data));
+
+    var dense = storage.contiguousItemsIterator(f32);
+    try std.testing.expectEqualSlices(f32, &data, dense.next().?);
+    try std.testing.expect(dense.next() == null);
+
+    const view = storage.subSlice(2, 1, 2);
+    var rows = view.contiguousItemsIterator(f32);
+    for (0..4) |i| {
+        try std.testing.expectEqualSlices(f32, data[4 * i + 1 ..][0..2], rows.next().?);
+    }
+    try std.testing.expect(rows.next() == null);
+
+    const empty = storage.subSlice(2, 0, 0);
+    var empty_iter = empty.contiguousItemsIterator(f32);
+    try std.testing.expect(empty_iter.next() == null);
+}
+
+test "contiguousItemsIterator(f4e2m1)" {
+    const f4x2 = floats.Float4E2M1.Packed;
+    const data = [_]f4x2{ .fromF32(0, 0.5), .fromF32(1, 1.5), .fromF32(2, 3), .fromF32(4, 6) };
+    const storage = Slice.initConst(.init(.{ 2, 4 }, .f4e2m1), @ptrCast(&data));
+    const view = storage.subSlice(1, 2, 2);
+    var rows = view.contiguousItemsIterator(f4x2);
+    try std.testing.expectEqualSlices(f4x2, data[1..2], rows.next().?);
+    try std.testing.expectEqualSlices(f4x2, data[3..4], rows.next().?);
+    try std.testing.expect(rows.next() == null);
+
+    var dense = storage.contiguousItemsIterator(f4x2);
+    try std.testing.expectEqualSlices(f4x2, &data, dense.next().?);
+    try std.testing.expect(dense.next() == null);
+}
+
+test "contiguousItemsIterator f4e2m1 includes the last partially filled pair" {
+    const f4x2 = floats.Float4E2M1.Packed;
+    const data = [_]f4x2{ .fromF32(1, 2), .fromF32(3, 0) };
+    const storage = Slice.initConst(.init(.{3}, .f4e2m1), @ptrCast(&data));
+    var iter = storage.contiguousItemsIterator(f4x2);
+    try std.testing.expectEqualSlices(f4x2, &data, iter.next().?);
+    try std.testing.expect(iter.next() == null);
+}
 
 test "slice expectClose compares dense and strided slices" {
     const testing = @import("testing.zig");
