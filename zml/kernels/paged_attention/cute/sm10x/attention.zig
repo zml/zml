@@ -25,6 +25,8 @@ pub const Config = struct {
     scale: f32,
     sink: bool,
     splits: i64 = 1,
+    /// As in split-K, emit [numerator, max_log2, sum]. Negative pages are holes.
+    partial: bool = false,
 
     pub fn rows(c: Config) i64 {
         return if (c.decode) (if (c.group <= 8) 8 else 16) else 64;
@@ -161,6 +163,10 @@ const Tile = struct {
     fn valid(t: Tile, row: V, key: V) V {
         const pos = t.klen.sub(t.qlen).add(row.div(t.c.group));
         var result = row.lt(t.qlen.mul(t.c.group)).bitAnd(key.lt(t.klen));
+        if (t.c.partial) {
+            const col = key.div(t.c.page_size).minimum(t.c.pages_per_seq - 1);
+            result = result.bitAnd(loadInt(t.b, t.table, t.seq.mul(t.c.pages_per_seq).add(col)).ge(0));
+        }
         if (t.c.causal) result = result.bitAnd(key.le(pos));
         if (t.c.window > 0) result = result.bitAnd(key.gt(pos.sub(t.c.window)));
         return result;
@@ -171,7 +177,7 @@ const Tile = struct {
     fn put(t: Tile, row: V, dim: V, value: V) void {
         const token = t.start.add(row.div(t.c.group));
         var index = token.to(.i64).mul(t.c.kv_heads).add(t.head.to(.i64)).mul(t.c.group).add(row.rem(t.c.group).to(.i64));
-        if (t.c.splits > 1) {
+        if (t.c.partial or t.c.splits > 1) {
             index = t.split.to(.i64).mul(t.c.tokens * t.c.kv_heads * t.c.group).add(index).mul(t.c.head_dim + 2).add(dim.to(.i64));
             t.b.storeWords(1, t.out.add(index.mul(4)), .global, .{value.bitCast(.i32)});
         } else {
@@ -181,7 +187,7 @@ const Tile = struct {
     }
     fn norm(t: Tile, row: V, maximum: V, denominator: V) V {
         const b = t.b;
-        if (t.c.splits > 1) return b.constant(.f32, 1);
+        if (t.c.partial or t.c.splits > 1) return b.constant(.f32, 1);
         if (!t.c.sink) return b.select(denominator.gt(0), b.rcpApprox(denominator), b.constant(.f32, 0));
         const sink = loadInt(b, t.sink, t.head.mul(t.c.group).add(row.rem(t.c.group))).bitCast(.f32).mul(std.math.log2e);
         const reference = maximum.maximum(sink).maximum(-std.math.floatMax(f32));
@@ -199,7 +205,7 @@ fn attention(b: *B, c: Config) cute.FinishError!void {
         .lengths = .{ .ptr = cute.DType.i32 },
         .starts = .{ .ptr = cute.DType.i32 },
         .sink = .{ .ptr = cute.DType.f32 },
-        .out = .{ .ptr = if (c.splits > 1) cute.DType.f32 else c.dtype },
+        .out = .{ .ptr = if (c.partial or c.splits > 1) cute.DType.f32 else c.dtype },
     });
     std.debug.assert(c.sharedBytes() <= 227 * 1024);
     b.setFunctionAttribute(.named(b.ctx, "cu_attrs", .dict(b.ctx, &.{.named(b.ctx, "max_dynamic_shared_size_bytes", b.devMaxSharedMemoryOptin())})));
@@ -311,7 +317,9 @@ fn produce(t: Tile) void {
             valid[i] = key.lt(t.klen).bitAnd(col.lt(c.head_dim));
             const safe = b.select(key.lt(t.klen), key, b.constant(.i32, 0));
             const page = loadInt(b, t.table, t.seq.mul(c.pages_per_seq).add(safe.div(c.page_size)));
-            offsets[i] = page.to(.i64).mul(c.page_size).add(safe.rem(c.page_size).to(.i64)).mul(c.kv_heads).add(t.head.to(.i64)).mul(c.head_dim).add(col.to(.i64)).mul(2);
+            if (c.partial) valid[i] = valid[i].bitAnd(page.ge(0));
+            const physical = if (c.partial) page.maximum(0) else page;
+            offsets[i] = physical.to(.i64).mul(c.page_size).add(safe.rem(c.page_size).to(.i64)).mul(c.kv_heads).add(t.head.to(.i64)).mul(c.head_dim).add(col.to(.i64)).mul(2);
         }
         for (0..@as(usize, @intCast(c.features() * 2))) |stage| {
             const id = tiles.iv.mul(c.features() * 2).add(stage);
@@ -473,7 +481,7 @@ fn decode(t: Tile, comptime heads: usize) void {
                     t.put(row, dim, value);
                     feature.close();
                 }
-                if (c.splits > 1 and part == 0) {
+                if ((c.partial or c.splits > 1) and part == 0) {
                     var stats = b.openIf(t.tid.eq(0));
                     {
                         t.put(row, b.constant(.i32, c.head_dim), tiles.results[h]);
@@ -535,7 +543,7 @@ fn prefill(t: Tile) void {
         for (0..64) |i| {
             scores[i] = b.select(owns.bitAnd(t.valid(row, key0.add(i))), scores[i].mul(c.scale * std.math.log2e), neg_inf);
         }
-        const tile_max = if (c.architecture == .sm103 and c.scale > 0) blk: {
+        const tile_max = if (!c.partial and c.architecture == .sm103 and c.scale > 0) blk: {
             var choose = b.openIfElse(full, .{zero});
             {
                 choose.yieldThen(.{hardware_max.mul(c.scale * std.math.log2e)});
@@ -588,7 +596,7 @@ fn prefill(t: Tile) void {
                 const dim = chunk * 32 + i;
                 if (dim < c.head_dim) t.put(row, b.constant(.i32, dim), b.select(tiles.results[1].gt(0), out[i].bitCast(.f32).mul(norm), zero));
             }
-            if (c.splits > 1 and chunk == 0) {
+            if ((c.partial or c.splits > 1) and chunk == 0) {
                 t.put(row, b.constant(.i32, c.head_dim), tiles.results[0]);
                 t.put(row, b.constant(.i32, c.head_dim + 1), tiles.results[1]);
             }
@@ -661,6 +669,15 @@ test "SM10x layouts and instruction feature gates" {
         defer std.testing.allocator.free(ir);
         try std.testing.expect(std.mem.indexOf(u8, ir, "tcgen05.mma") != null);
         try std.testing.expectEqual(architecture == .sm103 and !decode_only, std.mem.indexOf(u8, ir, "tcgen05.ld.red") != null);
+        if (dim == 128) {
+            var partial = c;
+            partial.partial = true;
+            partial.sink = false;
+            partial.splits = 1;
+            const partial_ir = try Attention.emit(std.testing.allocator, partial, block);
+            defer std.testing.allocator.free(partial_ir);
+            try std.testing.expect(std.mem.indexOf(u8, partial_ir, "rcp.approx") == null);
+        }
         const merge_ir = try Merge.emit(std.testing.allocator, c, .{ 128, 1, 1 });
         defer std.testing.allocator.free(merge_ir);
     };

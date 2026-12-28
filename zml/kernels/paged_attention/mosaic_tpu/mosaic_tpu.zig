@@ -99,7 +99,7 @@ pub const mosaic_tpu = struct {
                 .q = q,
                 .kv_pages = kv_pages,
             },
-            .{ .o = q.shape() },
+            .{ .o = if (cfg.partial) q.shape().set(.hd, cfg.head_dim + 128).withDtype(.f32) else q.shape() },
             .{
                 .cfg = cfg,
                 .extras = .{
@@ -216,6 +216,22 @@ pub const mosaic_tpu = struct {
             .is_causal = opts.mask.isCausal(),
             .sliding_window = sliding_window,
         };
+    }
+
+    /// Return the unnormalized numerator followed by max_log2 and sum.
+    pub fn pagedAttentionPartial(parameters: Parameters, q: zml.Tensor, kv_cache: zml.Tensor, opts: AttentionOptions) zml.Tensor {
+        std.debug.assert(opts.mask == .standard and opts.rel_bias == null);
+        const prepared = prepareInputs(parameters, q, kv_cache);
+        var cfg = buildCfg(prepared, parameters, opts);
+        cfg.partial = true;
+        cfg.num_kv_pages_per_block = 1;
+        if (@rem(cfg.num_q_tokens, cfg.num_queries_per_block) != 0) cfg.num_queries_per_block = 1;
+        const out = raggedPagedKernelCall(prepared.q, prepared.kv_pages, prepared.seq_lens, prepared.block_table, prepared.query_start_len, prepared.num_seqs, cfg);
+        const result = out.splitAxis(.h, .{ .hkv = q.dim(.hkv), .hg = q.dim(.hg) });
+        return .concatenate(&.{
+            result.slice(.hd, .{ .end = q.dim(.hd) }),
+            result.slice(.hd, .{ .start = cfg.head_dim, .end = cfg.head_dim + 2 }),
+        }, .hd);
     }
 
     pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, kv_cache: zml.Tensor, opts: AttentionOptions) zml.Tensor {

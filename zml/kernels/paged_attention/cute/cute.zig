@@ -5,7 +5,7 @@ pub const AttentionOptions = @import("zml/kernels/paged_attention/options").Atte
 const kernel = @import("attention.zig");
 const sparse = @import("sparse_attention.zig");
 const sm90 = @import("sm90/sm90.zig");
-const sm10x = @import("sm10x/sm10x.zig");
+pub const sm10x = @import("sm10x/sm10x.zig");
 const sm120 = @import("sm120/sm120.zig");
 
 test {
