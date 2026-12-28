@@ -5,11 +5,11 @@ zig_library(
     srcs = [
         "Io.zig",
         "bounded_array.zig",
+        "cpu.zig",
         "crypto.zig",
         "debug.zig",
         "flags.zig",
         "fmt.zig",
-        "cpu.zig",
         "json.zig",
         "math.zig",
         "meta.zig",
@@ -22,7 +22,7 @@ zig_library(
     main = "stdx.zig",
     tags = ["manual"],
     visibility = ["//visibility:public"],
-    zigopts = ["-lc"],
+    deps = ["@rules_zig//zig/lib:libc"],
 )
 
 zig_test(
@@ -34,5 +34,5 @@ zig_test(
 zig_test(
     name = "cpu_test",
     main = "cpu.zig",
-    zigopts = ["-lc"],
+    deps = ["@rules_zig//zig/lib:libc"],
 )
