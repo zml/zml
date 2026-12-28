@@ -1376,8 +1376,10 @@ pub const Builder = struct {
         // own MLIR revision, whose custom assembly differs from ours (e.g.
         // `cute.make_composed_layout`, or `llvm.load`/`llvm.store` printing
         // their alignment as a `<alignment = N>` property).
-        try printed.writer.print("{f}", .{self.module.operation().fmt(.{ .print_generic_op_form = true })});
-        return try self.allocator.dupeSentinel(u8, printed.written(), 0);
+        try self.module.operation().fmt(.{ .print_generic_op_form = true }).format(&printed.writer);
+        try printed.writer.writeByte(0);
+        const slice_with_sentinel = try printed.toOwnedSlice();
+        return @ptrCast(slice_with_sentinel[0 .. slice_with_sentinel.len - 1]);
     }
 
     // ==================== types ====================
