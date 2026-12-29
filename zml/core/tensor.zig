@@ -2927,21 +2927,25 @@ pub const Tensor = struct {
         stdx.debug.assert(args.steps > 0, "linspace expects 'args.steps' to be positive, got {}", .{args.steps});
         stdx.debug.assert(dt.isFloat(), "linspace expects type to be a float, got {} (hint: use arange instead)", .{dt});
 
-        if (args.steps == 1) return Tensor.scalar(args.start, dt).broad(.init(.{1}, dt));
+        // Small floats can't represent every index.
+        const wide: DataType = if (dt == .f64) .f64 else .f32;
+        const sh = Shape.init(.{args.steps}, wide);
+        if (args.steps == 1) return Tensor.scalar(args.start, wide).broad(sh).convert(dt);
 
-        // Small floats can't represent every index, so interpolate in f32 or more.
-        const sh = Shape.init(.{args.steps}, if (dt == .f64) .f64 else .f32);
         const iota_op = stablehlo.iota(
             mlirCtx(),
             0,
             mlirx.Type.rankedTensor(mlirCtx(), sh),
             currentLoc(),
         ).appendTo(currentBlock());
-        const t = _result(sh, iota_op.result(0)).divByConst(args.steps - 1);
+        const index = _result(sh, iota_op.result(0));
 
-        // Interpolating between both ends, instead of adding steps to `start`, makes the last value exactly `end`.
-        const one_minus_t = Tensor.scalar(1, t.dtype()).sub(t);
-        return one_minus_t.scale(args.start).add(t.scale(args.end)).convert(dt);
+        // Count from the closest end, so that both ends are exact.
+        const last = args.steps - 1;
+        const step = (args.end - args.start) / @as(f64, @floatFromInt(last));
+        const from_start = index.scale(step).addConstant(args.start);
+        const from_end = index.subConstant(last).scale(step).addConstant(args.end);
+        return index.cmp(.LT, .scalar(@divFloor(args.steps, 2), wide)).select(from_start, from_end).convert(dt);
     }
 
     test linspace {
@@ -2962,6 +2966,29 @@ pub const Tensor = struct {
             defer output.deinit();
 
             try zml.testing.expectClose(std.testing.io, zml.Slice.initConst(.init(.{expected.len}, dt), std.mem.sliceAsBytes(&expected)), output, .{});
+        }
+
+        // A step of 1 must give exact integers, also in bf16 where not all the indices up to 512 exist.
+        const Local = struct {
+            fn linspaceF32(args: LinspaceArgs, dt: DataType) Tensor {
+                return linspace(args, dt).convert(.f32);
+            }
+        };
+        inline for (.{
+            .{ LinspaceArgs{ .start = 0, .end = 100, .steps = 101 }, DataType.f32 },
+            .{ LinspaceArgs{ .start = -256, .end = 256, .steps = 513 }, DataType.bf16 },
+        }) |testcase| {
+            const args, const dt = testcase;
+
+            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Local.linspaceF32, .{ args, dt }, platform, .{});
+            defer exe.deinit();
+
+            var output = try exe.eval(std.testing.allocator, std.testing.io, {});
+            defer output.deinit();
+
+            for (try output.getValue([args.steps]f32, std.testing.io), 0..) |actual, i| {
+                try std.testing.expectEqual(args.start + @as(f32, @floatFromInt(i)), actual);
+            }
         }
     }
 
