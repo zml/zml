@@ -2927,24 +2927,42 @@ pub const Tensor = struct {
         stdx.debug.assert(args.steps > 0, "linspace expects 'args.steps' to be positive, got {}", .{args.steps});
         stdx.debug.assert(dt.isFloat(), "linspace expects type to be a float, got {} (hint: use arange instead)", .{dt});
 
-        const sh = Shape.init(.{args.steps}, dt);
-        var iota_op = stablehlo.iota(
+        if (args.steps == 1) return Tensor.scalar(args.start, dt).broad(.init(.{1}, dt));
+
+        // Small floats can't represent every index, so interpolate in f32 or more.
+        const sh = Shape.init(.{args.steps}, if (dt == .f64) .f64 else .f32);
+        const iota_op = stablehlo.iota(
             mlirCtx(),
             0,
             mlirx.Type.rankedTensor(mlirCtx(), sh),
             currentLoc(),
         ).appendTo(currentBlock());
-        var res = _result(sh, iota_op.result(0));
+        const t = _result(sh, iota_op.result(0)).divByConst(args.steps - 1);
 
-        if (args.steps != 1) {
-            res = res.scale(args.steps);
+        // Interpolating between both ends, instead of adding steps to `start`, makes the last value exactly `end`.
+        const one_minus_t = Tensor.scalar(1, t.dtype()).sub(t);
+        return one_minus_t.scale(args.start).add(t.scale(args.end)).convert(dt);
+    }
+
+    test linspace {
+        const zml = @import("core.zig");
+        const platform = zml.testing.env();
+
+        inline for (.{
+            .{ Tensor.LinspaceArgs{ .start = 0, .end = 1, .steps = 5 }, DataType.f32, [_]f32{ 0, 0.25, 0.5, 0.75, 1 } },
+            .{ Tensor.LinspaceArgs{ .start = -1, .end = 3, .steps = 3 }, DataType.f64, [_]f64{ -1, 1, 3 } },
+            .{ Tensor.LinspaceArgs{ .start = 2, .end = 7, .steps = 1 }, DataType.f32, [_]f32{2} },
+        }) |testcase| {
+            const args, const dt, const expected = testcase;
+
+            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Tensor.linspace, .{ args, dt }, platform, .{});
+            defer exe.deinit();
+
+            var output = try exe.eval(std.testing.allocator, std.testing.io, {});
+            defer output.deinit();
+
+            try zml.testing.expectClose(std.testing.io, zml.Slice.initConst(.init(.{expected.len}, dt), std.mem.sliceAsBytes(&expected)), output, .{});
         }
-
-        if (args.start != 0) {
-            res = res.addConstant(args.start);
-        }
-
-        return res;
     }
 
     /// Returns a 0-rank Tensor with the given value.
@@ -4255,14 +4273,15 @@ pub const Tensor = struct {
         const a = self.axis(axis_);
         const d: i64 = self.dim(a);
         const chunk_size: i64 = @divFloor(d, @as(i64, @intCast(n_chunks)));
-        const tail_chunk_size: i64 = @rem(d, chunk_size);
+        stdx.debug.assert(chunk_size > 0, "chunkAllowTrailing expects axis dimension to be at least 'n_chunks', got {} and {}", .{ d, n_chunks });
+        const tail_chunk_size: i64 = d - chunk_size * @as(i64, @intCast(n_chunks));
 
         const len: usize = if (tail_chunk_size == 0) n_chunks else n_chunks + 1;
         const chunks = Compiler.current().alloc(Tensor, len);
 
         for (0.., chunks) |i, *chunk| {
             const start: i64 = @as(i64, @intCast(i)) * chunk_size;
-            chunk.* = self.slice(a, .{ .start = start, .end = @min(start + chunk_size, d) });
+            chunk.* = self.slice(a, .{ .start = start, .end = if (i < n_chunks) start + chunk_size else d });
         }
         return chunks;
     }
@@ -4287,6 +4306,9 @@ pub const Tensor = struct {
             .{ .{ .a = 10, .b = 2 }, .a, 3, .{ .a = 3, .b = 2 }, .{ .a = 1, .b = 2 } },
             .{ .{ 10, 2 }, 0, 3, .{ 3, 2 }, .{ 1, 2 } },
             .{ .{ 12, 2 }, 0, 3, .{ 4, 2 }, .{} },
+            // The remainder can be bigger than a chunk.
+            .{ .{ .a = 10 }, .a, 4, .{ .a = 2 }, .{ .a = 2 } },
+            .{ .{ .a = 11 }, .a, 4, .{ .a = 2 }, .{ .a = 3 } },
         }) |testcase| {
             const x_shape, const ax, const n_chunks, const res, const trailing = testcase;
             const x = Tensor.zeroes(.init(x_shape, .f16));
