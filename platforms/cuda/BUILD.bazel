@@ -5,6 +5,7 @@ zig_binary(
     name = "compat_probe",
     main = "compat_probe.zig",
     visibility = ["//visibility:public"],
+    deps = ["@rules_zig//zig/lib:libc"],
 )
 
 zig_shared_library(
@@ -15,7 +16,10 @@ zig_shared_library(
     # Use Clang's compiler-rt, but disable stack checking
     # to avoid requiring on the _zig_probe_stack symbol.
     zigopts = ["-fno-stack-check"],
-    deps = ["//stdx"],
+    deps = [
+        "//stdx",
+        "@rules_zig//zig/lib:libc",
+    ],
 )
 
 cc_library(
@@ -59,6 +63,7 @@ zig_library(
             ":libzml_cuda",
             "//bazel",
             "//stdx",
+            "@rules_zig//zig/lib:libc",
             "@rules_zig//zig/runfiles",
         ],
         "//conditions:default": [],
