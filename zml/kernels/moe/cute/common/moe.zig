@@ -28,8 +28,7 @@ pub fn isDirect(tokens: i64) bool {
 /// so launching more CTAs than SMs (e.g. 160 on a 152-SM GB300) runs the
 /// surplus as a second wave and nearly doubles the GEMM time.
 pub fn persistentCtas() u32 {
-    const platform = zml.Compiler.current().platform;
-    return platform.coreCountPerDevice() orelse 148;
+    return zml.Compiler.current().platform.capabilities.cuda.sm_count;
 }
 
 // TODO(Corentin): settle on groups/capacity.

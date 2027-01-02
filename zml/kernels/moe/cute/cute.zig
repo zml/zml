@@ -30,11 +30,12 @@ pub const Arch = enum {
 };
 
 pub fn arch(platform: *const zml.Platform) ?Arch {
-    if (platform.target != .cuda) return null;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return null;
-    return switch (cc.major * 10 + cc.minor) {
-        100, 103 => .sm10x,
-        120 => .sm120,
+    return switch (platform.capabilities) {
+        .cuda => |cuda| switch (cuda.arch) {
+            .sm100, .sm103 => .sm10x,
+            .sm120 => .sm120,
+            else => null,
+        },
         else => null,
     };
 }
