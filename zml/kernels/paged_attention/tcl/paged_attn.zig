@@ -18,7 +18,9 @@ pub fn chunkSoftmax(b: *tcl.Builder, cfg: anytype, q: builder.Tensor, k: builder
     const D = q.axes[3];
     const keys = mask.axes[1..];
     var op = b.tensorOperation(.{});
-    const scores = try op.commit(op.contract(q, k, &.{ Hkv, G, T, keys[0], keys[1] }).mulf(cfg.scale), .{});
+    var scores_val = op.contract(q, k, &.{ Hkv, G, T, keys[0], keys[1] });
+    if (cfg.scale != 1.0) scores_val = scores_val.mulf(cfg.scale);
+    const scores = try op.commit(scores_val, .{});
     op = b.tensorOperation(.{});
     const sv = op.fetch(scores, .{});
     const masked = try op.commit(op.where(op.fetch(mask, .{}), .ne, 0, sv, score_min), .{});
@@ -66,41 +68,40 @@ pub const Cfg = struct {
     pg: i64,
     scale: f32,
     decode: bool,
+    kv_dtype: tcl.DType = .bf16,
     use_sink: bool = false,
     is_causal: bool = true,
     window: i32 = -1,
 };
 
-/// Prefill bounds the tactic shapes searched (fewer for narrow heads): the compute-bound hint compiles too slowly.
+/// Upcasts gathered FP8 KV cache tensors to BF16 in SRAM so HBM keeps 1-byte FP8 pages
+/// while `Q @ K^T` and `P @ V` remain BF16 contractions. No-op for BF16 caches.
+pub fn upcastKv(b: *tcl.Builder, t: builder.Tensor) tcl.FinishError!builder.Tensor {
+    if (t.dtype == .bf16) return t;
+    var op = b.tensorOperation(.{ .tactic = .elementwise });
+    return op.commit(op.fetch(t, .{ .typecast_to = .f32 }).mulf(1.0), .{ .dtype = .bf16 });
+}
+
+/// Minimal RNGD compiler configuration aligned with `lower_to_native.cc`.
+/// Prefill bounds tactic shapes searched (fewer for narrow heads) to keep compile time fast.
 pub fn configure(b: *tcl.Builder, cfg: Cfg) void {
     const shapes: i64 = if (cfg.hkv * cfg.g * cfg.d >= 1024) 16 else 8;
     if (cfg.decode) b.compilerConfig(.{
         .enable_einsum_fusion = true,
         .padding_policy = .{ .Small = 1.1 },
-        .instruction_mem_budget = 0xB0000,
         .reshape_einsum_mode = .{ .Reshape = .{ .permute = false } },
-        .tensor_unit_bridge_threshold_in_page = 12,
-        .allow_external_operators = false,
-        .enable_tactic_pruning = false,
-        .scheduler_beam_search = true,
-        .allow_reduce_by_ve_cluster_chip_reduce = false,
-        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
         .propagate_sparse_axis_from_op = "Gather",
         .tactic_hint = .{ .ForLlmModelIOBound = 200 },
-        .num_transaction_simulation_per_pe = 1024,
-        .dma_preference = 0.8,
+        .dma_preference = 0.5,
+        .control_tu_clock_stall_cycles = 0,
     }) else b.compilerConfig(.{
         .enable_einsum_fusion = true,
         .padding_policy = .{ .Small = 1.1 },
-        .instruction_mem_budget = 0xB0000,
         .reshape_einsum_mode = .{ .Reshape = .{ .permute = false } },
-        .tensor_unit_bridge_threshold_in_page = 12,
-        .allow_external_operators = false,
-        .scheduler_beam_search = true,
-        .allow_reduce_by_ve_cluster_chip_reduce = false,
-        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
+        .propagate_sparse_axis_from_op = "Gather",
         .tactic_hint = .{ .DefaultWithMaxNumUniqueShapes = shapes },
-        .dma_preference = 1.2,
+        .dma_preference = 0.5,
+        .control_tu_clock_stall_cycles = 0,
     });
 }
 
@@ -144,14 +145,14 @@ pub const NativeInputs = struct {
     sink: builder.Tensor,
 };
 
-pub fn declareInputs(b: *tcl.Builder, a: Axes) tcl.FinishError!NativeInputs {
+pub fn declareInputs(b: *tcl.Builder, a: Axes, kv_dtype: tcl.DType) tcl.FinishError!NativeInputs {
     const t = try b.declareArgs(.{
         .q = .{ .dtype = .bf16, .axes = &.{ a.T, a.Hkv, a.G, a.D } },
         .pages = .{ .dtype = .i32, .axes = &.{ a.S, a.AP } },
         .seq_lens = .{ .dtype = .i32, .axes = &.{a.S} },
         .query_offsets = .{ .dtype = .i32, .axes = &.{a.O} },
-        .k_cache = .{ .dtype = .bf16, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
-        .v_cache = .{ .dtype = .bf16, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
+        .k_cache = .{ .dtype = kv_dtype, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
+        .v_cache = .{ .dtype = kv_dtype, .axes = &.{ a.P, a.PG, a.Hkv, a.D } },
         .sink = .{ .dtype = .f32, .axes = &.{ a.Hkv, a.G } },
     });
     return .{ .q = t.q, .pages = t.pages, .seq_lens = t.seq_lens, .query_offsets = t.query_offsets, .k_cache = t.k_cache, .v_cache = t.v_cache, .sink = t.sink };
@@ -162,6 +163,8 @@ pub const Prepared = struct {
     /// Page table rows: one per block for decode, one per sequence for prefill (blocks select theirs with `pick`).
     pages: builder.Tensor,
     pick: ?builder.Tensor,
+    /// Per-block clamped sequence index (`[B]/i32`) for direct DRAM `block_table` gather in `OneShot`.
+    seq: ?builder.Tensor = null,
     qpos: builder.Tensor,
     kvlen: builder.Tensor,
     row: builder.Tensor,
@@ -170,11 +173,17 @@ pub const Prepared = struct {
     first: builder.Tensor,
     keys: builder.Tensor,
 
-    /// WORKAROUND (TCC 2026.5.0b0): TCC has no tactic for selecting whole rows of 8192 pages, so flash
-    /// attention selects per chunk. Repro: repro_metadata_einsum_by_ve_no_tactic.py. Remove once such
-    /// products compile.
-    pub fn blockPages(self: Prepared, b: *tcl.Builder, a: Axes, pages: builder.Tensor) tcl.FinishError!builder.Tensor {
+    /// Selects per-block page rows from a DRAM `[S, AP]` table via TDMA gather when rows are
+    /// 32-byte aligned (`AP >= 8` and divisible by 8) with `S >= 2, B >= 2`, avoiding an
+    /// `O(B * S * AP)` VE einsum on wide prefill block tables.
+    pub fn blockPagesFromDram(self: Prepared, b: *tcl.Builder, a: Axes, pages: builder.Tensor) tcl.FinishError!builder.Tensor {
         const pick = self.pick orelse return pages;
+        if (self.seq) |seq| {
+            const cols = pages.axes[1];
+            if (a.S.size >= 2 and a.B.size >= 2 and cols.size >= 8 and @rem(cols.size, 8) == 0) {
+                return b.gather(pages, seq, a.S, &.{ a.B, cols }, .{});
+            }
+        }
         return selectMetadata(b, pages, pick, a.S);
     }
 };
@@ -196,16 +205,16 @@ pub fn selector(b: *tcl.Builder, indices: builder.Tensor, axis: tcl.Axis, count:
     return op.commit(op.where(distance, .eq, 0, 1, 0), .{});
 }
 
-// Keep metadata exact in I32. WORKAROUND (TCC 2026.5.0b0): no native tactics for
-// scalar gathers or four-byte-offset slices. Repro: repro_scalar_gather_no_axis_to_pad.py,
-// repro_i32_slice_odd_offset.py. Remove once both compile.
+// Keep metadata exact in I32 (avoids a DRAM pad+gather roundtrip for small S <= 32 tables).
 pub fn selectMetadata(b: *tcl.Builder, values: builder.Tensor, selected: builder.Tensor, axis: tcl.Axis) tcl.FinishError!builder.Tensor {
     const op = b.tensorOperation(.{ .tactic = if (values.axes.len > 1) .einsum_by_ve else .reduce_by_ve });
     return op.commit(op.fetch(selected, .{}).muli(op.fetch(values, .{})).reduce(&.{axis}, .addi), .{});
 }
 
 /// Reads adjacent I32 offsets inside the native unit: a separate `offsets[1:]` argument would
-/// need alignment staging at every invocation.
+/// need alignment staging at every invocation. Uses `selectMetadata` rather than `b.slice` so
+/// backward sparse-batch propagation under `propagate_sparse_axis_from_op = "Gather"` does not
+/// project conflicting sparse batch ranges onto `query_offsets`.
 pub fn prepareQueries(b: *tcl.Builder, cfg: Cfg, a: Axes, t: NativeInputs) tcl.FinishError!Prepared {
     const start_indices = try b.arange(cfg.sequences, .i32, &.{a.S}, .{});
     const end_indices = try b.arange(cfg.sequences + 1, .i32, &.{a.S}, .{ .start = 1 });
@@ -293,7 +302,27 @@ pub fn prepareQueries(b: *tcl.Builder, cfg: Cfg, a: Axes, t: NativeInputs) tcl.F
     const row = try op.commit(op.fetch(token_block, .{}).muli(cfg.i).addi(op.fetch(tokens, .{})).subi(op.fetch(token_begin, .{})).binary(.maxi, 0).binary(.mini, cfg.b * cfg.i - 1), .{});
     op = b.tensorOperation(.{});
     const first = try op.commit(op.fetch(t.seq_lens, .{}).subi(op.fetch(qlen, .{})), .{});
-    return .{ .q = q, .pages = t.pages, .pick = pick, .qpos = qpos, .kvlen = kvlen, .row = row, .active = active, .first = first, .keys = t.seq_lens };
+    return .{ .q = q, .pages = t.pages, .pick = pick, .seq = seq, .qpos = qpos, .kvlen = kvlen, .row = row, .active = active, .first = first, .keys = t.seq_lens };
+}
+
+/// Per-block key-length upper bound for sparse KV gathers.
+/// In causal prefill, query block `b` only attends to keys at `pos <= max_i(qpos[b, i])`,
+/// skipping strictly upper-triangular `(q_block, kv_page)` tiles while preserving
+/// multi-sequence packing, chunked prefill (`past_len > 0`), sliding windows, and
+/// empty padding blocks (`qpos == -1` -> `0`).
+fn effectiveKvLen(b: *tcl.Builder, cfg: Cfg, a: Axes, prepared: Prepared) tcl.FinishError!builder.Tensor {
+    if (!cfg.is_causal or cfg.decode) return prepared.kvlen;
+    const max_qpos = if (cfg.i == 1)
+        try b.reshape(prepared.qpos, &.{a.B}, .{})
+    else blk: {
+        const reduce_op = b.tensorOperation(.{});
+        break :blk try reduce_op.commit(reduce_op.fetch(prepared.qpos, .{}).reduce(&.{a.I}, .maxi), .{});
+    };
+    const op = b.tensorOperation(.{ .tactic = .elementwise });
+    return op.commit(
+        op.fetch(max_qpos, .{}).addi(1).binary(.maxi, 0).binary(.mini, op.fetch(prepared.kvlen, .{})),
+        .{},
+    );
 }
 
 pub fn restoreQueries(b: *tcl.Builder, cfg: Cfg, a: Axes, prepared: Prepared, output: builder.Tensor) tcl.FinishError!builder.Tensor {
@@ -332,8 +361,8 @@ pub fn maskCacheValues(b: *tcl.Builder, values: builder.Tensor, valid: builder.T
     return op.commit(op.where(op.fetch(valid, .{ .broadcast_to = values.axes }), .ne, 0, data, 0.0), .{ .dtype = .bf16 });
 }
 
-pub fn attentionMask(b: *tcl.Builder, cfg: Cfg, qpos: builder.Tensor, kvlen: builder.Tensor, position: builder.Tensor, valid_keys: builder.Tensor) tcl.FinishError!builder.Tensor {
-    const axes = &.{ qpos.axes[0], qpos.axes[1], position.axes[position.axes.len - 1] };
+pub fn attentionMask(b: *tcl.Builder, cfg: Cfg, qpos: builder.Tensor, kvlen: builder.Tensor, position: builder.Tensor, valid_keys: builder.Tensor, keys: []const tcl.Axis) tcl.FinishError!builder.Tensor {
+    const axes = &.{ qpos.axes[0], qpos.axes[1], keys[0], keys[1] };
     const read: builder.TensorOperation.FetchOptions = .{ .broadcast_to = axes };
     // Elementwise operations require their first read to cover the output
     // axes, and each VE instruction must consume the current accumulator.
@@ -358,20 +387,28 @@ pub fn attentionMask(b: *tcl.Builder, cfg: Cfg, qpos: builder.Tensor, kvlen: bui
     return mask;
 }
 
-pub fn maskedScores(b: *tcl.Builder, a: Axes, cfg: Cfg, q: builder.Tensor, k: builder.Tensor, mask: builder.Tensor, keys: tcl.Axis) tcl.FinishError!builder.Tensor {
-    const scores_axes = &.{ a.Hkv, a.G, a.B, a.I, keys };
+pub fn maskedScores(b: *tcl.Builder, a: Axes, cfg: Cfg, q: builder.Tensor, k: builder.Tensor, mask: builder.Tensor, keys: []const tcl.Axis) tcl.FinishError!builder.Tensor {
+    const scores_axes = &.{ a.Hkv, a.G, a.B, a.I, keys[0], keys[1] };
     var op = b.tensorOperation(.{});
-    const scores = try op.commit(op.contract(q, k, scores_axes).mulf(cfg.scale), .{});
+    var scores_val = op.contract(q, k, scores_axes);
+    if (cfg.scale != 1.0) scores_val = scores_val.mulf(cfg.scale);
+    const scores = try op.commit(scores_val, .{});
     op = b.tensorOperation(.{});
     const s = op.fetch(scores, .{});
     return op.commit(op.where(op.fetch(mask, .{}), .ne, 0, s, score_min), .{});
 }
 
 pub fn maskedExp(b: *tcl.Builder, scores: builder.Tensor, maximum: builder.Tensor, mask: builder.Tensor) tcl.FinishError!builder.Tensor {
-    const op = b.tensorOperation(.{});
-    const e = op.fetch(scores, .{}).subf(op.fetch(maximum, .{})).exp();
+    var op = b.tensorOperation(.{});
+    const mask_f = try op.commit(op.fetch(mask, .{}).toFloat(), .{});
+    op = b.tensorOperation(.{});
     // A sentinel minus itself gives exp(0), so masking only the logits fails for empty rows and fully masked chunks.
-    return op.commit(op.where(op.fetch(mask, .{}), .ne, 0, e, 0.0), .{});
+    // `scores` is already scrubbed to finite `score_min`, so `exp(scores - maximum)` is finite in `[0, 1]`;
+    // multiplying by the `{0, 1}` float mask avoids `ve_select` broadcasting a scalar `branch_log` across packed lanes.
+    const s = op.fetch(scores, .{});
+    const m = op.fetch(maximum, .{});
+    const mf = op.fetch(mask_f, .{});
+    return op.commit(s.subf(m).exp().mulf(mf), .{});
 }
 
 pub fn expDifference(b: *tcl.Builder, x: builder.Tensor, maximum: builder.Tensor) tcl.FinishError!builder.Tensor {
@@ -394,55 +431,46 @@ pub const OneShot = tcl.Kernel(Cfg, .{
         fn run(b: *tcl.Builder, cfg: Cfg) tcl.FinishError!void {
             configure(b, cfg);
             const a: Axes = .init(b, cfg);
-            const A = b.axis("A", cfg.a);
-            const Nb = b.axis("Nb", cfg.pages * cfg.pg);
-            const t = try declareInputs(b, a);
+            const keys: []const tcl.Axis = &.{ a.AP, a.PG };
+            const t = try declareInputs(b, a, cfg.kv_dtype);
             const prepared = try prepareQueries(b, cfg, a, t);
-            const kc = try b.reshape(t.k_cache, &.{ Nb, a.Hkv, a.D }, .{});
-            const vc = try b.reshape(t.v_cache, &.{ Nb, a.Hkv, a.D }, .{});
-            const page_indices = try validIndices(b, try prepared.blockPages(b, a, prepared.pages), cfg.pages);
+            const gather_kvlen = try effectiveKvLen(b, cfg, a, prepared);
+            const page_indices = try validIndices(b, try prepared.blockPagesFromDram(b, a, prepared.pages), cfg.pages);
+            const first_keys = try b.arange(cfg.a, .i32, &.{a.AP}, .{ .step = cfg.pg });
             const within_page = try b.arange(cfg.pg, .i32, &.{a.PG}, .{});
-            var slot_op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
-            const flat_slots = try slot_op.commit(slot_op.fetch(page_indices.safe, .{}).muli(cfg.pg).addi(slot_op.fetch(within_page, .{})), .{});
-            const expanded_slots = try b.reshape(flat_slots, &.{ a.B, A }, .{});
-            slot_op = b.tensorOperation(.{});
-            const valid = try slot_op.commit(slot_op.fetch(page_indices.valid, .{ .broadcast_to = &.{ a.B, a.AP, a.PG } }), .{});
-            const valid_keys = try b.reshape(valid, &.{ a.B, A }, .{});
-            slot_op = b.tensorOperation(.{});
-            const slots = try slot_op.commit(slot_op.where(valid_keys, .ne, 0, slot_op.fetch(expanded_slots, .{}), 0), .{});
-            const valid_length = if (cfg.decode) prepared.kvlen else null;
-            const position = try b.arange(cfg.a, .i32, &.{A}, .{});
-            const valid_cache = try cacheMask(b, valid_keys, prepared.kvlen, position);
-            const k = try maskCacheValues(b, try b.gather(kc, slots, Nb, &.{ a.B, A, a.Hkv, a.D }, .{ .valid_length = valid_length }), valid_cache);
-            const v = try maskCacheValues(b, try b.gather(vc, slots, Nb, &.{ a.B, A, a.Hkv, a.D }, .{ .valid_length = valid_length }), valid_cache);
-            const mask = try attentionMask(b, cfg, prepared.qpos, prepared.kvlen, position, valid_keys);
-            const masked = try maskedScores(b, a, cfg, prepared.q, k, mask, A);
+            var page_op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
+            const remaining = try page_op.commit(page_op.fetch(gather_kvlen, .{}).subi(page_op.fetch(first_keys, .{})), .{});
+            page_op = b.tensorOperation(.{});
+            const live_pages = try page_op.commit(page_op.where(remaining, .gt, 0, 1, 0), .{});
+            page_op = b.tensorOperation(.{});
+            const page_vl = try page_op.commit(page_op.fetch(live_pages, .{}).reduce(&.{a.AP}, .addi), .{});
+            const idx = page_indices.safe;
+            page_op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
+            const position = try page_op.commit(page_op.fetch(first_keys, .{}).addi(page_op.fetch(within_page, .{})), .{});
+            page_op = b.tensorOperation(.{});
+            const valid_keys = try page_op.commit(page_op.fetch(page_indices.valid, .{ .broadcast_to = &.{ a.B, a.AP, a.PG } }), .{});
+            const k = try upcastKv(b, try b.gather(t.k_cache, idx, a.P, &.{ a.B, a.AP, a.PG, a.Hkv, a.D }, .{ .valid_length = page_vl }));
+            const v = try upcastKv(b, try b.gather(t.v_cache, idx, a.P, &.{ a.B, a.AP, a.PG, a.Hkv, a.D }, .{ .valid_length = page_vl }));
+            const mask = try attentionMask(b, cfg, prepared.qpos, prepared.kvlen, position, valid_keys, keys);
+            const masked = try maskedScores(b, a, cfg, prepared.q, k, mask, keys);
             var op = b.tensorOperation(.{});
-            const p = if (cfg.decode) compact: {
-                const exp_sink = if (cfg.use_sink) sink: {
-                    const maximum = try op.commit(op.fetch(masked, .{}).reduce(&.{A}, .maxf).maxf(op.fetch(t.sink, .{})), .{});
-                    break :sink try expDifference(b, t.sink, maximum);
-                } else null;
-                op = b.tensorOperation(.{});
+            const p = if (cfg.decode and !cfg.use_sink) compact: {
                 const scores = op.fetch(masked, .{});
-                var maximum = scores.reduce(&.{A}, .maxf);
-                if (cfg.use_sink) maximum = maximum.maxf(op.fetch(t.sink, .{}));
+                const maximum = scores.reduce(keys, .maxf);
                 const e = scores.subf(maximum).exp();
-                var sum = e.reduce(&.{A}, .addf);
-                if (exp_sink) |s| sum = sum.addf(op.fetch(s, .{}));
-                const probabilities = try op.commit(e.divf(sum), .{ .dtype = .bf16 });
+                const probabilities = try op.commit(e.divf(e.reduce(keys, .addf)), .{ .dtype = .bf16 });
                 // Empty rows have uniform probabilities from finite sentinels: clear masked ones before the value contraction.
                 op = b.tensorOperation(.{});
                 break :compact try op.commit(op.where(op.fetch(mask, .{}), .ne, 0, op.fetch(probabilities, .{}), 0.0), .{ .dtype = .bf16 });
             } else tiled: {
-                // Separate reductions schedule better for multi-query blocks with the current compiler.
-                var m = op.fetch(masked, .{}).reduce(&.{A}, .maxf);
+                // Separate reductions schedule better for multi-query blocks and avoid duplicate max reductions with sinks.
+                var m = op.fetch(masked, .{}).reduce(keys, .maxf);
                 if (cfg.use_sink) m = m.maxf(op.fetch(t.sink, .{}));
                 const maximum = try op.commit(m, .{});
                 const e = try maskedExp(b, masked, maximum, mask);
                 const exp_sink = if (cfg.use_sink) try expDifference(b, t.sink, maximum) else null;
                 op = b.tensorOperation(.{});
-                var sum = op.fetch(e, .{}).reduce(&.{A}, .addf);
+                var sum = op.fetch(e, .{}).reduce(keys, .addf);
                 if (exp_sink) |s| sum = sum.addf(op.fetch(s, .{}));
                 const denominator = try safeDenominator(b, try op.commit(sum, .{}));
                 op = b.tensorOperation(.{});
@@ -464,88 +492,101 @@ pub const Flash = tcl.Kernel(Cfg, .{
             configure(b, cfg);
             const a: Axes = .init(b, cfg);
             const C = b.axis("C", @divExact(cfg.a, cfg.chunk));
-            const Ck = b.axis("Ck", cfg.chunk);
             const Cp = b.axis("Cp", @divExact(cfg.chunk, cfg.pg));
-            const t = try declareInputs(b, a);
+            const chunk_keys: []const tcl.Axis = &.{ Cp, a.PG };
+            const t = try declareInputs(b, a, cfg.kv_dtype);
             const prepared = try prepareQueries(b, cfg, a, t);
-            const rows = prepared.pages.axes[0];
-            const by_row = try b.reshape(prepared.pages, &.{ rows, C, Cp }, .{});
-            const page_op = b.tensorOperation(.{});
-            const pages = try page_op.commit(page_op.fetch(by_row, .{}), .{ .axes = &.{ C, rows, Cp } });
-            const stats = &.{ a.Hkv, a.G, a.B, a.I };
-            const out_axes = &.{ a.B, a.I, a.Hkv, a.G, a.D };
-            var op = b.tensorOperation(.{});
+            const gather_kvlen = try effectiveKvLen(b, cfg, a, prepared);
             const shift = std.math.log2_int(u64, @intCast(cfg.chunk));
             // With a window, each page row's loop starts at the chunk holding its first visible key. TCL divides
             // by shifts, so chunks that are not a power of two run every chunk and the mask applies the window.
             const window = if (cfg.window > 0 and std.math.isPowerOfTwo(cfg.chunk)) blk: {
-                op = b.tensorOperation(.{});
+                var op = b.tensorOperation(.{});
                 const start = try op.commit(op.fetch(prepared.first, .{}).subi(cfg.window - 1).binary(.maxi, 0).binary(.shr_arith, shift), .{});
                 op = b.tensorOperation(.{});
                 const count = try op.commit(op.fetch(prepared.keys, .{}).addi(cfg.chunk - 1).binary(.shr_arith, shift).subi(op.fetch(start, .{})), .{});
-                // WORKAROUND (TCC 2026.5.0b0): TCC reads the loop index only as an index, so each trip's chunk per
-                // row is built before the loop. Repro: repro_loop_index_as_data.py. Remove once the loop index
-                // compiles as data.
-                const trip = try b.arange(C.size, .i32, &.{C}, .{});
-                op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
-                const chunks = try op.commit(op.fetch(trip, .{}).addi(op.fetch(start, .{})), .{ .axes = &.{ C, rows } });
-                break :blk .{ .chunks = chunks, .trips = try b.reduceMaxI32(count) };
+                break :blk .{ .start = start, .trips = try b.reduceMaxI32(count) };
             } else null;
-            const n = if (window) |w| w.trips else try b.symExpr(.div, try b.symExpr(.add, try b.reduceMaxI32(prepared.kvlen), cfg.chunk - 1), cfg.chunk);
-            var loop = b.openFor(n, .{ try b.full(0, .f32, stats), try b.full(0, .f32, out_axes), try b.full(score_min, .f32, stats) });
+            // Without a window, select per-block page rows `[B, AP]` once before the loop (either via
+            // 32B-aligned DRAM gather or VE einsum) instead of repeating selection on every chunk.
+            const page_source = if (window == null)
+                try prepared.blockPagesFromDram(b, a, prepared.pages)
+            else
+                prepared.pages;
+            const page_rows = page_source.axes[0];
+            const by_row = try b.reshape(page_source, &.{ page_rows, C, Cp }, .{});
+            const pages: ?builder.Tensor = if (window == null) blk: {
+                const page_op = b.tensorOperation(.{});
+                break :blk try page_op.commit(page_op.fetch(by_row, .{}), .{ .axes = &.{ C, page_rows, Cp } });
+            } else null;
+            const stats = &.{ a.Hkv, a.G, a.B, a.I };
+            const out_axes = &.{ a.B, a.I, a.Hkv, a.G, a.D };
+            var op = b.tensorOperation(.{});
+            const inits = .{ try b.full(0, .f32, stats), try b.full(0, .f32, out_axes), try b.full(score_min, .f32, stats) };
+            var loop = if (window) |w|
+                b.openForBounded(C, w.trips, inits)
+            else
+                b.openFor(try b.symExpr(.div, try b.symExpr(.add, try b.reduceMaxI32(gather_kvlen), cfg.chunk - 1), cfg.chunk), inits);
             {
                 const sum_acc, const qkv_acc, const max_acc = loop.carried;
-                const local_pos = try b.arange(cfg.chunk, .i32, &.{Ck}, .{});
                 const local_pages = try b.arange(@divExact(cfg.chunk, cfg.pg), .i32, &.{Cp}, .{});
+                const within_page = try b.arange(cfg.pg, .i32, &.{a.PG}, .{});
+                op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
+                const local_pos = try op.commit(op.fetch(local_pages, .{}).muli(cfg.pg).addi(op.fetch(within_page, .{})), .{});
                 var row_pages: builder.Tensor = undefined;
                 var position: builder.Tensor = undefined;
                 var first_keys: builder.Tensor = undefined;
                 if (window) |w| {
-                    const chunk_index = try b.indexRead(w.chunks, loop.iv);
+                    op = b.tensorOperation(.{});
+                    const chunk_index = try op.commit(op.fetch(w.start, .{}).addi(op.fetch(loop.iv, .{})), .{});
                     op = b.tensorOperation(.{});
                     const read_index = try op.commit(op.fetch(chunk_index, .{}).binary(.mini, @divExact(cfg.a, cfg.chunk) - 1), .{});
-                    // WORKAROUND (TCC 2026.5.0b0): a batched gather of the chunk does not lower
-                    // for some shapes. Repro: repro_batched_gather_all_tactics_failed.py. Remove
-                    // once batched gathers of several rows compile.
-                    row_pages = try selectMetadata(b, by_row, try selector(b, read_index, C, C.size), C);
+                    row_pages = if (page_rows.size > 1)
+                        try b.gather(by_row, read_index, C, &.{ page_rows, Cp }, .{ .batch_axis = page_rows })
+                    else
+                        try b.gather(try b.reshape(by_row, &.{ C, Cp }, .{}), read_index, C, &.{ page_rows, Cp }, .{});
                     op = b.tensorOperation(.{});
                     const row_offset = try op.commit(op.fetch(chunk_index, .{}).muli(cfg.chunk), .{});
                     const offset = if (prepared.pick) |pick| try selectMetadata(b, row_offset, pick, a.S) else row_offset;
                     op = b.tensorOperation(.{});
-                    position = try op.commit(op.fetch(local_pos, .{ .broadcast_to = &.{ a.B, Ck } }).addi(op.fetch(offset, .{})), .{});
+                    position = try op.commit(op.fetch(local_pos, .{ .broadcast_to = &.{ a.B, Cp, a.PG } }).addi(op.fetch(offset, .{})), .{});
                     op = b.tensorOperation(.{});
                     first_keys = try op.commit(op.fetch(local_pages, .{ .broadcast_to = &.{ a.B, Cp } }).muli(cfg.pg).addi(op.fetch(offset, .{})), .{});
                 } else {
-                    row_pages = try b.indexRead(pages, loop.iv);
+                    row_pages = try b.indexRead(pages.?, loop.iv);
                     const offset = try b.symExpr(.mul, loop.iv, cfg.chunk);
                     op = b.tensorOperation(.{});
                     position = try op.commit(op.fetch(local_pos, .{}).addi(op.fetch(offset, .{})), .{});
                     op = b.tensorOperation(.{});
                     first_keys = try op.commit(op.fetch(local_pages, .{}).muli(cfg.pg).addi(op.fetch(offset, .{})), .{});
                 }
-                const indices = try validIndices(b, try prepared.blockPages(b, a, row_pages), cfg.pages);
+                const block_pages = if (window == null)
+                    row_pages
+                else
+                    try prepared.blockPagesFromDram(b, a, row_pages);
+                const indices = try validIndices(b, block_pages, cfg.pages);
                 const idx = indices.safe;
                 op = b.tensorOperation(.{});
-                const valid_pages = try op.commit(op.fetch(indices.valid, .{ .broadcast_to = &.{ a.B, Cp, a.PG } }), .{});
-                const valid_keys = try b.reshape(valid_pages, &.{ a.B, Ck }, .{});
+                const valid_keys = try op.commit(op.fetch(indices.valid, .{ .broadcast_to = &.{ a.B, Cp, a.PG } }), .{});
                 op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
-                const remaining = try op.commit(op.fetch(prepared.kvlen, .{}).subi(op.fetch(first_keys, .{})), .{});
+                const remaining = try op.commit(op.fetch(gather_kvlen, .{}).subi(op.fetch(first_keys, .{})), .{});
                 op = b.tensorOperation(.{});
                 const live_pages = try op.commit(op.where(remaining, .gt, 0, 1, 0), .{});
                 op = b.tensorOperation(.{});
                 const cvl = try op.commit(op.fetch(live_pages, .{}).reduce(&.{Cp}, .addi), .{});
-                const mask = try attentionMask(b, cfg, prepared.qpos, prepared.kvlen, position, valid_keys);
-                const k = try b.reshape(try b.gather(t.k_cache, idx, a.P, &.{ a.B, Cp, a.PG, a.Hkv, a.D }, .{ .valid_length = cvl }), &.{ a.B, Ck, a.Hkv, a.D }, .{});
-                const v = try b.reshape(try b.gather(t.v_cache, idx, a.P, &.{ a.B, Cp, a.PG, a.Hkv, a.D }, .{ .valid_length = cvl }), &.{ a.B, Ck, a.Hkv, a.D }, .{});
-                const masked = try maskedScores(b, a, cfg, prepared.q, k, mask, Ck);
+                const mask = try attentionMask(b, cfg, prepared.qpos, prepared.kvlen, position, valid_keys, chunk_keys);
+                // Keep `[B, Cp, PG, Hkv, D]` unmerged so `Cp` sparsity propagates into QK, softmax, and PV.
+                const k = try upcastKv(b, try b.gather(t.k_cache, idx, a.P, &.{ a.B, Cp, a.PG, a.Hkv, a.D }, .{ .valid_length = cvl }));
+                const v = try upcastKv(b, try b.gather(t.v_cache, idx, a.P, &.{ a.B, Cp, a.PG, a.Hkv, a.D }, .{ .valid_length = cvl }));
+                const masked = try maskedScores(b, a, cfg, prepared.q, k, mask, chunk_keys);
                 op = b.tensorOperation(.{});
-                const max_cur = try op.commit(op.fetch(masked, .{}).reduce(&.{Ck}, .maxf), .{});
+                const max_cur = try op.commit(op.fetch(masked, .{}).reduce(chunk_keys, .maxf), .{});
                 op = b.tensorOperation(.{ .tactic = .elementwise });
                 const max_new = try op.commit(op.fetch(max_cur, .{}).maxf(op.fetch(max_acc, .{})), .{});
                 const rescale = try expDifference(b, max_acc, max_new);
                 const e = try maskedExp(b, masked, max_new, mask);
                 op = b.tensorOperation(.{});
-                const sum_cur = try op.commit(op.fetch(e, .{}).reduce(&.{Ck}, .addf), .{});
+                const sum_cur = try op.commit(op.fetch(e, .{}).reduce(chunk_keys, .addf), .{});
                 op = b.tensorOperation(.{});
                 const sum_new = try op.commit(op.fetch(sum_acc, .{}).mulf(op.fetch(rescale, .{})).addf(op.fetch(sum_cur, .{})), .{});
                 op = b.tensorOperation(.{});
@@ -577,3 +618,38 @@ pub const Flash = tcl.Kernel(Cfg, .{
         }
     }.run,
 });
+
+test "causal prefill emits per-block max_qpos gather upper bound while non-causal and decode skip it" {
+    const base_cfg: Cfg = .{
+        .tokens = 64,
+        .sequences = 2,
+        .b = 3,
+        .i = prefill_block,
+        .a = 128,
+        .chunk = 64,
+        .hkv = 2,
+        .g = 4,
+        .d = 64,
+        .pages = 32,
+        .pg = 16,
+        .scale = 0.125,
+        .decode = false,
+        .is_causal = true,
+    };
+    const causal_oneshot = try OneShot.emit(std.testing.allocator, base_cfg);
+    defer std.testing.allocator.free(causal_oneshot);
+    const causal_flash = try Flash.emit(std.testing.allocator, base_cfg);
+    defer std.testing.allocator.free(causal_flash);
+
+    var noncausal_cfg = base_cfg;
+    noncausal_cfg.is_causal = false;
+    const noncausal_oneshot = try OneShot.emit(std.testing.allocator, noncausal_cfg);
+    defer std.testing.allocator.free(noncausal_oneshot);
+    const noncausal_flash = try Flash.emit(std.testing.allocator, noncausal_cfg);
+    defer std.testing.allocator.free(noncausal_flash);
+
+    try std.testing.expect(std.mem.indexOf(u8, causal_oneshot, "mode = #tcl.reduce_mode<\"Maxi\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, causal_flash, "mode = #tcl.reduce_mode<\"Maxi\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, noncausal_oneshot, "mode = #tcl.reduce_mode<\"Maxi\">") == null);
+    try std.testing.expect(std.mem.indexOf(u8, noncausal_flash, "mode = #tcl.reduce_mode<\"Maxi\">") == null);
+}

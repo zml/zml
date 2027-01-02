@@ -12,6 +12,8 @@ const OneShot = paged_attn.OneShot;
 const maskCacheValues = paged_attn.maskCacheValues;
 const prefill_block = paged_attn.prefill_block;
 const Decode = @import("paged_decode.zig").Decode;
+const DecodeMeta = @import("paged_decode.zig").DecodeMeta;
+const HybridDecode = @import("hybrid_decode.zig").HybridDecode;
 const paged = @import("tcl.zig").paged;
 
 pub const attention_test = struct {
@@ -273,7 +275,10 @@ test "tcl paged attention emits decode and prefill kernels with and without sink
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"tcl.dpe\""));
                 try std.testing.expect(std.mem.indexOf(u8, ir, "!tcl.logical<f32") != null);
                 try std.testing.expect(std.mem.indexOf(u8, ir, "!tcl.logical<bf16") != null);
-                try std.testing.expect(std.mem.indexOf(u8, ir, "allow_external_operators = false") != null);
+                try std.testing.expect(std.mem.indexOf(u8, ir, "propagate_sparse_axis_from_op = \"Gather\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, ir, "allow_external_operators") == null);
+                try std.testing.expect(std.mem.indexOf(u8, ir, "instruction_mem_budget") == null);
+                try std.testing.expect(std.mem.indexOf(u8, ir, "enable_tactic_pruning") == null);
                 try std.testing.expect(std.mem.indexOf(u8, ir, "lowering_mode") == null);
             }
             try std.testing.expect(std.mem.indexOf(u8, one_shot, "\"tcl.graph.for\"") == null);
@@ -309,11 +314,26 @@ test "tcl paged attention cache masking emits a BF16 select without query replic
     try std.testing.expect(std.mem.indexOf(u8, ir, "#tcl.ve_opcode<\"mulf\">") == null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "#tcl.symbol<\"I\">") == null);
 
-    const decode = try Decode.emit(std.testing.allocator, .{ .t = 2, .a = 64, .group = 2, .hkv = 2, .g = 4, .d = 32, .pages = 8, .pg = 16, .scale = 0.125, .is_causal = true, .window = 0, .use_sink = false });
+    const decode = try Decode.emit(std.testing.allocator, .{ .t = 1, .a = 2048, .group = 1, .hkv = 4, .g = 2, .d = 256, .pages = 1024, .pg = 16, .scale = 1.0, .is_causal = true, .window = 1024, .use_sink = false });
     defer std.testing.allocator.free(decode);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, decode, "\"tcl.dpe\""));
+    // Only score masking emits `tcl.ve_select` (no redundant K/V `maskCacheValues` passes).
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, decode, "\"tcl.ve_select\""));
+    // Unit scale (`scale == 1.0`, e.g. Gemma-4) skips redundant QK multiply; only `keyed` multiplies.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, decode, "#tcl.ve_opcode<\"mulf\">"));
     try std.testing.expect(std.mem.indexOf(u8, decode, "tcl.fusible") != null);
     try std.testing.expect(std.mem.indexOf(u8, decode, "propagate_sparse_axis_from_op = \"Gather\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, decode, "\"tcl.graph.reshape\"") == null);
+
+    const meta_s1 = try DecodeMeta.emit(std.testing.allocator, .{ .t = 1, .s = 1, .ap = 81, .pg = 16, .pages = 1024, .is_causal = true, .window = 1024 });
+    defer std.testing.allocator.free(meta_s1);
+    try std.testing.expect(std.mem.indexOf(u8, meta_s1, "#tcl.symbol<\"AP\">, #tcl.symbol<\"PG\">") != null);
+
+    const hybrid = try HybridDecode.emit(std.testing.allocator, .{ .t = 1, .s = 1, .hp = 256, .nc = 15, .cp = 512, .pg = 16, .hkv = 2, .g = 8, .d = 512, .pages = 4096, .scale = 1.0, .is_causal = true });
+    defer std.testing.allocator.free(hybrid);
+    // Tail loop has 2 exps (`rescale`, `maskedExp`) and head has 2 exps (`alpha`, single `exps` — no double exp).
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, hybrid, "#tcl.ve_opcode<\"exp\">"));
+    try std.testing.expect(std.mem.indexOf(u8, hybrid, "\"tcl.graph.reshape\"") == null);
 }
 
 test "tcl paged attention excludes poisoned unused cache entries on furiosa" {
@@ -451,6 +471,14 @@ test "tcl paged attention flash decode of many tokens on furiosa" {
 test "tcl paged attention uniform probabilities on furiosa" {
     if (zml.testing.env().target != .furiosa) return error.SkipZigTest;
     try runCases(257, 514, &.{.{ .prefill = false, .seqs = &.{ .{ 1, 64 }, .{ 1, 65 }, .{ 1, 66 }, .{ 0, 0 } }, .padding = 1 }}, .{ .hkv = 1, .g = 1, .d = 32, .uniform_scores = true });
+}
+
+test "tcl paged attention llama8b tp2 flash prefill and decode on furiosa" {
+    if (zml.testing.env().target != .furiosa) return error.SkipZigTest;
+    try runCases(170, 200, &.{
+        .{ .prefill = true, .seqs = &.{.{ 169, 169 }}, .padding = 599, .poison = .both },
+        .{ .prefill = false, .seqs = &.{.{ 1, 170 }}, .poison = .both },
+    }, .{ .batch = 1, .hkv = 4, .g = 4, .d = 128 });
 }
 
 fn runCases(comptime max_pages: usize, comptime num_pages: usize, cases: []const TestCase, comptime dims: TestDims) !void {
