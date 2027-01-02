@@ -49,14 +49,13 @@ pub const Linear = struct {
             if (quantization.quantizeInput(q, x, self.tag, zml.Compiler.current().platform)) |input| {
                 return self.forwardQuantized(input, out_dtype);
             }
-            return self.forwardScaled(x.convert(.bf16), null, null, out_dtype);
+            return self.forwardScaled(x, null, null, out_dtype);
         }
         const y = x.dot(self.weight.convert(x.dtype()), self.tag, .{ .result = out_dtype });
         return if (self.bias) |bias| y.add(bias.convert(y.dtype()).broad(y.shape())) else y;
     }
 
     /// Apply this layer to reusable quantized activation values and scales.
-    /// Convert to output_dtype before adding bias.
     pub fn forwardQuantized(self: Linear, input: quantization.QuantizedInput, output_dtype: DataType) Tensor {
         stdx.debug.assert(self.quantization != null, "forwardQuantized requires quantized weights", .{});
         return self.forwardScaled(input.values, input.scales, input.global_scale, output_dtype);
@@ -117,7 +116,10 @@ test "unpackFp4 expands the requested axis" {
 /// - **MXFP4**: values `.f4e2m1`, scales `.f8e8m0fnu`, block 32
 /// - **MXFP8**: values `.f8e4m3fn` / `.f8e5m2`, scales `.f8e8m0fnu`, block 32
 /// - **Block FP8**: E4M3FN / E4M3FNUZ / E8M0 values, BF16 or F32 128x128 scales
-/// - TODO: INT4/8 and FP8 per tensor
+/// - **Per-tensor FP8**: E4M3FN / E4M3FNUZ values with 1-element scales (lowered via standard
+///   StableHLO `dot` for W8A8 `GemmRewriter` matching and non-fused weight-only paths, and via
+///   `xla.scaled_dot` for weight-only BF16 -> BF16 on backends with fused FP8 kernels)
+/// - TODO: INT4/8
 ///
 /// Backends:
 /// XLA selects specialized GPU kernels (TileIR, Triton, or block-128 W8A8),
@@ -191,14 +193,27 @@ pub fn scaledDot(
         res_shape = res_shape.appendDim(rhs._shape.dim(r), rhs._shape.tag(r));
     }
 
-    const lhs_scale_operand = lhs_scale orelse blk: {
-        break :blk Tensor.constantTensor(onesGrid(lhs.shape(), .bf16), DataType.bf16.one().asBytes());
-    };
+    if (shouldLowerPerTensorFp8ViaDot(lhs, rhs, lhs_scale, rhs_scale, out_dtype, opts)) {
+        return perTensorFp8Dot(
+            lhs,
+            rhs,
+            lhs_scale,
+            rhs_scale,
+            res_shape,
+            lhs_batching_axes.constSlice(),
+            rhs_batching_axes.constSlice(),
+            lhs_contracting_axes.constSlice(),
+            rhs_contracting_axes.constSlice(),
+        );
+    }
 
-    const rhs_scale_operand = if (rhs_scale.rank() != rhs.rank() and rhs_scale.shape().count() == 1)
-        rhs_scale.reshape(onesGrid(rhs.shape(), rhs_scale.dtype()))
+    const lhs_operand = if (lhs_scale == null) lhs.convert(.bf16) else lhs;
+    const lhs_scale_operand = if (lhs_scale) |scale|
+        normalizeScale(scale, lhs_operand)
     else
-        rhs_scale;
+        Tensor.constantTensor(onesGrid(lhs_operand.shape(), .bf16), DataType.bf16.one().asBytes());
+
+    const rhs_scale_operand = normalizeScale(rhs_scale, rhs);
 
     const mlir_ctx = zml.Compiler.current().mlir_ctx;
     const dnums = mlir.Attribute.array(mlir_ctx, &.{
@@ -218,9 +233,120 @@ pub fn scaledDot(
     if (opts.rhs_scale_swizzled) {
         stdx.debug.assert(rhs.rank() == 2 and rhs_scale.rank() == 2 and rhs_contracting_axes.get(0) == 1, "scaledDot: a swizzled rhs scale needs a [n, k] rhs, got {f}", .{rhs});
     }
-    return ops.composite("xla.scaled_dot", &.{ lhs, rhs, lhs_scale_operand, rhs_scale_operand }, &.{res_shape}, scaledDotReference, res_shape, .{
+    return ops.composite("xla.scaled_dot", &.{ lhs_operand, rhs, lhs_scale_operand, rhs_scale_operand }, &.{res_shape}, scaledDotReference, res_shape, .{
         .composite_attributes = if (opts.rhs_scale_swizzled) &attributes else attributes[0..1],
     })[0];
+}
+
+fn isFp8E4M3(dtype: DataType) bool {
+    return dtype == .f8e4m3fn or dtype == .f8e4m3fnuz;
+}
+
+/// Whether `target` has a fused weight-only BF16 x FP8 -> BF16 `xla.scaled_dot` kernel
+/// that outperforms standard StableHLO `dot` for per-tensor FP8 weights.
+fn hasFusedWeightOnlyFp8ScaledDot(target: zml.Target) bool {
+    return switch (target) {
+        .metal, .oneapi => true,
+        .cpu, .cuda, .rocm, .tpu, .furiosa, .neuron => false,
+    };
+}
+
+fn shouldLowerPerTensorFp8ViaDot(
+    lhs: Tensor,
+    rhs: Tensor,
+    lhs_scale: ?Tensor,
+    rhs_scale: Tensor,
+    out_dtype: DataType,
+    opts: ScaledDotOpts,
+) bool {
+    if (opts.rhs_scale_swizzled) return false;
+    if (!isFp8E4M3(rhs.dtype()) or rhs_scale.dtype() == .f8e8m0 or rhs_scale.count() != 1) return false;
+
+    if (lhs_scale) |scale| {
+        // W8A8 per-tensor FP8: lower via standard StableHLO `dot(convert(fp8) * scalar, ...)`
+        // so XLA GPU's `GemmRewriter` emits native cuBLASLt / hipBLASLt FP8 GEMMs and all other
+        // backends execute without requiring a per-tensor W8A8 `xla.scaled_dot` lowering.
+        return isFp8E4M3(lhs.dtype()) and scale.dtype() != .f8e8m0 and scale.count() == 1;
+    }
+
+    // Keep weight-only BF16 -> BF16 on `xla.scaled_dot` for backends with fused FP8 kernels;
+    // everywhere else (and for f32/f16 inputs or non-bf16 outputs), standard `dot` preserves
+    // input precision and stays on native tensor cores / CPU without `xla.scaled_dot` fallback.
+    const fused_weight_only = lhs.dtype() == .bf16 and out_dtype == .bf16 and
+        hasFusedWeightOnlyFp8ScaledDot(zml.Compiler.current().platform.target);
+    return !fused_weight_only;
+}
+
+fn perTensorFp8Dot(
+    lhs: Tensor,
+    rhs: Tensor,
+    lhs_scale: ?Tensor,
+    rhs_scale: Tensor,
+    res_shape: Shape,
+    lhs_batching_axes: []const i64,
+    rhs_batching_axes: []const i64,
+    lhs_contracting_axes: []const i64,
+    rhs_contracting_axes: []const i64,
+) Tensor {
+    const out_dtype = res_shape.dtype();
+    if (lhs_scale) |scale| {
+        // Keep the FP8 rounding boundary when XLA fuses quantization with this matmul
+        // (excess precision can otherwise fold f32 -> f8e4m3fn -> f32). Placed before
+        // `convert(.f32)` so `GemmRewriter` still sees `convert(fp8) * scalar`.
+        const lhs_f32 = lhs.optimizationBarrier().convert(.f32).mul(scale.asScalar().convert(.f32));
+        const rhs_f32 = rhs.convert(.f32).mul(rhs_scale.asScalar().convert(.f32));
+        return dotGeneralWithDtype(
+            lhs_f32,
+            rhs_f32,
+            res_shape.withDtype(.f32),
+            lhs_batching_axes,
+            rhs_batching_axes,
+            lhs_contracting_axes,
+            rhs_contracting_axes,
+        ).convert(out_dtype);
+    }
+
+    // E4M3FN and E4M3FNUZ convert losslessly to f16, bf16, f32, and f64. Keep `lhs` in its
+    // native dtype so BF16/F16 matmuls stay on tensor cores and F32 inputs are not downcast,
+    // accumulate in at least F32, then apply the scalar weight scale once.
+    const acc_dtype = lhs.dtype().resolvePeerType(.f32) orelse .f32;
+    const acc = dotGeneralWithDtype(
+        lhs,
+        rhs.convert(lhs.dtype()),
+        res_shape.withDtype(acc_dtype),
+        lhs_batching_axes,
+        rhs_batching_axes,
+        lhs_contracting_axes,
+        rhs_contracting_axes,
+    );
+    return acc.mul(rhs_scale.asScalar().convert(acc_dtype)).convert(out_dtype);
+}
+
+fn dotGeneralWithDtype(
+    lhs: Tensor,
+    rhs: Tensor,
+    res_shape: Shape,
+    lhs_batching_axes: []const i64,
+    rhs_batching_axes: []const i64,
+    lhs_contracting_axes: []const i64,
+    rhs_contracting_axes: []const i64,
+) Tensor {
+    const ctx = zml.Compiler.current();
+    const op = stablehlo.dot_general(
+        ctx.mlir_ctx,
+        lhs.value(),
+        rhs.value(),
+        mlirx.Type.rankedTensor(ctx.mlir_ctx, res_shape),
+        .{
+            .lhs_batching_dimensions = lhs_batching_axes,
+            .rhs_batching_dimensions = rhs_batching_axes,
+            .lhs_contracting_dimensions = lhs_contracting_axes,
+            .rhs_contracting_dimensions = rhs_contracting_axes,
+            .dot_precision = .fast,
+        },
+        ctx.location,
+    ).appendTo(ctx.currentScope().block);
+    return Tensor._result(res_shape, op.result(0));
 }
 
 pub const ScaledDotOpts = struct {
@@ -326,6 +452,13 @@ fn onesGrid(shape: Shape, dt: DataType) Shape {
     }
 
     return res;
+}
+
+fn normalizeScale(scale: Tensor, operand: Tensor) Tensor {
+    return if (scale.rank() != operand.rank() and scale.shape().count() == 1)
+        scale.reshape(onesGrid(operand.shape(), scale.dtype()))
+    else
+        scale;
 }
 
 fn scaledDotReference(in: []const Tensor, out_shape: Shape) Tensor {
