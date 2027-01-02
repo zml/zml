@@ -121,7 +121,7 @@ cc_library(
         #
         # We force it here because -z,now (which resolve all symbols at load time),
         # is the default in most bazel CC toolchains as well as in certain linkers.
-        "-Wl,-z,lazy",
+        "-z lazy",
     ],
     visibility = ["@zml//platforms/neuron:__subpackages__"],
     deps = [
