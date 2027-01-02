@@ -2927,24 +2927,69 @@ pub const Tensor = struct {
         stdx.debug.assert(args.steps > 0, "linspace expects 'args.steps' to be positive, got {}", .{args.steps});
         stdx.debug.assert(dt.isFloat(), "linspace expects type to be a float, got {} (hint: use arange instead)", .{dt});
 
-        const sh = Shape.init(.{args.steps}, dt);
-        var iota_op = stablehlo.iota(
+        // Small floats can't represent every index.
+        const wide: DataType = if (dt == .f64) .f64 else .f32;
+        const sh = Shape.init(.{args.steps}, wide);
+        if (args.steps == 1) return Tensor.scalar(args.start, wide).broad(sh).convert(dt);
+
+        const iota_op = stablehlo.iota(
             mlirCtx(),
             0,
             mlirx.Type.rankedTensor(mlirCtx(), sh),
             currentLoc(),
         ).appendTo(currentBlock());
-        var res = _result(sh, iota_op.result(0));
+        const index = _result(sh, iota_op.result(0));
 
-        if (args.steps != 1) {
-            res = res.scale(args.steps);
+        // Count from the closest end, so that both ends are exact.
+        const last = args.steps - 1;
+        const step = (args.end - args.start) / @as(f64, @floatFromInt(last));
+        const from_start = index.scale(step).addConstant(args.start);
+        const from_end = index.subConstant(last).scale(step).addConstant(args.end);
+        return index.cmp(.LT, .scalar(@divFloor(args.steps, 2), wide)).select(from_start, from_end).convert(dt);
+    }
+
+    test linspace {
+        const zml = @import("core.zig");
+        const platform = zml.testing.env();
+
+        inline for (.{
+            .{ Tensor.LinspaceArgs{ .start = 0, .end = 1, .steps = 5 }, DataType.f32, [_]f32{ 0, 0.25, 0.5, 0.75, 1 } },
+            .{ Tensor.LinspaceArgs{ .start = -1, .end = 3, .steps = 3 }, DataType.f64, [_]f64{ -1, 1, 3 } },
+            .{ Tensor.LinspaceArgs{ .start = 2, .end = 7, .steps = 1 }, DataType.f32, [_]f32{2} },
+        }) |testcase| {
+            const args, const dt, const expected = testcase;
+
+            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Tensor.linspace, .{ args, dt }, platform, .{});
+            defer exe.deinit();
+
+            var output = try exe.eval(std.testing.allocator, std.testing.io, {});
+            defer output.deinit();
+
+            try zml.testing.expectClose(std.testing.io, zml.Slice.initConst(.init(.{expected.len}, dt), std.mem.sliceAsBytes(&expected)), output, .{});
         }
 
-        if (args.start != 0) {
-            res = res.addConstant(args.start);
-        }
+        // A step of 1 must give exact integers, also in bf16 where not all the indices up to 512 exist.
+        const Local = struct {
+            fn linspaceF32(args: LinspaceArgs, dt: DataType) Tensor {
+                return linspace(args, dt).convert(.f32);
+            }
+        };
+        inline for (.{
+            .{ LinspaceArgs{ .start = 0, .end = 100, .steps = 101 }, DataType.f32 },
+            .{ LinspaceArgs{ .start = -256, .end = 256, .steps = 513 }, DataType.bf16 },
+        }) |testcase| {
+            const args, const dt = testcase;
 
-        return res;
+            var exe = try zml.module.compile(std.testing.allocator, std.testing.io, Local.linspaceF32, .{ args, dt }, platform, .{});
+            defer exe.deinit();
+
+            var output = try exe.eval(std.testing.allocator, std.testing.io, {});
+            defer output.deinit();
+
+            for (try output.getValue([args.steps]f32, std.testing.io), 0..) |actual, i| {
+                try std.testing.expectEqual(args.start + @as(f32, @floatFromInt(i)), actual);
+            }
+        }
     }
 
     /// Returns a 0-rank Tensor with the given value.
@@ -4255,14 +4300,15 @@ pub const Tensor = struct {
         const a = self.axis(axis_);
         const d: i64 = self.dim(a);
         const chunk_size: i64 = @divFloor(d, @as(i64, @intCast(n_chunks)));
-        const tail_chunk_size: i64 = @rem(d, chunk_size);
+        stdx.debug.assert(chunk_size > 0, "chunkAllowTrailing expects axis dimension to be at least 'n_chunks', got {} and {}", .{ d, n_chunks });
+        const tail_chunk_size: i64 = d - chunk_size * @as(i64, @intCast(n_chunks));
 
         const len: usize = if (tail_chunk_size == 0) n_chunks else n_chunks + 1;
         const chunks = Compiler.current().alloc(Tensor, len);
 
         for (0.., chunks) |i, *chunk| {
             const start: i64 = @as(i64, @intCast(i)) * chunk_size;
-            chunk.* = self.slice(a, .{ .start = start, .end = @min(start + chunk_size, d) });
+            chunk.* = self.slice(a, .{ .start = start, .end = if (i < n_chunks) start + chunk_size else d });
         }
         return chunks;
     }
@@ -4287,6 +4333,9 @@ pub const Tensor = struct {
             .{ .{ .a = 10, .b = 2 }, .a, 3, .{ .a = 3, .b = 2 }, .{ .a = 1, .b = 2 } },
             .{ .{ 10, 2 }, 0, 3, .{ 3, 2 }, .{ 1, 2 } },
             .{ .{ 12, 2 }, 0, 3, .{ 4, 2 }, .{} },
+            // The remainder can be bigger than a chunk.
+            .{ .{ .a = 10 }, .a, 4, .{ .a = 2 }, .{ .a = 2 } },
+            .{ .{ .a = 11 }, .a, 4, .{ .a = 2 }, .{ .a = 3 } },
         }) |testcase| {
             const x_shape, const ax, const n_chunks, const res, const trailing = testcase;
             const x = Tensor.zeroes(.init(x_shape, .f16));
