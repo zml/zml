@@ -1438,6 +1438,7 @@ pub fn resizeBilinear(image: Tensor, resized_axes: anytype, opt: ResizeOpts) Ten
         const ax = image.shape().axis(t);
         const child_opt: ResizeOpts = .{
             .original_len = if (opt.original_len) |o| o.slice(0, .single(ax)) else null,
+            .precision = opt.precision,
         };
         out = resizeLinear1d(out, ax, d, child_opt);
     }
@@ -1505,6 +1506,7 @@ pub fn resizeBicubic(image: Tensor, resized_axes: anytype, opt: ResizeOpts) Tens
         const ax = image.shape().axis(t);
         const child_opt: ResizeOpts = .{
             .original_len = if (opt.original_len) |o| o.slice(0, .single(ax)) else null,
+            .precision = opt.precision,
         };
         out = resizeCubic1d(out, ax, d, child_opt);
     }
@@ -1537,56 +1539,42 @@ test resizeBicubic {
     }
 }
 
+/// Bicubic (Catmull-Rom) interpolation along one axis.
+/// Like `resizeLinear1d`, the taps are gathered in place, so the other axes keep their order.
 pub fn resizeCubic1d(image: Tensor, axis: i8, new_len: u63, opt: ResizeOpts) Tensor {
-    // Extract neighboring pixels from the image.
-    const dtype = opt.precision orelse if (image.dtype().class() == .integer) .f32 else image.dtype();
-    const og_len = opt.original_len orelse Tensor.scalar(image.dim(axis), dtype);
+    const ax = image.axis(axis);
+    const res_shape = image.shape().set(ax, new_len);
 
+    const dtype = opt.precision orelse if (image.dtype().class() == .integer) .f32 else image.dtype();
+    const og_len = opt.original_len orelse Tensor.scalar(image.dim(ax), dtype);
     const ratio = og_len.convert(dtype).scale(stdx.math.divFloat(f32, 1, new_len));
     const scaled = Tensor.arange(.{ .end = new_len }, dtype).mul(ratio);
-    const t = scaled.sub(scaled.floor());
-    const pos = Tensor.stack(&.{
-        Tensor.constant(dtype.one()).broad(t.shape()),
-        t,
-        t.mul(t),
-        t.powByConst(3),
-    }, .last, ._interpolated);
+    const left = scaled.floor();
+    const t = scaled.sub(left);
+    const t2 = t.mul(t);
+    const t3 = t2.mul(t);
 
-    std.debug.assert(pos.dim(0) == new_len);
-    std.debug.assert(pos.dim(1) == 4);
-
-    const neighbors = scaled.floor().addConstant(-1).convert(.i32).maximum(Tensor.scalar(0, .i32));
-
-    const values = image.renameAxis(axis, ._neighbors).gatherSlices(
-        Shape.init(.{ ._neighbors = 4 }, image.dtype()),
-        neighbors.appendAxes(.{.coord}),
-        .{ .indices_are_sorted = true },
-    ).convert(dtype);
-
-    const weights_: [4][4]f32 = .{
-        .{ 0, 1, 0, 0 },
-        .{ -0.5, 0, 0.5, 0 },
-        .{ 1, -2.5, 2, -0.5 },
-        .{ -0.5, 1.5, -1.5, 0.5 },
+    // Weights (Keys, a = -0.5) of the taps at left - 1, left, left + 1 and left + 2.
+    const weights: [4]Tensor = .{
+        t2.sub(t.add(t3).scale(0.5)),
+        t3.scale(1.5).sub(t2.scale(2.5)).addConstant(1),
+        t.scale(0.5).add(t2.scale(2)).sub(t3.scale(1.5)),
+        t3.sub(t2).scale(0.5),
     };
-    const weights = zml.Tensor.constantTensor(Shape.init(.{ 4, 4 }, .f32), std.mem.sliceAsBytes(&weights_)).convert(dtype).withTags(.{ ._interpolated, ._neighbors });
 
-    // actually do the interpolation.
-    // Note: ideally this matmul should be inlined with the gather, but that's currently not the case.
-    // TODO: not being able to use dot here is a bit annoying.
-    var res = values.dotGeneral(weights, &.{.{ values.axis(._neighbors), weights.axis(._neighbors) }}, &.{}, .{});
-    res = pos.dotGeneral(res, &.{.{ pos.axis(._interpolated), res.axis(._interpolated) }}, &.{.{ 0, 0 }}, .{});
+    // Clamping each tap repeats the edge pixels, and keeps the padding out when `original_len` is set.
+    const left_idx = left.convert(.i32);
+    const last_idx = (if (opt.original_len) |o| o.convert(.i32) else Tensor.scalar(image.dim(ax), .i32)).addConstant(-1);
 
-    // the current axis is outputted in first position because it's a batching dim, put it back in place.
-    if (axis != 0) {
-        res = res.swapAxes(0, axis);
+    var res: ?Tensor = null;
+    for (weights, 0..) |w, k| {
+        const offset: i32 = @as(i32, @intCast(k)) - 1;
+        const idx = left_idx.addConstant(offset).maximum(Tensor.scalar(0, .i32)).minimum(last_idx);
+        const tap = ops.gather(image, &.{ax}, &.{idx}, .{ .indices_are_sorted = true }).convert(dtype);
+        const weighted = tap.mul(w.broadcast(res_shape, &.{ax}));
+        res = if (res) |r| r.add(weighted) else weighted;
     }
-
-    // verify the shape
-    const res_shape = image.shape().set(axis, new_len);
-    // log.debug("resizeCubic1d: ({}, {}, {}, {}) -> {}", .{ image, axis, new_len, opt, res });
-    std.debug.assert(std.mem.eql(i64, res_shape.dims(), res.dims()));
-    return res.convert(image.dtype()).withTags(image.shape());
+    return res.?.convert(image.dtype()).withTags(image.shape().tags());
 }
 
 /// Return causal attention masks for the given shape.
