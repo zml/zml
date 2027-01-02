@@ -68,7 +68,7 @@ pub const Platform = enum {
 pub const Capabilities = union(Platform) {
     cpu: void,
     cuda: cuda.Capabilities,
-    rocm: void,
+    rocm: rocm.Capabilities,
     tpu: void,
     neuron: void,
     oneapi: void,
@@ -76,6 +76,7 @@ pub const Capabilities = union(Platform) {
     furiosa: void,
 
     pub const Cuda = cuda.Capabilities;
+    pub const Rocm = rocm.Capabilities;
 
     pub fn eql(self: Capabilities, other: Capabilities) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
