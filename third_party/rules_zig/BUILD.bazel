@@ -1,4 +1,5 @@
 exports_files([
+    "llvm-0.8.28.patch",
     "repair-eh-frame.patch",
     "static-cpp-runtime.patch",
 ])

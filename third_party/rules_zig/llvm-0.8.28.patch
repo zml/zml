@@ -1,0 +1,19 @@
+diff --git a/zig/private/common/translate_c.bzl b/zig/private/common/translate_c.bzl
+--- a/zig/private/common/translate_c.bzl
++++ b/zig/private/common/translate_c.bzl
+@@ -37,3 +37,4 @@
+ _TRANSLATED_ARGS = {
++    "-internal-externc-isystem": "-isystem",
+     "-internal-isystem": "-isystem",
+ }
+diff --git a/zig/private/common/zig_build.bzl b/zig/private/common/zig_build.bzl
+--- a/zig/private/common/zig_build.bzl
++++ b/zig/private/common/zig_build.bzl
+@@ -774,2 +774,7 @@ def zig_build_impl(ctx, *, kind):
+     if use_cc_common_link:
++        # Before glibc 2.34, Zig's std.Io.Threaded and std.DynLib need separate libraries.
++        triple = zigtargetinfo.triple
++        if triple.os == "linux" and triple.abi and triple.abi.startswith("gnu"):
++            linkopts.extend(["-pthread", "-ldl"])
++
+         is_shared_library = kind == "zig_shared_library"
