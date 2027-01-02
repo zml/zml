@@ -121,7 +121,10 @@ pub const QuantizedInput = struct {
     pub fn withPartitioning(self: QuantizedInput, mesh_: anytype, partitioning: anytype) QuantizedInput {
         return .{
             .values = self.values.withPartitioning(mesh_, partitioning),
-            .scales = self.scales.withPartitioning(mesh_, partitioning),
+            .scales = if (self.scales.shape().count() == 1)
+                self.scales
+            else
+                self.scales.withPartitioning(mesh_, partitioning),
             .global_scale = if (self.global_scale) |scale|
                 if (scale.shape().count() == 1)
                     scale
@@ -155,8 +158,8 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
         .fp8_block32, .fp8_block128 => blk: {
             const dtype: DataType = switch (platform.target) {
                 .cuda => .f8e4m3fn,
-                // RNGD contracts matching FP8 pairs in 128-wide K blocks.
-                .furiosa => if (quantization.scheme == .fp8_block128) .f8e4m3fn else return null,
+                // RNGD contracts matching FP8 pairs in 32- or 128-wide K blocks with F32/BF16 scales.
+                .furiosa => .f8e4m3fn,
                 .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
                     .cdna4, .rdna4 => .f8e4m3fn,
                     .cdna3 => .f8e4m3fnuz,
@@ -166,19 +169,32 @@ pub fn quantizeInput(quantization: Quantization, input: Tensor, axis: Shape.Tag,
             };
 
             break :blk switch (quantization.scheme) {
-                .fp8_block32 => quantizeBlockFp8(input, axis, 32, dtype, .f8e8m0),
-                .fp8_block128 => quantizeBlockFp8(input.convert(.bf16), axis, 128, dtype, .f32),
+                .fp8_block32 => quantizeBlockFp8(input, axis, 32, dtype, if (platform.target == .furiosa) .f32 else .f8e8m0),
+                .fp8_block128 => quantizeBlockFp8(if (input.dtype() == .bf16) input else input.convert(.bf16), axis, 128, dtype, .f32),
                 else => unreachable,
             };
         },
-        .mxfp8, .mxfp4, .fp8_per_channel, .fp8_per_tensor => null,
+        // RNGD executes native FP8xFP8 MXFP8 contractions with F32 block-32 activation scales
+        // and E8M0 weight scales; per-channel and per-tensor FP8 weights also execute natively
+        // as W8A8 FP8xFP8 (using calibrated static input_scale when present or dynamic per-token
+        // F32 scales otherwise), avoiding BF16 weight dequantization. NVFP4/MXFP4 stay W4A16
+        // (BF16 activations x F4E2M1FN paired-nibble LUT).
+        .mxfp8 => if (platform.target == .furiosa) quantizeBlockFp8(input, axis, mx_block_size, .f8e4m3fn, .f32) else null,
+        .fp8_per_channel, .fp8_per_tensor => if (platform.target == .furiosa)
+            if (global_scale) |scale|
+                quantizeStaticFp8(input, scale, .f8e4m3fn)
+            else
+                quantizeBlockFp8(input, axis, input.dim(axis), .f8e4m3fn, .f32)
+        else
+            null,
+        .mxfp4 => null,
     };
 }
 
 pub fn quantizeMxfp4(x: Tensor, axis: anytype) QuantizedInput {
     stdx.debug.assert(@mod(x.dim(axis), mx_block_size) == 0, "MXFP4 activation width must be divisible by {}, got {f}", .{ mx_block_size, x.shape() });
 
-    const grouped = x.convert(.f32).splitAxis(axis, .{ .mx_ks = -1, .mx_block = mx_block_size });
+    const grouped = x.splitAxis(axis, .{ .mx_ks = -1, .mx_block = mx_block_size }).convert(.f32);
     const raw_scale = grouped.abs().max(.mx_block).maximum(.scalar(6 * 0x1p-126, .f32)).scale(1.0 / 6.0);
     const scales = ceilPowerOfTwo(raw_scale);
 
@@ -196,7 +212,7 @@ pub fn quantizeMxfp8(x: Tensor, axis: anytype) QuantizedInput {
     const platform = zml.Compiler.current().platform;
 
     const dtype: ?DataType = switch (platform.target) {
-        .cuda, .cpu, .tpu => .f8e4m3fn,
+        .cuda, .cpu, .tpu, .furiosa => .f8e4m3fn,
         .rocm => if (platform_mod.rocm.computeCapability(platform)) |capability| switch (capability.architecture()) {
             .cdna4, .rdna4 => .f8e4m3fn,
             .cdna3 => .f8e4m3fnuz,
@@ -254,17 +270,18 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
         .f8e4m3fnuz => 224.0,
         else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
     };
-    const grouped = x.convert(.f32).splitAxis(axis, .{ .fp8_ks = -1, .fp8_block = block_size });
+    const grouped = x.splitAxis(axis, .{ .fp8_ks = -1, .fp8_block = block_size }).convert(.f32);
+    const amax = grouped.abs().max(.fp8_block);
+    // Apply floor and scale after the block max reduction (monotonic for >= 0,
+    // bit-exact and `block_size`x fewer VE ops than running pre-reduce).
+    // On RNGD, `div_f` (ALU 11) and `mul_f` (ALU 10) share the same half-lane VE
+    // throughput, so dividing directly avoids an extra `1 / inv_scale` kernel and
+    // double-reciprocal rounding drift; `.clamp(-fp8_max, fp8_max)` stays so XLA
+    // `lower_to_native` `ClampedToE4M3` elides both the clamp and the NaN-overflow
+    // patch into a single saturating hardware E4M3FN cast (while keeping CPU/GPU safe).
     const scales = switch (scale_dtype) {
-        // Put scale arithmetic before the reduction so it can fuse into the producer.
-        .f32 => grouped.abs()
-            .maximum(.scalar(1e-10, .f32))
-            .scale(1.0 / fp8_max)
-            .max(.fp8_block),
-        .f8e8m0 => blk: {
-            const raw_scale = grouped.abs().maximum(.scalar(1e-4, .f32)).scale(1.0 / fp8_max).max(.fp8_block);
-            break :blk ceilPowerOfTwo(raw_scale);
-        },
+        .f32 => amax.maximum(.scalar(1e-10, .f32)).scale(1.0 / fp8_max),
+        .f8e8m0 => ceilPowerOfTwo(amax.maximum(.scalar(1e-4, .f32)).scale(1.0 / fp8_max)),
         else => stdx.debug.panic("expected F32 or E8M0 scale dtype, got {s}", .{@tagName(scale_dtype)}),
     };
     const values = grouped.div(scales.broad(grouped.shape()))
@@ -274,6 +291,28 @@ pub fn quantizeBlockFp8(x: Tensor, axis: anytype, block_size: i64, dtype: DataTy
     return .{
         .values = values,
         .scales = scales.reshape(x.shape().setDim(axis, @divExact(x.dim(axis), block_size)).withDtype(.f32)).convert(scale_dtype),
+        .global_scale = null,
+    };
+}
+
+/// Quantize activations using a calibrated per-tensor scale, preserving the input's axes
+/// with a unit-shaped F32 scale grid for `xla.scaled_dot`.
+pub fn quantizeStaticFp8(x: Tensor, scale: Tensor, dtype: DataType) QuantizedInput {
+    stdx.debug.assert(scale.shape().count() == 1, "static FP8 input scale must be scalar, got {f}", .{scale.shape()});
+    const fp8_max: f32 = switch (dtype) {
+        .f8e4m3fn => 448.0,
+        .f8e4m3fnuz => 224.0,
+        else => stdx.debug.panic("expected E4M3 FP8 dtype, got {s}", .{@tagName(dtype)}),
+    };
+    const s = scale.convert(.f32).asScalar();
+    var unit_shape = x.shape().withDtype(.f32);
+    for (0..unit_shape.rank()) |i| unit_shape = unit_shape.setDim(i, 1);
+    return .{
+        .values = x.convert(.f32)
+            .div(s.broad(x.shape().withDtype(.f32)))
+            .clamp(.scalar(-fp8_max, .f32), .scalar(fp8_max, .f32))
+            .convert(dtype),
+        .scales = s.reshape(unit_shape),
         .global_scale = null,
     };
 }
@@ -704,5 +743,99 @@ test "block FP8 E8M0 scales preserve power-of-two boundaries and nonminor axes" 
             const expected = if (dtype == .f8e4m3fn) zml.floats.Float8E4M3FN.fromF32(normalized).toF32() else zml.floats.Float8E4M3FNUZ.fromF32(normalized).toF32();
             try std.testing.expectEqual(expected, value);
         }
+    }
+}
+
+test "per-token and static FP8 input quantization preserves shapes and values" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const platform = zml.testing.env();
+    const Local = struct {
+        const Outputs = struct {
+            dyn_values: Tensor,
+            dyn_scales: Tensor,
+            static_values: Tensor,
+            static_scales: Tensor,
+        };
+
+        fn forward(x: Tensor, input_scale: Tensor) Outputs {
+            const p = zml.Compiler.current().platform;
+            const q_dyn: Quantization = .{
+                .scheme = .fp8_per_channel,
+                .scales = Tensor.init(.{ .dout = 4, .sc = 1 }, .bf16),
+            };
+            const q_static: Quantization = .{
+                .scheme = .fp8_per_tensor,
+                .scales = Tensor.init(.{ .dout = 1, .sc = 1 }, .f32),
+                .input_scale = .{ .value = input_scale, .operation = .multiply },
+            };
+            if (p.target == .furiosa) {
+                // Verify W8A8 dispatch on Furiosa for small-M decode as well as prefill M = 32.
+                const x_decode = x.slice(.m, .{ .end = 2 });
+                std.debug.assert(quantizeInput(q_dyn, x_decode, Shape.toTag(.k), p) != null);
+                std.debug.assert(quantizeInput(q_static, x_decode, Shape.toTag(.k), p) != null);
+            }
+            const dyn = quantizeInput(q_dyn, x, Shape.toTag(.k), p) orelse blk: {
+                std.debug.assert(p.target != .furiosa);
+                break :blk quantizeBlockFp8(x, .k, x.dim(.k), .f8e4m3fn, .f32);
+            };
+            const static = quantizeInput(q_static, x, Shape.toTag(.k), p) orelse blk: {
+                std.debug.assert(p.target != .furiosa);
+                break :blk quantizeStaticFp8(x, input_scale, .f8e4m3fn);
+            };
+            return .{
+                .dyn_values = dyn.values.convert(.f32),
+                .dyn_scales = dyn.scales,
+                .static_values = static.values.convert(.f32),
+                .static_scales = static.scales,
+            };
+        }
+    };
+    const m = 32;
+    const x: Tensor = .init(.{ .m = m, .k = 48 }, .bf16);
+    const s: Tensor = .init(.{}, .f32);
+    var exe = try platform.compileFn(allocator, io, Local.forward, .{ x, s }, .{});
+    defer exe.deinit();
+    try zml.testing.expectEqualShapes(.init(.{ .m = m, .k = 48 }, .f32), exe.output_shapes[0]);
+    try zml.testing.expectEqualShapes(.init(.{ .m = m, .k = 1 }, .f32), exe.output_shapes[1]);
+    try zml.testing.expectEqualShapes(.init(.{ .m = m, .k = 48 }, .f32), exe.output_shapes[2]);
+    try zml.testing.expectEqualShapes(.init(.{ .m = 1, .k = 1 }, .f32), exe.output_shapes[3]);
+
+    var host_x: [m * 48]zml.floats.BFloat16 = undefined;
+    for (&host_x, 0..) |*value, i| {
+        const row: f32 = if ((i / 48) % 2 == 0) 1.0 else 2.0;
+        value.* = .fromF32(switch (i % 3) {
+            0 => 0.0,
+            1 => row,
+            else => -row,
+        });
+    }
+    const host_scale: f32 = 0.5;
+    var x_buf = try zml.Buffer.fromBytes(io, platform, x.shape(), std.mem.asBytes(&host_x));
+    defer x_buf.deinit();
+    var s_buf = try zml.Buffer.fromBytes(io, platform, s.shape(), std.mem.asBytes(&host_scale));
+    defer s_buf.deinit();
+    var output: zml.Bufferized(Local.Outputs) = undefined;
+    var runner = try exe.runner(allocator);
+    defer runner.deinit(allocator);
+    runner.run(io, .{ x_buf, s_buf }, .{&output}, .{ .wait = true });
+    defer zml.Buffer.deinitAll(Local.Outputs, &output);
+
+    var dyn_values = try output.dyn_values.toSliceAlloc(allocator, io);
+    defer dyn_values.free(allocator);
+    var dyn_scales = try output.dyn_scales.toSliceAlloc(allocator, io);
+    defer dyn_scales.free(allocator);
+    var static_values = try output.static_values.toSliceAlloc(allocator, io);
+    defer static_values.free(allocator);
+    var static_scales = try output.static_scales.toSliceAlloc(allocator, io);
+    defer static_scales.free(allocator);
+
+    try std.testing.expectApproxEqAbs(host_scale, static_scales.constItems(f32)[0], 1e-6);
+    for (host_x, 0..) |expected_bf16, i| {
+        const expected = expected_bf16.toF32();
+        const dyn_reconstructed = dyn_values.constItems(f32)[i] * dyn_scales.constItems(f32)[i / 48];
+        const static_reconstructed = static_values.constItems(f32)[i] * static_scales.constItems(f32)[0];
+        try std.testing.expectApproxEqAbs(expected, dyn_reconstructed, 1e-2);
+        try std.testing.expectApproxEqAbs(expected, static_reconstructed, 1e-2);
     }
 }

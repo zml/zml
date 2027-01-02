@@ -9,12 +9,6 @@ const stdx = @import("stdx");
 
 const log = std.log.scoped(.@"zml/platforms/furiosa");
 
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
-fn setEnv(name: [*:0]const u8, value: [:0]const u8, overwrite: c_int) !void {
-    if (setenv(name, value, overwrite) != 0) return error.SetEnvFailed;
-}
-
 pub fn isEnabled() bool {
     return platforms_options.furiosa_enabled;
 }
@@ -48,9 +42,9 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io) !*const pjrt.Api {
     const root = try std.Io.Dir.cwd().realPathFileAlloc(io, sandbox, allocator);
     defer allocator.free(root);
 
+    // `libzml_furiosa.so` locates `../bin/ld.lld` relative to itself via `dladdr`
+    // (respecting any user-supplied `FURIOSA_SDK_ROOT` / `FURIOSA_LLD_PATH`).
     var lib_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    try setEnv("FURIOSA_SDK_ROOT", try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{root}), 1);
-
     const library = try stdx.Io.Dir.path.bufJoinZ(&lib_path_buf, &.{ root, "lib", "libzml_furiosa.so" });
     log.info("Loading Furiosa plugin: {s}", .{library});
     return .loadFrom(library);

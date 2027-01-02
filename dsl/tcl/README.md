@@ -78,11 +78,14 @@ def softmax_kernel(B: Axis = 2, D: Axis = 1024, S: Axis = 16, v0: [B, S, D]/bf16
 | `operation.subf(a, b)`, `operation.exp(a)`     | `a.subf(b)`, `a.exp()`, or `op.ve(.subf, .{ a, b })`  |
 | `operation.reduce(x, axes=[D], op=tcl.Maxf)`   | `x.reduce(&.{D}, .maxf)`                              |
 | `operation.where(x > 0, a, b)`                 | `op.where(x, .gt, 0, a, b)`                           |
+| `operation.filter_compaction(x, cond >= 0, ...)` | `op.filterCompaction(x, cond, .ge, 0, &.{N}, K, &.{K})` |
 | `operation.to_fp(x, 15)`, `to_fxp(x, 15)`      | `x.toFp(15)`, `x.toFxp(15)`                           |
 | `compiler_hints=tcl.context(layout={Chip: ...})` | `.context = .{ .layout = .{ .chip = .broadcast } }`  |
 | `commit.typecast(v, tcl.bf16)` / `commit.permute` | `op.commit(v, .{ .dtype = .bf16, .axes = ... })`   |
 | `tcl.reshape`, `transmute`, `concat`, `slice`  | `b.reshape`, `b.transmute`, `b.concat`, `b.slice`     |
-| `tcl.gather`, `scatter`, `arange`, `vector`, `all_gather` | `b.gather`, `b.scatter`, `b.arange`, `b.vector`, `b.allGather` |
+| `tcl.gather`, `scatter` (`table_dram_layout=`) | `b.gather`, `b.scatter` (`.table_dram_layout = ...`)  |
+| `tcl.arange`, `vector`                         | `b.arange`, `b.vector`                                |
+| `tcl.all_gather`, `all_reduce`, `reduce_scatter`, `all_to_all`, `chip_shuffle` | `b.allGather`, `b.allReduce`, `b.reduceScatter`, `b.allToAll`, `b.chipShuffle` |
 | `for i in tcl.range(0, n):` (carried `acc`)    | `var loop = b.openFor(n, .{acc})` ... `try loop.yield(.{new_acc})`, then `loop.results` |
 | `x[i]`, `out[i] = v`, `tcl.scratchpad()`       | `b.indexRead(x, loop.iv)`, `b.indexWrite(out, loop.iv, v)`, `b.scratchpad` |
 | `core.reduce_max_i32(t)`, `core.eval_expr(...)` | `b.reduceMaxI32(t)`, `b.symExpr(.div, n, 64)`        |
@@ -99,8 +102,9 @@ def softmax_kernel(B: Axis = 2, D: Axis = 1024, S: Axis = 16, v0: [B, S, D]/bf16
 * **DRAM tensors.** A `.dram` argument comes back as its `as_logical` view;
   `b.asDram(t, .{...})` returns a result in a DRAM mapping.
 * **Multi-chip kernels.** A kernel that places data or work on chips (a
-  chip-split DRAM tensor, a `.context`, `allGather`) is compiled by the plugin
-  for all the chips of its SPMD program (2 or 4), and runs as one launch
+  chip-split DRAM tensor, a `.context`, or any collective such as `allGather`,
+  `allReduce`, `reduceScatter`, `allToAll`, `chipShuffle`) is compiled by the
+  plugin for all the chips of its SPMD program (2 or 4), and runs as one launch
   across the partitions; other kernels stay per chip. Its arguments and
   results are DRAM tensors: `Dram{ .chip = &.{.{ .axis = C }} }` splits axis
   `C`, sized to the chip count, across chips (each partition holds its share),
@@ -117,9 +121,6 @@ def softmax_kernel(B: Axis = 2, D: Axis = 1024, S: Axis = 16, v0: [B, S, D]/bf16
   `ReduceByVe`, `Interleaving`, ...); `b.tensorOperation(.{ .tactic = ... })`
   overrides it.
 * **Tensors passed directly** to an instruction are read without modifiers.
-* **Constant outputs.** `furiosa-tcc` 2026.3 fails ("No producer") on a
-  function returning two input-independent tensors, such as `arange` and
-  `vector`.
 * **Loops** run on the device. `x[i]` and `acc[i] = v` address the outermost
   axis, and the body must index something with `i`: that bounds the trip
   count. A dynamic trip count must be computed in the kernel (`reduceMaxI32`,
@@ -164,7 +165,9 @@ that compute garbage on the hardware: check kernels on RNGD.
 ## The custom call
 
 `ops.tcl` emits `stablehlo.custom_call @furiosa.tcl` with the printed module
-as its backend config. The plugin parses it, checks the function signature
-against the operand and result shapes, exports TCL source and compiles it
-with the rest of the program's units. With `--xla_dump_to=<dir>`,
-`*.furiosa-unit-sources.txt` holds each unit's TCL.
+as its backend config (cached per `(Kernel, cfg)` inside `zml.kernel.tcl.Kernel`
+so repeated layer calls reuse the emitted IR without re-running MLIR). The
+plugin parses it, checks the function signature against the operand and result
+shapes, and compiles it in-process with `FuriosaCompiler` alongside the rest of
+the program's units. With `--xla_dump_to=<dir>`, `*.furiosa-unit-sources.txt`
+holds each unit's TCL.

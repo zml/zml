@@ -121,3 +121,37 @@ test "tcl multi-chip kernels run on two furiosa chips" {
         for (host.items(f32), 0..) |v, i| try std.testing.expectApproxEqRel(@exp(hx[i]), v, 1e-4);
     }
 }
+
+test "tcl kernel caches emitted IR per config" {
+    const CountingKernel = struct {
+        var builds: usize = 0;
+        const Cfg = struct { n: i64 };
+        const K = tcl.Kernel(Cfg, .{
+            .name = "cached_exp",
+            .inputs = &.{"x"},
+            .outputs = &.{"y"},
+            .run = run,
+        });
+
+        fn run(b: *tcl.Builder, cfg: Cfg) tcl.FinishError!void {
+            builds += 1;
+            const N = b.axis("N", cfg.n);
+            const t = try b.declareArgs(.{ .x = .{ .dtype = .f32, .axes = &.{N} } });
+            const op = b.tensorOperation(.{});
+            b.ret(&.{try op.commit(op.fetch(t.x, .{}).exp(), .{})});
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const ir1 = try CountingKernel.K.emit(allocator, .{ .n = 64 });
+    defer allocator.free(ir1);
+    const ir2 = try CountingKernel.K.emit(allocator, .{ .n = 64 });
+    defer allocator.free(ir2);
+    try std.testing.expectEqual(@as(usize, 1), CountingKernel.builds);
+    try std.testing.expectEqualStrings(ir1, ir2);
+
+    const ir3 = try CountingKernel.K.emit(allocator, .{ .n = 128 });
+    defer allocator.free(ir3);
+    try std.testing.expectEqual(@as(usize, 2), CountingKernel.builds);
+    try std.testing.expect(!std.mem.eql(u8, ir1, ir3));
+}

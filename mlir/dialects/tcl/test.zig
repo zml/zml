@@ -8,9 +8,12 @@ const operation_names: []const []const u8 = &.{
     "tcl.dpe",
     "tcl.filter_compaction",
     "tcl.graph.all_gather",
+    "tcl.graph.all_reduce",
+    "tcl.graph.all_to_all",
     "tcl.graph.arange",
     "tcl.graph.as_dram",
     "tcl.graph.as_logical",
+    "tcl.graph.chip_shuffle",
     "tcl.graph.concat",
     "tcl.graph.copy",
     "tcl.graph.for",
@@ -18,7 +21,9 @@ const operation_names: []const []const u8 = &.{
     "tcl.graph.gather",
     "tcl.graph.index_read",
     "tcl.graph.index_write",
+    "tcl.graph.pad",
     "tcl.graph.reduce_max_i32",
+    "tcl.graph.reduce_scatter",
     "tcl.graph.reshape",
     "tcl.graph.scatter",
     "tcl.graph.scratchpad",
@@ -67,6 +72,12 @@ test "types and attributes verify" {
     try std.testing.expectError(error.InvalidMlir, tcl.logicalType(ctx, .float(ctx, .bf16), &.{ a, a }));
     try std.testing.expectError(error.InvalidMlir, tcl.veOpcodeAttr(ctx, "unknown"));
     _ = try tcl.veOpcodeAttr(ctx, "to_f16");
+    _ = try tcl.veOpcodeAttr(ctx, "mask_mulf");
+    const e8m0 = try tcl.logicalType(ctx, .float(ctx, .f8e8m0fnu), &.{a});
+    try std.testing.expect(e8m0.isA(tcl.LogicalType) != null);
+    inline for (.{ tcl.Predicate.lt_u, .le_u, .gt_u, .ge_u }) |p| {
+        _ = tcl.predicateAttr(ctx, p);
+    }
 }
 
 /// `tcl.kernel(input) { read; filter_compaction along `axis`; write }`.
@@ -131,4 +142,55 @@ test "attributes and types print and reparse" {
     defer attr_text.deinit();
     try attr_text.writer.print("{f}", .{a});
     try std.testing.expect((try mlir.Attribute.parse(ctx, attr_text.written())).eql(a));
+}
+
+test "collective graph operations verify" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    const loc: *const mlir.Location = .unknown(ctx);
+    const c = try tcl.symbolAttr(ctx, "C");
+    const s = try tcl.symbolAttr(ctx, "S");
+    const d = try tcl.symbolAttr(ctx, "D");
+    const t_cd = try tcl.logicalType(ctx, .float(ctx, .bf16), &.{ c, d });
+    const t_d = try tcl.logicalType(ctx, .float(ctx, .bf16), &.{d});
+    const t_csd = try tcl.logicalType(ctx, .float(ctx, .bf16), &.{ c, s, d });
+    const t_sd = try tcl.logicalType(ctx, .float(ctx, .bf16), &.{ s, d });
+    const entry = mlir.Block.init(&.{ t_cd, t_csd }, &.{ loc, loc });
+    const function = func.func(ctx, .{ .name = "collectives", .block = entry, .results = &.{}, .location = loc, .verify = false });
+    defer function.deinit();
+
+    const ar = tcl.graph(ctx, .all_reduce, &.{entry.argument(0)}, t_d, .{ .options = &.{
+        .named(ctx, "axis", c),
+        .named(ctx, "reduce_op", .string(ctx, "sum")),
+        .named(ctx, "dma_engine", .string(ctx, "tdma")),
+    } }, loc).appendTo(entry);
+    try std.testing.expect(ar.verify());
+
+    const rs = tcl.graph(ctx, .reduce_scatter, &.{entry.argument(1)}, t_sd, .{ .options = &.{
+        .named(ctx, "reduction_axis", c),
+        .named(ctx, "scatter_axis", s),
+        .named(ctx, "reduce_op", .string(ctx, "sum")),
+    } }, loc).appendTo(entry);
+    try std.testing.expect(rs.verify());
+
+    const a2a = tcl.graph(ctx, .all_to_all, &.{entry.argument(1)}, t_csd, .{ .options = &.{
+        .named(ctx, "source_axis", c),
+        .named(ctx, "destination_axis", s),
+    } }, loc).appendTo(entry);
+    try std.testing.expect(a2a.verify());
+
+    const cs = tcl.graph(ctx, .chip_shuffle, &.{entry.argument(0)}, t_cd, .{ .options = &.{
+        .named(ctx, "axis", c),
+        .named(ctx, "src", .denseArray(ctx, .i64, &.{ 1, 0 })),
+    } }, loc).appendTo(entry);
+    try std.testing.expect(cs.verify());
+
+    const dp = try tcl.symbolAttr(ctx, "Dp");
+    const t_cdp = try tcl.logicalType(ctx, .float(ctx, .bf16), &.{ c, dp });
+    const pad_none = tcl.graph(ctx, .pad, &.{entry.argument(0)}, t_cdp, .{}, loc).appendTo(entry);
+    try std.testing.expect(pad_none.verify());
+    const pad_val = tcl.graph(ctx, .pad, &.{entry.argument(0)}, t_cdp, .{ .options = &.{
+        .named(ctx, "value", .float(ctx, .f64, 0.0)),
+    } }, loc).appendTo(entry);
+    try std.testing.expect(pad_val.verify());
 }

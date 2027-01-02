@@ -163,7 +163,9 @@ LogicalResult ReduceModeAttr::verify(Error e, llvm::StringRef v) {
 }
 
 LogicalResult PredicateAttr::verify(Error e, llvm::StringRef v) {
-  return Enum(e, v, {"eq", "ne", "lt", "le", "gt", "ge"});
+  return Enum(e, v,
+              {"eq", "ne", "lt", "le", "gt", "ge", "lt_u", "le_u", "gt_u",
+               "ge_u"});
 }
 LogicalResult ConfigAttr::verify(Error e, DictionaryAttr d) {
   return Json(d) ? success()
@@ -173,8 +175,9 @@ LogicalResult ConfigAttr::verify(Error e, DictionaryAttr d) {
 
 LogicalResult ReadOptionsAttr::verify(Error e, DictionaryAttr d) {
   if (failed(VerifyKeys(e, d,
-                        {"subtraction", "table_lookup", "broadcast_to",
-                         "typecast_to", "pad", "slide"})))
+                        {"subtraction", "table_lookup", "paired_nibble",
+                         "table_value_type", "broadcast_to", "typecast_to",
+                         "pad", "slide"})))
     return failure();
   for (auto field : d) {
     auto k = field.getName().strref();
@@ -183,6 +186,13 @@ LogicalResult ReadOptionsAttr::verify(Error e, DictionaryAttr d) {
       auto i = dyn_cast<IntegerAttr>(v);
       if (!i || !IsNumber(i) || i.getInt() < 1)
         return e() << k << " must index an auxiliary read operand (>=1)";
+    } else if (k == "paired_nibble") {
+      if (!isa<BoolAttr>(v))
+        return e() << "paired_nibble requires a boolean attribute";
+    } else if (k == "table_value_type") {
+      auto t = dyn_cast<TypeAttr>(v);
+      if (!t || ElementName(t.getValue()).empty())
+        return e() << "invalid table_value_type element type";
     } else if (k == "broadcast_to") {
       if (!IsAxes(v))
         return e() << "broadcast_to requires axes";
@@ -224,6 +234,11 @@ LogicalResult ReadOptionsAttr::verify(Error e, DictionaryAttr d) {
       }
     }
   }
+  auto paired = d.getAs<BoolAttr>("paired_nibble");
+  if (paired && paired.getValue() && !d.get("table_lookup"))
+    return e() << "paired_nibble requires table_lookup";
+  if (d.get("table_value_type") && !(paired && paired.getValue()))
+    return e() << "table_value_type requires paired_nibble = true";
   return success();
 }
 LogicalResult ContextAttr::verify(Error e, DictionaryAttr d) {

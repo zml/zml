@@ -1,6 +1,7 @@
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 
-# XLA owns the full payload. ZML only places it in the platform's runfiles.
+# XLA owns the full payload (including in-process `FuriosaCompiler` linked into
+# `lib/libzml_furiosa.so` and `bin/ld.lld`). ZML only places it in runfiles.
 copy_to_directory(
     name = "sandbox",
     srcs = glob(
@@ -10,7 +11,9 @@ copy_to_directory(
             "lib/**",
         ],
         allow_empty = False,
+        exclude = ["bin/furiosa-tcc"],
     ),
     add_directory_to_runfiles = True,
+    include_external_repositories = ["**"],
     visibility = ["//visibility:public"],
 )

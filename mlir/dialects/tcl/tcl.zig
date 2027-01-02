@@ -50,7 +50,7 @@ pub const ReduceMode = enum {
     maxf,
     mini,
     minf,
-    /// A running i32 sum that keeps its axes.
+    /// A running i32 or f32 sum that keeps its axes.
     cumsum,
 
     pub fn name(self: ReduceMode) []const u8 {
@@ -66,7 +66,19 @@ pub const ReduceMode = enum {
     }
 };
 
-pub const Predicate = enum { eq, ne, lt, le, gt, ge };
+pub const DpeReduceMode = enum {
+    add,
+    max,
+
+    pub fn name(self: DpeReduceMode) []const u8 {
+        return switch (self) {
+            .add => "Add",
+            .max => "Max",
+        };
+    }
+};
+
+pub const Predicate = enum { eq, ne, lt, le, gt, ge, lt_u, le_u, gt_u, ge_u };
 
 /// An axis or another TCL identifier: `#tcl.symbol<"A">`.
 pub fn symbolAttr(ctx: *mlir.Context, name: []const u8) mlir.Error!*const mlir.Attribute {
@@ -229,10 +241,21 @@ pub fn read(ctx: *mlir.Context, inputs: []const *const mlir.Value, output: *cons
     });
 }
 
+pub const DpeOpts = struct {
+    reduce_mode: ?DpeReduceMode = null,
+};
+
 pub fn dpe(ctx: *mlir.Context, lhs: *const mlir.Value, rhs: *const mlir.Value, output: *const mlir.Type, location: *const mlir.Location) *mlir.Operation {
+    return dpeWithOpts(ctx, lhs, rhs, output, .{}, location);
+}
+
+pub fn dpeWithOpts(ctx: *mlir.Context, lhs: *const mlir.Value, rhs: *const mlir.Value, output: *const mlir.Type, opts: DpeOpts, location: *const mlir.Location) *mlir.Operation {
+    var attrs: [1]mlir.NamedAttribute = undefined;
+    if (opts.reduce_mode) |mode| attrs[0] = .named(ctx, "reduce_mode", .string(ctx, mode.name()));
     return mlir.Operation.make(ctx, "tcl.dpe", .{
         .operands = .{ .flat = &.{ lhs, rhs } },
         .results = .{ .flat = &.{output} },
+        .attributes = attrs[0..@intFromBool(opts.reduce_mode != null)],
         .verify = false,
         .location = location,
     });
@@ -300,7 +323,7 @@ pub fn write(ctx: *mlir.Context, input: *const mlir.Value, location: *const mlir
     });
 }
 
-pub const GraphOp = enum { gather, all_gather, scatter, reshape, transmute, concat, slice, arange, vector, as_logical, as_dram, index_read, index_write, scratchpad, full, reduce_max_i32, sym_expr };
+pub const GraphOp = enum { gather, all_gather, all_reduce, all_to_all, reduce_scatter, chip_shuffle, scatter, reshape, transmute, concat, slice, pad, arange, vector, as_logical, as_dram, index_read, index_write, scratchpad, full, reduce_max_i32, sym_expr };
 
 pub const GraphOpts = struct {
     options: []const mlir.NamedAttribute = &.{},

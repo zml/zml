@@ -1,7 +1,6 @@
 const std = @import("std");
 
 const func = @import("mlir/dialects/func");
-const metal_builder = @import("dsl/metal/builder");
 const mlir = @import("mlir");
 const stablehlo = @import("mlir/dialects/stablehlo");
 const stdx = @import("stdx");
@@ -18,18 +17,51 @@ pub const VeOp = tcl_builder.VeOp;
 pub const ReduceMode = tcl_builder.ReduceMode;
 pub const Predicate = tcl_builder.Predicate;
 pub const Tactic = tcl_builder.Tactic;
+pub const CollectiveReduceOp = tcl_builder.CollectiveReduceOp;
+pub const DmaEngine = tcl_builder.DmaEngine;
+pub const PartialSumPolicy = tcl_builder.PartialSumPolicy;
 pub const FinishError = tcl_builder.FinishError;
 
-const Compiler = @import("../../Compiler.zig");
 const DataType = @import("../../dtype.zig").DataType;
-const mlirx = @import("../../mlirx.zig");
 const ops = @import("../../ops.zig");
-const platform_ = @import("../../platform.zig");
 const Shape = @import("../../shape.zig").Shape;
 const Tensor = @import("../../tensor.zig").Tensor;
 
 test {
     _ = @import("test.zig");
+}
+
+const SpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn lock(self: *SpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+var tcl_registry_lock: SpinLock = .{};
+var tcl_global_registry: ?*mlir.DialectRegistry = null;
+
+fn sharedRegistry() std.mem.Allocator.Error!*mlir.DialectRegistry {
+    tcl_registry_lock.lock();
+    defer tcl_registry_lock.unlock();
+
+    if (tcl_global_registry == null) {
+        mlir.registerPasses("Transforms");
+
+        const registry = try mlir.DialectRegistry.init();
+        tcl_builder.registerDialects(registry);
+        func.registerExtensions(registry);
+        tcl_global_registry = registry;
+    }
+
+    return tcl_global_registry.?;
 }
 
 /// Build a struct type with one field per name, all of type `FieldT`.
@@ -39,42 +71,11 @@ fn StructOf(comptime names: []const [:0]const u8, comptime FieldT: type) type {
     return @Struct(.auto, null, &name_slices, &@splat(FieldT), &@splat(.{}));
 }
 
-fn makeKernelContext(comptime registerDialects: fn (*mlir.DialectRegistry) void) std.mem.Allocator.Error!*mlir.Context {
-    mlir.registerPasses("Transforms");
-
-    const registry = try mlir.DialectRegistry.init();
-    defer registry.deinit();
-
-    registerDialects(registry);
-
-    func.registerExtensions(registry);
-
+pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
+    const registry = try sharedRegistry();
     const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
     ctx.loadAllAvailableDialects();
-
     return ctx;
-}
-
-fn resolveOutputOperandAliases(
-    aliases_opt: anytype,
-    operand_offset: i64,
-) stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) {
-    var out: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, stablehlo.CustomCallOpts.MAX_RESULTS) = .empty;
-
-    if (aliases_opt) |a| {
-        inline for (@typeInfo(@TypeOf(a)).@"struct".field_names, 0..) |field_name, output_index| {
-            if (@field(a, field_name)) |operand| out.appendAssumeCapacity(.{
-                .output_index = @intCast(output_index),
-                .operand_index = @as(i64, @intCast(@backingInt(operand))) + operand_offset,
-            });
-        }
-    }
-
-    return out;
-}
-
-pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
-    return makeKernelContext(tcl_builder.registerDialects);
 }
 
 pub fn from(dt: DataType) DType {
@@ -96,7 +97,141 @@ pub fn from(dt: DataType) DType {
         .f4e2m1 => .f4_e2,
         .f8e4m3fn => .f8_e4,
         .f8e5m2 => .f8_e5,
+        .f8e8m0 => .f8_e8m0,
         else => std.debug.panic("zml.kernel.tcl.from: dtype {s} has no TCL equivalent", .{@tagName(dt)}),
+    };
+}
+
+fn hashValue(hasher: *std.hash.Wyhash, val: anytype) void {
+    const T = @TypeOf(val);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => hasher.update(&.{@intFromBool(val)}),
+        .int => |info| {
+            const U = @Int(.unsigned, @max(8, ((info.bits + 7) / 8) * 8));
+            const bits: U = @bitCast(@as(@Int(info.signedness, @bitSizeOf(U)), val));
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .float => |info| {
+            const U = @Int(.unsigned, info.bits);
+            const bits: U = @bitCast(val);
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .@"enum" => hashValue(hasher, @backingInt(val)),
+        .optional => {
+            if (val) |v| {
+                hasher.update(&.{1});
+                hashValue(hasher, v);
+            } else {
+                hasher.update(&.{0});
+            }
+        },
+        .array => {
+            for (val) |elem| hashValue(hasher, elem);
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names, info.field_attrs) |field_name, field_attr| {
+                if (!field_attr.@"comptime") hashValue(hasher, @field(val, field_name));
+            }
+        },
+        .@"union" => |info| {
+            if (info.tag_type == null) @compileError("zml.kernel.tcl: untagged union not supported in kernel Config: " ++ @typeName(T));
+            const tag = std.meta.activeTag(val);
+            hashValue(hasher, tag);
+            switch (val) {
+                inline else => |payload| hashValue(hasher, payload),
+            }
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                hashValue(hasher, val.len);
+                for (val) |elem| hashValue(hasher, elem);
+            },
+            .one => hashValue(hasher, val.*),
+            else => @compileError("zml.kernel.tcl: unsupported pointer type in kernel Config: " ++ @typeName(T)),
+        },
+        else => @compileError("zml.kernel.tcl: unsupported type in kernel Config: " ++ @typeName(T)),
+    }
+}
+
+fn eqlValue(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    return switch (@typeInfo(T)) {
+        .void => true,
+        .bool, .int, .@"enum" => a == b,
+        .float => |info| blk: {
+            const U = @Int(.unsigned, info.bits);
+            break :blk @as(U, @bitCast(a)) == @as(U, @bitCast(b));
+        },
+        .optional => if (a) |va| (if (b) |vb| eqlValue(va, vb) else false) else b == null,
+        .array => blk: {
+            for (a, b) |ea, eb| if (!eqlValue(ea, eb)) break :blk false;
+            break :blk true;
+        },
+        .@"struct" => |info| blk: {
+            inline for (info.field_names, info.field_attrs) |field_name, field_attr| {
+                if (!field_attr.@"comptime" and !eqlValue(@field(a, field_name), @field(b, field_name))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |info| blk: {
+            if (info.tag_type == null) @compileError("zml.kernel.tcl: untagged union not supported in kernel Config: " ++ @typeName(T));
+            const tag_a = std.meta.activeTag(a);
+            if (tag_a != std.meta.activeTag(b)) break :blk false;
+            switch (a) {
+                inline else => |pa, tag| break :blk eqlValue(pa, @field(b, @tagName(tag))),
+            }
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => blk: {
+                if (a.len != b.len) break :blk false;
+                for (a, b) |ea, eb| if (!eqlValue(ea, eb)) break :blk false;
+                break :blk true;
+            },
+            .one => eqlValue(a.*, b.*),
+            else => @compileError("zml.kernel.tcl: unsupported pointer type in kernel Config: " ++ @typeName(T)),
+        },
+        else => @compileError("zml.kernel.tcl: unsupported type in kernel Config: " ++ @typeName(T)),
+    };
+}
+
+fn cloneValue(allocator: std.mem.Allocator, val: anytype) std.mem.Allocator.Error!@TypeOf(val) {
+    const T = @TypeOf(val);
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => val,
+        .optional => if (val) |v| try cloneValue(allocator, v) else null,
+        .array => blk: {
+            var out: T = undefined;
+            for (&out, val) |*dst, src| dst.* = try cloneValue(allocator, src);
+            break :blk out;
+        },
+        .@"struct" => |info| blk: {
+            var out: T = undefined;
+            inline for (info.field_names, info.field_attrs) |field_name, field_attr| {
+                if (!field_attr.@"comptime") @field(out, field_name) = try cloneValue(allocator, @field(val, field_name));
+            }
+            break :blk out;
+        },
+        .@"union" => switch (val) {
+            inline else => |payload, tag| @unionInit(T, @tagName(tag), try cloneValue(allocator, payload)),
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => blk: {
+                const copy = if (info.sentinel()) |s|
+                    try allocator.allocSentinel(info.child, val.len, s)
+                else
+                    try allocator.alloc(info.child, val.len);
+                for (copy, val) |*dst, src| dst.* = try cloneValue(allocator, src);
+                break :blk copy;
+            },
+            .one => blk: {
+                const copy = try allocator.create(info.child);
+                copy.* = try cloneValue(allocator, val.*);
+                break :blk copy;
+            },
+            else => @compileError("zml.kernel.tcl: unsupported pointer type in kernel Config: " ++ @typeName(T)),
+        },
+        else => @compileError("zml.kernel.tcl: unsupported type in kernel Config: " ++ @typeName(T)),
     };
 }
 
@@ -126,17 +261,69 @@ pub fn Kernel(
             cfg: ConfigT,
         };
 
-        pub fn emit(allocator: std.mem.Allocator, cfg: ConfigT) ![:0]const u8 {
-            return build(allocator, cfg, null, null, null);
+        const ArgSpec = struct {
+            dtype: DType,
+            axes: []const i64,
+            shards: i64,
+        };
+
+        const CachedBuild = struct {
+            key_hash: u64,
+            cfg: ConfigT,
+            ir: [:0]const u8,
+            inputs: [spec.inputs.len]ArgSpec,
+            outputs: [spec.outputs.len]ArgSpec,
+            updated: [spec.outputs.len]?usize,
+        };
+
+        const cache = struct {
+            var lock: SpinLock = .{};
+            var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            var entries: std.ArrayList(*const CachedBuild) = .empty;
+        };
+
+        fn dupeZ(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![:0]u8 {
+            const copy = try allocator.allocSentinel(u8, s.len, 0);
+            @memcpy(copy, s);
+            return copy;
         }
 
-        /// `updated`, when given, receives the input each output updates
-        /// in place (`Builder.update`), or null.
-        fn build(allocator: std.mem.Allocator, cfg: ConfigT, inputs: ?[]const Shape, outputs: ?[]const Shape, updated: ?*[spec.outputs.len]?usize) ![:0]const u8 {
+        pub fn emit(allocator: std.mem.Allocator, cfg: ConfigT) ![:0]const u8 {
+            const built = try getOrBuild(cfg);
+            return dupeZ(allocator, built.ir);
+        }
+
+        fn hashConfig(cfg: ConfigT) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hashValue(&hasher, cfg);
+            return hasher.final();
+        }
+
+        fn captureSpec(allocator: std.mem.Allocator, t: tcl_builder.Tensor) !ArgSpec {
+            const axes = try allocator.alloc(i64, t.axes.len);
+            for (axes, t.axes) |*dst, a| dst.* = a.size;
+            return .{ .dtype = t.dtype, .axes = axes, .shards = t.shards };
+        }
+
+        fn getOrBuild(cfg: ConfigT) !*const CachedBuild {
+            const key_hash = hashConfig(cfg);
+            {
+                cache.lock.lock();
+                defer cache.lock.unlock();
+                for (cache.entries.items) |entry| {
+                    if (entry.key_hash == key_hash and eqlValue(entry.cfg, cfg)) return entry;
+                }
+            }
+
+            // Build outside the lock so concurrent callers do not spin across MLIR construction.
+            var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+
             const ctx = try newContext();
             defer ctx.deinit();
 
-            var b = try Builder.open(allocator, ctx, name);
+            var b = try Builder.open(tmp, ctx, name);
             defer b.deinit();
             try spec.run(&b, cfg);
 
@@ -145,26 +332,46 @@ pub fn Kernel(
                 std.debug.panic("zml.kernel.tcl.Kernel({s}): {d} arguments and {d} results for {d} inputs and {d} outputs", .{ name, b.args.len, results.len, spec.inputs.len, spec.outputs.len });
             }
 
-            if (inputs) |shapes| for (b.args, shapes, spec.inputs) |t, s, n| check(t, s, n);
-            if (outputs) |shapes| for (results, shapes, spec.outputs) |t, s, n| check(t, s, n);
-            if (updated) |u| for (u, results) |*dst, r| {
-                dst.* = b.updatedArgument(r);
-            };
+            var updated: [spec.outputs.len]?usize = undefined;
+            for (&updated, results) |*dst, r| dst.* = b.updatedArgument(r);
+            const ir = try b.finish();
 
-            return b.finish();
+            cache.lock.lock();
+            defer cache.lock.unlock();
+            for (cache.entries.items) |entry| {
+                if (entry.key_hash == key_hash and eqlValue(entry.cfg, cfg)) return entry;
+            }
+
+            const persist = cache.arena.allocator();
+            const entry = try persist.create(CachedBuild);
+            var in_specs: [spec.inputs.len]ArgSpec = undefined;
+            for (&in_specs, b.args) |*dst, arg| dst.* = try captureSpec(persist, arg);
+            var out_specs: [spec.outputs.len]ArgSpec = undefined;
+            for (&out_specs, results) |*dst, res| dst.* = try captureSpec(persist, res);
+
+            entry.* = .{
+                .key_hash = key_hash,
+                .cfg = try cloneValue(persist, cfg),
+                .ir = try dupeZ(persist, ir),
+                .inputs = in_specs,
+                .outputs = out_specs,
+                .updated = updated,
+            };
+            try cache.entries.append(persist, entry);
+            return entry;
         }
 
-        fn check(t: tcl_builder.Tensor, s: Shape, field: []const u8) void {
+        fn check(t: ArgSpec, s: Shape, field: []const u8) void {
             var same = from(s.dtype()) == t.dtype;
             if (t.shards > 1) {
                 // A partition holds one chip's share of a chip-split DRAM tensor.
                 var n: i64 = 1;
-                for (t.axes) |a| n *= a.size;
+                for (t.axes) |a| n *= a;
                 same = same and n == @as(i64, @intCast(s.count())) * t.shards;
             } else {
                 same = same and s.rank() == t.axes.len;
                 if (same) for (t.axes, 0..) |a, i| {
-                    same = same and a.size == s.dim(i);
+                    same = same and a == s.dim(i);
                 };
             }
 
@@ -172,8 +379,6 @@ pub fn Kernel(
         }
 
         pub fn call(inputs: Inputs, outputs: Outputs, opts: CallOpts) Results {
-            const cur = Compiler.current();
-
             var inputs_arr: [spec.inputs.len]Tensor = undefined;
             var input_shapes: [spec.inputs.len]Shape = undefined;
             inline for (spec.inputs, 0..) |fname, i| {
@@ -184,17 +389,18 @@ pub fn Kernel(
             var outputs_arr: [spec.outputs.len]Shape = undefined;
             inline for (spec.outputs, 0..) |fname, i| outputs_arr[i] = @field(outputs, fname);
 
-            var updated: [spec.outputs.len]?usize = undefined;
-            const ir = build(cur.allocator, opts.cfg, &input_shapes, &outputs_arr, &updated) catch |err|
+            const built = getOrBuild(opts.cfg) catch |err|
                 std.debug.panic("zml.kernel.tcl.Kernel({s}).call: emit failed: {}", .{ name, err });
-            defer cur.allocator.free(ir);
+
+            for (built.inputs, input_shapes, spec.inputs) |t, s, n| check(t, s, n);
+            for (built.outputs, outputs_arr, spec.outputs) |t, s, n| check(t, s, n);
 
             var aliases: stdx.BoundedArray(stablehlo.CustomCallOpts.OutputOperandAlias, spec.outputs.len) = .empty;
-            for (updated, 0..) |input, output| if (input) |i| aliases.appendAssumeCapacity(.{
+            for (built.updated, 0..) |input, output| if (input) |i| aliases.appendAssumeCapacity(.{
                 .output_index = @intCast(output),
                 .operand_index = @intCast(i),
             });
-            const tensor_results = ops.tcl(inputs_arr, outputs_arr, .{ .ir = ir, .output_operand_aliases = aliases.constSlice() });
+            const tensor_results = ops.tcl(inputs_arr, outputs_arr, .{ .ir = built.ir, .output_operand_aliases = aliases.constSlice() });
             var results: Results = undefined;
             inline for (spec.outputs, 0..) |fname, i| {
                 @field(results, fname) = tensor_results[i];

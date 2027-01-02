@@ -13,7 +13,7 @@ pub const std_options: std.Options = .{
 const Args = struct {
     model: []const u8,
     activations: []const u8,
-    backend: ?enum { stablehlo, cute, nki, metal } = null,
+    backend: ?enum { stablehlo, cute, nki, metal, tcl } = null,
 
     pub const help =
         \\Use lfm2_tests --model=<path> --activations=<path> [options]
@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
         .cute => .{ .flash_attention = .cute },
         .nki => .{ .flash_attention = .nki },
         .metal => .{ .flash_attention = .metal },
+        .tcl => .{ .flash_attention = .tcl },
     } else zml.attention.Backend.auto(platform);
     const params = lfm2.CompilationParameters.init(
         repo_model.inner,

@@ -18,7 +18,7 @@ const Args = struct {
     prompt: ?[]const u8 = null,
     seqlen: u32 = 2048,
     topk: u32 = 4,
-    backend: ?enum { stablehlo, cute, nki, metal } = null,
+    backend: ?enum { stablehlo, cute, nki, metal, tcl } = null,
     profile: bool = false,
 
     pub const help =
@@ -31,7 +31,7 @@ const Args = struct {
         \\   --prompt=<string>   Prompt to use for generation (default: none)
         \\   --seqlen=<number>   Sequence length (default: 2048)
         \\   --topk=<number>     Top-k sampling cutoff (default: 4)
-        \\   --backend=<text>    Attention backend to use ([stablehlo, cute, nki, metal], default: auto-selection)
+        \\   --backend=<text>    Attention backend to use ([stablehlo, cute, nki, metal, tcl], default: auto-selection)
         \\   --profile           Capture a PJRT profile for non-interactive runs and write a Perfetto trace
         \\
     ;
@@ -91,6 +91,7 @@ pub fn main(init: std.process.Init) !void {
         .cute => .{ .flash_attention = .cute },
         .nki => .{ .flash_attention = .nki },
         .metal => .{ .flash_attention = .metal },
+        .tcl => .{ .flash_attention = .tcl },
     } else zml.attention.Backend.auto(platform);
     log.info("Selected backend: {}", .{backend});
 

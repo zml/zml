@@ -11,7 +11,33 @@ pub const dtypes = @import("dtype.zig");
 pub const DType = dtypes.DType;
 pub const Tactic = tcl.Tactic;
 pub const ReduceMode = tcl.ReduceMode;
+pub const DpeReduceMode = tcl.DpeReduceMode;
 pub const Predicate = tcl.Predicate;
+
+/// Out-of-bounds handling for `scatter`.
+pub const ScatterOob = enum { drop };
+
+/// Reduction operator for `allReduce` and `reduceScatter`.
+pub const CollectiveReduceOp = enum {
+    sum,
+    max,
+    min,
+    @"and",
+    @"or",
+    xor,
+    bit_and,
+    bit_or,
+    bit_xor,
+};
+
+/// Inter-chip DMA engine selection for graph collectives.
+pub const DmaEngine = enum { tdma, pdma };
+
+/// Partial-sum tiling policy for `reduceScatter`.
+pub const PartialSumPolicy = struct {
+    axis: Axis,
+    size: i64,
+};
 
 pub fn registerDialects(registry: *mlir.DialectRegistry) void {
     inline for (.{ func, arith, tcl }) |dialect| dialect.registerDialect(registry);
@@ -140,6 +166,7 @@ pub const VeOp = enum {
     addf,
     subf,
     mulf,
+    mask_mulf,
     divf,
     bit_andf,
     bit_orf,
@@ -163,7 +190,7 @@ pub const VeOp = enum {
     /// VE registers are f32 or i32, according to the instruction.
     pub fn result(self: VeOp) DType {
         return switch (self) {
-            .exp, .neg_exp, .sqrt, .tanh, .sigmoid, .erf, .log, .sin, .cos, .negf, .absf, .addf, .subf, .mulf, .divf, .bit_andf, .bit_orf, .bit_xorf, .minf, .maxf, .absminf, .absmaxf, .reinterpret_as_float, .to_float => .f32,
+            .exp, .neg_exp, .sqrt, .tanh, .sigmoid, .erf, .log, .sin, .cos, .negf, .absf, .addf, .subf, .mulf, .mask_mulf, .divf, .bit_andf, .bit_orf, .bit_xorf, .minf, .maxf, .absminf, .absmaxf, .reinterpret_as_float, .to_float => .f32,
             else => .i32,
         };
     }
@@ -213,6 +240,9 @@ pub const Value = struct {
     }
     pub fn mulf(self: Value, rhs: anytype) Value {
         return self.binary(.mulf, rhs);
+    }
+    pub fn maskMulf(self: Value, rhs: anytype) Value {
+        return self.binary(.mask_mulf, rhs);
     }
     pub fn divf(self: Value, rhs: anytype) Value {
         return self.binary(.divf, rhs);
@@ -280,9 +310,13 @@ pub const TensorOperation = struct {
         broadcast_to: ?[]const Axis = null,
         subtraction: ?Tensor = null,
         table_lookup: ?Tensor = null,
+        /// Pre-paired 256-entry 4-bit nibble lookup table (`i16`/`i32` table).
+        paired_nibble: bool = false,
+        /// Unpacked output dtype for `paired_nibble` table lookup (e.g. `.bf16`, `.f8_e4`).
+        table_value_type: ?DType = null,
         /// Padding along an axis, applied by a `slide` over it.
         pad: []const Pad = &.{},
-        /// Sliding windows: each replaces its axis by `window_axis, frame_axis`.
+        /// Sliding windows: each replaces its axis by `frame_axis, window_axis`.
         slide: []const Slide = &.{},
     };
 
@@ -321,6 +355,7 @@ pub const TensorOperation = struct {
     has_ve: bool = false,
     has_reduce: bool = false,
     has_select: bool = false,
+    has_filter_compaction: bool = false,
 
     /// `read(t, typecast_to=..., broadcast_to=..., ...)`.
     pub fn fetch(self: *TensorOperation, t: Tensor, opts: FetchOptions) Value {
@@ -328,7 +363,7 @@ pub const TensorOperation = struct {
         const ctx = b.ctx;
         var operands: [3]*const mlir.Value = .{ self.input(t), undefined, undefined };
         var n: usize = 1;
-        var fields: [6]mlir.NamedAttribute = undefined;
+        var fields: [8]mlir.NamedAttribute = undefined;
         var nfields: usize = 0;
         var dtype = t.dtype;
         var axes = t.axes;
@@ -341,9 +376,24 @@ pub const TensorOperation = struct {
         if (opts.table_lookup) |table| {
             operands[n] = self.input(table);
             fields[nfields] = .named(ctx, "table_lookup", .int(ctx, .i64, n));
-            dtype = table.dtype;
             n += 1;
             nfields += 1;
+            if (opts.paired_nibble) {
+                const tv = opts.table_value_type orelse std.debug.panic("tcl: {s}: paired_nibble requires table_value_type", .{b.name});
+                fields[nfields] = .named(ctx, "paired_nibble", .boolean(ctx, true));
+                nfields += 1;
+                if (opts.typecast_to != null) {
+                    fields[nfields] = .named(ctx, "table_value_type", .typeAttr(tv.toMlir(ctx)));
+                    nfields += 1;
+                }
+                dtype = tv;
+            } else {
+                if (opts.table_value_type != null)
+                    std.debug.panic("tcl: {s}: table_value_type requires paired_nibble", .{b.name});
+                dtype = table.dtype;
+            }
+        } else if (opts.paired_nibble or opts.table_value_type != null) {
+            std.debug.panic("tcl: {s}: paired_nibble requires table_lookup", .{b.name});
         }
         if (opts.typecast_to) |to| {
             fields[nfields] = .named(ctx, "typecast_to", .typeAttr(to.toMlir(ctx)));
@@ -375,8 +425,8 @@ pub const TensorOperation = struct {
                 const at = for (slid.items, 0..) |a, i| {
                     if (std.mem.eql(u8, a.name, sl.axis.name)) break i;
                 } else std.debug.panic("tcl: {s}: slide axis {s} is not read", .{ b.name, sl.axis.name });
-                slid.items[at] = sl.window_axis;
-                slid.insert(b.arena.allocator(), at + 1, sl.frame_axis) catch @panic("OOM");
+                slid.items[at] = sl.frame_axis;
+                slid.insert(b.arena.allocator(), at + 1, sl.window_axis) catch @panic("OOM");
             }
             fields[nfields] = .named(ctx, "slide", .dict(ctx, slides));
             nfields += 1;
@@ -396,12 +446,18 @@ pub const TensorOperation = struct {
     /// `dpe.exec(lhs, rhs -> [to])`: shared axes missing from `to` are
     /// contracted. Accumulates in f32 (float inputs) or i32.
     pub fn contract(self: *TensorOperation, lhs: anytype, rhs: anytype, to: []const Axis) Value {
+        return self.contractWithMode(lhs, rhs, to, null);
+    }
+
+    /// `dpe.exec(lhs, rhs -> [to], reduce_mode=...)`: DPE contraction with an
+    /// optional explicit reduction mode (`.add` or `.max`).
+    pub fn contractWithMode(self: *TensorOperation, lhs: anytype, rhs: anytype, to: []const Axis, reduce_mode: ?DpeReduceMode) Value {
         if (self.has_dpe or self.has_ve) std.debug.panic("tcl: one contraction per tensor operation, before VE instructions", .{});
         const l = self.lift(lhs, .f32);
         const r = self.lift(rhs, .f32);
         const dtype: DType = if (l.dtype.isFloat()) .f32 else .i32;
         self.has_dpe = true;
-        const op = tcl.dpe(self.b.ctx, l.inner, r.inner, self.b.logicalType(dtype, to), self.b.loc());
+        const op = tcl.dpeWithOpts(self.b.ctx, l.inner, r.inner, self.b.logicalType(dtype, to), .{ .reduce_mode = reduce_mode }, self.b.loc());
         return self.emit(op, dtype, self.b.dupeAxes(to), false);
     }
 
@@ -456,9 +512,9 @@ pub const TensorOperation = struct {
     }
 
     /// `cumsum t[axes] x`, like `operation.cumsum`: the running sum of an i32
-    /// value along `axes`, flattened in that order.
+    /// or f32 value along `axes`, flattened in that order.
     pub fn cumsum(self: *TensorOperation, x: anytype, axes: []const Axis) Value {
-        const v = self.lift(x, .i32);
+        const v = self.lift(x, if (isFloatOperand(x)) .f32 else .i32);
         self.has_ve = true;
         self.has_reduce = true;
         const op = tcl.ve_reduce(self.b.ctx, v.inner, self.b.logicalType(v.dtype, v.axes), .cumsum, self.b.axisAttrs(axes), self.b.loc());
@@ -474,15 +530,50 @@ pub const TensorOperation = struct {
         const scalar: DType = if (float) .f32 else .i32;
         const t = self.lift(yes, scalar);
         const f = self.lift(no, scalar);
-        const threshold_attr: *const mlir.Attribute = if (c.dtype.isFloat())
-            .float(ctx, .f32, threshold)
-        else
-            .int(ctx, .i32, threshold);
+        const threshold_attr = thresholdAttr(ctx, c.dtype, threshold);
         const axes = self.b.unionAxes(self.b.unionAxes(c.axes, t.axes), f.axes);
         self.has_ve = true;
         self.has_select = true;
         const op = tcl.ve_select(ctx, c.inner, t.inner, f.inner, self.b.logicalType(scalar, axes), pred, threshold_attr, self.b.loc());
         return self.emit(op, scalar, axes, false);
+    }
+
+    /// `filter_compaction`: keeps elements of `value` along `axes` where
+    /// `cond <pred> threshold`, packed into at most `max_size` (an `Axis` or
+    /// positive integer) elements along `out_axes`. Must be the final kernel
+    /// instruction before `commit`.
+    pub fn filterCompaction(
+        self: *TensorOperation,
+        value: anytype,
+        cond: anytype,
+        pred: Predicate,
+        threshold: anytype,
+        axes: []const Axis,
+        max_size: anytype,
+        out_axes: []const Axis,
+    ) Value {
+        const ctx = self.b.ctx;
+        const v = self.lift(value, .f32);
+        const c = self.lift(cond, v.dtype);
+        const threshold_attr = thresholdAttr(ctx, c.dtype, threshold);
+        const max_size_attr: *const mlir.Attribute = if (@TypeOf(max_size) == Axis)
+            self.b.axisAttr(max_size)
+        else
+            .int(ctx, .i64, max_size);
+        self.has_ve = true;
+        self.has_filter_compaction = true;
+        const op = tcl.filter_compaction(
+            ctx,
+            v.inner,
+            c.inner,
+            self.b.logicalType(v.dtype, out_axes),
+            pred,
+            threshold_attr,
+            self.b.axisAttrs(axes),
+            max_size_attr,
+            self.b.loc(),
+        );
+        return self.emit(op, v.dtype, self.b.dupeAxes(out_axes), false);
     }
 
     /// `write.to(...)`: closes the tensor operation and returns its result.
@@ -504,6 +595,7 @@ pub const TensorOperation = struct {
 
     /// Python's `BuilderHistory.guess_tactic_kind`.
     fn guessTactic(self: *const TensorOperation, output: []const Axis) Tactic {
+        if (self.has_filter_compaction) return .filter_compaction;
         if (self.has_dpe) return .einsum_by_dpe;
         if (!self.has_ve) return .tensor_operation;
         if (self.has_reduce) return .reduce_by_ve;
@@ -574,6 +666,25 @@ fn isFloatOperand(x: anytype) bool {
         .comptime_float, .float => true,
         .comptime_int, .int => false,
         else => x.dtype.isFloat(),
+    };
+}
+
+fn thresholdAttr(ctx: *mlir.Context, dtype: DType, threshold: anytype) *const mlir.Attribute {
+    const T = @TypeOf(threshold);
+    return switch (@typeInfo(T)) {
+        .comptime_float => blk: {
+            if (!dtype.isFloat()) std.debug.panic("tcl: float threshold for an integer comparison", .{});
+            break :blk .float(ctx, .f32, @as(f64, threshold));
+        },
+        .float => blk: {
+            if (!dtype.isFloat()) std.debug.panic("tcl: float threshold for an integer comparison", .{});
+            break :blk .float(ctx, .f32, @as(f64, @floatCast(threshold)));
+        },
+        .comptime_int, .int => if (dtype.isFloat())
+            .float(ctx, .f32, @as(f64, @floatFromInt(threshold)))
+        else
+            .int(ctx, .i32, threshold),
+        else => @compileError("tcl: expected a float or integer threshold, got " ++ @typeName(T)),
     };
 }
 
@@ -773,36 +884,84 @@ pub const Builder = struct {
         }, opts.context);
     }
 
+    pub const PadOptions = struct {
+        /// Optional constant fill value; omit for don't-care DRAM padding.
+        value: ?f64 = null,
+        context: ?Context = null,
+    };
+
+    /// `pad(t)` (or `pad(t, value)`): grows one axis of `t` to `to`.
+    pub fn pad(self: *Builder, t: Tensor, to: []const Axis, opts: PadOptions) FinishError!Tensor {
+        var options: [1]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        if (opts.value) |v| {
+            const attr: *const mlir.Attribute = if (t.dtype.isFloat())
+                .float(self.ctx, .f64, v)
+            else
+                .int(self.ctx, .i64, @as(i64, @intFromFloat(v)));
+            options[n] = .named(self.ctx, "value", attr);
+            n += 1;
+        }
+        return self.graph(.pad, &.{t}, t.dtype, to, options[0..n], opts.context);
+    }
+
     pub const GatherOptions = struct {
         batch_axis: ?Axis = null,
         valid_length: ?Tensor = null,
+        table_dram_layout: ?Dram = null,
         context: ?Context = null,
     };
 
     /// `gather(table, indices, axis)`: rows of `table` along `axis`.
     pub fn gather(self: *Builder, table: Tensor, indices: Tensor, along: Axis, to: []const Axis, opts: GatherOptions) FinishError!Tensor {
-        var options: [2]mlir.NamedAttribute = .{ .named(self.ctx, "axis", self.axisAttr(along)), undefined };
-        if (opts.batch_axis) |a| options[1] = .named(self.ctx, "batch_axis", self.axisAttr(a));
+        var options: [3]mlir.NamedAttribute = undefined;
+        var n_opts: usize = 0;
+        options[n_opts] = .named(self.ctx, "axis", self.axisAttr(along));
+        n_opts += 1;
+        if (opts.batch_axis) |a| {
+            options[n_opts] = .named(self.ctx, "batch_axis", self.axisAttr(a));
+            n_opts += 1;
+        }
+        if (opts.table_dram_layout) |dram| {
+            options[n_opts] = .named(self.ctx, "table_dram_layout", .typeAttr(self.mappedType(table.dtype, table.axes, dram)));
+            n_opts += 1;
+        }
         var inputs: [3]Tensor = .{ table, indices, opts.valid_length orelse undefined };
         const n_inputs = @as(usize, 2) + @intFromBool(opts.valid_length != null);
-        return self.graph(.gather, inputs[0..n_inputs], table.dtype, to, options[0 .. @as(usize, 1) + @intFromBool(opts.batch_axis != null)], opts.context);
+        return self.graph(.gather, inputs[0..n_inputs], table.dtype, to, options[0..n_opts], opts.context);
     }
 
     pub const ScatterOptions = struct {
         /// The tensor scattered into; zeros otherwise.
         init: ?Tensor = null,
         batch_axis: ?Axis = null,
+        table_dram_layout: ?Dram = null,
+        oob: ?ScatterOob = null,
         context: ?Context = null,
     };
 
     /// `scatter(updates, indices, axis, init=...)`: `updates` written at
     /// `indices` along `axis` of the result.
     pub fn scatter(self: *Builder, updates: Tensor, indices: Tensor, along: Axis, to: []const Axis, opts: ScatterOptions) FinishError!Tensor {
-        var options: [2]mlir.NamedAttribute = .{ .named(self.ctx, "axis", self.axisAttr(along)), undefined };
-        if (opts.batch_axis) |a| options[1] = .named(self.ctx, "batch_axis", self.axisAttr(a));
+        var options: [4]mlir.NamedAttribute = undefined;
+        var n_opts: usize = 0;
+        options[n_opts] = .named(self.ctx, "axis", self.axisAttr(along));
+        n_opts += 1;
+        if (opts.batch_axis) |a| {
+            options[n_opts] = .named(self.ctx, "batch_axis", self.axisAttr(a));
+            n_opts += 1;
+        }
+        if (opts.table_dram_layout) |dram| {
+            options[n_opts] = .named(self.ctx, "table_dram_layout", .typeAttr(self.mappedType(updates.dtype, to, dram)));
+            n_opts += 1;
+        }
+        if (opts.oob) |oob| {
+            options[n_opts] = .named(self.ctx, "oob", .string(self.ctx, @tagName(oob)));
+            n_opts += 1;
+        }
         var inputs: [3]Tensor = .{ updates, indices, opts.init orelse undefined };
         const n_inputs = @as(usize, 2) + @intFromBool(opts.init != null);
-        return self.graph(.scatter, inputs[0..n_inputs], updates.dtype, to, options[0 .. @as(usize, 1) + @intFromBool(opts.batch_axis != null)], opts.context);
+        return self.graph(.scatter, inputs[0..n_inputs], updates.dtype, to, options[0..n_opts], opts.context);
     }
 
     pub const ArangeOptions = struct {
@@ -843,11 +1002,169 @@ pub const Builder = struct {
         return self.graph(.vector, &.{}, dtype, to, options[0 .. @as(usize, 1) + @intFromBool(opts.repeat_to != null)], opts.context);
     }
 
+    pub const AllGatherOptions = struct {
+        gather_axis: ?Axis = null,
+        dma_engine: ?DmaEngine = null,
+        groups: ?[]const []const i64 = null,
+        /// Output axes; defaults to `t.axes` (pass explicitly when `groups` inserts `gather_axis`).
+        axes: ?[]const Axis = null,
+        context: ?Context = null,
+    };
+
     /// `all_gather(t, axis)` across chips.
-    pub fn allGather(self: *Builder, t: Tensor, along: Axis, opts: GraphOptions) FinishError!Tensor {
-        return self.graph(.all_gather, &.{t}, t.dtype, t.axes, &.{
-            .named(self.ctx, "axis", self.axisAttr(along)),
-        }, opts.context);
+    pub fn allGather(self: *Builder, t: Tensor, along: Axis, opts: AllGatherOptions) FinishError!Tensor {
+        var options: [4]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        options[n] = .named(self.ctx, "axis", self.axisAttr(along));
+        n += 1;
+        if (opts.gather_axis) |a| {
+            options[n] = .named(self.ctx, "gather_axis", self.axisAttr(a));
+            n += 1;
+        }
+        if (opts.dma_engine) |engine| {
+            options[n] = .named(self.ctx, "dma_engine", .string(self.ctx, @tagName(engine)));
+            n += 1;
+        }
+        if (opts.groups) |groups| {
+            options[n] = .named(self.ctx, "groups", self.groupsAttr(groups));
+            n += 1;
+        }
+        return self.graph(.all_gather, &.{t}, t.dtype, opts.axes orelse t.axes, options[0..n], opts.context);
+    }
+
+    pub const AllReduceOptions = struct {
+        reduce_op: ?CollectiveReduceOp = null,
+        dma_engine: ?DmaEngine = null,
+        groups: ?[]const []const i64 = null,
+        /// Output axes; defaults to `t.axes` with `along` removed.
+        axes: ?[]const Axis = null,
+        context: ?Context = null,
+    };
+
+    /// `all_reduce(t, axis)` across chips.
+    pub fn allReduce(self: *Builder, t: Tensor, along: Axis, opts: AllReduceOptions) FinishError!Tensor {
+        var options: [4]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        options[n] = .named(self.ctx, "axis", self.axisAttr(along));
+        n += 1;
+        if (opts.reduce_op) |op| {
+            options[n] = .named(self.ctx, "reduce_op", .string(self.ctx, @tagName(op)));
+            n += 1;
+        }
+        if (opts.dma_engine) |engine| {
+            options[n] = .named(self.ctx, "dma_engine", .string(self.ctx, @tagName(engine)));
+            n += 1;
+        }
+        if (opts.groups) |groups| {
+            options[n] = .named(self.ctx, "groups", self.groupsAttr(groups));
+            n += 1;
+        }
+        const out_axes = opts.axes orelse self.withoutAxis(t.axes, along);
+        return self.graph(.all_reduce, &.{t}, t.dtype, out_axes, options[0..n], opts.context);
+    }
+
+    pub const ReduceScatterOptions = struct {
+        reduce_op: ?CollectiveReduceOp = null,
+        dma_engine: ?DmaEngine = null,
+        partial_sum_policy: ?PartialSumPolicy = null,
+        groups: ?[]const []const i64 = null,
+        /// Output axes; defaults to `t.axes` with `reduction_axis` removed.
+        axes: ?[]const Axis = null,
+        context: ?Context = null,
+    };
+
+    /// `reduce_scatter(t, reduction_axis, scatter_axis)` across chips.
+    pub fn reduceScatter(self: *Builder, t: Tensor, reduction_axis: Axis, scatter_axis: Axis, opts: ReduceScatterOptions) FinishError!Tensor {
+        var options: [6]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        options[n] = .named(self.ctx, "reduction_axis", self.axisAttr(reduction_axis));
+        n += 1;
+        options[n] = .named(self.ctx, "scatter_axis", self.axisAttr(scatter_axis));
+        n += 1;
+        if (opts.reduce_op) |op| {
+            options[n] = .named(self.ctx, "reduce_op", .string(self.ctx, @tagName(op)));
+            n += 1;
+        }
+        if (opts.dma_engine) |engine| {
+            options[n] = .named(self.ctx, "dma_engine", .string(self.ctx, @tagName(engine)));
+            n += 1;
+        }
+        if (opts.partial_sum_policy) |policy| {
+            options[n] = .named(self.ctx, "partial_sum_policy", .dict(self.ctx, &.{
+                .named(self.ctx, "axis", self.axisAttr(policy.axis)),
+                .named(self.ctx, "size", .int(self.ctx, .i64, policy.size)),
+            }));
+            n += 1;
+        }
+        if (opts.groups) |groups| {
+            options[n] = .named(self.ctx, "groups", self.groupsAttr(groups));
+            n += 1;
+        }
+        const out_axes = opts.axes orelse self.withoutAxis(t.axes, reduction_axis);
+        return self.graph(.reduce_scatter, &.{t}, t.dtype, out_axes, options[0..n], opts.context);
+    }
+
+    pub const AllToAllOptions = struct {
+        dma_engine: ?DmaEngine = null,
+        groups: ?[]const []const i64 = null,
+        /// Output axes; defaults to `t.axes`.
+        axes: ?[]const Axis = null,
+        context: ?Context = null,
+    };
+
+    /// `all_to_all(t, source_axis, destination_axis)` across chips.
+    pub fn allToAll(self: *Builder, t: Tensor, source_axis: Axis, destination_axis: Axis, opts: AllToAllOptions) FinishError!Tensor {
+        var options: [4]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        options[n] = .named(self.ctx, "source_axis", self.axisAttr(source_axis));
+        n += 1;
+        options[n] = .named(self.ctx, "destination_axis", self.axisAttr(destination_axis));
+        n += 1;
+        if (opts.dma_engine) |engine| {
+            options[n] = .named(self.ctx, "dma_engine", .string(self.ctx, @tagName(engine)));
+            n += 1;
+        }
+        if (opts.groups) |groups| {
+            options[n] = .named(self.ctx, "groups", self.groupsAttr(groups));
+            n += 1;
+        }
+        return self.graph(.all_to_all, &.{t}, t.dtype, opts.axes orelse t.axes, options[0..n], opts.context);
+    }
+
+    pub const ChipShuffleOptions = struct {
+        dma_engine: ?DmaEngine = null,
+        /// Output axes; defaults to `t.axes`.
+        axes: ?[]const Axis = null,
+        context: ?Context = null,
+    };
+
+    /// `chip_shuffle(t, axis, src)` across chips.
+    pub fn chipShuffle(self: *Builder, t: Tensor, along: Axis, src: []const i64, opts: ChipShuffleOptions) FinishError!Tensor {
+        var options: [3]mlir.NamedAttribute = undefined;
+        var n: usize = 0;
+        options[n] = .named(self.ctx, "axis", self.axisAttr(along));
+        n += 1;
+        options[n] = .named(self.ctx, "src", .denseArray(self.ctx, .i64, src));
+        n += 1;
+        if (opts.dma_engine) |engine| {
+            options[n] = .named(self.ctx, "dma_engine", .string(self.ctx, @tagName(engine)));
+            n += 1;
+        }
+        return self.graph(.chip_shuffle, &.{t}, t.dtype, opts.axes orelse t.axes, options[0..n], opts.context);
+    }
+
+    fn groupsAttr(self: *Builder, groups: []const []const i64) *const mlir.Attribute {
+        const attrs = self.arena.allocator().alloc(*const mlir.Attribute, groups.len) catch @panic("OOM");
+        for (attrs, groups) |*dst, g| dst.* = .denseArray(self.ctx, .i64, g);
+        return .array(self.ctx, attrs);
+    }
+
+    fn withoutAxis(self: *Builder, axes: []const Axis, drop: Axis) []const Axis {
+        var out: std.ArrayList(Axis) = .empty;
+        for (axes) |a| {
+            if (!std.mem.eql(u8, a.name, drop.name)) out.append(self.arena.allocator(), a) catch @panic("OOM");
+        }
+        return out.items;
     }
 
     /// `as_dram(t)`: `t` in the DRAM mapping `dram`, to return it as such.
@@ -903,9 +1220,32 @@ pub const Builder = struct {
 
     /// Opens a device loop from 0 to `limit`: an `Axis`, an integer, or a
     /// scalar i32 `Tensor` computed in the function (`reduceMaxI32`,
-    /// `symExpr`). The body must index a tensor with `iv`, which bounds the
-    /// trip count. `inits` is a tuple of the accumulators' initial tensors.
+    /// `symExpr`). When `limit` is a `Tensor`, the body must index a tensor
+    /// with `iv` to supply the static upper bound, unless `openForBounded` is
+    /// used instead. `inits` is a tuple of the accumulators' initial tensors.
     pub fn openFor(self: *Builder, limit: anytype, inits: anytype) ForScope(@typeInfo(@TypeOf(inits)).@"struct".field_names.len) {
+        const tensor_limit: ?*const mlir.Value, const bound: ?*const mlir.Attribute = switch (@TypeOf(limit)) {
+            Tensor => .{ limit.inner, null },
+            Axis => .{ null, self.axisAttr(limit) },
+            else => .{ null, .int(self.ctx, .i64, limit) },
+        };
+        return self.openForImpl(tensor_limit, bound, inits);
+    }
+
+    /// Opens a device loop with both an explicit static upper `bound` (an
+    /// `Axis` or positive integer) and a runtime scalar i32 `dynamic_limit`
+    /// tensor (`for iv in 0..bound [dynamic_limit = limit]`). Unlike
+    /// `openFor(dynamic_limit, ...)`, the body does not need an `indexRead` or
+    /// `indexWrite` on `iv` to infer the static trip bound.
+    pub fn openForBounded(self: *Builder, bound: anytype, dynamic_limit: Tensor, inits: anytype) ForScope(@typeInfo(@TypeOf(inits)).@"struct".field_names.len) {
+        const bound_attr: *const mlir.Attribute = switch (@TypeOf(bound)) {
+            Axis => self.axisAttr(bound),
+            else => .int(self.ctx, .i64, bound),
+        };
+        return self.openForImpl(dynamic_limit.inner, bound_attr, inits);
+    }
+
+    fn openForImpl(self: *Builder, tensor_limit: ?*const mlir.Value, bound: ?*const mlir.Attribute, inits: anytype) ForScope(@typeInfo(@TypeOf(inits)).@"struct".field_names.len) {
         const N = @typeInfo(@TypeOf(inits)).@"struct".field_names.len;
         var types: [N + 1]*const mlir.Type = undefined;
         var locs: [N + 1]*const mlir.Location = @splat(self.loc());
@@ -918,11 +1258,6 @@ pub const Builder = struct {
             types[i + 1] = inits[i].inner.type_();
         }
         const body = mlir.Block.init(&types, &locs);
-        const tensor_limit: ?*const mlir.Value, const bound: ?*const mlir.Attribute = switch (@TypeOf(limit)) {
-            Tensor => .{ limit.inner, null },
-            Axis => .{ null, self.axisAttr(limit) },
-            else => .{ null, .int(self.ctx, .i64, limit) },
-        };
         // Attached before its body is built: the index operations' verifiers
         // look for their loop.
         const op = tcl.loop(self.ctx, &values, types[1..], body, .{ .limit = tensor_limit, .bound = bound }, self.loc());
@@ -1296,7 +1631,8 @@ test "conv1d matches furiosa.kernels.convolution" {
         .pad = &.{.{ .axis = L, .left = 1, .right = 1 }},
         .slide = &.{.{ .axis = L, .frame_axis = Lf, .window_axis = Lw }},
     });
-    try std.testing.expectEqualStrings("Lw", windows.axes[2].name);
+    try std.testing.expectEqualStrings("Lf", windows.axes[2].name);
+    try std.testing.expectEqualStrings("Lw", windows.axes[3].name);
     const out = try op.commit(op.contract(windows, t.flt, &.{ N, K, Lf }).addf(t.bias), .{ .dtype = .bf16 });
     b.ret(&.{out});
 
@@ -1405,6 +1741,38 @@ test "loop over a device-computed trip count with index reads and writes" {
     try expectContains(ir, "#tcl.expr<\"add\", [#tcl.expr<\"arg\", [0]>, 0]>");
 }
 
+test "loop with explicit static bound and dynamic limit" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "bounded_dynamic");
+    defer b.deinit();
+
+    const T = b.axis("T", 8);
+    const D = b.axis("D", 64);
+    const B = b.axis("B", 4);
+    const t = try b.declareArgs(.{
+        .s = .{ .dtype = .i32, .axes = &.{D} },
+        .lens = .{ .dtype = .i32, .axes = &.{B} },
+    });
+    const trips = try b.reduceMaxI32(t.lens);
+    var loop = b.openForBounded(T, trips, .{t.s});
+    {
+        const op = b.tensorOperation(.{});
+        const next = try op.commit(op.fetch(loop.carried[0], .{}).addi(op.fetch(loop.iv, .{})), .{});
+        try loop.yield(.{next});
+    }
+    b.ret(&loop.results);
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, "\"tcl.graph.for\"");
+    try expectContains(ir, "bound = #tcl.symbol<\"T\">");
+    try expectContains(ir, "operandSegmentSizes = array<i32: 1, 1>");
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
 test "multi-chip kernel over chip-split DRAM tensors" {
     const ctx = try testContext();
     defer ctx.deinit();
@@ -1426,4 +1794,106 @@ test "multi-chip kernel over chip-split DRAM tensors" {
     try expectContains(ir, "%arg0: !tcl.mapped<f32, <[#tcl.symbol<\"C\">], [#tcl.symbol<\"A\">], []>>");
     try expectContains(ir, "operator = {Chip = #tcl.symbol<\"C\">}");
     try expectContains(ir, "\"tcl.graph.all_gather\"");
+}
+
+test "multi-chip collectives, filter_compaction and table_dram_layout" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "collectives_and_compact");
+    defer b.deinit();
+
+    const C = b.axis("C", 2);
+    const S = b.axis("S", 2);
+    const N = b.axis("N", 64);
+    const K = b.axis("K", 16);
+    const D = b.axis("D", 128);
+    const t = try b.declareArgs(.{
+        .x = .{ .dtype = .bf16, .axes = &.{ C, S, D }, .dram = Dram{ .chip = &.{.{ .axis = C }} } },
+        .table = .{ .dtype = .bf16, .axes = &.{ N, D }, .dram = .{} },
+        .idx = .{ .dtype = .i32, .axes = &.{K} },
+        .scores = .{ .dtype = .i32, .axes = &.{N} },
+    });
+
+    const reduced = try b.allReduce(t.x, C, .{ .reduce_op = .sum, .dma_engine = .tdma });
+    const scattered = try b.reduceScatter(t.x, C, S, .{
+        .reduce_op = .sum,
+        .partial_sum_policy = .{ .axis = D, .size = 64 },
+    });
+    const exchanged = try b.allToAll(t.x, C, S, .{ .dma_engine = .pdma });
+    const shuffled = try b.chipShuffle(t.x, C, &.{ 1, 0 }, .{});
+    const gathered = try b.gather(t.table, t.idx, N, &.{ K, D }, .{ .table_dram_layout = .{} });
+    const updated_tbl = try b.scatter(gathered, t.idx, N, &.{ N, D }, .{ .init = t.table, .table_dram_layout = .{} });
+
+    const op = b.tensorOperation(.{});
+    const s_val = op.fetch(t.scores, .{});
+    const compacted = try op.commit(op.filterCompaction(s_val, s_val, .ge, 0, &.{N}, K, &.{K}), .{});
+    b.ret(&.{ reduced, scattered, exchanged, shuffled, updated_tbl, compacted });
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, "\"tcl.graph.all_reduce\"");
+    try expectContains(ir, "\"tcl.graph.reduce_scatter\"");
+    try expectContains(ir, "\"tcl.graph.all_to_all\"");
+    try expectContains(ir, "\"tcl.graph.chip_shuffle\"");
+    try expectContains(ir, "table_dram_layout = !tcl.mapped");
+    try expectContains(ir, "\"tcl.filter_compaction\"");
+    try expectContains(ir, "tactic = #tcl.tactic<\"FilterCompaction\">");
+}
+
+test "dialect sync: oob drop, dpe max, f32 cumsum, mask_mulf, unsigned preds, pad, f8_e8m0, paired_nibble" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "wave4_sync");
+    defer b.deinit();
+
+    const N = b.axis("N", 8);
+    const Np = b.axis("Np", 16);
+    const K = b.axis("K", 64);
+    const D = b.axis("D", 32);
+    const T = b.axis("T", 256);
+    const t = try b.declareArgs(.{
+        .x = .{ .dtype = .f32, .axes = &.{ N, D } },
+        .w_f4 = .{ .dtype = .f4_e2, .axes = &.{ N, K } },
+        .act = .{ .dtype = .bf16, .axes = &.{ K, D } },
+        .lut = .{ .dtype = .i32, .axes = &.{T} },
+        .scales = .{ .dtype = .f8_e8m0, .axes = &.{N} },
+        .idx = .{ .dtype = .i32, .axes = &.{N} },
+        .u_cond = .{ .dtype = .i32, .axes = &.{ N, D } },
+    });
+
+    // 1. scatter(..., oob="drop")
+    const sc = try b.scatter(t.x, t.idx, N, &.{ N, D }, .{ .init = t.x, .oob = .drop });
+    // 2. tcl.graph.pad (with & without value) + f8_e8m0 scale passthrough
+    const padded_any = try b.pad(t.x, &.{ Np, D }, .{});
+    const padded_val = try b.pad(t.x, &.{ Np, D }, .{ .value = -1.0 });
+    // 3. paired_nibble LUT + DPE Max reduce_mode
+    const mm = b.tensorOperation(.{});
+    const w_bf16 = mm.fetch(t.w_f4, .{ .table_lookup = t.lut, .paired_nibble = true, .table_value_type = .bf16 });
+    const dpe_max = try mm.commit(mm.contractWithMode(w_bf16, t.act, &.{ N, D }, .max), .{ .dtype = .bf16 });
+    // 4. f32 cumsum + mask_mulf + unsigned predicate lt_u + float thresholds (comptime_float & f32)
+    const ve = b.tensorOperation(.{});
+    const xv = ve.fetch(t.x, .{});
+    const cs = xv.cumsum(&.{D});
+    const masked = cs.maskMulf(2.0);
+    const clamped = ve.where(masked, .gt, 0.0, masked, 1.0);
+    const f32_thresh: f32 = -1.5;
+    const bounded = ve.where(clamped, .ge, f32_thresh, clamped, 0.0);
+    const sel = ve.where(t.u_cond, .lt_u, 4, bounded, 0.0);
+    const ve_out = try ve.commit(sel, .{});
+
+    b.ret(&.{ sc, padded_any, padded_val, dpe_max, ve_out, t.scales });
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, "oob = \"drop\"");
+    try expectContains(ir, "\"tcl.graph.pad\"");
+    try expectContains(ir, "paired_nibble = true");
+    try expectContains(ir, "reduce_mode = \"Max\"");
+    try expectContains(ir, "mode = #tcl.reduce_mode<\"Cumsum\">");
+    try expectContains(ir, "opcode = #tcl.ve_opcode<\"mask_mulf\">");
+    try expectContains(ir, "predicate = #tcl.predicate<\"lt_u\">");
+    try expectContains(ir, "f8E8M0FNU");
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
 }

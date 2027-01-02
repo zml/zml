@@ -1,7 +1,17 @@
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("@rules_zig//zig:defs.bzl", "zig_library")
+load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_library")
 
 exports_files(["libzml_furiosa.BUILD.bazel"])
+
+# Standalone developer CLI for compiling `.tc` / `.fir` files directly.
+# Runtime compilation links `libfuriosa_tcc_c_api.a` in-process inside
+# `libzml_furiosa.so`, so this binary is not bundled in the runtime sandbox.
+zig_binary(
+    name = "furiosa_tcc",
+    main = "furiosa_tcc_main.zig",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = ["@furiosa_compiler//tcc:tcc_lib"],
+)
 
 zig_library(
     name = "furiosa",

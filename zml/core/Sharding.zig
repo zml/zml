@@ -1053,8 +1053,8 @@ pub const PhysicalMesh = struct {
             .tpu => &.{ .link, .link_x, .link_y, .link_z },
             .neuron => &.{ .link, .link_x, .link_y, .link_z },
             .cuda, .rocm => &.{.link},
-            .cpu, .metal, .furiosa => &.{.bus},
-            .oneapi => &.{ .link, .bus },
+            .cpu, .metal => &.{.bus},
+            .oneapi, .furiosa => &.{ .link, .bus },
         };
     }
 
@@ -1266,7 +1266,8 @@ pub const PhysicalMesh = struct {
             .cuda, .rocm => gpu(allocator, platform_devices),
             .tpu => tpu(allocator, platform_devices),
             .neuron => return neuron(allocator, platform_devices),
-            .oneapi, .metal, .furiosa => cpu(allocator, platform_devices),
+            .furiosa => furiosa(allocator, platform_devices),
+            .oneapi, .metal => cpu(allocator, platform_devices),
         };
         errdefer freeNode(allocator, root);
 
@@ -1296,6 +1297,104 @@ pub const PhysicalMesh = struct {
                 .children = nodes,
             },
         };
+    }
+
+    /// Builds a topology-aware 2-tier (`.bus` / `.link`) tree for Furiosa RNGD
+    /// from PJRT `coords` (`[numa_idx, switch_idx, local_idx]` or `[bus, link]`).
+    ///
+    /// Furiosa's PJRT SPMD compiler requires ascending local device assignment
+    /// (`0..N-1`), so when multi-tier locality exists we pick whichever axis
+    /// nesting (`.bus -> .link` for contiguous device IDs, or `.link -> .bus`
+    /// for interleaved IDs such as dual-socket `{0,2,4,6}` / `{1,3,5,7}`)
+    /// preserves ascending canonical device IDs. `Strategy.suggest` orders axes
+    /// by `shardableAxes` (`.link`, then `.bus`) regardless of tree nesting, so
+    /// high-bandwidth axes (`.model`) stay intra-NUMA / intra-switch while
+    /// low-bandwidth axes (`.data`) span the slower `.bus` tier.
+    /// Falls back cleanly to a flat 1D `.bus` tree on symmetric single-tier
+    /// hosts, missing `coords`, or irregular non-strided device numbering.
+    pub fn furiosa(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
+        if (platform_devices.len <= 1) return cpu(allocator, platform_devices);
+
+        const placements = CoordsTopology.collect(allocator, platform_devices) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return cpu(allocator, platform_devices),
+        };
+        defer allocator.free(placements);
+
+        return (try furiosaTreeFromPlacements(allocator, placements)) orelse cpu(allocator, platform_devices);
+    }
+
+    fn furiosaTreeFromPlacements(allocator: std.mem.Allocator, placements: []const Device) !?Tree {
+        if (placements.len <= 1) return null;
+
+        const work = try allocator.dupe(Device, placements);
+        defer allocator.free(work);
+
+        const layout = CoordsTopology.layout(work, MAX_MESH_RANK) catch return null;
+        var nontrivial: stdx.BoundedArray(usize, MAX_MESH_RANK) = .empty;
+        for (0..layout.rank) |ax| {
+            if (layout.axis_sizes[ax] > 1) nontrivial.appendAssumeCapacity(ax);
+        }
+        // Single-tier or degenerate topologies use the flat 1D `.bus` fallback.
+        if (nontrivial.len < 2 or nontrivial.len > 3) return null;
+
+        const bus_ax = nontrivial.get(0);
+        const bus_size = layout.axis_sizes[bus_ax];
+        const link_size: usize = if (nontrivial.len == 2)
+            layout.axis_sizes[nontrivial.get(1)]
+        else
+            std.math.mul(usize, layout.axis_sizes[nontrivial.get(1)], layout.axis_sizes[nontrivial.get(2)]) catch return null;
+        const total_devices = std.math.mul(usize, bus_size, link_size) catch return null;
+        if (total_devices != work.len) return null;
+        if (bus_size > std.math.maxInt(u8) or link_size > std.math.maxInt(u8)) return null;
+
+        const Pair = struct { bus: u8, link: u8 };
+        const pairs = try allocator.alloc(Pair, work.len);
+        defer allocator.free(pairs);
+        var bus_outer_ascending = true;
+        var link_outer_ascending = true;
+        for (work, pairs) |dev, *pair| {
+            const bus_c: usize = dev.coords[bus_ax];
+            const link_c: usize = if (nontrivial.len == 2)
+                dev.coords[nontrivial.get(1)]
+            else
+                @as(usize, dev.coords[nontrivial.get(1)]) * layout.axis_sizes[nontrivial.get(2)] + dev.coords[nontrivial.get(2)];
+            if (bus_c >= bus_size or link_c >= link_size) return null;
+            pair.* = .{ .bus = @intCast(bus_c), .link = @intCast(link_c) };
+            if (bus_c * link_size + link_c != dev.id) bus_outer_ascending = false;
+            if (link_c * bus_size + bus_c != dev.id) link_outer_ascending = false;
+        }
+        if (!bus_outer_ascending and !link_outer_ascending) return null;
+
+        const bus_outer = bus_outer_ascending;
+        const axis_tags = if (bus_outer) [_]PhysicalAxisTag{ .bus, .link } else [_]PhysicalAxisTag{ .link, .bus };
+        const axis_geometries = if (bus_outer) [_]AxisGeometry{ .tree, .point_to_point } else [_]AxisGeometry{ .point_to_point, .tree };
+        const axis_sizes = if (bus_outer) [_]usize{ bus_size, link_size } else [_]usize{ link_size, bus_size };
+        for (work, pairs) |*dev, pair| {
+            dev.coords = if (bus_outer) .{ pair.bus, pair.link, 0, 0 } else .{ pair.link, pair.bus, 0, 0 };
+        }
+
+        const indexed = CoordsTopology.sorted(allocator, work, 2, &axis_sizes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer allocator.free(indexed);
+
+        for (indexed, 0..) |entry, i| {
+            if (entry.linear != i or entry.placement.id != i) return null;
+        }
+
+        const axis_strides = CoordsTopology.axisStrides(&axis_sizes) catch return null;
+        return try CoordsTopology.buildMeshNode(
+            allocator,
+            indexed,
+            &axis_sizes,
+            &axis_tags,
+            &axis_geometries,
+            axis_strides[0..2],
+            0,
+            0,
+        );
     }
 
     pub fn gpu(allocator: std.mem.Allocator, platform_devices: []const PlatformDevice) !Tree {
@@ -3315,4 +3414,160 @@ test "GSPMD executes a reduction across a folded logical axis" {
     var output = try exe.eval(allocator, io, .{input_buffer});
     defer output.deinit();
     try std.testing.expectEqual(expected, try output.getValue([4]i32, io));
+}
+
+test "PhysicalMesh.furiosa maps interleaved dual-socket 8-card DP=2 x TP=4 with ascending device assignment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const runner: ShardingTest = .init(allocator);
+
+    const registry: *mlir.DialectRegistry = try .init();
+    defer registry.deinit();
+    shardy.registerDialect(registry);
+    const ctx: *mlir.Context = try .init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+
+    // 1. Interleaved 8-card dual-socket host: NUMA 0 = {0, 2, 4, 6}, NUMA 1 = {1, 3, 5, 7}.
+    // PJRT coords format: [numa_idx, switch_idx, local_idx].
+    const interleaved_8c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 1, 0, 0, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 3, .coords = .{ 1, 0, 1, 0 } },
+        .{ .id = 4, .coords = .{ 0, 0, 2, 0 } },
+        .{ .id = 5, .coords = .{ 1, 0, 2, 0 } },
+        .{ .id = 6, .coords = .{ 0, 0, 3, 0 } },
+        .{ .id = 7, .coords = .{ 1, 0, 3, 0 } },
+    };
+    const interleaved_root = (try PhysicalMesh.furiosaTreeFromPlacements(allocator, &interleaved_8c)).?;
+    const interleaved_phys = try PhysicalMesh.fromOwnedTree(allocator, .furiosa, interleaved_root);
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{ .link, .bus }, interleaved_phys.shardableAxes());
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{ .link, .bus }, interleaved_phys.axisOrder().constSlice());
+
+    const dp2_tp4_logical = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 2, 4 });
+    const dp2_tp4_mesh = try Mesh.init("dp", &interleaved_phys, dp2_tp4_logical, .suggest(dp2_tp4_logical, &interleaved_phys));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, try dp2_tp4_mesh.deviceAssignment(allocator));
+
+    var sdy_text: std.Io.Writer.Allocating = .init(allocator);
+    defer sdy_text.deinit();
+    try sdy_text.writer.print("{f}", .{dp2_tp4_mesh.sdyMeshAttr(ctx)});
+    try std.testing.expectEqualStrings(
+        "#sdy.mesh<[\"data\"=2, \"model\"=4], device_ids=[0, 2, 4, 6, 1, 3, 5, 7]>",
+        sdy_text.written(),
+    );
+
+    try runner.run(.{
+        .mesh = &dp2_tp4_mesh,
+        .shape = Shape.init(.{ .b = 4, .h = 8 }, .f32).withPartitioning(&dp2_tp4_mesh, .{ .b = .data, .h = .model }),
+        .expected_num_partitions = 8,
+        .expected_num_replicas = 1,
+        .expected_sdy = "#sdy.sharding<@dp, [{\"data\"}, {\"model\"}]>",
+        .expected_shards = &.{
+            .{ .device_id = 0, .slices = &.{ .{ 0, 2 }, .{ 0, 2 } } }, // NUMA 0: {0, 2, 4, 6} -> data=0, model=0..3
+            .{ .device_id = 1, .slices = &.{ .{ 2, 2 }, .{ 0, 2 } } }, // NUMA 1: {1, 3, 5, 7} -> data=1, model=0..3
+            .{ .device_id = 2, .slices = &.{ .{ 0, 2 }, .{ 2, 2 } } },
+            .{ .device_id = 3, .slices = &.{ .{ 2, 2 }, .{ 2, 2 } } },
+            .{ .device_id = 4, .slices = &.{ .{ 0, 2 }, .{ 4, 2 } } },
+            .{ .device_id = 5, .slices = &.{ .{ 2, 2 }, .{ 4, 2 } } },
+            .{ .device_id = 6, .slices = &.{ .{ 0, 2 }, .{ 6, 2 } } },
+            .{ .device_id = 7, .slices = &.{ .{ 2, 2 }, .{ 6, 2 } } },
+        },
+    });
+
+    // Full-mesh TP=8 on the same interleaved physical mesh still keeps ascending device assignment.
+    const tp8_logical = try LogicalMesh.init(.{.model}, &.{.high_bandwidth}, &.{8});
+    const tp8_mesh = try Mesh.init("tp8", &interleaved_phys, tp8_logical, .suggest(tp8_logical, &interleaved_phys));
+    try std.testing.expectEqual(@as(u32, 8), tp8_mesh.numPartitions());
+    try std.testing.expectEqual(@as(u32, 1), tp8_mesh.numReplicas());
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, try tp8_mesh.deviceAssignment(allocator));
+
+    // 2. Contiguous 8-card dual-socket host: NUMA 0 = {0..3}, NUMA 1 = {4..7}.
+    const contiguous_8c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 2, 0 } },
+        .{ .id = 3, .coords = .{ 0, 0, 3, 0 } },
+        .{ .id = 4, .coords = .{ 1, 0, 0, 0 } },
+        .{ .id = 5, .coords = .{ 1, 0, 1, 0 } },
+        .{ .id = 6, .coords = .{ 1, 0, 2, 0 } },
+        .{ .id = 7, .coords = .{ 1, 0, 3, 0 } },
+    };
+    const contiguous_root = (try PhysicalMesh.furiosaTreeFromPlacements(allocator, &contiguous_8c)).?;
+    const contiguous_phys = try PhysicalMesh.fromOwnedTree(allocator, .furiosa, contiguous_root);
+    try std.testing.expectEqualSlices(PhysicalAxisTag, &.{ .bus, .link }, contiguous_phys.axisOrder().constSlice());
+    const contiguous_dp = try Mesh.init("dp_contig", &contiguous_phys, dp2_tp4_logical, .suggest(dp2_tp4_logical, &contiguous_phys));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, try contiguous_dp.deviceAssignment(allocator));
+    sdy_text.clearRetainingCapacity();
+    try sdy_text.writer.print("{f}", .{contiguous_dp.sdyMeshAttr(ctx)});
+    try std.testing.expectEqualStrings("#sdy.mesh<[\"data\"=2, \"model\"=4]>", sdy_text.written());
+
+    // 3. Single-socket 2-switch 4-card interleaved: SW 0 = {0, 2}, SW 1 = {1, 3}.
+    const two_switch_4c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 0, 1, 0, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 3, .coords = .{ 0, 1, 1, 0 } },
+    };
+    const two_switch_root = (try PhysicalMesh.furiosaTreeFromPlacements(allocator, &two_switch_4c)).?;
+    const two_switch_phys = try PhysicalMesh.fromOwnedTree(allocator, .furiosa, two_switch_root);
+    const dp2_tp2_logical = try LogicalMesh.init(.{ .data, .model }, &.{ .low_bandwidth, .high_bandwidth }, &.{ 2, 2 });
+    const two_switch_mesh = try Mesh.init("dp_sw", &two_switch_phys, dp2_tp2_logical, .suggest(dp2_tp2_logical, &two_switch_phys));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, try two_switch_mesh.deviceAssignment(allocator));
+    sdy_text.clearRetainingCapacity();
+    try sdy_text.writer.print("{f}", .{two_switch_mesh.sdyMeshAttr(ctx)});
+    try std.testing.expectEqualStrings("#sdy.mesh<[\"data\"=2, \"model\"=2], device_ids=[0, 2, 1, 3]>", sdy_text.written());
+
+    // 4. 3-tier [2, 2, 2] dual-socket x 2-switch/socket interleaved across sockets collapses
+    // (switch, local) into the 4-wide intra-NUMA `.link` tier.
+    const three_tier_8c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 1, 0, 0, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 3, .coords = .{ 1, 0, 1, 0 } },
+        .{ .id = 4, .coords = .{ 0, 1, 0, 0 } },
+        .{ .id = 5, .coords = .{ 1, 1, 0, 0 } },
+        .{ .id = 6, .coords = .{ 0, 1, 1, 0 } },
+        .{ .id = 7, .coords = .{ 1, 1, 1, 0 } },
+    };
+    const three_tier_root = (try PhysicalMesh.furiosaTreeFromPlacements(allocator, &three_tier_8c)).?;
+    const three_tier_phys = try PhysicalMesh.fromOwnedTree(allocator, .furiosa, three_tier_root);
+    const three_tier_mesh = try Mesh.init("dp_3t", &three_tier_phys, dp2_tp4_logical, .suggest(dp2_tp4_logical, &three_tier_phys));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, try three_tier_mesh.deviceAssignment(allocator));
+    sdy_text.clearRetainingCapacity();
+    try sdy_text.writer.print("{f}", .{three_tier_mesh.sdyMeshAttr(ctx)});
+    try std.testing.expectEqualStrings(
+        "#sdy.mesh<[\"data\"=2, \"model\"=4], device_ids=[0, 2, 4, 6, 1, 3, 5, 7]>",
+        sdy_text.written(),
+    );
+
+    // 5. Flat single-tier, non-Cartesian, and irregular non-strided layouts fall back cleanly to flat `.bus`.
+    const flat_4c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 2, 0 } },
+        .{ .id = 3, .coords = .{ 0, 0, 3, 0 } },
+    };
+    try std.testing.expect((try PhysicalMesh.furiosaTreeFromPlacements(allocator, &flat_4c)) == null);
+
+    const non_cartesian_4c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 2, .coords = .{ 0, 0, 2, 0 } },
+        .{ .id = 3, .coords = .{ 1, 0, 0, 0 } },
+    };
+    try std.testing.expect((try PhysicalMesh.furiosaTreeFromPlacements(allocator, &non_cartesian_4c)) == null);
+
+    const irregular_8c = [_]Device{
+        .{ .id = 0, .coords = .{ 0, 0, 0, 0 } },
+        .{ .id = 1, .coords = .{ 1, 0, 0, 0 } },
+        .{ .id = 2, .coords = .{ 1, 0, 1, 0 } },
+        .{ .id = 3, .coords = .{ 0, 0, 1, 0 } },
+        .{ .id = 4, .coords = .{ 1, 0, 2, 0 } },
+        .{ .id = 5, .coords = .{ 0, 0, 2, 0 } },
+        .{ .id = 6, .coords = .{ 0, 0, 3, 0 } },
+        .{ .id = 7, .coords = .{ 1, 0, 3, 0 } },
+    };
+    try std.testing.expect((try PhysicalMesh.furiosaTreeFromPlacements(allocator, &irregular_8c)) == null);
 }

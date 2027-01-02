@@ -21,6 +21,7 @@ pub const DType = enum {
     f4_e2,
     f8_e4,
     f8_e5,
+    f8_e8m0,
 
     pub fn toMlir(self: DType, ctx: *mlir.Context) *const mlir.Type {
         return switch (self) {
@@ -41,12 +42,13 @@ pub const DType = enum {
             .f4_e2 => .float(ctx, .f4e2m1fn),
             .f8_e4 => .float(ctx, .f8e4m3fn),
             .f8_e5 => .float(ctx, .f8e5m2),
+            .f8_e8m0 => .float(ctx, .f8e8m0fnu),
         };
     }
 
     pub fn isFloat(self: DType) bool {
         return switch (self) {
-            .f16, .bf16, .f32, .f64, .f4_e2, .f8_e4, .f8_e5 => true,
+            .f16, .bf16, .f32, .f64, .f4_e2, .f8_e4, .f8_e5, .f8_e8m0 => true,
             else => false,
         };
     }

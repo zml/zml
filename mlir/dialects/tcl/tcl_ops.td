@@ -26,6 +26,10 @@ class Tcl_GraphOp<string name, list<Trait> traits = [MemoryEffects<[MemRead]>]>
 }
 def Tcl_GraphGatherOp : Tcl_GraphOp<"gather">;
 def Tcl_GraphAllGatherOp : Tcl_GraphOp<"all_gather">;
+def Tcl_GraphAllReduceOp : Tcl_GraphOp<"all_reduce">;
+def Tcl_GraphAllToAllOp : Tcl_GraphOp<"all_to_all">;
+def Tcl_GraphReduceScatterOp : Tcl_GraphOp<"reduce_scatter">;
+def Tcl_GraphChipShuffleOp : Tcl_GraphOp<"chip_shuffle">;
 def Tcl_GraphScatterOp : Tcl_GraphOp<"scatter">;
 def Tcl_GraphReshapeOp : Tcl_GraphOp<"reshape">;
 def Tcl_GraphTransmuteOp : Tcl_GraphOp<"transmute">;
@@ -33,6 +37,7 @@ def Tcl_GraphTransmuteOp : Tcl_GraphOp<"transmute">;
 def Tcl_GraphConcatOp : Tcl_GraphOp<"concat">;
 
 def Tcl_GraphSliceOp : Tcl_GraphOp<"slice">;
+def Tcl_GraphPadOp : Tcl_GraphOp<"pad">;
 def Tcl_GraphArangeOp : Tcl_GraphOp<"arange">;
 def Tcl_GraphVectorOp : Tcl_GraphOp<"vector">;
 
@@ -82,8 +87,16 @@ def Tcl_ReadOp : Tcl_Op<"read", [Pure]> {
   let hasVerifier = 1;
 }
 def Tcl_DpeOp : Tcl_Op<"dpe", [Pure]> {
-  let arguments = (ins Tcl_Logical:$lhs, Tcl_Logical:$rhs);
+  let arguments = (ins Tcl_Logical:$lhs, Tcl_Logical:$rhs,
+                       OptionalAttr<StrAttr>:$reduce_mode);
   let results = (outs Tcl_Logical:$output);
+  let builders = [
+    OpBuilder<(ins "::mlir::Type":$output, "::mlir::Value":$lhs,
+                   "::mlir::Value":$rhs), [{
+      build($_builder, $_state, output, lhs, rhs,
+            /*reduce_mode=*/::mlir::StringAttr());
+    }]>
+  ];
   let hasVerifier = 1;
 }
 def Tcl_VeOp : Tcl_Op<"ve", [Pure]> {

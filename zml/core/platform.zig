@@ -707,14 +707,14 @@ pub const Platform = struct {
         // There is probably a better way of doing this,
         // The queried layout can include backend-specific tiling.
         return switch (platform.target) {
-            .tpu, .furiosa => {
-                if (comptime !Target.tpu.isEnabled() and !Target.furiosa.isEnabled()) unreachable;
+            .tpu => {
+                if (comptime !Target.tpu.isEnabled()) unreachable;
                 const element_type = pjrtx.bufferTypeFromDtype(dtype);
                 const default = platform.pjrt_client.defaultMemoryLayout(platform.pjrt_api, element_type, dims) catch @panic("Failed to get default memory layout");
                 return default.toMemoryLayout();
             },
-            // These platforms use the same default layout as PJRT.
-            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal => .tiled(.{
+            // These platforms use the same untiled row-major default layout as PJRT.
+            .cuda, .rocm, .neuron, .oneapi, .cpu, .metal, .furiosa => .tiled(.{
                 .minor_to_major = constants.minorToMajor(@intCast(dims.len)),
                 .tile_dims = &.{},
                 .tile_dims_sizes = &.{},
@@ -1418,11 +1418,6 @@ test "platform defaultMemoryLayout is boring" {
         const default_layout = try platform.pjrt_client.defaultMemoryLayout(platform.pjrt_api, pjrtx.bufferTypeFromDtype(.f32), dims);
         const mem_layout = default_layout.toMemoryLayout();
 
-        if (platform.target == .furiosa) {
-            try std.testing.expectEqualDeep(mem_layout.view(), platform.defaultMemoryLayout(dims, .f32).view());
-            continue;
-        }
-
         // Note: I'm not just calling platform.defaultMemoryLayout because I'm investigating
         // wether TPU requires its special branch.
         try std.testing.expectEqualDeep(mem_layout.view(), pjrt.MemoryLayout.View{
@@ -1432,5 +1427,6 @@ test "platform defaultMemoryLayout is boring" {
                 .tile_dims_sizes = &.{},
             },
         });
+        try std.testing.expectEqualDeep(mem_layout.view(), platform.defaultMemoryLayout(dims, .f32).view());
     }
 }

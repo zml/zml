@@ -24,6 +24,8 @@ llvm::StringRef ElementName(Type t) {
     return "f8_e4";
   if (isa<Float8E5M2Type>(t))
     return "f8_e5";
+  if (isa<Float8E8M0FNUType>(t))
+    return "f8_e8m0";
   if (auto i = dyn_cast<IntegerType>(t)) {
     if (i.getWidth() == 1 && i.isSignless())
       return "bool";
