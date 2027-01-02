@@ -11,6 +11,12 @@ const kernels_sparse = @import("sparse_unified_attention.zig");
 
 const log = std.log.scoped(.@"zml/attention/triton");
 
+fn coreCount() u32 {
+    const gpu = zml.Compiler.current().platform.capabilities.gpu() orelse
+        @panic("Triton paged attention requires a GPU with a known core count");
+    return gpu.coreCount();
+}
+
 fn isOneapiTarget() bool {
     return zml.Compiler.current().platform.target == .oneapi;
 }
@@ -349,10 +355,7 @@ pub const paged = struct {
         const num_seqs: usize = @intCast(parameters.block_table.dim(.b));
         const total_q_blocks: usize = num_tokens / block_q + num_seqs;
 
-        const cu_count = blk: {
-            const platform = zml.Compiler.current().platform;
-            break :blk platform.coreCountPerDevice() orelse 1;
-        };
+        const cu_count = coreCount();
 
         const target_num_prgms: usize = cu_count * 4;
         const num_2d_prgms: usize = total_q_blocks * num_kv_heads;
@@ -403,10 +406,7 @@ pub const paged = struct {
         stdx.debug.assert(indices.shape().hasTags(.{ .b, .topk }), "Sparse indices expect to have .b, .topk tags", .{});
         stdx.debug.assert(q.dtype() == k_cache.dtype() and q.dtype() == v_cache.dtype(), "Sparse attention requires matching query and KV dtypes", .{});
 
-        const cu_count = blk: {
-            const platform = zml.Compiler.current().platform;
-            break :blk platform.coreCountPerDevice() orelse 1;
-        };
+        const cu_count = coreCount();
 
         const config = selectSparseConfig(
             @intCast(opts.mask.indices.dim(.topk)),

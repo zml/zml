@@ -228,7 +228,7 @@ fn callDecode(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, positions: zml.Tensor
     const kv_heads = k.dim(.h);
     const head_dim = q.dim(.hd);
 
-    const core_count: i64 = @intCast(zml.Compiler.current().platform.coreCountPerDevice() orelse 32);
+    const core_count = zml.Compiler.current().platform.capabilities.oneapi.xe_core_count;
     const plan = planDecode(batch, k_len, q_heads, kv_heads, head_dim, core_count);
     const group = @divExact(q_heads, kv_heads);
     const g_tiles = @divTrunc(group + plan.m_rows - 1, plan.m_rows);
