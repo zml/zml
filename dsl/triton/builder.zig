@@ -1100,11 +1100,10 @@ pub const Builder = struct {
         var mask_v = opts.mask;
         var other_v = opts.other;
         if (ptr.isTensor()) {
-            if (mask_v) |m| {
-                ptr_v, mask_v = self.broadcast(ptr_v, m);
-            }
             if (other_v) |o| {
-                ptr_v, other_v = self.broadcast(ptr_v, o);
+                ptr_v, mask_v, other_v = self.broadcastTensors(.{ ptr, mask_v.?, o });
+            } else if (mask_v) |m| {
+                ptr_v, mask_v = self.broadcast(ptr, m);
             }
         } else if ((mask_v != null and mask_v.?.isTensor()) or (other_v != null and other_v.?.isTensor())) {
             @panic("scalar pointer loads require scalar mask and fallback");
@@ -2281,6 +2280,8 @@ test "loads can expand pointer tensors while stores preserve their shape" {
     const narrow = b.splat(b.arg(0), &.{ 1, 1 });
     const masked = b.loadOpts(narrow, .{ .mask = mask });
     try std.testing.expectEqualSlices(i64, &.{ 4, 1 }, masked.shape().constSlice());
+    const tiled = b.loadOpts(narrow, .{ .mask = mask, .other = row });
+    try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, tiled.shape().constSlice());
     const wide_mask = b.full(&.{ 4, 8 }, 1, .i1);
     const expanded = b.loadOpts(narrow, .{ .mask = wide_mask, .other = row });
     try std.testing.expectEqualSlices(i64, &.{ 4, 8 }, expanded.shape().constSlice());
