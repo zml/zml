@@ -99,7 +99,7 @@ fn createRandomBuffer(allocator: std.mem.Allocator, io: std.Io, platform: *const
 
     switch (shape.dtype()) {
         inline else => |v| {
-            const ZigType = v.toPackedZigType();
+            const ZigType = v.toZigType();
             switch (comptime v.class()) {
                 .bool => unreachable,
                 .integer => {
@@ -110,7 +110,6 @@ fn createRandomBuffer(allocator: std.mem.Allocator, io: std.Io, platform: *const
                     for (slice.items(ZigType)) |*e| e.* = switch (ZigType) {
                         f64, f32 => value,
                         f16 => @floatCast(value),
-                        zml.floats.Float4E2M1.Packed => .fromF32(value, -value),
                         inline else => |T| if (@hasDecl(T, "fromF32")) .fromF32(value) else unreachable,
                     };
                 },

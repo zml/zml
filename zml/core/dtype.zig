@@ -138,20 +138,6 @@ pub const DataType = enum(u8) {
         return @FieldType(Value, @tagName(dtype));
     }
 
-    pub fn toPackedZigType(comptime dtype: DataType) type {
-        return switch (dtype) {
-            .bool => bool,
-            .i2, .i4, .u2, .u4 => |dt| stdx.Packed(@FieldType(Value, @tagName(dt))),
-            .f4e2m1 => floats.Float4E2M1.Packed,
-            inline .c64, .c128 => |dt| @FieldType(Value, @tagName(dt)),
-            else => {
-                const T = @FieldType(Value, @tagName(dtype));
-                if (@bitSizeOf(T) < 8) @compileLog("Forgot type !", T);
-                return T;
-            },
-        };
-    }
-
     pub fn isSignedInt(dtype: DataType) bool {
         return switch (dtype) {
             .i2, .i4, .i8, .i16, .i32, .i64 => true,
@@ -159,6 +145,20 @@ pub const DataType = enum(u8) {
         };
     }
 
+    pub const sub_byte_types: []const DataType = blk: {
+        var res: []const DataType = &.{};
+        for (std.meta.tags(DataType)) |dt| {
+            if (dt.isSubByte()) res = res ++ .{dt};
+        }
+        break :blk res;
+    };
+
+    pub fn isSubByte(self: DataType) bool {
+        return self.bitSizeOf() < 8;
+    }
+
+    /// Size in bytes of one host element (matches `@sizeOf(dtype.toZigType())`;
+    /// 1 for sub-byte types). Use `bitSizeOf()` for packed storage.
     pub fn sizeOf(self: DataType) u16 {
         return switch (self) {
             inline else => |tag| @sizeOf(tag.toZigType()),
@@ -191,7 +191,7 @@ pub const DataType = enum(u8) {
             return null;
         }
 
-        return if (a.sizeOf() >= b.sizeOf()) a else b;
+        return if (a.bitSizeOf() >= b.bitSizeOf()) a else b;
     }
 
     test resolvePeerType {
@@ -208,6 +208,10 @@ pub const DataType = enum(u8) {
         try std.testing.expectEqual(DataType.c64.resolvePeerType(.c128), .c128);
         try std.testing.expectEqual(DataType.c128.resolvePeerType(.i32), null);
         try std.testing.expectEqual(DataType.c64.resolvePeerType(.f32), null);
+
+        try std.testing.expectEqual(DataType.i4.resolvePeerType(.i8), .i8);
+        try std.testing.expectEqual(DataType.u2.resolvePeerType(.u8), .u8);
+        try std.testing.expectEqual(DataType.f4e2m1.resolvePeerType(.f16), .f16);
     }
 
     pub fn zero(dtype: DataType) Value {
@@ -367,7 +371,7 @@ pub const DataType = enum(u8) {
                     else => {},
                 },
                 .int => switch (self) {
-                    inline .i4, .i8, .i16, .i32, .i64, .u4, .u8, .u16, .u32, .u64 => |v| return @intCast(v),
+                    inline .i2, .i4, .i8, .i16, .i32, .i64, .u2, .u4, .u8, .u16, .u32, .u64 => |v| return @intCast(v),
                     else => {},
                 },
                 else => {},
@@ -380,6 +384,8 @@ pub const DataType = enum(u8) {
             try std.testing.expectEqual(@as(f32, 1.0), Value.init(.f8e3m4, 1).as(f32));
             try std.testing.expectEqual(@as(f32, 1.0), Value.init(.f8e4m3, 1).as(f32));
             try std.testing.expectEqual(@as(f32, 1.0), Value.init(.f8e8m0, 1).as(f32));
+            try std.testing.expectEqual(@as(i8, -2), Value.init(.i2, -2).as(i8));
+            try std.testing.expectEqual(@as(u8, 3), Value.init(.u2, 3).as(u8));
         }
     };
 };

@@ -491,7 +491,7 @@ pub const Client = opaque {
         buffer_type: BufferType,
         dims: []const i64,
         byte_strides: ?[]const i64,
-        layout: MemoryLayout,
+        layout: ?MemoryLayout,
         host_buffer_semantics: HostBufferSemantics,
         dst: union(enum) {
             device: *const Device,
@@ -508,7 +508,7 @@ pub const Client = opaque {
             .num_dims = args.dims.len,
             .byte_strides = if (args.byte_strides) |bs| @ptrCast(@constCast(bs)) else null,
             .num_byte_strides = if (args.byte_strides) |bs| bs.len else 0,
-            .device_layout = @constCast(&args.layout.inner),
+            .device_layout = if (args.layout) |*layout| @constCast(&layout.inner) else null,
             .host_buffer_semantics = @backingInt(args.host_buffer_semantics),
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
@@ -533,7 +533,7 @@ pub const Client = opaque {
         device_buffer_ptr: *anyopaque,
         dims: []const i64,
         element_type: BufferType,
-        layout: MemoryLayout,
+        layout: ?MemoryLayout,
         device: ?*const Device = null,
         /// The memory holding `device_buffer_ptr`. Takes precedence over `device`,
         /// which designates its default memory.
@@ -552,7 +552,7 @@ pub const Client = opaque {
             .dims = args.dims.ptr,
             .num_dims = args.dims.len,
             .element_type = @backingInt(args.element_type),
-            .layout = @constCast(&args.layout.inner),
+            .layout = if (args.layout) |*layout| @constCast(&layout.inner) else null,
             .device = @ptrCast(@constCast(args.device)),
             .on_delete_callback = args.on_delete_callback,
             .on_delete_callback_arg = args.on_delete_callback_arg,
@@ -665,7 +665,7 @@ pub const Client = opaque {
     pub const CreateUninitializedBufferArgs = struct {
         dims: []const i64,
         element_type: BufferType,
-        layout: MemoryLayout,
+        layout: ?MemoryLayout,
         dst: union(enum) {
             device: *const Device,
             memory: *const Memory,
@@ -678,7 +678,7 @@ pub const Client = opaque {
             .shape_dims = args.dims.ptr,
             .shape_num_dims = args.dims.len,
             .shape_element_type = @backingInt(args.element_type),
-            .shape_layout = @constCast(&args.layout.inner),
+            .shape_layout = if (args.layout) |*layout| @constCast(&layout.inner) else null,
             .device = if (args.dst == .device) @ptrCast(@constCast(args.dst.device)) else null,
             .memory = if (args.dst == .memory) args.dst.memory.inner() else null,
         });
