@@ -1,6 +1,6 @@
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_zig//zig:defs.bzl", "zig_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 copy_to_directory(
     name = "metal_toolchain",
@@ -26,6 +26,10 @@ cc_library(
 
 zig_library(
     name = "metal",
+    srcs = [
+        "Capabilities.zig",
+        "discovery.zig",
+    ],
     import_name = "platforms/metal",
     main = "metal.zig",
     tags = ["manual"],
@@ -42,4 +46,9 @@ zig_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+zig_test(
+    name = "test",
+    deps = [":metal"],
 )

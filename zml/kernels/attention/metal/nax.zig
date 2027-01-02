@@ -115,7 +115,7 @@ pub fn attend(
     const T4: Type = comptime .vec(scalar, 4);
     comptime {
         if (spec.smemBytes(scalar.size()) > 32 * 1024)
-            @compileError("attention/metal/nax: spec exceeds 32 KiB Apple GPU threadgroup memory limit");
+            @compileError("attention/metal/nax: tile exceeds its 32 KiB design budget");
         if (spec.d_chunks > 1 and spec.wn == 1)
             @compileError("attention/metal/nax: d_chunks > 1 requires wn > 1");
     }

@@ -917,22 +917,6 @@ pub const CreateOptions = struct {
     }
 };
 
-pub const metal = struct {
-    pub fn computeCapability(platform: *const zml.Platform) ?[]const u8 {
-        if (platform.target != .metal or platform.devices.len == 0) return null;
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "compute_capability") orelse return null;
-        return attribute.string;
-    }
-
-    /// True when the Metal device supports NAX matrix ops on this host OS and
-    /// `XLA_METAL_DISABLE_NAX` is not set (reported by the Metal PJRT plugin).
-    pub fn hasNax(platform: *const zml.Platform) bool {
-        if (platform.target != .metal or platform.devices.len == 0) return false;
-        const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "has_nax") orelse return false;
-        return attribute.int64 != 0;
-    }
-};
-
 fn dataTypeFromFfiDataType(ffi_dt: pjrt.ffi.DataType) zml.DataType {
     return switch (ffi_dt) {
         .bool => .bool,

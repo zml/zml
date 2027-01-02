@@ -483,10 +483,10 @@ pub const VecLaunch = struct {
 /// four of the `group` query heads of a KV head per threadgroup. At most 256
 /// threads, which every Apple GPU pipeline accepts. Splits past a row's
 /// length exit early, so `splits` follows the core and row counts.
-pub fn vecLaunch(rows: i32, group: i32, span: i32, cores: i32) VecLaunch {
+pub fn vecLaunch(rows: i32, group: i32, span: i32, cores: u32) VecLaunch {
     var heads: i32 = @min(group, 4);
     while (@rem(group, heads) != 0) heads -= 1;
-    const want: i32 = if (rows <= 2 * cores) 128 else 64;
+    const want: i32 = if (rows <= 2 * @as(i64, cores)) 128 else 64;
     const chunks = @divFloor(span + 31, 32);
     var splits: i32 = 1;
     while (splits * 2 <= @min(want, chunks)) splits *= 2;
