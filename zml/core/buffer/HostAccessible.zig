@@ -19,7 +19,6 @@ const constants = @import("zml/constants");
 
 const Buffer = @import("../buffer.zig").Buffer;
 const PjrtBufferMetadata = @import("../buffer.zig").PjrtBufferMetadata;
-const rowMajorHostLayout = @import("../buffer.zig").rowMajorHostLayout;
 const Platform = @import("../platform.zig").Platform;
 const Shape = @import("../shape.zig").Shape;
 const Sharding = @import("../Sharding.zig");
@@ -1859,12 +1858,12 @@ fn expectDevicesReadShards(platform: *const Platform, shape_: Shape) !void {
 
     pinned.view(i32).fillIota(0, 1);
     const local_shape = placement.localShape(shape_);
+    const host_layout = placement.hostLayout();
     const row_size: usize = @intCast(shape_.dim(.d));
     const values = try allocator.alloc(i32, local_shape.count());
     defer allocator.free(values);
     for (pinned.buffer._shards.constSlice(), 0..) |shard, device_index| {
         @memset(values, -1);
-        const host_layout = try rowMajorHostLayout(api, shard, local_shape);
         if (try shard.toHostBuffer(api, std.mem.sliceAsBytes(values), host_layout)) |event| {
             defer event.deinit(api);
             try event.await(api, io);
@@ -1893,6 +1892,8 @@ test "HostAccessible executions read shared inputs on every device" {
 
     const pinned = try HostAccessible.init(allocator, io, platform, shape_, .undonatable);
     defer pinned.deinit(allocator);
+    const placement: Sharding.Placement = try .init(&shape_);
+    const host_layout = placement.hostLayout();
     for (0..2) |iteration| {
         pinned.view(i32).fillIota(@intCast(iteration * 100), 1);
         var output: Buffer = undefined;
@@ -1901,7 +1902,6 @@ test "HostAccessible executions read shared inputs on every device" {
         try output.await(io);
         for (output._shards.constSlice()) |shard| {
             var values: [15]i32 = @splat(-1);
-            const host_layout = try rowMajorHostLayout(api, shard, shape_);
             if (try shard.toHostBuffer(api, std.mem.asBytes(&values), host_layout)) |event| {
                 defer event.deinit(api);
                 try event.await(api, io);
