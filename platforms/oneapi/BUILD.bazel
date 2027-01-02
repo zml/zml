@@ -1,5 +1,5 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_zig//zig:defs.bzl", "zig_library")
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
 cc_library(
     name = "libzml_oneapi",
@@ -9,6 +9,10 @@ cc_library(
 
 zig_library(
     name = "oneapi",
+    srcs = [
+        "Capabilities.zig",
+        "discovery.zig",
+    ],
     data = select({
         "//platforms:oneapi.enabled": ["@libzml_oneapi//:sandbox"],
         "//conditions:default": [],
@@ -18,13 +22,24 @@ zig_library(
     tags = ["manual"],
     visibility = ["//visibility:public"],
     deps = [
-        "//bazel",
         "//pjrt",
         "//platforms:options",
-        "//stdx",
-        "@rules_zig//zig/runfiles",
     ] + select({
-        "//platforms:oneapi.enabled": [":libzml_oneapi"],
+        "//platforms:oneapi.enabled": [
+            ":libzml_oneapi",
+            "//bazel",
+            "//stdx",
+            "@rules_zig//zig/runfiles",
+        ],
         "//conditions:default": [],
     }),
+)
+
+zig_test(
+    name = "test",
+    data = select({
+        "//platforms:oneapi.enabled": ["@libzml_oneapi//:supported_devices"],
+        "//conditions:default": [],
+    }),
+    deps = [":oneapi"],
 )

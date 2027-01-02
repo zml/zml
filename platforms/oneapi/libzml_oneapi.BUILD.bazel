@@ -9,3 +9,9 @@ copy_to_directory(
     add_directory_to_runfiles = True,
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "supported_devices",
+    srcs = ["supported_devices.json"],
+    visibility = ["//visibility:public"],
+)
