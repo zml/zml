@@ -1519,7 +1519,13 @@ pub const Builder = struct {
     }
 
     /// `tt.join` — stack two equal-shape tensors along a new minor dim of size 2.
+    /// Two scalars produce a vector of length 2.
     pub fn join(self: *Builder, lhs: Value, rhs: Value) Value {
+        if (!lhs.isTensor() and !rhs.isTensor()) {
+            // tt.join requires ranked operands. Remove the temporary leading dimension.
+            const pair = self.join(self.splat(lhs, &.{1}), self.splat(rhs, &.{1}));
+            return self.reshape(pair, &.{2});
+        }
         const ls = lhs.shape();
         var out_shape: stdx.BoundedArray(i64, mlir.ShapedType.MAX_RANK) = .empty;
         for (0..ls.len) |i| out_shape.appendAssumeCapacity(ls.get(i));
@@ -2372,4 +2378,23 @@ test "negative axes count from the last dimension" {
     defer std.testing.allocator.free(ir);
 
     try std.testing.expect(std.mem.indexOf(u8, ir, "axis = -") == null);
+}
+
+test "joining two scalars produces a two-element vector" {
+    const registry = try mlir.DialectRegistry.init();
+    defer registry.deinit();
+    registerDialects(registry);
+    const ctx = try mlir.Context.init(.{ .registry = registry, .threading = false });
+    defer ctx.deinit();
+    ctx.loadAllAvailableDialects();
+    var b = try Builder.init(std.testing.allocator, ctx, "scalar_join", &.{});
+    defer b.deinit();
+
+    const pair = b.join(b.constant(.i32, 1), b.constant(.i32, 2));
+    try std.testing.expectEqualSlices(i64, &.{2}, pair.shape().constSlice());
+    const stacked = b.join(pair, pair);
+    try std.testing.expectEqualSlices(i64, &.{ 2, 2 }, stacked.shape().constSlice());
+
+    const ir = try b.finish();
+    defer std.testing.allocator.free(ir);
 }
