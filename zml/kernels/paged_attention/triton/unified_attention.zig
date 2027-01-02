@@ -712,15 +712,16 @@ fn kernelUnifiedAttention2d(
             S = addRelBias(k, S, row_ptrs, distance, qm0_2d.bitAnd(qm1_2d), config.rel_bias_extent, config.rel_bias_dtype);
         }
 
-        // m_j = max(M, max(S, axis=1))
-        var m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
-        m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
+        // m_j = max(M, max(S, axis=1)). Keep an empty row's maximum at -inf for later
+        // tiles; use a finite shift only for the exponent arithmetic below.
+        const m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
+        const safe_m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
 
-        // P = exp2(S - m_j[:, None]); l_j = sum(P, axis=1); alpha = exp2(M - m_j)
-        const mj_2d = m_j.expandDims(1);
+        // P = exp2(S - safe_m_j[:, None]); l_j = sum(P, axis=1); alpha = exp2(M - safe_m_j)
+        const mj_2d = safe_m_j.expandDims(1);
         const P = k.exp2(S.sub(mj_2d));
         const l_j = k.sumOpts(P, .{ .axis = 1 });
-        const alpha = k.exp2(M.sub(m_j));
+        const alpha = k.exp2(M.sub(safe_m_j));
 
         const alpha_2d = alpha.expandDims(1);
         const acc_scaled = acc.mul(alpha_2d);
@@ -1032,13 +1033,15 @@ fn kernelUnifiedAttention3d(
             S = addRelBias(k, S, row_ptrs, distance, qm0_2d.bitAnd(qm1_2d), config.rel_bias_extent, config.rel_bias_dtype);
         }
 
-        var m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
-        m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
+        // Keep an empty row's maximum at -inf for later tiles; use a finite shift only for
+        // the exponent arithmetic below.
+        const m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
+        const safe_m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
 
-        const mj_2d = m_j.expandDims(1);
+        const mj_2d = safe_m_j.expandDims(1);
         const P = k.exp2(S.sub(mj_2d));
         const l_j = k.sumOpts(P, .{ .axis = 1 });
-        const alpha = k.exp2(M.sub(m_j));
+        const alpha = k.exp2(M.sub(safe_m_j));
 
         const alpha_2d = alpha.expandDims(1);
         const acc_scaled = acc.mul(alpha_2d);
@@ -1149,18 +1152,25 @@ fn reduceSegments(
         .add(query_head_idx.mul(head_stride).to(.i64))
         .add(seg_range.to(.i64));
 
-    const segm_max = k.loadOpts(segm_max_ptr.addPtr(segm_offset), .{
+    const segm_max_loaded = k.loadOpts(segm_max_ptr.addPtr(segm_offset), .{
         .mask = segm_mask,
         .other = k.full(&.{NUM_SEGMENTS_PER_SEQ}, -std.math.inf(f32), .f32),
     });
-    const overall_max = k.max(segm_max);
-
-    var segm_expsum = k.loadOpts(segm_expsum_ptr.addPtr(segm_offset), .{
+    const segm_expsum = k.loadOpts(segm_expsum_ptr.addPtr(segm_offset), .{
         .mask = segm_mask,
         .other = k.zeros(&.{NUM_SEGMENTS_PER_SEQ}, .f32),
     });
-    segm_expsum = segm_expsum.mul(k.exp2(segm_max.sub(overall_max)));
-    const overall_expsum = k.sum(segm_expsum);
+    // Empty segments must not set the maximum. Unvisited segments retain the M=-inf, L=1
+    // initial state; segments that saw only masked keys end with M=-inf, L=0.
+    const valid_segment = segm_mask
+        .bitAnd(segm_expsum.gt(0.0))
+        .bitAnd(segm_max_loaded.gt(-std.math.inf(f32)));
+    const segm_max = k.where(valid_segment, segm_max_loaded, k.full(&.{NUM_SEGMENTS_PER_SEQ}, -std.math.inf(f32), .f32));
+    const max_of_valid = k.max(segm_max);
+    const overall_max = k.where(max_of_valid.gt(-std.math.inf(f32)), max_of_valid, k.constant(.f32, 0.0));
+
+    const segment_scale = k.where(valid_segment, k.exp2(segm_max.sub(overall_max)), k.zeros(&.{NUM_SEGMENTS_PER_SEQ}, .f32));
+    const overall_expsum = k.sum(segm_expsum.mul(segment_scale));
 
     // segm_output_offset : (NSPS, HSP)
     const out_tok_stride: i64 = NUM_QUERY_HEADS * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED;
@@ -1188,8 +1198,7 @@ fn reduceSegments(
             .other = k.zeros(&.{ NUM_SEGMENTS_PER_SEQ, HEAD_SIZE_PADDED }, .f32),
         },
     );
-    const rescale = k.exp2(segm_max.sub(overall_max));
-    segm_output = segm_output.mul(rescale.expandDims(1));
+    segm_output = segm_output.mul(segment_scale.expandDims(1));
     const acc_sum = k.sumOpts(segm_output, .{ .axis = 0 });
 
     var acc = k.where(

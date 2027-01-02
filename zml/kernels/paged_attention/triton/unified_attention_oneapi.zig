@@ -497,13 +497,15 @@ fn kernelUnifiedAttention3d(
             S = shared.addRelBias(k, S, row_ptrs, distance, keep_mask, config.rel_bias_extent, config.rel_bias_dtype);
         }
 
-        var m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
-        m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
+        // Keep an empty row's maximum at -inf for later tiles; use a finite shift only for
+        // the exponent arithmetic below.
+        const m_j = M.maximum(k.maxOpts(S, .{ .axis = 1 }));
+        const safe_m_j = k.where(m_j.gt(-std.math.inf(f32)), m_j, k.full(&.{BLOCK_M}, 0.0, .f32));
 
-        const mj_2d = m_j.expandDims(1);
+        const mj_2d = safe_m_j.expandDims(1);
         const P = k.exp2(S.sub(mj_2d));
         const l_j = k.sumOpts(P, .{ .axis = 1 });
-        const alpha = k.exp2(M.sub(m_j));
+        const alpha = k.exp2(M.sub(safe_m_j));
 
         const alpha_2d = alpha.expandDims(1);
         const acc_scaled = acc.mul(alpha_2d);
